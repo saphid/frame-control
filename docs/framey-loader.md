@@ -137,6 +137,12 @@ Framey exports, not Steam webpack IDs. Sound playback throws an unsupported
 error, and Steam audio stores, function-source signatures and global patches are
 not fabricated. The [module lookup checks](evidence/framey-module-lookup-2026-10-26.md)
 record the resulting TabMaster documentation support and remaining blockers.
+Framey also supplies the local `achievementClasses.AchievementListItemBase`
+class map used by TabMaster's filter-selection rows. Replaying the complete
+published row in local React/DOM verifies rendering and synthetic activation,
+with private icon and MicroSDeck stand-ins. This adds no proof of TabMaster
+library editing, live settings persistence or worn/controller use; its
+compatibility rating is unchanged.
 
 The host currently supplies sections, rows, buttons, toggles, text fields,
 sliders, grouped dropdowns,
@@ -294,6 +300,13 @@ The store still needs the managed Decky user service running
 before its Install or Update buttons are enabled. If a plugin prevents Decky
 from starting, Remove remains available for Frame Control-owned plugins while
 the managed service is stopped; it does not restart the service.
+The desktop catalogue also keeps Remove for an installed managed copy when the
+current store release needs root or is marked not supported on Frame. The
+warning stays visible and Install/Update remains unavailable. Removal names the
+installed copy and sends its reviewed receipt digest, rather than the blocked
+release's name or archive digest. An upstream-only copy gets no managed Remove
+action. These paths are covered with real local DOM controls and synthetic API
+replies; they do not establish a live removal or worn-headset behavior.
 
 Install, Update, and Remove show the current job stage in the headset panel.
 The desktop store also reserves a request ID before sending a plugin change.
@@ -311,12 +324,41 @@ An explicit HTTP rejection before the request was accepted releases the request;
 a terminal job error also releases it after status refresh. These desktop paths
 are tested with synthetic API replies and real DOM controls, not live installs.
 
+Games Prefix Manager 1.0.1 installs the shared child IPC EOF repair alongside
+its existing user-home and bounded-prefix safeguards, preserving its prior
+managed backend body and other archive files. Existing copies need Update or
+reinstall. Local AMD64 Decky 3.3.0 probes verify disposable multi-library
+backup/delete, bulk-cleanup and symlink refusals, RPC after peer disconnect,
+backup preservation across restart and two clean parent-only stops; restoring
+the prior managed backend reproduces a forced kill after the same EOF. Real
+Steam prefix changes, complete non-Steam names, managed Frame execution and
+worn VR remain unverified. Fresh hosted architecture qualification is pending.
+
+Pause Games 1.0.3 installs the shared child IPC EOF repair while preserving all
+published process-control methods and other archive files. Existing copies need
+Update or reinstall. Local AMD64 checks private settings and exclusions, RPC
+after peer disconnect, restart persistence and two clean parent-only stops;
+restoring the published backend reproduces a forced kill after the same EOF.
+Actual game pausing, automatic pause, suspend integration and worn VR remain
+unverified/unsupported. Fresh hosted architecture qualification is pending.
+
 Network Sentinel 1.0.4 installs a child IPC EOF repair while preserving its
 original monitoring and unload code. Existing managed copies need Update or
 reinstall to receive it. The isolated runtime gate requires a settings RPC after
 peer disconnect, the original unload save, restart persistence and two clean
 parent-only stops; a negative control restores the previous managed backend.
 External network quality, the real headset and worn VR remain unverified.
+
+Mixer 0.1.0 installs the shared child IPC EOF repair while preserving its
+original backend body and all other archive files. Existing copies need Update
+or reinstall. Local AMD64 Decky 3.3.0 probes run under UID 1100 without a
+`PULSE_SERVER` override against private silent PipeWire/WirePlumber streams and
+verify per-stream volume readback, invalid regex rejection, filter and boost
+limit persistence across restart, `reset_volumes`, post-EOF RPC and two strict
+parent-only stops; restoring the published backend reproduces a forced
+`SIGKILL` after peer EOF. Internal audio nodes, audible output, Bluetooth
+playback, adapted ARM64/Frame execution and worn VR remain unverified; see
+[the native evidence](evidence/framey-mixer-child-ipc-2026-11-21.md).
 
 DeckyFileServer 1.2.0 also installs the child IPC EOF repair. Its managed
 backend, HTTPS helper and original unload hook are preserved; existing copies
@@ -325,6 +367,115 @@ requires a subsequent settings RPC, checks two clean parent-only stops and
 restart persistence, and restores the previous backend as a negative control.
 This does not establish the historical ARM64 migration timeout's cause or add
 real Frame or worn/controller proof.
+
+PlayTime 3.2.5 installs the shared child IPC EOF repair while preserving its
+original backend body and all other archive files. Existing copies need Update
+or reinstall. Local AMD64 Decky 3.3.0 probes verify private per-user SQLite
+sessions, paused-session refusal, RPC after peer disconnect, restart persistence
+and two clean parent-only stops running the original unload hook; restoring the
+published backend reproduces a forced kill after the same EOF. Automatic
+recording, live Frame execution and worn VR remain unverified; fresh hosted
+architecture qualification is pending.
+
+Volume Boost 0.0.7 preserves the actual user's `XDG_RUNTIME_DIR` (falling back
+to `/run/user/<uid>` instead of hard-coded `/run/user/1000`) and installs the
+shared child IPC EOF repair while preserving every other archive file. Existing
+copies need Update or reinstall. Local AMD64 Decky 3.3.0 probes run under UID
+1100 without a `PULSE_SERVER` override against private silent PipeWire/Pulse
+null sinks and verify linked boost (`125%`/`150%`), separate left/right writes,
+re-link, an unrelated null sink, post-EOF RPC readback, restart and two strict
+parent-only stops. Two negative controls reproduce the original wrong-user Pulse
+failure and the pre-EOF forced `SIGKILL` shutdown. Audible output, Bluetooth
+sinks, adapted ARM64/Frame execution and worn VR remain unverified; see
+[the native evidence](evidence/framey-volume-boost-user-runtime-2026-11-21.md).
+
+Tailscale Control 0.1.3 preserves the actual user's `XDG_RUNTIME_DIR` (falling
+back to `/run/user/<uid>` instead of hard-coded `/run/user/1000`), adds the
+active user's `~/.local/bin` and `~/.nix-profile/bin` alongside `/opt/tailscale`
+to `PATH`, fixes `up()` and `down()` to return `returncode == 0` instead of
+`not CompletedProcess` / unconditional `True`, and installs the shared child IPC
+EOF repair while preserving every other archive file. Existing copies need
+Update or reinstall. Local AMD64 Decky 3.3.0 probes run under UID 1100 with
+`--network=none` against a private disposable `~/.local/bin/tailscale` stub
+without `~/.local/bin` in the initial `PATH` and verify state/exit-node/device
+readbacks, truthful `up()`/`down()` exit booleans, preserved `XDG_RUNTIME_DIR`,
+post-EOF RPC, restart and two strict parent-only stops. Two negative controls
+reproduce the original `~/.local/bin` CLI discovery failure and pre-EOF forced
+`SIGKILL` shutdown. Real `tailscaled`, live tailnet/exit-node changes, bundled
+localhost QR asset, adapted ARM64/Frame execution and worn VR remain unverified;
+see [the native evidence](evidence/framey-tailscale-control-runtime-2026-11-21.md).
+
+Junk-Store 1.1.13 removes `Helper.ws_loop.stop()` and loop-wide
+`asyncio.all_tasks()` cancellation from unload (leaving Decky's shared event
+loop and IPC/unload tasks intact so `_unload` finishes without crashing in
+`RecursionError`) and installs the shared child IPC EOF repair while preserving
+all other archive files and script execute permissions. Existing copies need
+Update or reinstall. Local AMD64 Decky 3.3.0 probes run under UID 1100 with
+`--network=none` and verify static menu actions, localhost WebSocket startup and
+teardown, post-EOF RPC, restart and two strict parent-only stops completing
+Junk-Store's unload hook. Two negative controls reproduce the original
+`RecursionError` unload crash on `SIGTERM` and the pre-EOF forced `SIGKILL`
+shutdown. Legendary, login, game operations, RSS, WebSocket commands, adapted
+ARM64/Frame unload and worn VR remain unverified; see
+[the native evidence](evidence/framey-junk-store-unload-2026-11-21.md).
+
+KDE Connect 0.1.0-1 removes the unused `click` import and leaked module-level
+log handles, replaces the non-executable `run_kde_connect.sh` (`0o644`) with an
+executable unprivileged launcher (`0o700`) that preserves the actual user's
+`HOME`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` and `exec`s
+`kdeconnectd --replace` (instead of `sudo -u deck`, `/home/deck`,
+`/run/user/1000` and `dbus-launch`), tracks and terminates only its own managed
+daemon on disable, display change or `_unload` (instead of blind `pkill` and
+missing `_unload`), and installs the shared child IPC EOF repair while
+preserving all other archive files. Existing copies need Update or reinstall.
+Local AMD64 Decky 3.3.0 probes run under UID 1100 with `--network=none` against
+private `xprop` and `kdeconnectd` stubs and verify `DISPLAY=:0`/`:1` switching,
+preserved user runtime environment, disable and unload `SIGTERM` cleanup,
+post-EOF RPC, restart and two strict parent-only stops. Two negative controls
+reproduce the original `PermissionError` on non-executable `run_kde_connect.sh`
+with missing `_unload` and the pre-EOF forced `SIGKILL` shutdown that skips
+`_unload` and orphans `kdeconnectd` to PID 1. Live KDE Connect installation,
+device pairing, file transfers, real Gamescope X11/D-Bus on ARM64 Frame and
+worn VR remain unverified; see
+[the native evidence](evidence/framey-kde-connect-runtime-2026-11-21.md).
+
+DeckPass 1.1.1 preserves the active user's environment (`HOME`, `PATH`,
+`XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `DBUS_SESSION_BUS_ADDRESS`) while clearing
+`LD_LIBRARY_PATH` for `flatpak` and `keepassxc-cli` subprocesses (instead of
+wiping `os.environ`), initializes `KeypassCli.process = None` so idle unload
+does not raise `AttributeError`, rejects empty security tokens and
+newline/carriage-return/NUL CLI input injection, fixes `create_database()`
+calling `.decode()` on the `(stdout, stderr)` tuple, awaits and reaps its
+vault subprocess cleanly on close and `_unload`, and installs the shared child
+IPC EOF repair while preserving all other archive files. Existing copies need
+Update or reinstall. Local AMD64 Decky 3.3.0 probes run under UID 1100 with
+`--network=none` against a private `flatpak`/`keepassxc-cli` stub and verify
+preserved user environment, empty-token and injection rejection, vault
+creation/error handling, entry CRUD, active-vault and idle unload `SIGTERM`
+cleanup, post-EOF RPC, restart and two strict parent-only stops. Two negative
+controls reproduce the original wiped-environment `flatpak` failure and idle
+`close_password_manager()` `AttributeError`, and the pre-EOF forced `SIGKILL`
+shutdown skipping `_unload`. Real KeePassXC Flatpak installation, live KDBX
+vaults on ARM64 Frame, clipboard integration and worn VR remain unverified; see
+[the native evidence](evidence/framey-deckpass-runtime-2026-11-21.md).
+
+Decky Proton Launch 0.9.0 routes wrapper logs to private
+`~/.config/decky-proton-launch/proton-launch.log` (instead of shared
+`/tmp/proton-launch.log`), validates positive integer app IDs, shell-identifier
+variable names and single-line values in `profile.py`, refuses symlinks and
+unowned existing `~/proton-launch` scripts, restricts wrapper and profile
+permissions to owner-only (`0o700`/`0o600`), guards `SteamAppId` against path
+traversal in `~/proton-launch`, and installs the shared child IPC EOF repair
+while preserving all other archive files. Existing copies need Update or
+reinstall. Local AMD64 Decky 3.3.0 probes run under UID 1100 with
+`--network=none` and verify unowned-script and shell-injection refusals,
+private `~/proton-launch` execution and log reads, traversal refusal, post-EOF
+RPC, restart and two strict parent-only stops. Two negative controls reproduce
+the original unowned-script overwrite, shell injection and `/tmp` log write,
+and the pre-EOF forced `SIGKILL` shutdown. Live Steam `localconfig.vdf`/
+`shortcuts.vdf` edits, real Proton launches on ARM64 Frame and worn VR remain
+unverified; see
+[the native evidence](evidence/framey-proton-launch-runtime-2026-11-21.md).
 
 The store verifies each downloaded archive and the headset applies it with a
 rollback if Decky cannot start. The panel saves a random request ID before
@@ -377,8 +528,15 @@ the plugin after a successful refresh to use its current frontend.
 While installed status is being refreshed, the headset page clears old
 installed rows and disables store changes. Callbacks retained from those rows
 cannot prompt or submit until a complete status read succeeds. Failed or
-incomplete reads keep changes blocked; a successful stopped status still
-allows recovery removal, while installs and updates require Decky to run.
+incomplete reads (including a missing managed flag) keep changes blocked; an
+unmanaged loader state disables Remove and store actions (while Open panel
+requires Decky to be running), and a successful stopped managed status keeps
+recovery removal available while requiring Decky to run for installs and updates.
+Active store changes and **Check result** polls keep installed controls, store
+actions and **Check result** disabled until the final installed-status refresh
+finishes. These headset-panel guards are tested with synthetic status and job
+replies through the shipped headset page script; they do not establish live
+headset or worn-VR behavior.
 Chunked frontends load modules through URLs bound to the installed store
 receipt. If a desktop store update replaces the plugin during panel startup,
 old module requests fail and the panel must be reopened; Framey does not mix

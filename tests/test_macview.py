@@ -69,7 +69,7 @@ class Helpers(unittest.TestCase):
         class Proc:
             def poll(self): return None
             def terminate(self): ended.append(self)
-            def wait(self): return 0
+            def wait(self, timeout=None): return 0
             stderr = io.StringIO("")
 
         def probe(port):
@@ -204,6 +204,199 @@ class Helpers(unittest.TestCase):
         mv.ensure_tunnel()
         self.assertEqual(tried, [["-o", "HostName=10.86.200.233"], []])
         self.assertEqual(mv.route, "network")
+
+    def test_ensure_agent_reaps_failed_candidates_and_clears_state(self):
+        tracked = []
+        mv = frame_macview.MacView(["ssh"], lambda *a, **k: "", "frame", track=tracked.append)
+        mv.unavailable = lambda: None
+        mv.build = lambda: None
+        mv.port = 47000
+        old_tunnel = mock.Mock(poll=lambda: None)
+        mv.tunnel = old_tunnel
+
+        class FakeProc:
+            def __init__(self, line=None, read_error=None):
+                self.stdin = io.StringIO()
+                self.stdout = mock.Mock()
+                if read_error is not None:
+                    self.stdout.readline.side_effect = read_error
+                else:
+                    self.stdout.readline.return_value = line
+                self.stdout.read.return_value = ""
+                self.stdout.closed = False
+                def close_out():
+                    self.stdout.closed = True
+                self.stdout.close.side_effect = close_out
+                self.killed = False
+                self.waited = False
+
+            def poll(self):
+                return -9 if self.killed else None
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return -9
+
+        # 1. Non-matching banner on both port attempts: kill, wait, close pipes, clear agent.
+        bad_procs = [FakeProc(line="bind error\n"), FakeProc(line="still failed\n")]
+        with mock.patch.object(frame_macview.subprocess, "Popen", side_effect=bad_procs):
+            with self.assertRaises(frame_macview.MacViewError):
+                mv.ensure_agent()
+        for p in bad_procs:
+            self.assertTrue(p.killed)
+            self.assertTrue(p.waited)
+            self.assertTrue(p.stdin.closed)
+            self.assertTrue(p.stdout.closed)
+        self.assertIsNone(mv.agent)
+        self.assertEqual(mv.port, 47000)
+        self.assertIs(mv.tunnel, old_tunnel)
+        self.assertEqual(tracked, [])
+
+        # 2. Exception during readline(): reap live process and clear agent.
+        err_proc = FakeProc(read_error=OSError("pipe read failed"))
+        with mock.patch.object(frame_macview.subprocess, "Popen", return_value=err_proc):
+            with self.assertRaises(OSError):
+                mv.ensure_agent()
+        self.assertTrue(err_proc.killed)
+        self.assertTrue(err_proc.waited)
+        self.assertTrue(err_proc.stdin.closed)
+        self.assertTrue(err_proc.stdout.closed)
+        self.assertIsNone(mv.agent)
+        self.assertEqual(tracked, [])
+
+        # 3. Exception starting stdout drain thread: reap live process, keep old tunnel/port, do not track.
+        drain_fail_proc = FakeProc(line="listening on 127.0.0.1:47111\n")
+        with mock.patch.object(frame_macview.subprocess, "Popen", return_value=drain_fail_proc), \
+                mock.patch.object(frame_macview.threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+            with self.assertRaises(RuntimeError):
+                mv.ensure_agent()
+        self.assertTrue(drain_fail_proc.killed)
+        self.assertTrue(drain_fail_proc.waited)
+        self.assertTrue(drain_fail_proc.stdin.closed)
+        self.assertTrue(drain_fail_proc.stdout.closed)
+        self.assertIsNone(mv.agent)
+        self.assertEqual(mv.port, 47000)
+        self.assertIs(mv.tunnel, old_tunnel)
+        old_tunnel.terminate.assert_not_called()
+        self.assertEqual(tracked, [])
+
+        # 4. Subsequent clean startup succeeds and updates port/agent/tunnel/tracked.
+        good_proc = FakeProc(line="listening on 127.0.0.1:47222\n")
+        with mock.patch.object(frame_macview.subprocess, "Popen", return_value=good_proc):
+            mv.ensure_agent()
+        self.assertIs(mv.agent, good_proc)
+        self.assertEqual(mv.port, 47222)
+        self.assertIsNone(mv.tunnel)
+        old_tunnel.terminate.assert_called_once_with()
+        self.assertEqual(tracked, [good_proc])
+
+    def test_call_wraps_http_exception_and_rejects_non_dict_json(self):
+        mv = frame_macview.MacView(["ssh"], lambda *a, **k: "", "frame")
+        mv.ensure_agent = lambda: None
+        mv.port = 47123
+        with mock.patch.object(frame_macview.urllib.request, "urlopen",
+                               side_effect=http.client.RemoteDisconnected("closed")):
+            with self.assertRaises(frame_macview.MacViewError):
+                mv.call("/status")
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        with mock.patch.object(frame_macview.urllib.request, "urlopen", return_value=FakeResp(b"[]")):
+            with self.assertRaises(frame_macview.MacViewError):
+                mv.call("/status")
+
+    def test_subprocess_calls_use_utf8_replace_and_failed_tunnel_closes_stderr(self):
+        mv = frame_macview.MacView(["ssh"], lambda *a, **k: "", "frame")
+        mv.unavailable = lambda: None
+        mv.build = lambda: None
+        mv.port = 47000
+
+        agent_proc = mock.Mock()
+        agent_proc.poll.return_value = None
+        agent_proc.stdout = io.StringIO("listening on 127.0.0.1:47000\n")
+        agent_proc.stdin = io.StringIO()
+        with mock.patch.object(frame_macview.subprocess, "Popen", return_value=agent_proc) as popen:
+            mv.ensure_agent()
+        self.assertEqual(popen.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(popen.call_args.kwargs.get("errors"), "replace")
+
+        stderr = io.StringIO("connect failed")
+        killed = []
+
+        class HungTunnel:
+            def __init__(self):
+                self.stderr = stderr
+                self.waits = 0
+            def poll(self):
+                return None
+            def terminate(self):
+                pass
+            def kill(self):
+                killed.append(True)
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired(["ssh"], timeout)
+                return -9
+
+        with mock.patch.object(frame_macview.subprocess, "Popen", return_value=HungTunnel()) as popen, \
+                mock.patch.object(frame_macview.time, "sleep"), \
+                mock.patch.object(mv, "_probe", return_value=False):
+            self.assertFalse(mv._open_tunnel([], [47900]))
+        self.assertEqual(popen.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(popen.call_args.kwargs.get("errors"), "replace")
+        self.assertTrue(stderr.closed)
+        self.assertEqual(killed, [True])
+
+        mv2 = frame_macview.MacView(["ssh"], lambda remote, **kw: "13: usb0 inet 10.86.200.233/29 scope global", "frame")
+        ssh_g = mock.Mock(stdout="hostname frame.example.ts.net\n")
+        with mock.patch.object(frame_macview.socket, "create_connection"), \
+                mock.patch.object(frame_macview.subprocess, "run", return_value=ssh_g) as run_mock:
+            mv2._usb_route()
+        self.assertEqual(run_mock.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
+
+    def test_show_guards_non_string_src_unhashable_quality_bad_dimensions_and_missing_ticket(self):
+        mv = frame_macview.MacView(["ssh"], lambda *a, **k: "panel ok", "frame")
+        for bad_src in (None, 123, ["window:1"]):
+            with self.assertRaises(frame_macview.MacViewError):
+                mv.show(bad_src)
+
+        mv.ensure_tunnel = lambda **kw: None
+        mv.remote_port = 47900
+        mv.call = lambda path, **kw: {"screen": True, "ticket": "tk"} if path == "/ticket" else {"screen": True}
+        out = mv.show("test", quality=["sharp"], width="bad", height=True)
+        self.assertEqual(out["src"], "test")
+
+        mv.call = lambda path, **kw: {"screen": True}
+        with self.assertRaises(frame_macview.MacViewError):
+            mv.show("test")
+
+    def test_restart_agent_tolerates_gone_agent_and_terminate_timeout(self):
+        mv = frame_macview.MacView(["ssh"], lambda *a, **k: "", "frame")
+        mv.agent = mock.Mock(poll=lambda: None)
+
+        def drop_agent(path, **kw):
+            mv.agent = None
+            return {"screen": False, "accessibility": False}
+
+        mv.call = drop_agent
+        mv.restart_agent()
+
+        hung = mock.Mock(poll=lambda: None)
+        hung.wait.side_effect = [subprocess.TimeoutExpired(["agent"], 5), -9]
+        mv.agent = hung
+        mv.call = lambda path, **kw: {"screen": False, "accessibility": False}
+        mv.restart_agent()
+        hung.terminate.assert_called_once()
+        hung.kill.assert_called_once()
 
 
 class WS:
@@ -468,6 +661,76 @@ class Agent(unittest.TestCase):
         self.assertEqual(live["controller"]["tier"], 0)
         self.assertIn("fps", live["stats"])
         ws.close()
+
+    def test_extreme_numbers_and_non_finite_bench_do_not_crash_agent(self):
+        ws = WS(self.port, f"/stream?k={self.token}&src=test&codec=jpeg&fps=15&max=320&bpp=nan")
+        self.assertEqual(ws.status, 101)
+        hello = json.loads(ws.recv()[1])
+        self.assertEqual(hello["t"], "hello")
+        status, body = self.get(f"/bench?k={self.token}&src=test&x=nan&y=inf&z=1.5", method="POST")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["sent"], 1)
+        ws.send_text(json.dumps({"t": "rx", "s": 1, "r": 1e30}))
+        ws.send_text(json.dumps({"t": "fd", "f": [[1, 1e30, -1e30, 1e30]], "drop": 1e30}))
+        ws.send_text(json.dumps({"t": "m", "e": "down", "b": 0, "x": 0.5, "y": 0.5, "i": 99, "tv": 1e30}))
+        ws.send_text(json.dumps({"t": "wheel", "dx": 1e30, "dy": -1e30, "x": 0.5, "y": 0.5, "i": 100, "tv": -1e30}))
+        ws.send_text(json.dumps({"t": "ping", "c": 42}))
+        bench_msg = None
+        pong = None
+        deadline = time.time() + 10
+        while time.time() < deadline and not (bench_msg and pong):
+            op, data = ws.recv()
+            if op != 1:
+                continue
+            msg = json.loads(data)
+            if msg.get("t") == "bench":
+                bench_msg = msg
+            elif msg.get("t") == "pong" and msg.get("c") == 42:
+                pong = msg
+        self.assertIsNotNone(bench_msg)
+        self.assertEqual(bench_msg["x"], "nan")
+        self.assertEqual(bench_msg["y"], "inf")
+        self.assertEqual(bench_msg["z"], 1.5)
+        self.assertIsNotNone(pong)
+        status, body = self.get(f"/status?k={self.token}")
+        self.assertEqual(status, 200)
+        self.assertIn("streams", json.loads(body))
+        status, body = self.get(f"/stats?k={self.token}")
+        self.assertEqual(status, 200)
+        self.assertIn("streams", json.loads(body))
+        ws.close()
+        self.get(f"/close?k={self.token}&src=test", method="POST")
+
+
+class PCViewHardening(unittest.TestCase):
+    def test_pcview_show_guards_non_string_src_and_shutdown_tolerates_process_errors(self):
+        import frame_pcview
+        view = frame_pcview.PCView(["ssh"], lambda *a, **kw: "", "frame")
+        for bad in (None, 123, ["window:1"]):
+            with self.subTest(src=bad), self.assertRaises(frame_macview.MacViewError):
+                view.show(bad)
+
+        def make_proc():
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.stdin.close.side_effect = OSError("broken pipe")
+            proc.wait.side_effect = subprocess.TimeoutExpired(["agent"], 10)
+            proc.kill.side_effect = ProcessLookupError("gone")
+            proc.terminate.side_effect = ProcessLookupError("gone")
+            return proc
+
+        view.enabled = True
+        view.agent = make_proc()
+        view.tunnel = make_proc()
+        view.stop = mock.Mock()
+        view.set_enabled(False)
+        self.assertFalse(view.enabled)
+        self.assertIsNone(view.agent)
+
+        view.agent = make_proc()
+        view.tunnel = make_proc()
+        view.shutdown()
+        self.assertTrue(view.closing)
 
 
 if __name__ == "__main__":

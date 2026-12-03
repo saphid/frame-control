@@ -30,7 +30,7 @@
   },
   {
     "id": 66,
-    "shim": null,
+    "shim": "playtime-ipc-eof",
     "probe": "playtime-private-sessions"
   },
   {
@@ -55,6 +55,30 @@
     "probe": "volume-mixer-private-audio",
     "additionalShims": [
       "volume-mixer-ipc-eof"
+    ]
+  },
+  {
+    "id": 58,
+    "shim": "volume-boost-user-audio",
+    "probe": "volume-boost-private-audio",
+    "additionalShims": [
+      "volume-boost-ipc-eof"
+    ]
+  },
+  {
+    "id": 43,
+    "shim": "tailscale-control-user-runtime",
+    "probe": "tailscale-private-cli",
+    "additionalShims": [
+      "tailscale-control-ipc-eof"
+    ]
+  },
+  {
+    "id": 84,
+    "shim": "junk-store-clean-unload",
+    "probe": "junk-store-private-menu",
+    "additionalShims": [
+      "junk-store-ipc-eof"
     ]
   },
   {
@@ -133,7 +157,10 @@
   {
     "id": 130,
     "shim": "prefix-manager-user-paths",
-    "probe": "prefix-manager"
+    "probe": "prefix-manager",
+    "additionalShims": [
+      "prefix-manager-101-ipc-eof"
+    ]
   },
   {
     "id": 130,
@@ -199,7 +226,7 @@
   },
   {
     "id": 13,
-    "shim": null,
+    "shim": "pause-games-ipc-eof",
     "probe": "toggle-settings"
   },
   {
@@ -323,5 +350,34 @@
       "surround-ipc-eof"
     ],
     "probe": "surround-private-audio"
+  },
+  {
+    "id": 144,
+    "shim": "mixer-ipc-eof",
+    "probe": "mixer-private-audio"
+  },
+  {
+    "id": 74,
+    "shim": "kde-connect-user-runtime",
+    "additionalShims": [
+      "kde-connect-ipc-eof"
+    ],
+    "probe": "kde-connect-private-daemon"
+  },
+  {
+    "id": 121,
+    "shim": "deckpass-user-runtime",
+    "additionalShims": [
+      "deckpass-ipc-eof"
+    ],
+    "probe": "deckpass-private-cli"
+  },
+  {
+    "id": 137,
+    "shim": "proton-launch-safe-profiles",
+    "additionalShims": [
+      "proton-launch-ipc-eof"
+    ],
+    "probe": "proton-launch-private-wrapper"
   }
 ]

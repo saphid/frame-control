@@ -23,6 +23,7 @@ from python.org, each checked against a pinned hash. Files live in
 records what to remove.
 """
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -182,7 +183,7 @@ def libraries():
     """Steam library folders: the default one plus any in libraryfolders.vdf."""
     libs = [STEAM]
     try:
-        text = (STEAM / "steamapps/libraryfolders.vdf").read_text(errors="replace")
+        text = (STEAM / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8", errors="replace")
         libs += [Path(p.replace("\\\\", "\\")) for p in re.findall(r'"path"\s+"([^"]+)"', text)]
     except OSError:
         pass
@@ -200,7 +201,7 @@ def game(appid):
     for lib in libraries():
         manifest = lib / f"steamapps/appmanifest_{appid}.acf"
         try:
-            text = manifest.read_text(errors="replace")
+            text = manifest.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         m = re.search(r'"installdir"\s+"([^"]+)"', text)
@@ -215,16 +216,22 @@ def game(appid):
 
 def shipping_exe(game_dir):
     """The Unreal Engine game binary (…/Binaries/Win64/*-Win64-Shipping.exe), or None."""
-    found = [p for p in game_dir.glob("*/Binaries/Win64/*.exe") if p.name.lower().endswith("-win64-shipping.exe")]
-    found += [p for p in game_dir.glob("Binaries/Win64/*.exe") if p.name.lower().endswith("-win64-shipping.exe")]
+    found = [p for p in game_dir.glob("*/Binaries/Win64/*.exe")
+             if p.name.lower().endswith("-win64-shipping.exe") and p.is_file()]
+    found += [p for p in game_dir.glob("Binaries/Win64/*.exe")
+              if p.name.lower().endswith("-win64-shipping.exe") and p.is_file()]
     return max(found, key=lambda p: p.stat().st_size) if found else None
 
 
 def game_pid(exe_name):
     """The running Wine process for this .exe (its cmdline is the Windows path)."""
     want = "\\" + exe_name.lower()
-    for d in Path("/proc").iterdir():
-        if not d.name.isdigit():
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return None
+    for d in entries:
+        if not (d.name.isascii() and d.name.isdigit()):
             continue
         try:
             cmd = (d / "cmdline").read_bytes().split(b"\0")[0].decode(errors="replace").lower()
@@ -237,7 +244,8 @@ def game_pid(exe_name):
 
 def loaded(pid, name):
     try:
-        return any(line.rstrip().endswith("/" + name) for line in open(f"/proc/{pid}/maps"))
+        with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as f:
+            return any(line.rstrip().endswith("/" + name) for line in f)
     except OSError:
         return False
 
@@ -248,9 +256,12 @@ def receipt_path(appid):
 
 def read_receipt(appid):
     try:
-        return json.loads(receipt_path(appid).read_text())
+        data = json.loads(receipt_path(appid).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict) or not isinstance(data.get("exe"), str) or not isinstance(data.get("prefix"), str):
+        return None
+    return data
 
 
 def managed_dir(g):
@@ -287,7 +298,7 @@ def fetch(url, digest, algo):
                     if f.tell() + len(block) > MAX_DOWNLOAD:
                         raise Fail(f"{url} is bigger than expected; stopped the download")
                     f.write(block)
-        except (OSError, Fail) as e:
+        except (OSError, http.client.HTTPException, Fail) as e:
             part.unlink(missing_ok=True)
             raise Fail(f"download failed: {url}: {e}")
         part.rename(path)
@@ -345,7 +356,7 @@ def install(appid):
                 raise Fail(f"the download has no {need.name}")
         if game_pid(exe.name):  # it may have started during the download
             raise Fail(f"{g['name']} started; quit it first")
-        (stage / PYTHON["dir"] / "frame_inject.py").write_text(INJECT_PY)
+        (stage / PYTHON["dir"] / "frame_inject.py").write_text(INJECT_PY, encoding="utf-8")
         for sub in (UEVR["dir"], PYTHON["dir"]):
             shutil.rmtree(base / sub, ignore_errors=True)
             (stage / sub).rename(base / sub)
@@ -367,8 +378,11 @@ def install(appid):
                "sources": [UEVR["url"], PYTHON["url"]]}
     RECEIPTS.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path(appid).with_suffix(".tmp")
-    tmp.write_text(json.dumps(receipt, indent=1))
-    tmp.rename(receipt_path(appid))
+    try:
+        tmp.write_text(json.dumps(receipt, indent=1), encoding="utf-8")
+        tmp.rename(receipt_path(appid))
+    finally:
+        tmp.unlink(missing_ok=True)
     return {"message": f"Installed UEVR {UEVR['version']} for {g['name']}", **status(appid)}
 
 
@@ -376,7 +390,7 @@ def x11_windows(display):
     """(id, name, width) for each named top-level window, via xwininfo."""
     try:
         out = subprocess.run(["xwininfo", "-root", "-tree"], env={**os.environ, "DISPLAY": display},
-                             capture_output=True, text=True, timeout=10).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [(int(m[1], 16), m[2], int(m[3])) for m in re.finditer(r'(0x[0-9a-f]+) "([^"]*)":.*?\)\s+(\d+)x\d+', out)]
@@ -385,7 +399,8 @@ def x11_windows(display):
 def frame_submits(appid):
     """SteamVR's count of frames the app has submitted, or None if it isn't a scene app."""
     try:
-        stats = json.loads(subprocess.run([VRCMD, "--stats"], capture_output=True, text=True, timeout=15).stdout)
+        stats = json.loads(subprocess.run([VRCMD, "--stats"], capture_output=True, text=True,
+                                          encoding="utf-8", errors="replace", timeout=15).stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if not isinstance(stats, list):
@@ -417,7 +432,7 @@ def start(appid):
                          env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")}, start_new_session=True)
         pid = wait(f"{g['name']} to start", 120, lambda: game_pid(exe))
     try:
-        environ = Path(f"/proc/{pid}/environ").read_text(errors="replace")
+        environ = Path(f"/proc/{pid}/environ").read_text(encoding="utf-8", errors="replace")
     except OSError:
         raise Fail(f"{exe} exited") from None
     game_env = dict(line.split("=", 1) for line in environ.split("\0") if GAME_ENV.match(line))
@@ -435,21 +450,25 @@ def start(appid):
     try:
         out = subprocess.run(["wine", f"{base}\\{PYTHON['dir']}\\python.exe", f"{base}\\{PYTHON['dir']}\\frame_inject.py",
                               exe, f"{base}\\{UEVR['dir']}", profile], env=env, capture_output=True, text=True,
-                             timeout=120, stdin=subprocess.DEVNULL,
+                             encoding="utf-8", errors="replace", timeout=120, stdin=subprocess.DEVNULL,
                              cwd=str(Path(r["prefix"]) / "drive_c" / MANAGED))
     except subprocess.TimeoutExpired:
         raise Fail("the injection step didn't finish in 2 minutes") from None
+    except OSError as e:
+        raise Fail(f"couldn't run wine: {e}") from None
     reply = None
     for line in reversed(out.stdout.splitlines()):
         try:
-            reply = json.loads(line)
-            break
+            parsed = json.loads(line)
         except ValueError:
             continue
-    if not isinstance(reply, dict):
-        reply = None
+        if isinstance(parsed, dict):
+            reply = parsed
+            break
     if not reply or "error" in reply:
-        raise Fail("UEVR injection failed: " + (reply or {}).get("error", (out.stderr.strip().splitlines() or ["no output"])[-1]))
+        err_msg = (reply or {}).get("error")
+        fallback = (out.stderr.strip().splitlines() or ["no output"])[-1]
+        raise Fail("UEVR injection failed: " + (str(err_msg) if err_msg else fallback))
     try:
         wait("UEVRBackend.dll to load in the game", 20, lambda: loaded(pid, "UEVRBackend.dll"))
     except Fail:
@@ -477,7 +496,10 @@ def uninstall(appid):
     # if the receipt says otherwise.
     managed = os.path.join(prefix, "drive_c", MANAGED)
     uevr_dirs = {os.path.realpath(str(d)) for d in user_dirs({"prefix": Path(prefix)}, Path(r["exe"])).values()}
-    targets = list(r.get("remove", [])) + list(r.get("remove_if_created", {}).values())
+    raw_remove = r.get("remove")
+    raw_created = r.get("remove_if_created")
+    targets = ([t for t in raw_remove if isinstance(t, str)] if isinstance(raw_remove, list) else []) + (
+        [t for t in raw_created.values() if isinstance(t, str)] if isinstance(raw_created, dict) else [])
     for t in targets:
         real = os.path.realpath(t)
         if not (real.startswith(managed + os.sep) or real in uevr_dirs):
@@ -488,8 +510,9 @@ def uninstall(appid):
     if left:  # keep the receipt, so Remove can be tried again
         raise Fail("couldn't remove " + ", ".join(left))
     parents = {os.path.realpath(os.path.join(prefix, "drive_c/users/steamuser/AppData/Roaming/UnrealVRMod")), managed}
-    for t in r.get("remove_if_empty", []):
-        if os.path.realpath(t) in parents:
+    raw_empty = r.get("remove_if_empty")
+    for t in (raw_empty if isinstance(raw_empty, list) else []):
+        if isinstance(t, str) and os.path.realpath(t) in parents:
             try:
                 os.rmdir(t)
             except OSError:
@@ -505,7 +528,8 @@ def uninstall(appid):
 
 
 def main(argv):
-    if len(argv) != 2 or argv[0] not in ("status", "install", "start", "uninstall") or not argv[1].isdigit():
+    if (len(argv) != 2 or argv[0] not in ("status", "install", "start", "uninstall")
+            or not (argv[1].isascii() and argv[1].isdigit() and int(argv[1]) > 0)):
         raise Fail("usage: status|install|start|uninstall APPID")
     action = {"status": status, "install": install, "start": start, "uninstall": uninstall}[argv[0]]
     if action is status:

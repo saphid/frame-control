@@ -113,6 +113,8 @@ def check_host(host):
 
 
 def check_port(port):
+    if isinstance(port, bool):
+        raise DeviceError("The port must be a number")
     try:
         port = int(port)
     except (TypeError, ValueError):
@@ -176,7 +178,7 @@ def parse_blocks(text):
             cur["hostname"] = value.replace("%%", "%")
         elif key == "user" and cur["user"] is None:
             cur["user"] = value
-        elif key == "port" and value.isdigit():
+        elif key == "port" and value.isdigit() and 1 <= int(value) <= 65535:
             cur["port"], cur["port_set"] = int(value), True
         elif key == "identityfile":
             cur["identity_files"].append(value)
@@ -290,9 +292,9 @@ def repair_permissions(path=None):
             if not frame_host.make_private(tmp):
                 return False
             for attempt in range(20):  # a running ssh.exe can hold the file for a moment
-                if path.read_bytes() != data:
-                    return False
                 try:
+                    if path.read_bytes() != data:
+                        return False
                     os.replace(tmp, path)
                     return True
                 except PermissionError:
@@ -366,7 +368,7 @@ def effective_port(alias, config):
     """The port ssh uses for ALIAS with this config file (`ssh -F FILE -G ALIAS`), else 22."""
     try:
         out = frame_host.run_ssh(["ssh", "-F", str(config), "-G", alias], capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, timeout=10).stdout
+                                 encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return 22
     m = re.search(r"^port (\d+)$", out, re.M)
@@ -379,7 +381,7 @@ def effective_port(alias, config):
 def _keygen(*args):
     try:
         return frame_host.run_ssh(["ssh-keygen", *args], capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                                  timeout=10)
+                                  encoding="utf-8", errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -435,10 +437,17 @@ def pin_dir():
 def _write_pin(device_id, lines):
     target = known_hosts(device_id)
     fd_, tmp = tempfile.mkstemp(prefix=".seed-", dir=str(pin_dir()))
-    with os.fdopen(fd_, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(dict.fromkeys(lines)) + "\n")
-    frame_host.make_private(tmp)  # Windows: this user only, not the folder's inherited ACL
-    os.replace(tmp, target)  # whole file at once: ssh never sees half of it
+    try:
+        with os.fdopen(fd_, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(dict.fromkeys(lines)) + "\n")
+        frame_host.make_private(tmp)  # Windows: this user only, not the folder's inherited ACL
+        os.replace(tmp, target)  # whole file at once: ssh never sees half of it
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 # The host key types OpenSSH writes to known_hosts.
@@ -458,7 +467,9 @@ def fingerprint(blob):
 
 def key_entry(line, name):
     """(type, blob, fingerprint) from a known_hosts line for `name`, or None."""
-    f = (line or "").split()
+    if not isinstance(line, str) or not isinstance(name, str):
+        return None
+    f = line.split()
     if len(f) < 3 or line.startswith("#") or name not in f[0].split(",") or not KEY_TYPE_RE.fullmatch(f[1]):
         return None
     fp = fingerprint(f[2])
@@ -478,7 +489,8 @@ def pinned_keys(device_id):
 def pin_key(device_id, key_type, blob):
     """Save one key as the headset's whole identity, replacing whatever was saved: what the
     person confirmed after seeing its fingerprint (see frame_link.Link.trust_identity)."""
-    if not KEY_TYPE_RE.fullmatch(key_type or "") or not fingerprint(blob):
+    if (not isinstance(key_type, str) or not KEY_TYPE_RE.fullmatch(key_type)
+            or not isinstance(blob, str) or not fingerprint(blob)):
         raise DeviceError("That isn't an SSH host key")
     _write_pin(device_id, [f"{host_key_alias(device_id)} {key_type} {blob}"])
 
@@ -577,7 +589,13 @@ class Registry:
             except (OSError, ValueError):
                 return
             if isinstance(data, dict) and isinstance(data.get("devices"), list):
-                data.setdefault("networks", {})
+                if not isinstance(data.get("networks"), dict):
+                    data["networks"] = {}
+                else:
+                    data["networks"] = {k: v for k, v in data["networks"].items()
+                                        if isinstance(k, str) and isinstance(v, dict)}
+                if "dismissed" in data and not isinstance(data.get("dismissed"), dict):
+                    data["dismissed"] = {}
                 data.setdefault("active", None)
                 data["devices"] = [d for d in data["devices"] if self._sane(d)]
                 # The headset in use is this server's own choice: another server picking a
@@ -593,22 +611,39 @@ class Registry:
     @staticmethod
     def _sane(d):
         try:
+            if not isinstance(d, dict):
+                return False
             check_alias(d["alias"])
-            d["addresses"] = [a for a in d.get("addresses") or [] if isinstance(a, dict) and HOST_RE.fullmatch(a.get("host", ""))
-                              and a.get("kind") in KINDS]
+            raw_addrs = d.get("addresses")
+            if not isinstance(raw_addrs, list):
+                raw_addrs = []
+            d["addresses"] = [a for a in raw_addrs if isinstance(a, dict)
+                              and isinstance(a.get("host"), str) and HOST_RE.fullmatch(a["host"])
+                              and ".." not in a["host"] and a.get("kind") in KINDS]
             for a in d["addresses"]:
-                a.setdefault("networks", [])
-                a.setdefault("label", "")
+                nets = a.get("networks")
+                a["networks"] = [n for n in nets if isinstance(n, str)] if isinstance(nets, list) else []
+                if not isinstance(a.get("label"), str):
+                    a["label"] = ""
                 # Old or hand-edited registries must not turn a cached route into an
                 # arbitrary hostname or an SSH option. Only a numeric address is used.
                 if not frame_network.valid_ip(a.get("last_ip", "")):
                     a.pop("last_ip", None)
                     a.pop("last_ip_network", None)
+            if not isinstance(d.get("user"), str) or not NAME_RE.fullmatch(d["user"]):
+                d["user"] = DEFAULT_USER
+            port = d.get("port")
+            if type(port) is not int or not 1 <= port <= 65535:
+                d["port"] = 22
+            id_files = d.get("identity_files")
+            d["identity_files"] = [str(f) for f in id_files][:8] if isinstance(id_files, list) else []
+            if not isinstance(d.get("name"), str) or not d["name"]:
+                d["name"] = d["alias"]
             if d.get("identity") or any(a.get("last_ok") for a in d["addresses"]):
                 # Files from before the flag existed: it had an identity (or a connection that
                 # worked, which saved one). Kept from now on, whatever happens to its addresses.
                 d["identity_established"] = True
-            return NAME_RE.fullmatch(d.get("id", "")) is not None
+            return isinstance(d.get("id"), str) and NAME_RE.fullmatch(d["id"]) is not None
         except (KeyError, TypeError, DeviceError):
             return False
 
@@ -616,8 +651,15 @@ class Registry:
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
-            os.replace(tmp, self.path)
+            try:
+                tmp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
+                os.replace(tmp, self.path)
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
             self._stamp = self._file_stamp()
 
     def _refresh(self):
@@ -696,6 +738,10 @@ class Registry:
 
     # -- devices --
     def add_device(self, alias, name=None, user=DEFAULT_USER, port=22, hosts=(), identity_files=()):
+        if not isinstance(hosts, (list, tuple, set)):
+            raise DeviceError("The hosts list must be a list of addresses")
+        if not isinstance(identity_files, (list, tuple, set)):
+            raise DeviceError("The identity files must be a list of paths")
         with self._changing():
             check_alias(alias)
             if any(d["alias"] == alias for d in self.data["devices"]):
@@ -709,8 +755,12 @@ class Registry:
                  "identity_files": [str(f) for f in identity_files][:8], "addresses": [], "config_host": None,
                  "added": time.time()}
             for host in hosts:
-                if host and not any(a["host"] == host for a in d["addresses"]):
-                    d["addresses"].append(new_address(host))
+                if host:
+                    addr = new_address(host)
+                    if not any(a["host"] == addr["host"] for a in d["addresses"]):
+                        if len(d["addresses"]) >= 32:
+                            raise DeviceError("That's enough addresses for one headset")
+                        d["addresses"].append(addr)
             self.data["devices"].append(d)
             self.data.pop("emptied", None)
             if not self.data.get("active"):
@@ -770,11 +820,11 @@ class Registry:
             d = self._find(device_id)
             a = self._addr(d, host)
             # Check everything first: a rejected edit changes nothing.
-            moved = new_host is not None and new_host != host
-            if moved:
+            if new_host is not None:
                 new_host = check_host(new_host)
-                if any(x["host"] == new_host for x in d["addresses"]):
-                    raise DeviceError(f"{new_host} is already on the list")
+            moved = new_host is not None and new_host != a["host"]
+            if moved and any(x["host"] == new_host for x in d["addresses"]):
+                raise DeviceError(f"{new_host} is already on the list")
             kind = None if kind is None else check_kind(kind)
             label = None if label is None else check_text(label, "label")
             if moved:
@@ -795,34 +845,43 @@ class Registry:
             self.save()
 
     def move_address(self, device_id, host, delta):
+        if isinstance(delta, bool):
+            raise DeviceError("The move offset must be a number")
+        try:
+            delta = int(delta)
+        except (TypeError, ValueError):
+            raise DeviceError("The move offset must be a number") from None
         with self._changing():
             d = self._find(device_id)
             a = self._addr(d, host)
             i = d["addresses"].index(a)
-            j = max(0, min(len(d["addresses"]) - 1, i + int(delta)))
+            j = max(0, min(len(d["addresses"]) - 1, i + delta))
             d["addresses"].insert(j, d["addresses"].pop(i))
             self.save()
 
     def record_success(self, device_id, host, network_id, rtt_ms, ip=None):
         """Learn: this address worked on this network."""
+        net_id = network_id if isinstance(network_id, str) and network_id else None
         with self._changing():
             try:
                 a = self._addr(self._find(device_id), host)
             except DeviceError:
                 return
-            if network_id and network_id not in a["networks"]:
-                a["networks"] = (a["networks"] + [network_id])[-16:]
+            if net_id and net_id not in a["networks"]:
+                a["networks"] = (a["networks"] + [net_id])[-16:]
             a["last_ok"] = time.time()
             a["last_rtt_ms"] = rtt_ms
-            if ip and frame_network.valid_ip(ip) and network_id:
+            if ip and frame_network.valid_ip(ip) and net_id:
                 a["last_ip"] = ip
-                a["last_ip_network"] = network_id
+                a["last_ip_network"] = net_id
             self._find(device_id)["identity_established"] = True  # survives editing the address away
             self.save()
 
     def record_identity(self, device_id, fingerprints):
         """Remember the fingerprints of the key saved for a headset, so that losing the pin
         file later can't turn into trusting whatever answers (identity_established)."""
+        if not isinstance(fingerprints, (list, tuple, set)):
+            return
         fingerprints = [f for f in fingerprints if isinstance(f, str) and f.startswith("SHA256:")][:8]
         if not fingerprints:
             return
@@ -838,6 +897,8 @@ class Registry:
 
     def undismiss(self, alias):
         """Set Up Connection is about to run for this alias: import its block again."""
+        if not isinstance(alias, str):
+            return
         with self._changing():
             if self.data.get("dismissed", {}).pop(alias, None) is not None:
                 self.save()
@@ -853,32 +914,43 @@ class Registry:
     # -- networks --
     def record_network(self, net):
         """Remember a network we've seen (for naming it), keeping its user-given name."""
-        if not net or not net.get("id"):
+        if not isinstance(net, dict):
+            return
+        net_id = net.get("id")
+        if not isinstance(net_id, str) or not net_id:
             return
         with self._changing():
-            known = self.data["networks"].get(net["id"]) or {"name": ""}
-            changed = (known.get("ssid") != (net.get("ssid") or known.get("ssid")) or
-                       time.time() - (known.get("last_seen") or 0) > 3600 or "gateway" not in known)
+            known = self.data["networks"].get(net_id)
+            if not isinstance(known, dict):
+                known = {"name": ""}
+            prev_seen = known.get("last_seen")
+            stale = (not isinstance(prev_seen, (int, float)) or isinstance(prev_seen, bool)
+                     or time.time() - prev_seen > 3600)
+            changed = (known.get("ssid") != (net.get("ssid") or known.get("ssid"))
+                       or stale or "gateway" not in known)
             known.update(ssid=net.get("ssid") or known.get("ssid"), gateway=net.get("gateway"), wifi=net.get("wifi"),
                          gateway_mac=net.get("gateway_mac"), last_seen=time.time())
-            self.data["networks"][net["id"]] = known
+            self.data["networks"][net_id] = known
             if changed:
                 self.save()
 
     def name_network(self, network_id, name):
         with self._changing():
-            if network_id not in self.data["networks"]:
+            if not isinstance(network_id, str) or not isinstance(self.data["networks"].get(network_id), dict):
                 raise DeviceError("That network hasn't been seen")
             self.data["networks"][network_id]["name"] = check_text(name, "network name")
             self.save()
 
     def network_name(self, net):
         """What to call a network: the name given to it, its Wi-Fi name, or its router."""
-        if not net:
+        if not isinstance(net, dict) or not net:
             return "No network"
         self._refresh()
+        net_id = net.get("id")
         with self.lock:
-            known = self.data["networks"].get(net.get("id") or "") or {}
+            known = self.data["networks"].get(net_id) if isinstance(net_id, str) else None
+            if not isinstance(known, dict):
+                known = {}
         if known.get("name"):
             return known["name"]
         ssid = net.get("ssid") or known.get("ssid")
@@ -901,7 +973,10 @@ class Registry:
         with self._changing():
             first = not self.data["devices"] and not self.data.get("active")
             for b in blocks:
-                host = b["hostname"] if b["hostname"] and HOST_RE.fullmatch(b["hostname"]) else None
+                try:
+                    host = check_host(b["hostname"]) if b["hostname"] else None
+                except DeviceError:
+                    host = None
                 user = b["user"] if b["user"] and NAME_RE.fullmatch(b["user"]) else DEFAULT_USER
                 d = next((x for x in self.data["devices"] if x["alias"] == b["alias"]), None)
                 dismissed = self.data.get("dismissed", {})

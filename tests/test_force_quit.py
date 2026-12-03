@@ -67,6 +67,7 @@ class Parsing(unittest.TestCase):
             ([REAPER, "SteamLaunch", "AppId=620", "--", "game"], 620),
             (["reaper", "SteamLaunch", "AppId=3346865537", "--", "lepton-app.sh"], 3346865537),
             ([REAPER, "AppId=620", "--", "game"], None),                       # no SteamLaunch
+            ([REAPER, "AppId=620", "--", "game", "SteamLaunch"], None),        # SteamLaunch after --
             ([REAPER, "SteamLaunch", "--", "game", "AppId=620"], None),         # the game's own arguments
             (["/usr/bin/steam", "SteamLaunch", "AppId=620"], None),             # not the reaper
             (["/tmp/reaper-ish", "SteamLaunch", "AppId=620"], None),
@@ -111,6 +112,25 @@ class Parsing(unittest.TestCase):
         self.assertEqual((got[42]["ppid"], got[42]["start"], got[42]["state"]), (7, 123456, "S"))
         self.assertEqual(got[42]["argv"], ["reaper", "SteamLaunch", "AppId=5", "--", "g"])
 
+    def test_snapshot_skips_truncated_stat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(f"{tmp}/42")
+            os.makedirs(f"{tmp}/44")
+            fields = " ".join(["S", "7"] + ["0"] * 17 + ["123456"])
+            Path(f"{tmp}/42/stat").write_text(f"42 (game) {fields}\n")
+            Path(f"{tmp}/44/stat").write_text("44 (short) S 7 0\n")
+            got = frame_running.snapshot(tmp)
+        self.assertEqual(list(got), [42])
+
+    def test_tree_terminates_on_cycle_and_deduplicates_roots(self):
+        procs = {
+            400: proc(401, "reaper"),
+            401: proc(400, "game"),
+            402: proc(402, "selfloop"),
+        }
+        self.assertEqual(frame_running.tree(procs, [400, 400], set()), [401, 400])
+        self.assertEqual(frame_running.tree(procs, [402], set()), [402])
+
 
 class Detection(unittest.TestCase):
     def run_list(self, procs, steam=(None, {}), android=None, containers=()):
@@ -139,6 +159,11 @@ class Detection(unittest.TestCase):
     def test_steam_only_listing_counts(self):
         # Steam says it's running but no reaper was found: listed, with no processes.
         got = self.run_list({1: proc(0, "systemd", uid=OTHER)}, steam=([620], {620: "Portal 2"}))
+        self.assertEqual(got, [{"appid": 620, "gameid": "620", "processes": 0, "kind": "steam", "name": "Portal 2"}])
+
+    def test_running_ignores_non_integer_steam_appids(self):
+        got = self.run_list({1: proc(0, "systemd", uid=OTHER)},
+                            steam=([None, "bad", True, -1, 620], {620: "Portal 2"}))
         self.assertEqual(got, [{"appid": 620, "gameid": "620", "processes": 0, "kind": "steam", "name": "Portal 2"}])
 
     def test_devkit_title_and_shortcut(self):
@@ -392,6 +417,61 @@ class Routes(test_server.ServerGuards):
     def test_routes_need_custom_header(self):
         self.assertEqual(self.request("GET", "/api/running")[0], 403)
         self.assertEqual(self.request("POST", "/api/running", {"action": "quit", "appid": "620"})[0], 403)
+
+
+class Hardening(unittest.TestCase):
+    def test_snapshot_tolerates_non_utf8_proc_stat_and_missing_proc_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "123"
+            p.mkdir()
+            (p / "stat").write_bytes(b"123 (bad\xffcomm) S 1 " + b"0 " * 17 + b"42 0\n")
+            (p / "cmdline").write_bytes(b"/bin/test\0")
+            got = frame_running.snapshot(tmp)
+        self.assertIn(123, got)
+        self.assertEqual(got[123]["ppid"], 1)
+        self.assertEqual(frame_running.snapshot(str(Path(tmp) / "missing")), {})
+
+    def test_steam_view_and_quit_game_close_owned_page_and_guard_malformed_eval(self):
+        page = mock.MagicMock()
+        page.eval.return_value = None
+        with mock.patch.object(frame_running, "Page", return_value=page):
+            self.assertEqual(frame_running.steam_view({620}), (None, {}))
+        page.close.assert_called_once()
+
+        page2 = mock.MagicMock()
+        page2.eval.return_value = {"running": [620], "names": {"bad": "x", "620": "Portal 2"}}
+        self.assertEqual(frame_running.steam_view({620}, page=page2), ([620], {620: "Portal 2"}))
+        page2.close.assert_not_called()
+
+        # quit_game must close the Page even if TerminateApp fails.
+        qpage = mock.MagicMock()
+        qpage.eval.side_effect = frame_running.Fail("eval boom")
+        with mock.patch.object(frame_running, "Page", return_value=qpage), \
+             mock.patch.object(frame_running, "running", return_value=[
+                 {"appid": 620, "gameid": "620", "name": "Portal 2", "kind": "steam", "processes": 1}]), \
+             mock.patch.object(frame_running.os, "getuid", return_value=ME, create=True), \
+             mock.patch.object(frame_running, "snapshot", return_value={}):
+            out = frame_running.quit_game(620)
+        self.assertEqual(out["method"], "gone")
+        qpage.close.assert_called_once()
+
+    def test_lepton_containers_uses_utf8_replace_and_main_rejects_bad_appids(self):
+        with mock.patch.object(frame_running.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout="c1\n", stderr="")) as run:
+            self.assertEqual(frame_running.lepton_containers(), {"c1"})
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+        for bad in ("0", "²"):
+            out = []
+            with mock.patch.object(frame_running.sys, "argv", ["frame_running.py", "quit", bad]), \
+                 mock.patch("builtins.print", side_effect=out.append), \
+                 mock.patch.object(frame_running, "quit_game") as q:
+                with self.assertRaises(SystemExit) as cm:
+                    frame_running.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("usage:", json.loads(out[0])["error"])
+            q.assert_not_called()
 
 
 if __name__ == "__main__":

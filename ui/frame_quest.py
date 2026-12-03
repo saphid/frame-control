@@ -21,6 +21,7 @@ import re
 import secrets
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -36,7 +37,7 @@ DATA = '/sdcard/Android/data'
 OBB_NAME = r'(main|patch)\.[0-9]+\.{}\.obb'
 # Serials of adb connections that aren't a USB headset: Frame Control's own SSH tunnels
 # to the Frame's Lepton instances (127.0.0.1:<port>, server.AdbTunnel) and emulators.
-TUNNEL_RE = re.compile(r'^(127\.0\.0\.1|localhost|\[::1\]):\d+$')
+TUNNEL_RE = re.compile(r'^(127\.0\.0\.1|localhost|\[::1\]):\d+$', re.ASCII)
 QUEST_MAKERS = {'oculus', 'meta'}
 META_APPS = ('com.oculus.', 'com.meta.', 'com.facebook.')
 CACHE_TTL = 6 * 3600  # an import left behind by a crash is swept after this
@@ -67,6 +68,28 @@ class QuestError(android.FrameError):
     pass
 
 
+def _check_package(pkg):
+    if not isinstance(pkg, str) or not android.PKG_RE.fullmatch(pkg):
+        raise QuestError('invalid package name')
+    return pkg
+
+
+def _int_code(code):
+    if isinstance(code, bool) or code is None:
+        return None
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return None
+
+
+def _instance_id(meta):
+    inst = _int_code(meta.get('instance')) if isinstance(meta, dict) else None
+    if inst is None or inst < 0:
+        raise QuestError('invalid install record: missing instance id')
+    return inst
+
+
 def _adb_cmd():
     try:
         return [frame_host.adb()]
@@ -89,12 +112,15 @@ def _friendly(out):
 
 def adb(*args, serial=None, timeout=ADB_TIMEOUT):
     """Run this computer's adb (the one Frame Control already finds) and return stdout."""
+    if serial is not None and not isinstance(serial, str):
+        raise QuestError('invalid adb serial')
     cmd = _adb_cmd() + (['-s', serial] if serial else []) + list(args)
     try:
-        r = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, errors='replace',
-                           timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding='utf-8',
+                           errors='replace', timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise QuestError(f'adb {args[0]} took more than {timeout} s; check the Quest is still connected')
+        verb = args[0] if args else 'command'
+        raise QuestError(f'adb {verb} took more than {timeout} s; check the Quest is still connected')
     except OSError as e:
         raise QuestError(f'could not run adb: {e}')
     if r.returncode != 0:
@@ -126,7 +152,7 @@ def devices():
     instance, never touched here), emulator, or unknown (not authorised, offline...)."""
     found = _parse_devices(adb('devices', '-l', timeout=15))
     for d in found:
-        if TUNNEL_RE.match(d['serial']):
+        if TUNNEL_RE.fullmatch(d['serial']):
             d['kind'] = 'frame-tunnel'
         elif d['serial'].startswith('emulator-'):
             d['kind'] = 'emulator'
@@ -193,10 +219,12 @@ def _parse_packages(out, packages):
         elif current is None or not line:
             continue
         elif line.startswith('package:'):
-            current['apks'].append(line[len('package:'):])
+            apk_path = line[len('package:'):].strip()
+            if apk_path:
+                current['apks'].append(apk_path)
         else:
             size, _, where = line.partition('\t') if '\t' in line else line.partition(' ')
-            if size.isdigit():
+            if size.isascii() and size.isdigit():
                 key = 'obb' if where.strip().startswith(OBB + '/') else 'data' if where.strip().startswith(DATA + '/') else None
                 if key:
                     current[key] = int(size) * 1024
@@ -216,7 +244,7 @@ def packages(serial):
     in bytes of the OBB and external data folders (None when there is none)."""
     out = adb('shell', 'pm list packages -3', serial=serial)
     names = sorted({l.split(':', 1)[1].strip() for l in out.splitlines() if l.startswith('package:')})
-    names = [n for n in names if android.PKG_RE.match(n)]
+    names = [n for n in names if android.PKG_RE.fullmatch(n)]
     apps = []
     for i in range(0, len(names), BATCH):
         batch = names[i:i + BATCH]
@@ -225,6 +253,7 @@ def packages(serial):
 
 
 def package(serial, pkg):
+    pkg = _check_package(pkg)
     apps = _parse_packages(adb('shell', _package_script([pkg]), serial=serial, timeout=60), [pkg])
     if not apps:
         raise QuestError(f"{pkg} isn't installed on the Quest")
@@ -239,10 +268,10 @@ def status(serial=None, with_apps=True):
         return {'quest': None, 'devices': [], 'guidance': str(e), 'apps': []}
     try:
         quest = find_quest(serial)
+        apps = packages(quest['serial']) if with_apps else []
     except QuestError as e:
         return {'quest': None, 'devices': found, 'guidance': str(e), 'apps': []}
-    return {'quest': quest, 'devices': found, 'guidance': None,
-            'apps': packages(quest['serial']) if with_apps else []}
+    return {'quest': quest, 'devices': found, 'guidance': None, 'apps': apps}
 
 
 # ---- Checking what was copied ---------------------------------------------------
@@ -251,12 +280,14 @@ def inspect(package_name, base, splits=(), info=None):
     """Refuse what can't run on the Frame (32-bit only, Android newer than Lepton's, splits
     that can't be merged), before anything is copied to it; warn about what may not run.
     A caller that already read the base manifest may pass info to avoid reading it twice."""
+    if isinstance(splits, (str, bytes, os.PathLike)):
+        raise QuestError('splits must be a list of APK paths')
     names = set()
     for path in [base, *splits]:
         try:
             with zipfile.ZipFile(path) as z:
                 names |= set(z.namelist())
-        except (zipfile.BadZipFile, OSError) as e:
+        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, struct.error, ValueError) as e:
             raise QuestError(f'{os.path.basename(path)} copied from the Quest is not a readable APK: {e}')
     info = info or android.apk_info(base)
     label = info['label']
@@ -292,7 +323,7 @@ def cache_root():
 
 def sweep_cache(now=None):
     """Remove imports a crash left behind (older than CACHE_TTL)."""
-    root, now = cache_root(), now or time.time()
+    root, now = cache_root(), time.time() if now is None else now
     if root.is_dir():
         for d in root.iterdir():
             try:
@@ -308,7 +339,7 @@ def _safe(name):
 
 def _remote_sizes(serial, paths):
     out = adb('shell', 'stat -c %s ' + ' '.join(shlex.quote(p) for p in paths), serial=serial)
-    return sum(int(x) for x in out.split() if x.isdigit())
+    return sum(int(x) for x in out.split() if x.isascii() and x.isdigit())
 
 
 def _pull(serial, remote, local):
@@ -317,7 +348,7 @@ def _pull(serial, remote, local):
 
 def _wait_ready(meta):
     """Until the app's Lepton instance has finished booting Android."""
-    container = f"lepton-steamlaunch-{int(meta['instance'])}"
+    container = f"lepton-steamlaunch-{_instance_id(meta)}"
     deadline = time.monotonic() + READY_TIMEOUT
     while time.monotonic() < deadline:
         out = android.ssh(f"podman exec {container} /system/bin/sh -c 'getprop sys.boot_completed' "
@@ -325,24 +356,33 @@ def _wait_ready(meta):
         if out.strip() == '1':
             return
         _sleep(3)
-    raise QuestError(f"{meta['label']} didn't start on the Frame within {READY_TIMEOUT // 60} minutes, so its "
+    label = meta.get('label') or meta.get('package') or 'The app'
+    raise QuestError(f"{label} didn't start on the Frame within {READY_TIMEOUT // 60} minutes, so its "
                      "game data couldn't be added. Check it opens from the Steam library, then import again.")
+
+
+def _close_fd(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def push_data(meta, folder):
     """Stream a pulled /sdcard/Android/data/<package> folder into the running instance as a
     tar, written straight into the SSH transfer: nothing is staged on this computer."""
     import frame_android_data
-    pkg = meta['package']
-    container = f"lepton-steamlaunch-{int(meta['instance'])}"
+    pkg = _check_package(meta.get('package') if isinstance(meta, dict) else None)
+    container = f"lepton-steamlaunch-{_instance_id(meta)}"
     script = f'set -eu; mkdir -p {DATA}/{pkg}; cd {DATA}/{pkg}; tar -x -o -f -'
     read_end, write_end = os.pipe()
     state = {'count': 0, 'error': None}
 
     def write():
+        out = None
         try:
-            with os.fdopen(write_end, 'wb') as out, \
-                    tarfile.open(fileobj=out, mode='w|', format=tarfile.GNU_FORMAT) as tar:
+            out = os.fdopen(write_end, 'wb')
+            with out, tarfile.open(fileobj=out, mode='w|', format=tarfile.GNU_FORMAT) as tar:
                 for path in sorted(Path(folder).rglob('*')):
                     if path.is_symlink() or not (path.is_file() or path.is_dir()):
                         continue  # regular files and folders only
@@ -357,14 +397,25 @@ def push_data(meta, folder):
                         tar.addfile(info)
         except (OSError, tarfile.TarError, ValueError) as e:  # ValueError: the reader closed first
             state['error'] = e
+            if out is None:
+                _close_fd(write_end)
 
     writer = threading.Thread(target=write, daemon=True)
-    writer.start()
     try:
-        with os.fdopen(read_end, 'rb') as src:
+        writer.start()
+    except (RuntimeError, OSError) as e:
+        _close_fd(read_end)
+        _close_fd(write_end)
+        raise QuestError(f'could not start app data stream: {e}') from e
+    src = None
+    try:
+        src = os.fdopen(read_end, 'rb')
+        with src:
             frame_android_data._stream(shlex.join(['podman', 'exec', '-i', container, '/system/bin/sh', '-c', script]),
                                        src=src)
     finally:
+        if src is None:
+            _close_fd(read_end)
         writer.join(60)
     if state['error']:
         raise QuestError(f'could not read the app files copied from the Quest: {state["error"]}')
@@ -379,7 +430,10 @@ def space_needed(apk_bytes, merged_bytes, obb_bytes, data_bytes):
 
 
 def _check_space(work, need, pkg):
-    free = shutil.disk_usage(str(work)).free
+    try:
+        free = shutil.disk_usage(str(work)).free
+    except OSError as e:
+        raise QuestError(f'Could not check free space for importing {pkg}: {e}') from e
     if need > free:
         raise QuestError(f'Importing {pkg} needs about {need / 1024**3:.1f} GB free on this computer '
                          f'({free / 1024**3:.1f} GB available in {work.parent})')
@@ -394,8 +448,7 @@ def import_game(package_name, serial=None, data=False, progress=None, allow_down
     imports again, and Frame Control copies the data in and closes the game.
 
     allow_downgrade: replace a newer version on the Frame with the Quest's older one."""
-    if not android.PKG_RE.match(package_name or ''):
-        raise QuestError('invalid package name')
+    package_name = _check_package(package_name)
     report = progress or (lambda stage, percent=None: None)
     if not _import_lock.acquire(blocking=False):
         raise QuestError('Another Quest import is running; wait for it to finish')
@@ -405,7 +458,10 @@ def import_game(package_name, serial=None, data=False, progress=None, allow_down
         app = package(quest['serial'], package_name)
         sweep_cache()
         work = cache_root() / f'{package_name}-{secrets.token_hex(4)}'
-        work.mkdir(parents=True)
+        try:
+            work.mkdir(parents=True)
+        except OSError as e:
+            raise QuestError(f'Could not create temporary Quest import folder: {e}') from e
         try:
             return _import(quest['serial'], app, data, work, report, allow_downgrade)
         finally:
@@ -436,12 +492,12 @@ def _check_downgrade(existing, checked, allow):
     """Refuse to replace a newer install on the Frame with the Quest's older copy."""
     if not existing or allow:
         return
-    have, new = _installed_code(existing['package'], existing), checked['version_code']
+    have, new = _installed_code(existing['package'], existing), _int_code(checked.get('version_code'))
     if have is None or new is None:
         raise QuestError(f"Frame Control can't tell which version of {checked['label']} is on the Frame, so it "
                          "won't replace it in case that one is newer. Allow replacing a newer version (or "
                          "--allow-downgrade) to install your Quest's copy anyway.")
-    if int(new) < int(have):
+    if new < int(have):
         raise QuestError(f"The Frame has a newer {checked['label']} ({_version(existing.get('version'), have)}) than "
                          f"your Quest ({_version(checked['version'], new)}). Frame Control won't replace it with "
                          "an older version unless you allow it (Allow replacing a newer version, or "
@@ -455,8 +511,8 @@ def _check_target(pkg, meta, checked):
     if (not meta or meta.get('package') != pkg or android._int(meta.get('instance')) != android.instance_id(pkg)):
         raise QuestError(f"{label} is open on the Frame, but Frame Control has no matching install record for "
                          'it. Close it, then import again to install it.')
-    have, new = _installed_code(pkg, meta), checked['version_code']
-    if have is None or new is None or int(have) != int(new):
+    have, new = _installed_code(pkg, meta), _int_code(checked.get('version_code'))
+    if have is None or new is None or int(have) != new:
         raise QuestError(f"{label} is open on the Frame with a different version (Frame: "
                          f"{_version(meta.get('version'), have)}; Quest: {_version(checked['version'], new)}). "
                          "Close it, then import again to install the Quest's version.")
@@ -465,18 +521,21 @@ def _check_target(pkg, meta, checked):
 
 def _check_android_package(meta, code):
     """The package Android itself has installed in the instance is this one, at this version."""
-    pkg = meta['package']
-    container = f"lepton-steamlaunch-{int(meta['instance'])}"
+    pkg = _check_package(meta.get('package') if isinstance(meta, dict) else None)
+    want = _int_code(code)
+    if want is None:
+        raise QuestError(f'invalid version code for {pkg}')
+    container = f"lepton-steamlaunch-{_instance_id(meta)}"
     out = android.ssh(f"podman exec {container} /system/bin/sh -c 'dumpsys package {pkg}' 2>/dev/null || true",
                       timeout=60)
     # Only this package's own block (dumpsys can list other packages too).
     block = re.search(r'^\s*Package \[' + re.escape(pkg) + r'\] \(.*?(?=^\s*Package \[|\Z)', out, re.M | re.S)
-    found = re.search(r'\bversionCode=(\d+)', block.group(0)) if block else None
+    found = re.search(r'\bversionCode=(\d+)', block.group(0), re.ASCII) if block else None
     if not found:
         raise QuestError(f'Android in {container} does not have {pkg} installed')
-    if int(found.group(1)) != int(code):
+    if int(found.group(1)) != want:
         raise QuestError(f'Android in {container} has {pkg} version code {found.group(1)}, not the '
-                         f"Quest's {code}")
+                         f"Quest's {want}")
 
 
 def _close(pkg):
@@ -621,17 +680,26 @@ def add_game_data(pkg, checked, obb_files, data_folder, report, warnings=(), sou
 
 def main():
     cmd, *args = sys.argv[1:] or ['help']
-    serial = args[args.index('--serial') + 1] if '--serial' in args and args.index('--serial') + 1 < len(args) else None
     try:
+        serial, rest, i = None, [], 0
+        while i < len(args):
+            if args[i] == '--serial':
+                if i + 1 >= len(args) or args[i + 1].startswith('--'):
+                    raise QuestError('usage: --serial requires a value')
+                serial = args[i + 1]
+                i += 2
+            else:
+                rest.append(args[i])
+                i += 1
         if cmd == 'devices':
             r = devices()
         elif cmd == 'list':
             r = packages(find_quest(serial)['serial'])
         elif cmd == 'import':
-            names = [a for a in args if not a.startswith('--') and a != serial]
+            names = [a for a in rest if not a.startswith('--')]
             if len(names) != 1:
                 raise QuestError('usage: import PACKAGE [--serial SERIAL] [--data] [--allow-downgrade]')
-            r = import_game(names[0], serial, data='--data' in args, allow_downgrade='--allow-downgrade' in args,
+            r = import_game(names[0], serial, data='--data' in rest, allow_downgrade='--allow-downgrade' in rest,
                             progress=lambda stage, percent=None: print(f'{percent:>3}% {stage}' if percent is not None
                                                                        else stage, file=sys.stderr))
         else:

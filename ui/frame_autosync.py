@@ -5,8 +5,8 @@ minute, while a headset is connected and nothing else is running on it, and copi
 what's new with the same code as Save and Export: screenshots to ~/Pictures/SteamFrame,
 saved Steam clips to ~/Videos/SteamFrame.
 
-- Only what's newer than the moment it was turned on, so turning it on doesn't copy
-  the whole back-catalogue; Copy everything now does that, once.
+- Each kind starts with captures newer than the moment its switch was turned on,
+  so enabling it doesn't copy the back-catalogue; Copy everything now does that, once.
 - What it has copied is remembered per headset (auto-sync.json in the app's data
   folder), so a file deleted from this computer isn't copied again.
 - A clip Steam is still writing (a chunk changed in the last SETTLE seconds) waits
@@ -26,6 +26,7 @@ The server supplies how to reach the headset, so this can be tested without one:
 """
 import errno
 import json
+import math
 import os
 import shutil
 import threading
@@ -66,8 +67,14 @@ def disk_full(error):
 
 
 def _defaults():
-    return {"screenshots": False, "clips": False, "since": None, "synced": {}, "paused": None,
+    return {"screenshots": False, "clips": False, "since": None, "sinceByKind": {}, "synced": {}, "paused": None,
             "checked": None, "copied": 0, "copied_time": None, "error": None, "waiting": 0}
+
+
+def _finite_timestamp(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    return None
 
 
 class AutoSync:
@@ -95,24 +102,51 @@ class AutoSync:
     def _load(self):
         s = _defaults()
         try:
-            saved = json.loads(self.path.read_text())
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
                 s.update({k: v for k, v in saved.items() if k in s})
         except (OSError, ValueError):
             pass
         s["screenshots"], s["clips"] = bool(s["screenshots"]), bool(s["clips"])
-        if not isinstance(s["synced"], dict):
-            s["synced"] = {}
+        s["since"] = _finite_timestamp(s["since"])
+        s["checked"] = _finite_timestamp(s["checked"])
+        s["copied_time"] = _finite_timestamp(s["copied_time"])
+        s["copied"] = s["copied"] if isinstance(s["copied"], int) and not isinstance(s["copied"], bool) and s["copied"] >= 0 else 0
+        s["waiting"] = s["waiting"] if isinstance(s["waiting"], int) and not isinstance(s["waiting"], bool) and s["waiting"] >= 0 else 0
+        s["paused"] = s["paused"] if isinstance(s["paused"], str) and s["paused"] else None
+        s["error"] = s["error"] if isinstance(s["error"], str) and s["error"] else None
+        raw_synced = s["synced"] if isinstance(s["synced"], dict) else {}
+        clean_synced = {}
+        for dev, per in raw_synced.items():
+            if not isinstance(dev, str) or not isinstance(per, dict):
+                continue
+            clean_per = {}
+            for kind, ids in per.items():
+                if isinstance(kind, str) and isinstance(ids, list):
+                    clean_per[kind] = [i for i in ids if isinstance(i, str)][-KEEP:]
+            if clean_per:
+                clean_synced[dev] = clean_per
+        s["synced"] = clean_synced
+        raw_by_kind = s["sinceByKind"] if isinstance(s["sinceByKind"], dict) else {}
+        # Keep the old shared date for existing enabled switches on upgrade.
+        s["sinceByKind"] = {
+            kind: _finite_timestamp(raw_by_kind[kind]) if kind in raw_by_kind else s["since"]
+            for kind in KINDS
+        }
         return s
 
     def _save(self):
+        tmp = self.path.with_suffix(".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._s, indent=1))
+            tmp.write_text(json.dumps(self._s, indent=1), encoding="utf-8")
             os.replace(tmp, self.path)
         except OSError:
-            pass  # the settings still apply until the app restarts
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass  # the settings still apply until the app restarts
 
     def enabled(self):
         with self._lock:
@@ -124,15 +158,20 @@ class AutoSync:
             return {k: s[k] for k in ("screenshots", "clips", "since", "paused", "checked", "copied",
                                       "copied_time", "error", "waiting")} | {
                 "pending": self._all, "running": self._running,
+                "sinceByKind": dict(s["sinceByKind"]),
                 "folders": {"shots": str(self.shots_folder), "clips": str(self.clips_folder)}}
 
     def update(self, changes):
-        """{"screenshots": bool, "clips": bool}: turning it on starts the watermark now."""
+        """{"screenshots": bool, "clips": bool}: enabling each kind starts its date now."""
+        if not isinstance(changes, dict):
+            changes = {}
         with self._lock:
             was = self.enabled()
             before = self._s["screenshots"], self._s["clips"]
-            for key in ("screenshots", "clips"):
+            for key, kind in (("screenshots", "shots"), ("clips", "clips")):
                 if key in changes:
+                    if bool(changes[key]) and not self._s[key]:
+                        self._s["sinceByKind"][kind] = self.clock()
                     self._s[key] = bool(changes[key])
             if before != (self._s["screenshots"], self._s["clips"]):
                 self._revision += 1
@@ -151,8 +190,8 @@ class AutoSync:
             self._tries.clear()
             self._failures.clear()
             self._s["error"] = None
+            self._backoff = 0
             self._save()
-        self._backoff = 0
         self._wake.set()
         return self.state()
 
@@ -161,8 +200,8 @@ class AutoSync:
             self._s["paused"], self._s["error"] = None, None
             self._tries.clear()
             self._failures.clear()
+            self._backoff = 0
             self._save()
-        self._backoff = 0
         self._wake.set()
         return self.state()
 
@@ -182,7 +221,7 @@ class AutoSync:
             clips = self._s["clips"] or want_all
             if not (shots or clips) or self._s["paused"]:
                 return INTERVAL
-            since = None if want_all else self._s["since"] or 0
+            since = None if want_all else {kind: self._s["sinceByKind"][kind] or 0 for kind in KINDS}
             revision = None if want_all else self._revision
         device = self.device()
         if not device:
@@ -196,23 +235,31 @@ class AutoSync:
             copied, waiting, done = self._pass(device, shots, clips, since, revision)
         except DiskFull as e:
             with self._lock:
-                self._s.update(paused=str(e), error=str(e))
-                self._save()
+                if revision is None or revision == self._revision:
+                    self._s.update(paused=str(e), error=str(e))
+                    self._save()
             return INTERVAL
         except Exception as e:
             friendly = self.offline(e)
-            self._backoff = min(max(self._backoff * 2, INTERVAL * 2), MAX_BACKOFF)
             with self._lock:
+                if revision is not None and revision != self._revision:
+                    return INTERVAL
+                self._backoff = min(max(self._backoff * 2, INTERVAL * 2), MAX_BACKOFF)
                 self._s["error"] = friendly or str(e)
                 self._save()
-            return self._backoff
+                return self._backoff
         finally:
             with self._lock:
                 self._running = False
-        self._backoff = 0
         with self._lock:
+            retired = revision is not None and revision != self._revision
             if copied:
                 self._s.update(copied=copied, copied_time=self.clock())
+            if retired:
+                if copied:
+                    self._save()
+                return INTERVAL
+            self._backoff = 0
             self._s.update(checked=self.clock(), waiting=waiting)
             if done:
                 self._s["error"] = self._errors[0] if self._errors else None
@@ -225,16 +272,30 @@ class AutoSync:
 
     def _synced(self, device, kind):
         with self._lock:
-            return set(self._s["synced"].get(device, {}).get(kind, []))
+            per = self._s["synced"].get(device)
+            if not isinstance(per, dict):
+                return set()
+            items = per.get(kind)
+            return set(items) if isinstance(items, list) else set()
 
     def _mark(self, device, kind, ids):
         with self._lock:
             for item in ids:
                 self._tries.pop((device, item), None)
                 self._failures.pop((device, item), None)
-            per = self._s["synced"].setdefault(device, {})
-            have = per.get(kind, [])
-            new = [i for i in ids if i not in set(have)]
+            per = self._s["synced"].get(device)
+            if not isinstance(per, dict):
+                per = {}
+                self._s["synced"][device] = per
+            have = per.get(kind)
+            if not isinstance(have, list):
+                have = []
+            seen = set(have)
+            new = []
+            for i in ids:
+                if i not in seen:
+                    seen.add(i)
+                    new.append(i)
             if new:
                 per[kind] = (have + new)[-KEEP:]
                 self._save()
@@ -282,13 +343,17 @@ class AutoSync:
         if shots:
             if self._interrupted(device, revision):
                 return copied, waiting, False
-            listing = self.list_shots(device)["shots"]
+            raw_shots = self.list_shots(device)
+            raw_list = raw_shots.get("shots") if isinstance(raw_shots, dict) else []
+            listing = [s for s in (raw_list if isinstance(raw_list, list) else [])
+                       if isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"]
+                       and _finite_timestamp(s.get("time")) is not None]
             if self._interrupted(device, revision):
                 return copied, waiting, False
             done = self._synced(device, "shots")
             self._mark(device, "shots", [s["id"] for s in listing if s.get("saved")])
             todo = [s["id"] for s in sorted(listing, key=lambda s: s["time"])
-                    if not s.get("saved") and (since is None or (s["time"] >= since and s["id"] not in done))
+                    if not s.get("saved") and (since is None or (s["time"] >= since["shots"] and s["id"] not in done))
                     and self._retry_allowed(device, s["id"])]
             for i in range(0, len(todo), BATCH):
                 if self._interrupted(device, revision):
@@ -310,7 +375,12 @@ class AutoSync:
         if clips:
             if self._interrupted(device, revision):
                 return copied, waiting, False
-            listing = [c for c in self.list_clips(device)["clips"] if c.get("kind") == "clip"]
+            raw_clips = self.list_clips(device)
+            raw_list = raw_clips.get("clips") if isinstance(raw_clips, dict) else []
+            listing = [c for c in (raw_list if isinstance(raw_list, list) else [])
+                       if isinstance(c, dict) and c.get("kind") == "clip"
+                       and isinstance(c.get("id"), str) and c["id"]
+                       and _finite_timestamp(c.get("time")) is not None]
             if self._interrupted(device, revision):
                 return copied, waiting, False
             done = self._synced(device, "clips")
@@ -318,11 +388,12 @@ class AutoSync:
             for c in sorted(listing, key=lambda c: c["time"]):
                 if c.get("saved"):
                     continue
-                if since is not None and (c["time"] < since or c["id"] in done):
+                if since is not None and (c["time"] < since["clips"] or c["id"] in done):
                     continue
                 if not self._retry_allowed(device, c["id"]):
                     continue
-                if c.get("idle") is None or c["idle"] < SETTLE:
+                idle = _finite_timestamp(c.get("idle"))
+                if idle is None or idle < SETTLE:
                     waiting += 1  # still being written: copied on a later look
                     continue
                 if self._interrupted(device, revision):

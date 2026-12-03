@@ -119,11 +119,68 @@ class AutoSyncTest(unittest.TestCase):
     def test_watermark_moves_when_turned_off_and_on_again(self):
         self.sync.update({"screenshots": True})
         self.now[0] += 1000
-        self.sync.update({"clips": True})  # already on: the watermark stays
+        self.sync.update({"clips": True})  # legacy shared date stays; clips have their own
         self.assertEqual(self.sync.state()["since"], NOW)
         self.sync.update({"screenshots": False, "clips": False})
         self.sync.update({"screenshots": True})
         self.assertEqual(self.sync.state()["since"], NOW + 1000)
+
+    def test_enabling_second_kind_starts_now_and_survives_restart(self):
+        for first, second in (("screenshots", "clips"), ("clips", "screenshots")):
+            with self.subTest(first=first):
+                self.frame = FakeFrame()
+                self.now[0] = NOW
+                path = self.dir / (first + "-start.json")
+                sync = self.make(path)
+                sync.update({first: True})
+                self.now[0] += 1000
+                sync.update({second: True})
+                # A repeated settings request must not move an enabled switch's date.
+                self.now[0] += 1000
+                sync.update({second: True})
+                sync = self.make(path)
+                self.frame.shots = [shot(1, NOW + 5), shot(2, NOW + 1005)]
+                self.frame.clips = [clip(1, NOW + 5), clip(2, NOW + 1005)]
+                sync.tick()
+                shots = [shot(n, 0)["id"] for n in ([1, 2] if first == "screenshots" else [2])]
+                clips = [clip(n, 0)["id"] for n in ([1, 2] if first == "clips" else [2])]
+                self.assertEqual(self.frame.saved, [("frame-a", shots)])
+                self.assertEqual(self.frame.exported, [("frame-a", c) for c in clips])
+                # Explicit history import still includes the skipped older item.
+                sync.copy_all()
+                sync.tick()
+                if second == "screenshots":
+                    self.assertEqual(self.frame.saved[-1], ("frame-a", [shot(1, 0)["id"]]))
+                else:
+                    self.assertEqual(self.frame.exported[-1], ("frame-a", clip(1, 0)["id"]))
+
+    def test_reenabled_kind_skips_its_off_period_while_other_kind_stays_on(self):
+        for setting in ("screenshots", "clips"):
+            with self.subTest(setting=setting):
+                self.frame = FakeFrame()
+                self.now[0] = NOW
+                sync = self.make(self.dir / (setting + "-reenable.json"))
+                sync.update({"screenshots": True, "clips": True})
+                sync.update({setting: False})
+                self.now[0] += 1000
+                sync.update({setting: True})
+                self.frame.shots = [shot(1, NOW + 5), shot(2, NOW + 1005)]
+                self.frame.clips = [clip(1, NOW + 5), clip(2, NOW + 1005)]
+                sync.tick()
+                shots = [shot(n, 0)["id"] for n in ([2] if setting == "screenshots" else [1, 2])]
+                clips = [clip(n, 0)["id"] for n in ([2] if setting == "clips" else [1, 2])]
+                self.assertEqual(self.frame.saved, [("frame-a", shots)])
+                self.assertEqual(self.frame.exported, [("frame-a", c) for c in clips])
+
+    def test_legacy_settings_keep_the_start_date_of_enabled_kinds(self):
+        path = self.dir / "legacy.json"
+        path.write_text(json.dumps({"screenshots": True, "clips": True, "since": NOW - 1000}))
+        sync = self.make(path)
+        self.frame.shots = [shot(1, NOW - 2000), shot(2, NOW - 500)]
+        self.frame.clips = [clip(1, NOW - 2000), clip(2, NOW - 500)]
+        sync.tick()
+        self.assertEqual(self.frame.saved, [("frame-a", [shot(2, 0)["id"]])])
+        self.assertEqual(self.frame.exported, [("frame-a", clip(2, 0)["id"])])
 
     def test_copy_everything_now_once(self):
         self.frame.shots = [shot(1, NOW - 3600), shot(2, NOW - 60)]
@@ -316,6 +373,60 @@ class AutoSyncTest(unittest.TestCase):
                 copied = self.frame.saved if kind == "shots" else self.frame.exported
                 self.assertEqual(len(copied), 1)
                 self.assertEqual(sync._synced("frame-a", kind), {items[0]["id"]})
+
+    def test_retired_pass_does_not_overwrite_cleared_state_or_backoff(self):
+        # 1. Offline/general exception from a retired automatic pass must not set error or backoff.
+        self.frame = FakeFrame()
+        self.now[0] = NOW
+        sync = self.make(self.dir / "retired-error.json")
+        sync.update({"screenshots": True, "clips": False})
+
+        def fail_after_disable(device):
+            sync.update({"screenshots": False, "clips": False})
+            raise RuntimeError("offline")
+
+        sync.list_shots = fail_after_disable
+        delay = sync.tick()
+        self.assertEqual(delay, fa.INTERVAL)
+        self.assertEqual(sync._backoff, 0)
+        self.assertIsNone(sync.state()["error"])
+        self.assertIsNone(sync.state()["paused"])
+
+        # 2. DiskFull from a retired automatic pass must not pause or set error.
+        self.frame = FakeFrame()
+        self.now[0] = NOW
+        self.frame.shots = [shot(1, NOW + 5)]
+        sync = self.make(self.dir / "retired-diskfull.json")
+        sync.update({"screenshots": True, "clips": False})
+
+        def diskfull_after_disable(device, ids):
+            sync.update({"screenshots": False, "clips": False})
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        sync.save_shots = diskfull_after_disable
+        delay = sync.tick()
+        self.assertEqual(delay, fa.INTERVAL)
+        self.assertIsNone(sync.state()["paused"])
+        self.assertIsNone(sync.state()["error"])
+
+        # 3. Retired clips pass with an unsettled clip must not overwrite waiting=0.
+        self.frame = FakeFrame()
+        self.now[0] = NOW
+        self.frame.clips = [clip(1, NOW + 5, idle=5), clip(2, NOW + 6, idle=60)]
+        sync = self.make(self.dir / "retired-waiting.json")
+        sync.update({"screenshots": False, "clips": True})
+        orig_space = sync.space
+
+        def disable_before_second_clip(folder):
+            sync.update({"screenshots": False, "clips": False})
+            return orig_space(folder)
+
+        sync.space = disable_before_second_clip
+        delay = sync.tick()
+        self.assertEqual(delay, fa.INTERVAL)
+        self.assertEqual(sync.state()["waiting"], 0)
+        self.assertIsNone(sync.state()["error"])
+        self.assertEqual(self.frame.exported, [])
 
     def test_copy_everything_now_keeps_its_explicit_request_when_toggles_change(self):
         self.sync.update({"screenshots": True, "clips": True})
@@ -587,6 +698,65 @@ class AutoSyncTest(unittest.TestCase):
         t.join(5)
         self.assertFalse(t.is_alive())
 
+    def test_load_and_save_use_utf8_encoding(self):
+        orig_read = Path.read_text
+        orig_write = Path.write_text
+        seen = []
+
+        def tracked_read(path_self, *args, **kwargs):
+            if path_self.name == "utf8-sync.json":
+                seen.append(("read", kwargs.get("encoding")))
+            return orig_read(path_self, *args, **kwargs)
+
+        def tracked_write(path_self, *args, **kwargs):
+            if path_self.name == "utf8-sync.tmp":
+                seen.append(("write", kwargs.get("encoding")))
+            return orig_write(path_self, *args, **kwargs)
+
+        path = self.dir / "utf8-sync.json"
+        with mock.patch.object(Path, "read_text", tracked_read), mock.patch.object(Path, "write_text", tracked_write):
+            sync = self.make(path)
+            sync.update({"screenshots": True})
+            self.make(path)
+        self.assertIn(("write", "utf-8"), seen)
+        self.assertIn(("read", "utf-8"), seen)
+        for op, enc in seen:
+            self.assertEqual(enc, "utf-8", (op, enc))
+
+    def test_corrupt_persisted_synced_and_timestamps_do_not_crash_tick(self):
+        path = self.dir / "corrupt-nested.json"
+        path.write_text(json.dumps({
+            "screenshots": True,
+            "clips": True,
+            "since": "not-a-timestamp",
+            "sinceByKind": {"shots": True, "clips": "bad"},
+            "synced": {
+                "frame-a": "not-a-dict",
+                "frame-b": {"shots": "not-a-list", "clips": [123, None, "valid-id"]},
+            },
+        }), encoding="utf-8")
+        sync = self.make(path)
+        self.assertIsNone(sync.state()["since"])
+        self.assertIsNone(sync.state()["sinceByKind"]["shots"])
+        self.assertIsNone(sync.state()["sinceByKind"]["clips"])
+        self.assertEqual(sync._synced("frame-a", "shots"), set())
+        self.assertEqual(sync._synced("frame-b", "shots"), set())
+        self.assertEqual(sync._synced("frame-b", "clips"), {"valid-id"})
+
+        self.frame.shots = [shot(1, NOW + 5)]
+        self.frame.clips = [clip(1, NOW + 5)]
+        self.assertEqual(sync.tick(), fa.INTERVAL)
+        self.assertEqual(self.frame.saved, [("frame-a", [shot(1, 0)["id"]])])
+        self.assertEqual(self.frame.exported, [("frame-a", clip(1, 0)["id"])])
+
+    def test_mark_deduplicates_within_batch_and_update_guards_non_dict(self):
+        self.sync._mark("frame-a", "shots", ["a", "a", "b", "a"])
+        self.assertEqual(self.sync._s["synced"]["frame-a"]["shots"], ["a", "b"])
+        for bad in (None, [], "screenshots", 42):
+            state = self.sync.update(bad)
+            self.assertFalse(state["screenshots"])
+            self.assertFalse(state["clips"])
+
 
 class Server(unittest.TestCase):
     def test_switch_at_list_callback_entry_does_not_read_or_mark_the_new_headset(self):
@@ -672,6 +842,31 @@ class Server(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "Node exercises the Settings renderer")
 class Settings(unittest.TestCase):
+    def test_each_enabled_kind_shows_its_own_start_date(self):
+        page = (Path(__file__).resolve().parents[1] / "ui/index.html").read_text(encoding="utf-8")
+        script = page.split("const autoSync =", 1)[1].split("async function loadAutoSync", 1)[0]
+        harness = r'''
+const assert = require('node:assert/strict');
+const nodes = {};
+const $ = id => nodes[id] ||= {};
+const HOST = {mobile: false, computer: 'computer'};
+const esc = value => value;
+'''
+        checks = r'''
+const state = {screenshots:true,clips:true,since:1,sinceByKind:{shots:100000,clips:200000}};
+renderAutoSync(state);
+assert.ok($('syncStatus').textContent.includes(`Copying new screenshots since ${syncWhen(100000)}.`));
+assert.ok($('syncStatus').textContent.includes(`Copying new Steam clips since ${syncWhen(200000)}.`));
+renderAutoSync({...state,clips:false});
+assert.ok($('syncStatus').textContent.includes(`Copying new screenshots since ${syncWhen(100000)}.`));
+assert.ok(!$('syncStatus').textContent.includes('Steam clips since'));
+renderAutoSync({screenshots:false,clips:true,since:300000});
+assert.ok($('syncStatus').textContent.includes(`Copying new Steam clips since ${syncWhen(300000)}.`));
+'''
+        result = subprocess.run(["node", "-e", harness + "const autoSync =" + script + checks],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_resume_is_available_after_a_copy_error(self):
         page = (Path(__file__).resolve().parents[1] / "ui/index.html").read_text(encoding="utf-8")
         script = page.split("const autoSync =", 1)[1].split("async function loadAutoSync", 1)[0]
@@ -692,6 +887,64 @@ for (const state of [{error: 'Could not copy clip'}, {paused: 'Disk full'}, {}])
         result = subprocess.run(["node", "-e", harness + "const autoSync =" + script + checks],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class AutoSyncHardening(unittest.TestCase):
+    def test_load_normalizes_corrupt_scalar_fields_and_save_cleans_tmp_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auto-sync.json"
+            path.write_text(json.dumps({
+                "screenshots": True, "clips": False,
+                "copied": "bad", "waiting": True, "checked": "nan", "copied_time": [],
+                "paused": 123, "error": {"oops": 1},
+            }), encoding="utf-8")
+            sync = fa.AutoSync(
+                lambda d: {"shots": []}, lambda d, ids: None,
+                lambda d: {"clips": []}, lambda d, cid: None,
+                lambda: "frame-a", lambda: False,
+                shots_folder=Path(tmp) / "shots", clips_folder=Path(tmp) / "clips", path=path,
+            )
+            st = sync.state()
+            self.assertEqual(st["copied"], 0)
+            self.assertEqual(st["waiting"], 0)
+            self.assertIsNone(st["checked"])
+            self.assertIsNone(st["copied_time"])
+            self.assertIsNone(st["paused"])
+            self.assertIsNone(st["error"])
+            with mock.patch.object(fa.os, "replace", side_effect=OSError("disk full")):
+                sync._save()
+            self.assertFalse(path.with_suffix(".tmp").exists())
+
+    def test_pass_skips_malformed_shot_and_clip_items_without_aborting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, exported = [], []
+            sync = fa.AutoSync(
+                lambda d: {"shots": [
+                    "not-a-dict",
+                    {"id": 123, "time": NOW + 5},
+                    {"id": "bad-time", "time": "nope"},
+                    shot(1, NOW + 5),
+                ]},
+                lambda d, ids: saved.append((d, list(ids))),
+                lambda d: {"clips": [
+                    "not-a-dict",
+                    {"id": "bad-idle", "kind": "clip", "time": NOW + 5, "idle": "bad"},
+                    {"id": "bool-idle", "kind": "clip", "time": NOW + 5, "idle": True},
+                    {"id": "bad-time", "kind": "clip", "time": "nope", "idle": 60},
+                    clip(1, NOW + 5, idle=60),
+                ]},
+                lambda d, cid: exported.append((d, cid)),
+                lambda: "frame-a", lambda: False,
+                shots_folder=Path(tmp) / "shots", clips_folder=Path(tmp) / "clips",
+                path=Path(tmp) / "auto-sync.json",
+                clock=lambda: NOW, space=lambda _: 100 * GB,
+            )
+            sync.update({"screenshots": True, "clips": True})
+            delay = sync.tick()
+            self.assertEqual(delay, fa.INTERVAL)
+            self.assertEqual(saved, [("frame-a", [shot(1, 0)["id"]])])
+            self.assertEqual(exported, [("frame-a", clip(1, 0)["id"])])
+            self.assertIsNone(sync.state()["error"])
 
 
 if __name__ == "__main__":

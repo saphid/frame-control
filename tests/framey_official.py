@@ -27,6 +27,12 @@ PLUGINS = (
     {'id': 37, 'name': 'Discord Status', 'version': '1.5.0', 'api_version': 1,
      'folder': 'DiscordStatus', 'sha256': '00a45dd919abb6e050685e1e408ce8023b9c4a09d6e91ba528d50aed2a63bf45'},
     {'id': 38, 'name': 'Volume Mixer', 'version': '1.2.1-1', 'api_version': 'legacy', 'folder': 'VolumeMixer-decky', 'sha256': '11b259ad234d0e97cfef4e6a2af3f1edfb0908d5482765af56b86b0a4601c5f3'},
+    {'id': 58, 'name': 'Volume Boost', 'version': '0.0.7', 'api_version': 'legacy', 'folder': 'volume-boost', 'sha256': '2cc576a7f60751306d690268e227df626e59d3733680ced753de4c116629a9cc'},
+    {'id': 43, 'name': 'Tailscale Control', 'version': '0.1.3', 'api_version': 'legacy', 'folder': 'tailscale-control', 'sha256': '06411711b27101d438339000da3d91202d682862710b02ef3ddf2462e642448a'},
+    {'id': 84, 'name': 'Junk-Store', 'version': '1.1.13', 'api_version': 'legacy', 'folder': 'Junk-Store', 'sha256': 'f7ad2a0103c85bf308929b2e96ec9aeeb0d76bcc6ae97eb1e4b5f31ffba0cbb1'},
+    {'id': 74, 'name': 'KDE Connect', 'version': '0.1.0-1', 'api_version': 'legacy', 'folder': 'kdeconnect', 'sha256': '5f7decb4de48290f8eec15937486c9611aec0d25256515c97f98cf7ba30c79a4'},
+    {'id': 121, 'name': 'DeckPass', 'version': '1.1.1', 'api_version': 1, 'folder': 'DeckPass', 'sha256': '4be32fd39ce406e2276b21537c98afc00a8ed1b82a23ff0e01af552352fa48f8'},
+    {'id': 137, 'name': 'Decky Proton Launch', 'version': '0.9.0', 'api_version': 1, 'folder': 'decky-proton-launch', 'sha256': 'e7b98a7ca8817ef08584ed0828eee8702631af33daccc229075a012eca91f731'},
     {'id': 87, 'name': 'ScreenSaver', 'version': '1.1.2', 'api_version': 'legacy', 'folder': 'DeckyInhibitScreenSaver', 'sha256': '5e61f20d53e244c55a0375d6299b16cdb9701c222519c7fecd726f1926091822'},
     {'id': 23, 'name': 'Animation Changer', 'version': '1.3.2', 'api_version': 'legacy',
      'folder': 'SDH-AnimationChanger', 'sha256': 'f2c62b90ca60d8a80b6d0f75d8027552b1509c7a05842c6f4a24a9072846d133'},
@@ -102,6 +108,8 @@ PLUGINS = (
      'folder': 'free-loader', 'sha256': '05208aee6f6ba824391d8ddc81b1168b2599a9711e7528cdaa789f6cc710b42a'},
     {'id': 135, 'name': 'Deck Shelves', 'version': '2.0.0', 'api_version': 1,
      'folder': 'Deck-Shelves', 'sha256': 'b566280ad38fd3ecd584b5b46a855f301539eb9a86063834c64b7045f7063f91'},
+    {'id': 144, 'name': 'Mixer', 'version': '0.1.0', 'api_version': 1,
+     'folder': 'decky-volume-mixer', 'sha256': '4b3546170e5fbd5f9afad3b24555498ee51caac7cec9e4c86321b18cdd4b5106'},
 )
 
 # Upstream GitHub release asset, not the version currently listed by Decky's

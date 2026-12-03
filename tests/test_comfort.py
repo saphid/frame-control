@@ -169,6 +169,39 @@ class SessionTests(unittest.TestCase):
             self.assertIsNone(comfort.command({'action': 'status'})['error'])
 
     @unittest.skipUnless(os.name == "posix", "on-headset state uses POSIX flock")
+    def test_status_poll_does_not_persist_transient_worker_error_or_view_fields(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(comfort, 'ROOT', Path(tmp)), \
+             patch.object(comfort, 'boot', return_value='boot-one'):
+            # 1. Pure status read with no saved session should not create session.json.
+            with patch.object(comfort, 'clock', return_value=10):
+                idle = comfort.command({'action': 'status'})
+            self.assertFalse(idle['active'])
+            self.assertFalse((Path(tmp) / 'session.json').exists())
+
+            # 2. Stale-worker status read must report the warning without poisoning session.json.
+            with comfort.locked():
+                comfort.save(self.s)
+            with patch.object(comfort, 'clock', return_value=200):
+                stale = comfort.command({'action': 'status'})
+            self.assertIn('not responding', stale['error'])
+            persisted = json.loads((Path(tmp) / 'session.json').read_text())
+            self.assertIsNone(persisted['error'])
+            self.assertNotIn('time', persisted)
+            self.assertNotIn('remaining', persisted)
+
+            # 3. Reboot invalidation still persists active=False and error without derived view keys.
+            with patch.object(comfort, 'boot', return_value='boot-two'), \
+                 patch.object(comfort, 'clock', return_value=250):
+                restarted = comfort.command({'action': 'status'})
+            self.assertFalse(restarted['active'])
+            self.assertIn('restarted', restarted['error'])
+            persisted = json.loads((Path(tmp) / 'session.json').read_text())
+            self.assertFalse(persisted['active'])
+            self.assertIn('restarted', persisted['error'])
+            self.assertNotIn('time', persisted)
+            self.assertNotIn('remaining', persisted)
+
+    @unittest.skipUnless(os.name == "posix", "on-headset state uses POSIX flock")
     def test_failed_spawn_leaves_session_inactive_and_retryable(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(comfort, 'ROOT', Path(tmp)), \
              patch.object(comfort, 'boot', return_value='boot-one'), \
@@ -256,6 +289,55 @@ class SensorTests(unittest.TestCase):
                 self.assertIsNone(status.activity_level())
         with patch.object(status, 'run', return_value='[{"operation":"status","activity_level":3}]'):
             self.assertEqual(status.activity_level(), 3)
+
+    def test_status_read_run_utf8_replace_and_ascii_digits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'raw'
+            bad.write_bytes(b'ok\xff\xfe\n')
+            self.assertIn('ok', status.read(str(bad)))
+        with patch.object(status.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            self.assertEqual(status.run('echo', 'ok'), 'ok')
+        self.assertEqual(run.call_args.kwargs.get('encoding'), 'utf-8')
+        self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
+        with patch.object(status, 'run', return_value='yes:MyWifi:²'):
+            self.assertEqual(status.wifi(), {'ssid': 'MyWifi', 'signal': None})
+
+    def test_comfort_open_home_corrupt_state_save_cleanup_and_utf8(self):
+        # open_home must raise RuntimeError (not AttributeError) when CDP returns None.
+        fake_page = Mock()
+        fake_page.eval.return_value = None
+        with patch.object(comfort, 'Page', return_value=fake_page):
+            with self.assertRaisesRegex(RuntimeError, 'navigate Home'):
+                comfort.open_home()
+        fake_page.sock.close.assert_called_once()
+
+        # notify and home must specify UTF-8 replace I/O.
+        with patch.object(comfort.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess([], 0, 'Notification succeeded', '')) as run:
+            comfort.notify('hi')
+            self.assertEqual((run.call_args.kwargs.get('encoding'), run.call_args.kwargs.get('errors')),
+                             ('utf-8', 'replace'))
+            comfort.home()
+            self.assertEqual((run.call_args.kwargs.get('encoding'), run.call_args.kwargs.get('errors')),
+                             ('utf-8', 'replace'))
+
+        # Hand-edited state with null/corrupt numeric fields or seq/events must not crash current() or event().
+        corrupt = {'id': 's1', 'active': True, 'boot': 'boot-one', 'deadline': None,
+                   'warned': 'bad', 'heartbeat': None, 'started': None, 'seq': 'bad', 'events': None}
+        with patch.object(comfort, 'boot', return_value='boot-one'):
+            view = comfort.current(corrupt, 100)
+        self.assertEqual(view['remaining'], 0)
+        comfort.event(corrupt, 'cancelled', 'stopped')
+        self.assertEqual(corrupt['seq'], 1)
+        self.assertEqual(len(corrupt['events']), 1)
+
+        # save() cleans up session.tmp if replace fails.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(comfort, 'ROOT', Path(tmp)), \
+             patch.object(Path, 'replace', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                comfort.save({'active': False})
+            self.assertFalse((Path(tmp) / 'session.tmp').exists())
 
 
 class DesktopBundleTests(unittest.TestCase):

@@ -53,14 +53,15 @@ class Grants:
             key = secrets.token_urlsafe(24)
             self.keys[key] = src
             return key
-        entry = self.tickets.get(q.get('t'))
+        ticket = q.get('t')
+        entry = self.tickets.get(ticket) if isinstance(ticket, str) else None
         if entry and entry[0] == src and entry[1] > time.monotonic():
             key = entry[2] or secrets.token_urlsafe(24)
-            self.tickets[q['t']] = (src, entry[1], key)
+            self.tickets[ticket] = (src, entry[1], key)
             self.keys[key] = src
             return key
         key = q.get('r')
-        return key if key and self.keys.get(key) == src else None
+        return key if isinstance(key, str) and key and self.keys.get(key) == src else None
 
     def ack(self, key):
         self.tickets = {k: v for k, v in self.tickets.items() if v[2] != key}
@@ -166,7 +167,7 @@ class Session:
                     self.controller.call('capture', arrived)
                 now = self.native.now()
                 state = self.controller.state()
-                if len(self.pending) >= 3 or now-self.last_submit < 1000000/state['fps'] or not self.controller.call('gate', now, int(stage == 0)):
+                if len(self.pending) >= 3 or now-self.last_submit < 1000000/max(1, state['fps']) or not self.controller.call('gate', now, int(stage == 0)):
                     if stage == 0:
                         self.stats.skipped += 1
                     return 0
@@ -316,8 +317,9 @@ class Session:
             if self.stop_event.is_set():
                 self.controller.close()
                 return
-            self.writer = threading.Thread(target=self.produce, daemon=True)
-            self.writer.start()
+            writer = threading.Thread(target=self.produce, daemon=True)
+            writer.start()
+            self.writer = writer
         try:
             while not self.stop_event.is_set():
                 m = self.ws.receive()
@@ -334,7 +336,7 @@ class Session:
                         self.stats.report(m)
                     except MALFORMED:
                         pass
-                    if t == 'rx' and isinstance(m.get('s'), int):
+                    if t == 'rx' and type(m.get('s')) is int:
                         self.controller.call('ack', m['s'] & 0xffffffff, self.native.now())
                 elif t in ('m', 'wheel', 'k', 'text', 'release'):
                     with self.input_lock:
@@ -406,9 +408,11 @@ class Agent:
         return [{k: v for k, v in s.items() if k not in ('portal', 'fd', 'node')} for s in self.sources.values()], []
 
     def source(self, src):
+        if not isinstance(src, str) or not src:
+            raise ValueError('Choose a window or screen on this computer first')
         if src == 'test':
             return dict(src='test', title='Test pattern', w=1280, h=720)
-        if self.window_capture_reason and isinstance(src, str) and src.startswith('window:'):
+        if self.window_capture_reason and src.startswith('window:'):
             raise ValueError(self.window_capture_reason)
         self.lists()
         if src not in self.sources:
@@ -416,27 +420,47 @@ class Agent:
         return dict(self.sources[src])
 
     def select(self):
-        if self.windows or self.selecting or self.shutting_down:
-            return
-        if len(self.sources) >= 8:
-            raise ValueError('Stop a panel before sharing another source')
-        self.selecting, self.selection_error = True, ''
-        generation = self.selection_generation
-        def choose():
-            error = C.create_string_buffer(1024)
-            portal = self.native.lib.fc_portal_select(error, len(error))
-            with self.lock:
+        with self.lock:
+            if self.windows or self.selecting or self.shutting_down:
+                return
+            if len(self.sources) >= 8:
+                raise ValueError('Stop a panel before sharing another source')
+            generation = self.selection_generation
+            def choose():
+                portal = None
+                try:
+                    error = C.create_string_buffer(1024)
+                    portal = self.native.lib.fc_portal_select(error, len(error))
+                    with self.lock:
+                        if not portal:
+                            self.selection_error = error.value.decode(errors='replace')
+                        elif self.shutting_down or generation != self.selection_generation:
+                            self.native.lib.fc_portal_close(portal)
+                            portal = None
+                        else:
+                            fd, node, w, h, devices = [self.native.lib.fc_portal_value(portal, i) for i in range(5)]
+                            src = 'window:' + secrets.token_hex(8)
+                            self.sources[src] = dict(src=src, title='Shared window or screen', app='Linux portal',
+                                                     w=w, h=h, fd=fd, node=node, portal=portal, devices=devices)
+                            portal = None
+                except Exception as e:
+                    with self.lock:
+                        if portal:
+                            try:
+                                self.native.lib.fc_portal_close(portal)
+                            except Exception:
+                                pass
+                        self.selection_error = str(e) or type(e).__name__
+                finally:
+                    with self.lock:
+                        self.selecting = False
+            thread = threading.Thread(target=choose, daemon=True)
+            self.selecting, self.selection_error = True, ''
+            try:
+                thread.start()
+            except Exception:
                 self.selecting = False
-                if not portal:
-                    self.selection_error = error.value.decode(errors='replace')
-                elif self.shutting_down or generation != self.selection_generation:
-                    self.native.lib.fc_portal_close(portal)
-                else:
-                    fd, node, w, h, devices = [self.native.lib.fc_portal_value(portal, i) for i in range(5)]
-                    src = 'window:' + secrets.token_hex(8)
-                    self.sources[src] = dict(src=src, title='Shared window or screen', app='Linux portal',
-                                             w=w, h=h, fd=fd, node=node, portal=portal, devices=devices)
-        threading.Thread(target=choose, daemon=True).start()
+                raise
 
     def stop(self, src=None):
         with self.lock:
@@ -532,7 +556,10 @@ class Handler(BaseHTTPRequestHandler):
                             m = {k: v for k, v in q.items() if k not in ('k', 'src')}
                             for k in ('x', 'y', 'interval'):
                                 if k in m:
-                                    m[k] = float(m[k])
+                                    val = float(m[k])
+                                    if not math.isfinite(val):
+                                        raise ValueError('Invalid benchmark parameter')
+                                    m[k] = val
                             s.ws.send(dict(m, t='bench'))
                             data['sent'] += 1
                 else:
@@ -545,57 +572,64 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream(self, query):
         agent = self.server.agent
-        with agent.lock:
-            key = agent.grants.redeem(query.get('src'), query)
-            if not key:
-                return self.reply({'error': 'forbidden'}, 403)
-            source = agent.source(query.get('src'))
-            if self.headers.get('Upgrade', '').lower() != 'websocket' or self.headers.get('Sec-WebSocket-Version') != '13':
-                return self.reply({'error': 'expected WebSocket'}, 400)
-            wskey = self.headers.get('Sec-WebSocket-Key', '')
-            if len(base64.b64decode(wskey, validate=True)) != 16:
-                raise ValueError('Bad WebSocket key')
-            if len(agent.sessions) >= 8:
-                raise ValueError('At most eight panels may be open')
-            # Stop can revoke and close only a registered session. Register
-            # under the same lock as redemption, before any capture starts.
-            session = Session(agent, WebSocket(self), key, source, query)
-            for old in list(agent.sessions.values()):
-                if old.key == key or old.src == source['src']:
-                    if old.key != key:
-                        agent.grants.keys.pop(old.key, None)
-                        try:
-                            old.ws.send(dict(t='close'))
-                        except OSError:
-                            pass
-                    old.end()
-                    if old.writer:
-                        old.writer.join(6)
-                        if old.writer.is_alive():
-                            session.controller.close()
-                            raise ValueError('The previous capture is still stopping; retry shortly')
-            ident = agent.next_id
-            agent.next_id += 1
-            agent.sessions[ident] = session
-            accept = base64.b64encode(hashlib.sha1((wskey+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
-            self.send_response(101)
-            self.send_header('Upgrade', 'websocket')
-            self.send_header('Connection', 'Upgrade')
-            self.send_header('Sec-WebSocket-Accept', accept)
-            self.end_headers()
+        ident = None
+        session = None
         try:
+            with agent.lock:
+                key = agent.grants.redeem(query.get('src'), query)
+                if not key:
+                    return self.reply({'error': 'forbidden'}, 403)
+                source = agent.source(query.get('src'))
+                if self.headers.get('Upgrade', '').lower() != 'websocket' or self.headers.get('Sec-WebSocket-Version') != '13':
+                    return self.reply({'error': 'expected WebSocket'}, 400)
+                wskey = self.headers.get('Sec-WebSocket-Key', '')
+                if len(base64.b64decode(wskey, validate=True)) != 16:
+                    raise ValueError('Bad WebSocket key')
+                if len(agent.sessions) >= 8:
+                    raise ValueError('At most eight panels may be open')
+                # Stop can revoke and close only a registered session. Register
+                # under the same lock as redemption, before any capture starts.
+                session = Session(agent, WebSocket(self), key, source, query)
+                for old in list(agent.sessions.values()):
+                    if old.key == key or old.src == source['src']:
+                        if old.key != key:
+                            agent.grants.keys.pop(old.key, None)
+                            try:
+                                old.ws.send(dict(t='close'))
+                            except OSError:
+                                pass
+                        old.end()
+                        if old.writer:
+                            old.writer.join(6)
+                            if old.writer.is_alive():
+                                raise ValueError('The previous capture is still stopping; retry shortly')
+                ident = agent.next_id
+                agent.next_id += 1
+                agent.sessions[ident] = session
+                # The registered session also owns failures while the upgrade
+                # response is written, before its capture thread exists.
+                accept = base64.b64encode(hashlib.sha1((wskey+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                self.send_response(101)
+                self.send_header('Upgrade', 'websocket')
+                self.send_header('Connection', 'Upgrade')
+                self.send_header('Sec-WebSocket-Accept', accept)
+                self.end_headers()
             session.start()
         except (OSError, ValueError, RuntimeError):
-            session.end()
+            if ident is None:
+                raise  # validation failures still receive their HTTP error
         finally:
-            session.end()
-            if session.writer:
-                session.writer.join(6)
-            if not session.writer or not session.writer.is_alive():
+            if ident is not None:
+                session.end()
+                if session.writer:
+                    session.writer.join(6)
+                if not session.writer or not session.writer.is_alive():
+                    session.controller.close()
+                with agent.lock:
+                    agent.sessions.pop(ident, None)
+                self.close_connection = True
+            elif session is not None:
                 session.controller.close()
-            with agent.lock:
-                agent.sessions.pop(ident, None)
-            self.close_connection = True
 
 
 def main():

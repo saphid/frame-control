@@ -84,13 +84,20 @@ def _urls():
     return STORE_URL, CDN
 
 
+def _check_https_response(response, label):
+    if (os.environ.get('FRAME_E2E_CONTAINER') != '1' and hasattr(response, 'geturl')
+            and not str(response.geturl()).startswith('https://')):
+        raise ValueError(f'{label} must use HTTPS')
+
+
 def catalog():
     request = urllib.request.Request(_urls()[0], headers={'User-Agent': 'Frame-Control'})
     with urllib.request.urlopen(request, timeout=15) as response:
+        _check_https_response(response, 'Decky store catalog')
         raw = response.read(MAX_STORE + 1)
     if len(raw) > MAX_STORE:
         raise ValueError('Decky store response is too large')
-    records = json.loads(raw)
+    records = json.loads(raw.decode('utf-8'))
     if not isinstance(records, list):
         raise ValueError('Invalid Decky store response')
     result = []
@@ -169,6 +176,7 @@ def archive_info(data, expected_hash, expected_name):
                        and folder == 'decky-wine-cellar')
         seen = {}
         tree = {}
+        total_unpacked = 0
         for entry in files:
             name = entry.filename
             mode = entry.external_attr >> 16
@@ -205,12 +213,20 @@ def archive_info(data, expected_hash, expected_name):
                 continue
             with archive.open(entry) as source:
                 header = source.read(20)
+                member_bytes = len(header)
+                total_unpacked += member_bytes
                 # ZipExtFile checks the member's CRC only at EOF. A good
                 # binary header does not prove that a larger asset is intact.
-                # Stream the rest within the archive's existing size limits
+                # Stream the rest within the archive's actual decompressed limits
                 # before approving it for transfer or the author checker.
-                while source.read(64 * 1024):
-                    pass
+                while True:
+                    chunk = source.read(64 * 1024)
+                    if not chunk:
+                        break
+                    member_bytes += len(chunk)
+                    total_unpacked += len(chunk)
+                    if member_bytes > 30 * 1024 * 1024 or total_unpacked > MAX_UNPACKED:
+                        raise ValueError('Plugin archive exceeds the file or size limit')
             if header[:4] == b'\x7fELF' and int.from_bytes(header[18:20], 'little') != 183:
                 if not ((fileserver and name == 'DeckyFileServer/bin/backend'
                          and hashlib.sha256(archive.read(entry)).hexdigest() == FILESERVER_ORIGINAL)
@@ -285,6 +301,15 @@ DECK_PROGRESS_DIGEST = '784c59e7e2a344eb6803d00e341c7d5f10d42cea7b60cc4332f4c368
 
 def apply_script(plugin_id, digest):
     """Deliver verified offline dependencies only to exact managed archives."""
+    if plugin_id == 66 and digest == '10fc3beea48991c77cb02867e919b618d4cd6d5e9c6a6d0ccd5266c13214039f':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_PLAYTIME_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 144 and digest == '4b3546170e5fbd5f9afad3b24555498ee51caac7cec9e4c86321b18cdd4b5106':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_MIXER_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 13 and digest == '4aefdfb0ef25dea9c6d9fd037731c8b99ee8a1be966c2f7d5b0602112ef29f62':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_PAUSE_GAMES_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
     if plugin_id == 19 and digest == 'c35b09de4bba4b4157fbe84cb7b0d20fc3924f78fa3c48ae17686b4314c1cc0c':
         ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
         return 'FRAMEY_NOTEBOOK_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
@@ -344,6 +369,24 @@ def apply_script(plugin_id, digest):
     if plugin_id == 38 and digest == '11b259ad234d0e97cfef4e6a2af3f1edfb0908d5482765af56b86b0a4601c5f3':
         ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
         return 'FRAMEY_VOLUME_MIXER_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 58 and digest == '2cc576a7f60751306d690268e227df626e59d3733680ced753de4c116629a9cc':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_VOLUME_BOOST_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 43 and digest == '06411711b27101d438339000da3d91202d682862710b02ef3ddf2462e642448a':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_TAILSCALE_CONTROL_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 84 and digest == 'f7ad2a0103c85bf308929b2e96ec9aeeb0d76bcc6ae97eb1e4b5f31ffba0cbb1':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_JUNK_STORE_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 74 and digest == '5f7decb4de48290f8eec15937486c9611aec0d25256515c97f98cf7ba30c79a4':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_KDE_CONNECT_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 121 and digest == '4be32fd39ce406e2276b21537c98afc00a8ed1b82a23ff0e01af552352fa48f8':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_DECKPASS_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 137 and digest == 'e7b98a7ca8817ef08584ed0828eee8702631af33daccc229075a012eca91f731':
+        ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_PROTON_LAUNCH_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
     if plugin_id == 87 and digest == '5e61f20d53e244c55a0375d6299b16cdb9701c222519c7fecd726f1926091822':
         source = Path(__file__).with_name('framey_screensaver.py').read_text(encoding='utf-8')
         ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
@@ -359,6 +402,9 @@ def apply_script(plugin_id, digest):
     if plugin_id == 131 and digest == '0641231eec139e3231e7b5369d0dbacefd686b52e3f2fffb39384876881408da':
         ipc = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
         return 'FRAMEY_DOWNLOAD_ALL_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY
+    if plugin_id == 130 and digest == 'ef8c727943188cad04c63fae7e4e620b8080c07f35dec0c144e99c6166307473':
+        source = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
+        return 'FRAMEY_PREFIX_MANAGER_101_IPC_SOURCE = '+repr(source)+'\n'+APPLY
     if plugin_id == 130 and digest == PREFIX_MANAGER_102_DIGEST:
         source = Path(__file__).with_name('framey_decky_ipc.py').read_text(encoding='utf-8')
         return 'FRAMEY_PREFIX_MANAGER_102_IPC_SOURCE = '+repr(source)+'\n'+APPLY
@@ -730,6 +776,600 @@ try:
                 main.write_bytes(prefix+original.replace(old,b'    pass  # Preserve configured user HOME and Pulse runtime.'))
                 compat_shims.append('volume-mixer-user-audio')
                 compat_shims.append('volume-mixer-ipc-eof')
+            if (int(plugin_id)==58 and digest=='2cc576a7f60751306d690268e227df626e59d3733680ced753de4c116629a9cc' and folder=='volume-boost'):
+                main=unpacked/'main.py'
+                original=main.read_bytes()
+                if (manifest.get('name')!='Volume Boost' or manifest.get('flags')!=[]
+                        or 'api_version' in manifest
+                        or hashlib.sha256(original).hexdigest()!='ddb7fc5c00cac5a4560819dad597aed4302afafff6c05408566441063f5ae97c'):
+                    raise RuntimeError('Volume Boost manifest or backend differs from pinned archive')
+                old=b"os.environ['XDG_RUNTIME_DIR'] = '/run/user/1000'\r\n"
+                if original.count(old)!=1: raise RuntimeError('Volume Boost environment block differs')
+                ipc=globals().get('FRAMEY_VOLUME_BOOST_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing Volume Boost IPC helper')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('Volume Boost IPC helper collides with archive')
+                helper.parent.mkdir(exist_ok=True)
+                compile(ipc,str(helper),'exec')
+                helper.write_text(ipc,encoding='utf-8')
+                prefix=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                updated=prefix+original.replace(old,b"os.environ['XDG_RUNTIME_DIR'] = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'\r\n")
+                compile(updated,str(main),'exec')
+                main.write_bytes(updated)
+                compat_shims.append('volume-boost-user-audio')
+                compat_shims.append('volume-boost-ipc-eof')
+            if (int(plugin_id)==43 and digest=='06411711b27101d438339000da3d91202d682862710b02ef3ddf2462e642448a' and folder=='tailscale-control'):
+                main=unpacked/'main.py'
+                original=main.read_bytes()
+                if (manifest.get('name')!='Tailscale Control' or manifest.get('flags')!=['debug']
+                        or 'api_version' in manifest
+                        or hashlib.sha256(original).hexdigest()!='6bcd210c62b638c87c923e271086a2b6706ddf532c4e169e486e63486ea24481'):
+                    raise RuntimeError('Tailscale Control manifest or backend differs from pinned archive')
+                replacements=(
+                    (b'os.environ["XDG_RUNTIME_DIR"] = "/run/user/1000"\n',
+                     b'os.environ["XDG_RUNTIME_DIR"] = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"\n'),
+                    (b'user_dirs = ["/opt/tailscale", "/home/deck/.nix-profile/bin"]\n',
+                     b'user_dirs = [os.path.expanduser("~/.local/bin"), "/opt/tailscale", os.path.expanduser("~/.nix-profile/bin")]\n'),
+                    (b'return not subprocess.run(cmd_list, timeout=10, check=False)\n',
+                     b'return subprocess.run(cmd_list, timeout=10, check=False).returncode == 0\n'),
+                    (b'            subprocess.run(["tailscale", "down"], timeout=10, check=False)\n            return True\n',
+                     b'            return subprocess.run(["tailscale", "down"], timeout=10, check=False).returncode == 0\n'),
+                )
+                body=original
+                for old,new in replacements:
+                    if body.count(old)!=1: raise RuntimeError('Tailscale Control backend block differs')
+                    body=body.replace(old,new)
+                ipc=globals().get('FRAMEY_TAILSCALE_CONTROL_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing Tailscale Control IPC helper')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('Tailscale Control IPC helper collides with archive')
+                helper.parent.mkdir(exist_ok=True)
+                compile(ipc,str(helper),'exec')
+                helper.write_text(ipc,encoding='utf-8')
+                prefix=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                updated=prefix+body
+                compile(updated,str(main),'exec')
+                main.write_bytes(updated)
+                compat_shims.append('tailscale-control-user-runtime')
+                compat_shims.append('tailscale-control-ipc-eof')
+            if (int(plugin_id)==84 and digest=='f7ad2a0103c85bf308929b2e96ec9aeeb0d76bcc6ae97eb1e4b5f31ffba0cbb1' and folder=='Junk-Store'):
+                main=unpacked/'main.py'
+                original=main.read_bytes()
+                if (manifest.get('name')!='Junk-Store' or manifest.get('flags')!=[]
+                        or 'api_version' in manifest
+                        or hashlib.sha256(original).hexdigest()!='36c3201eff834fb9b33952d3da60c8b99038ab4c637d5c543a2ad53f3370b45b'):
+                    raise RuntimeError('Junk-Store manifest or backend differs from pinned archive')
+                old_stop=(
+                    b'            # Stop the event loop if it exists\n'
+                    b'            if Helper.ws_loop and Helper.ws_loop.is_running():\n'
+                    b'                Helper.ws_loop.stop()\n'
+                )
+                old_cancel=(
+                    b'            # Cancel all pending asyncio tasks\n'
+                    b'            tasks = [task for task in asyncio.all_tasks() if not task.done()]\n'
+                    b'            if tasks:\n'
+                    b'                decky_plugin.logger.info(f"Cancelling {len(tasks)} pending tasks...")\n'
+                    b'                for task in tasks:\n'
+                    b'                    task.cancel()\n'
+                    b'                # Wait for all tasks to complete cancellation\n'
+                    b'                await asyncio.gather(*tasks, return_exceptions=True)\n'
+                )
+                if original.count(old_stop)!=1 or original.count(old_cancel)!=1:
+                    raise RuntimeError('Junk-Store unload block differs from pinned archive')
+                ipc=globals().get('FRAMEY_JUNK_STORE_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing Junk-Store IPC helper')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('Junk-Store IPC helper collides with archive')
+                helper.parent.mkdir(exist_ok=True)
+                compile(ipc,str(helper),'exec')
+                helper.write_text(ipc,encoding='utf-8')
+                prefix=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                updated=prefix+original.replace(
+                    old_stop, b'            # Leave Decky\'s shared event loop running during plugin unload.\n'
+                ).replace(
+                    old_cancel, b'            # Leave Decky\'s shared IPC and unload tasks intact.\n'
+                )
+                compile(updated,str(main),'exec')
+                main.write_bytes(updated)
+                compat_shims.append('junk-store-clean-unload')
+                compat_shims.append('junk-store-ipc-eof')
+            if (int(plugin_id)==74 and digest=='5f7decb4de48290f8eec15937486c9611aec0d25256515c97f98cf7ba30c79a4' and folder=='kdeconnect'):
+                main=unpacked/'main.py'
+                script=unpacked/'run_kde_connect.sh'
+                original=main.read_bytes()
+                original_script=script.read_bytes()
+                if (manifest.get('name')!='KDE Connect' or manifest.get('flags')!=['debug']
+                        or 'api_version' in manifest
+                        or hashlib.sha256(original).hexdigest()!='a29f89bb0d6092c00ccd29f2ef8840879fb24f3f68b7c544c278e772f5120a8b'
+                        or hashlib.sha256(original_script).hexdigest()!='75ce1c52d3277f6f601a5fec804a1e175c995891c4cd7edebbbae492b3b2b63c'):
+                    raise RuntimeError('KDE Connect manifest or backend differs from pinned archive')
+                replacements=(
+                    (b'from click import get_app_dir\n', b''),
+                    (b'std_out_file = open(Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "std-out.log", "w")\n'
+                     b'std_err_file = open(Path(decky_plugin.DECKY_PLUGIN_LOG_DIR) / "std-err.log", "w")\n',
+                     b''),
+                    (b'class Plugin:\n    _enabled = False\n',
+                     b'class Plugin:\n'
+                     b'    _enabled = False\n'
+                     b'    _proc = None\n'
+                     b'    _runner_task = None\n'
+                     b'    _last_display = None\n'
+                     b'\n'
+                     b'    @classmethod\n'
+                     b'    def _stop_proc(cls):\n'
+                     b'        proc = cls._proc\n'
+                     b'        cls._proc = None\n'
+                     b'        if proc is None:\n'
+                     b'            return\n'
+                     b'        try:\n'
+                     b'            if proc.poll() is None:\n'
+                     b'                proc.terminate()\n'
+                     b'                try:\n'
+                     b'                    proc.wait(timeout=3)\n'
+                     b'                except subprocess.TimeoutExpired:\n'
+                     b'                    proc.kill()\n'
+                     b'                    proc.wait(timeout=2)\n'
+                     b'            else:\n'
+                     b'                proc.wait(timeout=1)\n'
+                     b'        except Exception:\n'
+                     b'            logger.info(traceback.format_exc())\n'),
+                    (b'    async def kdeconnect_runner(self):\n'
+                     b'        await asyncio.sleep(10)\n'
+                     b'        decky_plugin.logger.info("KDE Connecter started")\n'
+                     b'        script_path = str(Path(decky_plugin.DECKY_PLUGIN_DIR) / "run_kde_connect.sh")\n'
+                     b'        last_display = None\n'
+                     b'        proc = None\n'
+                     b'        while True:\n'
+                     b'            try:\n'
+                     b'                if not Plugin._enabled:\n'
+                     b'                    last_display = None\n'
+                     b'                    await asyncio.sleep(1.0)\n'
+                     b'                    continue\n'
+                     b'                display = ":0"\n'
+                     b'                ret = subprocess.run(["xprop","-d",":0","-root"], capture_output=True)\n'
+                     b'                app_id = None\n'
+                     b'                for line in ret.stdout.decode("utf-8").split("\\n"):\n'
+                     b'                    if "GAMESCOPE_FOCUSED_APP(CARDINAL)" in line:\n'
+                     b'                        app_id = line.split(" = ")[1]\n'
+                     b'\n'
+                     b'                if app_id is None:\n'
+                     b'                    await asyncio.sleep(0.5)\n'
+                     b'                    continue\n'
+                     b'\n'
+                     b'                if app_id != "769":\n'
+                     b'                    display = ":1"\n'
+                     b'\n'
+                     b'                if display != last_display:\n'
+                     b'                    last_display = display\n'
+                     b'                    ret = subprocess.run(["pkill","kdeconnectd"])\n'
+                     b'                    proc = subprocess.Popen([script_path, display, "&"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n'
+                     b'                    logger.info(proc)\n'
+                     b'                    logger.debug(f"Starting KDE connect on DISPLAY {last_display}")\n'
+                     b'            except Exception:\n'
+                     b'                logger.info(traceback.format_exc())\n'
+                     b'            await asyncio.sleep(0.5)\n',
+                     b'    async def kdeconnect_runner(self):\n'
+                     b'        decky_plugin.logger.info("KDE Connecter started")\n'
+                     b'        script_path = str(Path(decky_plugin.DECKY_PLUGIN_DIR) / "run_kde_connect.sh")\n'
+                     b'        while True:\n'
+                     b'            try:\n'
+                     b'                if not Plugin._enabled:\n'
+                     b'                    Plugin._last_display = None\n'
+                     b'                    await asyncio.sleep(0.5)\n'
+                     b'                    continue\n'
+                     b'                if Plugin._proc is not None and Plugin._proc.poll() is not None:\n'
+                     b'                    Plugin._proc = None\n'
+                     b'                display = ":0"\n'
+                     b'                ret = subprocess.run(["xprop", "-d", ":0", "-root"], capture_output=True, timeout=5)\n'
+                     b'                app_id = None\n'
+                     b'                for line in ret.stdout.decode("utf-8", errors="replace").split("\\n"):\n'
+                     b'                    if "GAMESCOPE_FOCUSED_APP(CARDINAL)" in line and " = " in line:\n'
+                     b'                        app_id = line.split(" = ", 1)[1].strip()\n'
+                     b'                if app_id is None:\n'
+                     b'                    await asyncio.sleep(0.5)\n'
+                     b'                    continue\n'
+                     b'                if app_id != "769":\n'
+                     b'                    display = ":1"\n'
+                     b'                if not Plugin._enabled:\n'
+                     b'                    Plugin._last_display = None\n'
+                     b'                    continue\n'
+                     b'                if display != Plugin._last_display or Plugin._proc is None:\n'
+                     b'                    Plugin._last_display = display\n'
+                     b'                    Plugin._stop_proc()\n'
+                     b'                    Plugin._proc = subprocess.Popen([script_path, display], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+                     b'                    logger.info(Plugin._proc)\n'
+                     b'                    logger.debug(f"Starting KDE connect on DISPLAY {Plugin._last_display}")\n'
+                     b'            except asyncio.CancelledError:\n'
+                     b'                raise\n'
+                     b'            except Exception:\n'
+                     b'                logger.info(traceback.format_exc())\n'
+                     b'            await asyncio.sleep(0.5)\n'),
+                    (b'    async def set_enabled(self, enabled):\n'
+                     b'        logger.info(enabled)\n'
+                     b'        logger.info(type(enabled)) \n'
+                     b'        if Plugin._enabled == True and enabled == False:\n'
+                     b'            ret = subprocess.run(["pkill","kdeconnectd"])\n'
+                     b'        Plugin._enabled = enabled\n',
+                     b'    async def set_enabled(self, enabled):\n'
+                     b'        enabled = bool(enabled)\n'
+                     b'        logger.info(enabled)\n'
+                     b'        logger.info(type(enabled))\n'
+                     b'        Plugin._enabled = enabled\n'
+                     b'        if not enabled:\n'
+                     b'            Plugin._last_display = None\n'
+                     b'            Plugin._stop_proc()\n'),
+                    (b'    async def _main(self):\n'
+                     b'        try:\n'
+                     b'            loop = asyncio.get_event_loop()\n'
+                     b'            Plugin._runner_task = loop.create_task(Plugin.kdeconnect_runner(self))\n'
+                     b'            decky_plugin.logger.info("Initialized")\n'
+                     b'        except Exception:\n'
+                     b'            decky_plugin.logger.exception("main")\n',
+                     b'    async def _main(self):\n'
+                     b'        try:\n'
+                     b'            loop = asyncio.get_running_loop()\n'
+                     b'            Plugin._runner_task = loop.create_task(Plugin.kdeconnect_runner(self))\n'
+                     b'            decky_plugin.logger.info("Initialized")\n'
+                     b'        except Exception:\n'
+                     b'            decky_plugin.logger.exception("main")\n'
+                     b'\n'
+                     b'    async def _unload(self):\n'
+                     b'        Plugin._enabled = False\n'
+                     b'        Plugin._last_display = None\n'
+                     b'        task = Plugin._runner_task\n'
+                     b'        Plugin._runner_task = None\n'
+                     b'        if task is not None and not task.done():\n'
+                     b'            task.cancel()\n'
+                     b'            try:\n'
+                     b'                await task\n'
+                     b'            except asyncio.CancelledError:\n'
+                     b'                pass\n'
+                     b'        Plugin._stop_proc()\n'
+                     b'        decky_plugin.logger.info("KDE Connect unloaded")\n'),
+                )
+                body=original
+                for old,new in replacements:
+                    if body.count(old)!=1: raise RuntimeError('KDE Connect backend block differs')
+                    body=body.replace(old,new)
+                ipc=globals().get('FRAMEY_KDE_CONNECT_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing KDE Connect IPC helper')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('KDE Connect IPC helper collides with archive')
+                helper.parent.mkdir(exist_ok=True)
+                compile(ipc,str(helper),'exec')
+                helper.write_text(ipc,encoding='utf-8')
+                prefix=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                updated=prefix+body
+                compile(updated,str(main),'exec')
+                main.write_bytes(updated)
+                script.write_text(
+                    '#!/bin/sh\n'
+                    'set -eu\n'
+                    'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"\n'
+                    'export HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"\n'
+                    'export SHELL="${SHELL:-/bin/bash}"\n'
+                    'export DISPLAY="${1:-:0}"\n'
+                    'if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then\n'
+                    '  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"\n'
+                    'fi\n'
+                    'kdeconnectd_bin="$(command -v kdeconnectd 2>/dev/null || true)"\n'
+                    'if [ -z "$kdeconnectd_bin" ]; then\n'
+                    '  for candidate in /usr/lib/kdeconnectd /usr/libexec/kdeconnectd /usr/lib/x86_64-linux-gnu/libexec/kdeconnectd /usr/lib/aarch64-linux-gnu/libexec/kdeconnectd; do\n'
+                    '    if [ -x "$candidate" ]; then\n'
+                    '      kdeconnectd_bin="$candidate"\n'
+                    '      break\n'
+                    '    fi\n'
+                    '  done\n'
+                    'fi\n'
+                    'if [ -z "$kdeconnectd_bin" ]; then\n'
+                    '  echo "kdeconnectd binary not found" >&2\n'
+                    '  exit 127\n'
+                    'fi\n'
+                    'if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then\n'
+                    '  exec dbus-run-session -- "$kdeconnectd_bin" --replace\n'
+                    'fi\n'
+                    'exec "$kdeconnectd_bin" --replace\n',
+                    encoding='utf-8')
+                script.chmod(0o700)
+                compat_shims.append('kde-connect-user-runtime')
+                compat_shims.append('kde-connect-ipc-eof')
+            if (int(plugin_id)==121 and digest=='4be32fd39ce406e2276b21537c98afc00a8ed1b82a23ff0e01af552352fa48f8' and folder=='DeckPass'):
+                main=unpacked/'main.py'
+                utils_py=unpacked/'py_modules/utils.py'
+                flatpak_py=unpacked/'py_modules/keypass_flatpak.py'
+                cli_py=unpacked/'py_modules/keypass_cli.py'
+                pm_py=unpacked/'py_modules/password_manager.py'
+                original_main=main.read_bytes()
+                original_utils=utils_py.read_bytes()
+                original_flatpak=flatpak_py.read_bytes()
+                original_cli=cli_py.read_bytes()
+                original_pm=pm_py.read_bytes()
+                if (manifest.get('name')!='DeckPass' or manifest.get('flags')!=[]
+                        or manifest.get('api_version')!=1
+                        or hashlib.sha256(original_main).hexdigest()!='f342d33fe61de91877a86ff5fa19f25a298b0a32761a756e0e96ca8cc93d8e61'
+                        or hashlib.sha256(original_utils).hexdigest()!='2e40f84d6ff24ff046c8a43cf55332059f707c5946f4b31f36ea07ac1f3d8e9e'
+                        or hashlib.sha256(original_flatpak).hexdigest()!='42ab3f115fd8cfdee809922fbabab1e0b62b89f8ffa76f5b3f4c7d039f253e20'
+                        or hashlib.sha256(original_cli).hexdigest()!='8b838a44bb70fa20b2f20ab4076a0a9961416d9fed8bebf54b9aab4b1a6591f4'
+                        or hashlib.sha256(original_pm).hexdigest()!='c76c3238a1dc5866bdbd42e7a6230b2eb7012effbeded7489c38c435e97ce5ab'):
+                    raise RuntimeError('DeckPass manifest or backend differs from pinned archive')
+                def _patch(src, reps, label):
+                    out=src
+                    for old,new in reps:
+                        if out.count(old)!=1: raise RuntimeError(label+' differs from pinned archive')
+                        out=out.replace(old,new)
+                    return out
+                updated_utils=(
+                    b'def escape_cli_input(input_str: str) -> str:\n'
+                    b'    if any(ch in input_str for ch in ("\\n", "\\r", "\\x00")):\n'
+                    b'        raise ValueError("CLI input must not contain newlines or NUL bytes")\n'
+                    b'    escaped = input_str.replace("\\\\", "\\\\\\\\").replace(\'"\', \'\\\\"\')\n'
+                    b'    return f\'"{escaped}"\'\n'
+                )
+                updated_flatpak=_patch(original_flatpak, (
+                    (b'import asyncio\n', b'import asyncio\nimport os\n'),
+                    (b'            env={ "LD_LIBRARY_PATH": "" }\n',
+                     b'            env={ **os.environ, "LD_LIBRARY_PATH": "" }\n'),
+                ), 'DeckPass keypass_flatpak.py')
+                updated_cli=_patch(original_cli, (
+                    (b'import asyncio\n', b'import asyncio\nimport os\n'),
+                    (b'    is_open: bool = False\n',
+                     b'    is_open: bool = False\n    process: asyncio.subprocess.Process | None = None\n'),
+                    (b'    def _get_env_variables(self):\n'
+                     b'        en_locale = self._get_english_utf8_locale()\n'
+                     b'        return {\n'
+                     b'            "LANG": en_locale,\n'
+                     b'            "LC_ALL": en_locale,\n'
+                     b'            "LD_LIBRARY_PATH": ""\n'
+                     b'        }\n',
+                     b'    def _get_env_variables(self):\n'
+                     b'        en_locale = self._get_english_utf8_locale()\n'
+                     b'        return {\n'
+                     b'            **os.environ,\n'
+                     b'            "LANG": en_locale,\n'
+                     b'            "LC_ALL": en_locale,\n'
+                     b'            "LD_LIBRARY_PATH": ""\n'
+                     b'        }\n'),
+                    (b'    async def _send(self, value: str):\n'
+                     b'        self.process.stdin.write((value + "\\n").encode())\n',
+                     b'    async def _send(self, value: str):\n'
+                     b'        if any(ch in value for ch in ("\\n", "\\r", "\\x00")):\n'
+                     b'            raise ValueError("CLI input must not contain newlines or NUL bytes")\n'
+                     b'        self.process.stdin.write((value + "\\n").encode())\n'),
+                    (b'        if self.is_open:\n            self.close()\n',
+                     b'        if self.is_open or self.process is not None:\n            await self.aclose()\n'),
+                    (b'    async def create_database(self, database_path: str, password: str):\n',
+                     b'    async def create_database(self, database_path: str, password: str):\n'
+                     b'        if any(ch in password for ch in ("\\n", "\\r", "\\x00")):\n'
+                     b'            raise ValueError("Database password must not contain newlines or NUL bytes")\n'),
+                    (b'        stdout = await result.communicate()\n'
+                     b'        if result.returncode != 0:\n'
+                     b'            error_output = stdout.decode() if stdout else "No output"\n'
+                     b'            raise ValueError(f"Failed to create database: {database_path}. Error: {error_output}")\n',
+                     b'        stdout, _stderr = await result.communicate()\n'
+                     b'        if result.returncode != 0:\n'
+                     b'            error_output = stdout.decode("utf-8", errors="replace") if stdout else "No output"\n'
+                     b'            raise ValueError(f"Failed to create database: {database_path}. Error: {error_output}")\n'),
+                    (b'    def close(self):\n'
+                     b'        self.is_open = False\n'
+                     b'        if self.process is None:\n'
+                     b'            return\n'
+                     b'\n'
+                     b'        if self.process.returncode is not None:\n'
+                     b'            return;\n'
+                     b'\n'
+                     b'        self.process.kill()\n',
+                     b'    def close(self):\n'
+                     b'        self.is_open = False\n'
+                     b'        proc = self.process\n'
+                     b'        self.process = None\n'
+                     b'        if proc is None or proc.returncode is not None:\n'
+                     b'            return\n'
+                     b'        try:\n'
+                     b'            proc.terminate()\n'
+                     b'        except ProcessLookupError:\n'
+                     b'            return\n'
+                     b'\n'
+                     b'    async def aclose(self):\n'
+                     b'        self.is_open = False\n'
+                     b'        proc = self.process\n'
+                     b'        self.process = None\n'
+                     b'        if proc is None:\n'
+                     b'            return\n'
+                     b'        if proc.returncode is None:\n'
+                     b'            try:\n'
+                     b'                proc.terminate()\n'
+                     b'            except ProcessLookupError:\n'
+                     b'                pass\n'
+                     b'            try:\n'
+                     b'                await asyncio.wait_for(proc.wait(), 3)\n'
+                     b'            except asyncio.TimeoutError:\n'
+                     b'                try:\n'
+                     b'                    proc.kill()\n'
+                     b'                except ProcessLookupError:\n'
+                     b'                    pass\n'
+                     b'                await asyncio.wait_for(proc.wait(), 2)\n'
+                     b'        else:\n'
+                     b'            await proc.wait()\n'),
+                ), 'DeckPass keypass_cli.py')
+                updated_pm=_patch(original_pm, (
+                    (b'    def close(self):\n'
+                     b'        self.entries = []\n'
+                     b'        self.security_token = ""\n'
+                     b'        self.keepass_cli.close()\n',
+                     b'    def close(self):\n'
+                     b'        self.entries = []\n'
+                     b'        self.security_token = ""\n'
+                     b'        self.keepass_cli.close()\n'
+                     b'\n'
+                     b'    async def aclose(self):\n'
+                     b'        self.entries = []\n'
+                     b'        self.security_token = ""\n'
+                     b'        await self.keepass_cli.aclose()\n'),
+                    (b'    def _validate_security_token(self, security_token: str):\n'
+                     b'        is_valid = hmac.compare_digest(self.security_token, security_token)\n'
+                     b'        if not is_valid:\n'
+                     b'            raise ValueError("Invalid security token!")',
+                     b'    def _validate_security_token(self, security_token: str):\n'
+                     b'        if (not self.security_token or not isinstance(security_token, str)\n'
+                     b'                or not hmac.compare_digest(self.security_token, security_token)):\n'
+                     b'            raise ValueError("Invalid security token!")\n'),
+                ), 'DeckPass password_manager.py')
+                updated_main_body=_patch(original_main, (
+                    (b'        try:\n            self.pm.close()\n',
+                     b'        try:\n            await self.pm.aclose()\n'),
+                ), 'DeckPass main.py')
+                ipc=globals().get('FRAMEY_DECKPASS_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing DeckPass IPC helper')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('DeckPass IPC helper collides with archive')
+                compile(ipc,str(helper),'exec')
+                helper.write_text(ipc,encoding='utf-8')
+                prefix=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                updated_main=prefix+updated_main_body
+                for target_path,content in (
+                        (utils_py, updated_utils), (flatpak_py, updated_flatpak),
+                        (cli_py, updated_cli), (pm_py, updated_pm), (main, updated_main)):
+                    compile(content,str(target_path),'exec')
+                    target_path.write_bytes(content)
+                compat_shims.append('deckpass-user-runtime')
+                compat_shims.append('deckpass-ipc-eof')
+            if (int(plugin_id)==137 and digest=='e7b98a7ca8817ef08584ed0828eee8702631af33daccc229075a012eca91f731' and folder=='decky-proton-launch'):
+                main=unpacked/'main.py'
+                profile_py=unpacked/'py_modules/proton_launch/profile.py'
+                plugin_py=unpacked/'py_modules/proton_launch/plugin.py'
+                original_main=main.read_bytes()
+                original_profile=profile_py.read_bytes()
+                original_plugin=plugin_py.read_bytes()
+                if (manifest.get('name')!='Decky Proton Launch' or manifest.get('flags')!=['debug']
+                        or manifest.get('api_version')!=1
+                        or hashlib.sha256(original_main).hexdigest()!='f38bffe996b0173225294dd348d039ec4635bb3923d6dae9277bdaf5c998ad9d'
+                        or hashlib.sha256(original_profile).hexdigest()!='14d00577b8bff9ad85712d14719fbe32dcd8fd132dd3b1966b63ad83364cdeb3'
+                        or hashlib.sha256(original_plugin).hexdigest()!='6226dd9f4daf585c2b5feea1d2933524bacd27df99f2bac860af70033dc71a54'):
+                    raise RuntimeError('Decky Proton Launch manifest or backend differs from pinned archive')
+                def _patch_pl(src, reps, label):
+                    out=src
+                    for old,new in reps:
+                        if out.count(old)!=1: raise RuntimeError(label+' differs from pinned archive')
+                        out=out.replace(old,new)
+                    return out
+                updated_profile=_patch_pl(original_profile, (
+                    (b'from pathlib import Path\n',
+                     b'import os\nimport re\nfrom pathlib import Path\n'),
+                    (b'def profile_path(app_id: int) -> Path:\n    return profiles_dir() / f"{app_id}.env"\n',
+                     b'ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")\n\n\n'
+                     b'def profile_path(app_id: int) -> Path:\n'
+                     b'    if type(app_id) is not int or app_id <= 0:\n'
+                     b'        raise ValueError("Invalid app ID")\n'
+                     b'    return profiles_dir() / f"{app_id}.env"\n'),
+                    (b'def write_profile(app_id: int, env_vars: Dict[str, str], game_name: str) -> None:\n'
+                     b'    profiles_dir().mkdir(parents=True, exist_ok=True)\n'
+                     b'    safe_name = sanitize_comment(game_name)\n'
+                     b'    lines = [\n'
+                     b'        "#!/bin/bash",\n'
+                     b'        f"# decky-proton-launch \xe2\x80\x94 {safe_name} (appid: {app_id})",\n'
+                     b'        "",\n'
+                     b'    ]\n'
+                     b'    for key, value in env_vars.items():\n'
+                     b'        safe_val = value.replace("\'", "\'\\\\\'\'")\n'
+                     b'        lines.append(f"export {key}=\'{safe_val}\'")\n'
+                     b'    profile_path(app_id).write_text("\\n".join(lines) + "\\n", encoding="utf-8")\n',
+                     b'def write_profile(app_id: int, env_vars: Dict[str, str], game_name: str) -> None:\n'
+                     b'    pdir = profiles_dir()\n'
+                     b'    if pdir.is_symlink():\n'
+                     b'        raise ValueError("Refusing to write into symlinked profiles directory")\n'
+                     b'    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)\n'
+                     b'    path = profile_path(app_id)\n'
+                     b'    if path.is_symlink():\n'
+                     b'        raise ValueError("Refusing to overwrite symlinked profile")\n'
+                     b'    if not isinstance(env_vars, dict):\n'
+                     b'        raise ValueError("Environment variables must be a mapping")\n'
+                     b'    safe_name = sanitize_comment(str(game_name))\n'
+                     b'    lines = [\n'
+                     b'        "#!/bin/bash",\n'
+                     b'        f"# decky-proton-launch \xe2\x80\x94 {safe_name} (appid: {app_id})",\n'
+                     b'        "",\n'
+                     b'    ]\n'
+                     b'    for key, value in env_vars.items():\n'
+                     b'        if not isinstance(key, str) or not ENV_KEY.fullmatch(key):\n'
+                     b'            raise ValueError(f"Invalid environment variable name: {key!r}")\n'
+                     b'        if not isinstance(value, str) or any(ch in value for ch in ("\\n", "\\r", "\\x00")):\n'
+                     b'            raise ValueError(f"Invalid environment variable value for {key}")\n'
+                     b'        safe_val = value.replace("\'", "\'\\\\\'\'")\n'
+                     b'        lines.append(f"export {key}=\'{safe_val}\'")\n'
+                     b'    path.write_text("\\n".join(lines) + "\\n", encoding="utf-8")\n'
+                     b'    os.chmod(path, 0o600)\n'),
+                    (b'def read_profile(app_id: int) -> Dict[str, str]:\n'
+                     b'    path = profile_path(app_id)\n'
+                     b'    if not path.is_file():\n',
+                     b'def read_profile(app_id: int) -> Dict[str, str]:\n'
+                     b'    path = profile_path(app_id)\n'
+                     b'    if path.is_symlink() or not path.is_file():\n'),
+                ), 'Decky Proton Launch profile.py')
+                updated_plugin=_patch_pl(original_plugin, (
+                    (b'            pd = profiles_dir()\n'
+                     b'            pd.mkdir(parents=True, exist_ok=True)\n'
+                     b'\n'
+                     b'            sp = script_path()\n',
+                     b'            pd = profiles_dir()\n'
+                     b'            if pd.is_symlink():\n'
+                     b'                raise RuntimeError("Refusing to use symlinked profiles directory")\n'
+                     b'            pd.mkdir(parents=True, exist_ok=True, mode=0o700)\n'
+                     b'\n'
+                     b'            sp = script_path()\n'
+                     b'            if sp.is_symlink():\n'
+                     b'                raise RuntimeError("Refusing to overwrite symlinked proton-launch")\n'
+                     b'            if sp.exists() and "# decky-proton-launch" not in sp.read_text(encoding="utf-8", errors="replace"):\n'
+                     b'                raise RuntimeError("Refusing to overwrite existing unowned proton-launch")\n'),
+                    (b'                "LOG=/tmp/proton-launch.log\\n"\n',
+                     b'                "LOG_DIR=\\"${HOME}/.config/decky-proton-launch\\"\\n"\n'
+                     b'                "mkdir -p -m 700 \\"${LOG_DIR}\\"\\n"\n'
+                     b'                "LOG=\\"${LOG_DIR}/proton-launch.log\\"\\n"\n'
+                     b'                "if [ -L \\"${LOG}\\" ]; then LOG=/dev/null; fi\\n"\n'),
+                    (b'                "if [ -n \\"${APPID}\\" ] && [ -f \\"${PROFILE}\\" ]; then\\n"\n',
+                     b'                "if [[ \\"${APPID}\\" =~ ^[0-9]+$ ]] && [ -f \\"${PROFILE}\\" ] && [ ! -L \\"${PROFILE}\\" ]; then\\n"\n'),
+                    (b'            os.chmod(sp, 0o755)\n',
+                     b'            os.chmod(sp, 0o700)\n'),
+                    (b'            path = profile_path(app_id)\n'
+                     b'            if path.is_file():\n'
+                     b'                path.unlink()\n',
+                     b'            path = profile_path(app_id)\n'
+                     b'            if path.is_symlink():\n'
+                     b'                raise ValueError("Refusing to remove symlinked profile")\n'
+                     b'            if path.is_file():\n'
+                     b'                path.unlink()\n'),
+                    (b'            log_path = Path("/tmp/proton-launch.log")\n'
+                     b'            if not log_path.is_file():\n'
+                     b'                return "(no log yet \xe2\x80\x94 launch a game first)"\n',
+                     b'            log_path = Path(decky.DECKY_USER_HOME) / ".config" / "decky-proton-launch" / "proton-launch.log"\n'
+                     b'            if log_path.is_symlink() or not log_path.is_file():\n'
+                     b'                return "(no log yet \xe2\x80\x94 launch a game first)"\n'),
+                    (b'            log_path = Path("/tmp/proton-launch.log")\n'
+                     b'            if not log_path.is_file():\n'
+                     b'                return 0\n',
+                     b'            log_path = Path(decky.DECKY_USER_HOME) / ".config" / "decky-proton-launch" / "proton-launch.log"\n'
+                     b'            if log_path.is_symlink() or not log_path.is_file():\n'
+                     b'                return 0\n'),
+                ), 'Decky Proton Launch plugin.py')
+                ipc=globals().get('FRAMEY_PROTON_LAUNCH_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing Decky Proton Launch IPC helper')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('Decky Proton Launch IPC helper collides with archive')
+                compile(ipc,str(helper),'exec')
+                helper.write_text(ipc,encoding='utf-8')
+                prefix=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                updated_main=prefix+original_main
+                for target_path,content in (
+                        (profile_py, updated_profile), (plugin_py, updated_plugin), (main, updated_main)):
+                    compile(content,str(target_path),'exec')
+                    target_path.write_bytes(content)
+                compat_shims.append('proton-launch-safe-profiles')
+                compat_shims.append('proton-launch-ipc-eof')
             if (int(plugin_id)==87 and digest=='5e61f20d53e244c55a0375d6299b16cdb9701c222519c7fecd726f1926091822' and folder=='DeckyInhibitScreenSaver'):
                 main=unpacked/'main.py'
                 original=main.read_bytes()
@@ -1107,6 +1747,23 @@ Plugin.cleanup_orphans = _framey_cleanup_orphans
                 manifest['flags']=[]
                 (unpacked/'plugin.json').write_text(json.dumps(manifest))
                 compat_shims.append('prefix-manager-user-paths')
+                if digest=='ef8c727943188cad04c63fae7e4e620b8080c07f35dec0c144e99c6166307473':
+                    previous=main.read_bytes()
+                    if hashlib.sha256(previous).hexdigest()!='5118a1aeae00b0979d501e8e5cdb6c27bf27cae1f3cf5af581f0fb44345519a1':
+                        raise RuntimeError('Prefix Manager 1.0.1 managed safeguards differ from tested source')
+                    ipc=globals().get('FRAMEY_PREFIX_MANAGER_101_IPC_SOURCE')
+                    if not isinstance(ipc,str) or not ipc: raise RuntimeError('Missing Prefix Manager 1.0.1 child IPC EOF repair')
+                    modules=unpacked/'py_modules'
+                    modules.mkdir(exist_ok=True)
+                    helper=modules/'framey_decky_ipc.py'
+                    if helper.exists(): raise RuntimeError('Prefix Manager 1.0.1 child IPC helper collides with archive')
+                    compile(ipc,str(helper),'exec')
+                    helper.write_text(ipc,encoding='utf-8')
+                    source=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                            b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')+previous
+                    compile(source,str(main),'exec')
+                    main.write_bytes(source)
+                    compat_shims.append('prefix-manager-101-ipc-eof')
                 if digest=='12ab420f06023cd13717489aa92a1babd09dec8566a601f4b4bb93464fbc92b6':
                     previous=main.read_bytes()
                     if hashlib.sha256(previous).hexdigest()!='96786bc3609b34d449a72b9159e01bd46b40d6c9b4e28ae384e64ffeab387478':
@@ -2341,6 +2998,65 @@ def split_by_app(data):
                 crypto.write_bytes(crypto_data.replace(env_dump,b''))
                 compat_shims.append('notifications-private-logs')
                 compat_shims.append('notifications-ipc-eof')
+            if (int(plugin_id)==66 and digest=='10fc3beea48991c77cb02867e919b618d4cd6d5e9c6a6d0ccd5266c13214039f'
+                    and folder=='SDH-PlayTime'):
+                main=unpacked/'main.py'
+                original=main.read_bytes()
+                if hashlib.sha256(original).hexdigest()!='a29c2898e40cc51c8d6559c89fc502042ca2ceafa000f6d95722311bd90d98dd':
+                    raise RuntimeError('PlayTime backend differs from pinned archive')
+                ipc=globals().get('FRAMEY_PLAYTIME_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc:
+                    raise RuntimeError('Missing PlayTime child IPC EOF repair')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('PlayTime child IPC helper collides with archive')
+                compile(ipc,str(helper),'exec')
+                helper.parent.mkdir(exist_ok=True)
+                helper.write_text(ipc,encoding='utf-8')
+                source=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')+original
+                compile(source,str(main),'exec')
+                main.write_bytes(source)
+                compat_shims.append('playtime-ipc-eof')
+            if (int(plugin_id)==144 and digest=='4b3546170e5fbd5f9afad3b24555498ee51caac7cec9e4c86321b18cdd4b5106'
+                    and folder=='decky-volume-mixer'):
+                main=unpacked/'main.py'
+                original=main.read_bytes()
+                if (manifest.get('name')!='Mixer' or manifest.get('flags')!=[]
+                        or manifest.get('api_version')!=1
+                        or hashlib.sha256(original).hexdigest()!='44ee48a007d7ef10853bec9e157ffa057c4f0cc2250f402be6352912e386a1b4'):
+                    raise RuntimeError('Mixer manifest or backend differs from pinned archive')
+                ipc=globals().get('FRAMEY_MIXER_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc:
+                    raise RuntimeError('Missing Mixer child IPC EOF repair')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('Mixer child IPC helper collides with archive')
+                compile(ipc,str(helper),'exec')
+                helper.parent.mkdir(exist_ok=True)
+                helper.write_text(ipc,encoding='utf-8')
+                source=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')+original
+                compile(source,str(main),'exec')
+                main.write_bytes(source)
+                compat_shims.append('mixer-ipc-eof')
+            if (int(plugin_id)==13 and digest=='4aefdfb0ef25dea9c6d9fd037731c8b99ee8a1be966c2f7d5b0602112ef29f62'
+                    and folder=='SDH-PauseGames'):
+                main=unpacked/'main.py'
+                original=main.read_bytes()
+                if hashlib.sha256(original).hexdigest()!='7d3036c4d6df838c93767d3c0ff98aac6e43507f4d5a53c5ed710305192f7150':
+                    raise RuntimeError('Pause Games backend differs from pinned archive')
+                ipc=globals().get('FRAMEY_PAUSE_GAMES_IPC_SOURCE')
+                if not isinstance(ipc,str) or not ipc:
+                    raise RuntimeError('Missing Pause Games child IPC EOF repair')
+                helper=unpacked/'py_modules/framey_decky_ipc.py'
+                if helper.exists(): raise RuntimeError('Pause Games child IPC helper collides with archive')
+                compile(ipc,str(helper),'exec')
+                helper.parent.mkdir(exist_ok=True)
+                helper.write_text(ipc,encoding='utf-8')
+                source=(b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                        b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')+original
+                compile(source,str(main),'exec')
+                main.write_bytes(source)
+                compat_shims.append('pause-games-ipc-eof')
             if (int(plugin_id)==19 and digest=='c35b09de4bba4b4157fbe84cb7b0d20fc3924f78fa3c48ae17686b4314c1cc0c'
                     and folder=='SDH-Notebook'):
                 main=unpacked/'main.py'
@@ -2476,7 +3192,7 @@ finally:
 
 def change(ssh, action, plugin_id, report=lambda stage, percent=None: None, reviewed_hash=None,
            installed_hash=None):
-    if action not in ('install', 'update', 'remove') or type(plugin_id) is not int or plugin_id <= 0:
+    if not isinstance(action, str) or action not in ('install', 'update', 'remove') or type(plugin_id) is not int or plugin_id <= 0:
         raise ValueError('Choose a valid store plugin action')
     if reviewed_hash is not None and (action == 'remove' or not isinstance(reviewed_hash, str)
                                       or not SHA.fullmatch(reviewed_hash)):
@@ -2498,7 +3214,7 @@ def change(ssh, action, plugin_id, report=lambda stage, percent=None: None, revi
     if action == 'remove':
         if len(installed) != 1:
             raise ValueError('Only an installed Frame Control store plugin can be removed')
-        folder = installed[0]['folder']
+        folder = installed[0].get('folder')
         plugin = {'sha256': '0' * 64, 'version': 'removed'}
     else:
         report('Reading official store', 15)
@@ -2524,12 +3240,13 @@ def change(ssh, action, plugin_id, report=lambda stage, percent=None: None, revi
         report('Downloading plugin archive', 30)
         url = _urls()[1] + plugin['sha256'] + '.zip'
         with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Frame-Control'}), timeout=35) as response:
+            _check_https_response(response, 'Decky plugin archive download')
             data = response.read(MAX_ZIP + 1)
         report('Verifying plugin archive', 50)
         folder = archive_info(data, plugin['sha256'], plugin['name'])
-        if action == 'update' and installed[0]['folder'] != folder:
+        if action == 'update' and installed[0].get('folder') != folder:
             raise ValueError('The store changed its plugin folder; remove the old version before installing')
-    if not SAFE_FOLDER.fullmatch(folder):
+    if not isinstance(folder, str) or not SAFE_FOLDER.fullmatch(folder):
         raise ValueError('Unsafe installed plugin folder')
     previous = installed[0].get('sha256') if action != 'install' else None
     expected_installed = previous if isinstance(previous, str) and SHA.fullmatch(previous) else '-'
@@ -2540,8 +3257,11 @@ def change(ssh, action, plugin_id, report=lambda stage, percent=None: None, revi
             report('Sending archive to Frame', 65)
             ssh('umask 077; cat > ' + remote, stdin=data, text=False, timeout=120)
         report({'install':'Installing', 'update':'Updating', 'remove':'Removing'}[action] + ' plugin on Frame', 80)
-        return json.loads(ssh(f'python3 - {action} {token} {plugin_id} {plugin["sha256"]} {folder} {plugin["version"]} {expected_installed}',
-                              stdin=apply_script(plugin_id, plugin["sha256"]), timeout=90))
+        result = json.loads(ssh(f'python3 - {action} {token} {plugin_id} {plugin["sha256"]} {folder} {plugin["version"]} {expected_installed}',
+                                stdin=apply_script(plugin_id, plugin["sha256"]), timeout=90))
+        if not isinstance(result, dict):
+            raise ValueError('Invalid plugin transaction result')
+        return result
     finally:
         if data is not None:
             try: ssh('rm -f ' + remote, timeout=10)

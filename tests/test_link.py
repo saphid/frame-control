@@ -1492,5 +1492,169 @@ class ServerConnection(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/devices", {"action": "nope"})[0], 400)
 
 
+class Hardening(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="frame-link-harden-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.reg = fd.Registry(self.dir / "devices.json")
+        self.link = fl.Link(self.reg, env_alias=None, mux_base=["ssh", "-o", "BatchMode=yes"],
+                            control=None, apply=lambda *a: None, explain=explain)
+
+    def test_ssh_g_bounds_port_and_uses_replace_errors(self):
+        for bad_port in ("0", "70000"):
+            resp = subprocess.CompletedProcess([], 0, f"hostname h\nport {bad_port}\nuser u\n", "")
+            with mock.patch.object(fl.frame_host, "run_ssh", return_value=resp) as run:
+                _, port, _, _ = fl.ssh_g("frame")
+            self.assertEqual(port, 22)
+            self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+        resp = subprocess.CompletedProcess([], 0, "proxyjump jump\n", "")
+        with mock.patch.object(fl.frame_host, "run_ssh", return_value=resp) as run:
+            self.assertEqual(fl.proxy_route("frame"), ("jump", "jump"))
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+        key = ("ssh-ed25519", fd.fingerprint("a2V5"))
+        resp = subprocess.CompletedProcess([], 0, "192.168.1.41 ssh-ed25519 a2V5\n", "")
+        with mock.patch.object(fl.frame_host, "which", return_value="ssh-keyscan"), \
+                mock.patch.object(fl.frame_host, "run_ssh", return_value=resp) as run:
+            self.assertTrue(fl.matches_pinned_key("192.168.1.41", 22, [key]))
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+    def test_devices_action_rejects_non_dict_body_and_boolean_delta_or_port(self):
+        d = self.reg.add_device("frame", port=1, hosts=["192.0.2.1", "192.0.2.2"])
+        for bad in (None, [], "bad"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(fd.DeviceError):
+                    fl.devices_action(self.link, bad, lambda *a: "")
+        with self.assertRaisesRegex(fd.DeviceError, "delta"):
+            fl.devices_action(self.link, {"action": "address-move", "id": d["id"],
+                                          "host": "192.0.2.1", "delta": True}, lambda *a: "")
+        self.assertTrue(fl.login_change(self.reg, d["id"], {"port": True}))
+
+    def test_failed_probe_blames_matching_result_slot_when_earlier_probe_is_none(self):
+        d = self.reg.add_device("frame", port=22, hosts=["192.0.2.1", "192.0.2.2"])
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def fake_probe(address, port, net_id, update=None):
+            if address["host"] == "192.0.2.1":
+                release.wait(2)
+                return {"state": "timeout", "detail": "No answer", "ip": None, "rtt_ms": None}
+            return {"state": "refused", "detail": "Refused", "ip": "192.0.2.2", "rtt_ms": None}
+
+        def fake_pick(results, tried, done, deadline=None):
+            with done:
+                done.wait_for(lambda: results[1] is not None, timeout=2)
+            return None
+
+        with mock.patch.object(fl.frame_network, "current_network", return_value=dict(NET)), \
+                mock.patch.object(fl, "ssh_g", return_value=("frame", 22, "steamos", False)), \
+                mock.patch.object(fl, "probe_address", side_effect=fake_probe), \
+                mock.patch.object(fl.Link, "pick", side_effect=fake_pick):
+            ok = self.link.attempt(d)
+        self.assertFalse(ok)
+        self.assertIn("192.0.2.2", self.link.snapshot()["error"]["raw"])
+
+    def test_tailscale_find_handles_missing_peer_fields(self):
+        self.reg.add_device("frame", hosts=["192.0.2.1"])
+        ts = {"installed": True, "up": True, "tailnet": "tail.ts.net",
+              "peers": [{"name": None, "dns": None, "ips": None, "os": None, "online": False}]}
+        with mock.patch.object(fl.frame_network, "tailscale_status", return_value=ts):
+            result = fl.tailscale_find(self.link)
+        self.assertTrue(result["up"])
+        self.assertEqual(len(result["peers"]), 1)
+        self.assertIsNone(result["peers"][0]["ip"])
+
+    def test_handshake_reaps_killed_process_on_timeout(self):
+        d = self.reg.add_device("frame", port=22, hosts=["192.0.2.1"])
+        events = []
+
+        class FakeProc:
+            returncode = None
+            def poll(self):
+                return self.returncode
+            def kill(self):
+                events.append("kill")
+                self.returncode = -9
+            def wait(self, timeout=None):
+                events.append("wait")
+                return self.returncode
+
+        with mock.patch.object(fl, "HANDSHAKE_TIMEOUT", 0.05), \
+                mock.patch.object(fl.subprocess, "Popen", return_value=FakeProc()):
+            outcome = self.link._handshake(d, {"host": "192.0.2.1"}, {"ip": "192.0.2.1"}, "steamos")
+        self.assertEqual(outcome, "next")
+        self.assertEqual(events, ["kill", "wait"])
+
+    def test_ssh_helpers_use_utf8_encoding_and_ascii_port_check(self):
+        captured = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, stdout="hostname frame.local\nport ²\n", stderr="")
+
+        with mock.patch.object(fl.frame_host, "run_ssh", side_effect=fake_run), \
+                mock.patch.object(fl.frame_host, "which", return_value="/usr/bin/ssh-keyscan"):
+            host, port, _, _ = fl.ssh_g("frame")
+            self.assertEqual((host, port), ("frame.local", 22))
+            fl.proxy_route("frame")
+            fl.matches_pinned_key("192.168.1.41", 22, [("ssh-ed25519", "SHA256:abc")])
+        self.assertEqual(len(captured), 3)
+        for kwargs in captured:
+            self.assertEqual(kwargs.get("encoding"), "utf-8")
+            self.assertEqual(kwargs.get("errors"), "replace")
+
+    def test_close_master_reaps_killed_process(self):
+        events = []
+
+        class StubbornProc:
+            returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                events.append("terminate")
+
+            def kill(self):
+                events.append("kill")
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                events.append(("wait", timeout))
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("ssh", timeout)
+                return self.returncode
+
+        self.link.master = StubbornProc()
+        self.link.close_master()
+        self.assertEqual(events, ["terminate", ("wait", 5), "kill", ("wait", 2)])
+
+    def test_tailscale_find_learn_trust_and_devices_view_guard_malformed_inputs(self):
+        d = self.reg.add_device("frame", hosts=["192.0.2.1"])
+        # String ips must not be iterated character-by-character into ip=".".
+        ts = {"installed": True, "up": True, "tailnet": "tail.ts.net",
+              "peers": [{"name": "frame", "dns": "frame.tail.ts.net", "ips": "100.64.0.1", "os": "linux", "online": True}]}
+        with mock.patch.object(fl.frame_network, "tailscale_status", return_value=ts):
+            result = fl.tailscale_find(self.link)
+        self.assertIsNone(result["peers"][0]["ip"])
+
+        # Corrupt config_login in device dict must not raise IndexError/TypeError in learn().
+        corrupt = dict(d, config_login="bad")
+        with mock.patch.object(fl.frame_devices, "rewrite_block", return_value=False):
+            self.link.learn(corrupt, "192.0.2.1", dict(NET), 1.0)
+
+        # Unhashable device_id in trust_identity raises DeviceError instead of TypeError.
+        with self.assertRaises(fd.DeviceError):
+            self.link.trust_identity(["unhashable"], "SHA256:abc")
+
+        # Corrupt non-dict network entry in snapshot must not crash devices_view().
+        snap = self.reg.snapshot()
+        snap["networks"]["n-corrupt"] = "not-a-dict"
+        with mock.patch.object(self.reg, "snapshot", return_value=snap):
+            view = fl.devices_view(self.link)
+        self.assertEqual(view["networks"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

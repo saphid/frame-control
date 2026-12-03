@@ -250,6 +250,59 @@ class SearchTests(SettingsTest):
                 search.install('one', 'brush')
             mod.download.assert_not_called()
 
+    def test_overrides_tolerates_corrupt_or_non_dict_enabled_json(self):
+        path = search.settings_path()
+        for raw in ('{', '[]', 'null', '"bad"'):
+            with self.subTest(raw=raw):
+                path.write_text(raw, encoding='utf-8')
+                self.assertEqual(search.overrides(), {})
+        mod = fake()
+        with patch.object(search, 'modules', return_value=([mod], [])), \
+                patch.object(Path, 'replace', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                search.set_enabled('one', False)
+        self.assertFalse(path.with_suffix('.tmp').exists())
+
+    def test_report_cache_skips_malformed_rows(self):
+        rows = ['bad', {'package': 123}, {'package': ''}, {'package': 'org.ok', 'rating': 'works'}]
+        cache = search.ReportCache(lambda: rows, lambda r: ('works', ['ok']))
+        cache._refresh()
+        self.assertEqual(cache._snapshot, {'org.ok': ('works', ['ok'])})
+
+    def test_fit_and_verdict_guard_bad_sdk_abis_and_unknown_report_kind(self):
+        self.assertIsNone(search.fit({'min_sdk': '33', 'abis': 123})['installable'])
+        self.assertIsNone(search.fit({'min_sdk': True, 'abis': []})['installable'])
+        self.assertEqual(search.verdict({'min_sdk': '33'})['tone'], 'unknown')
+        self.assertEqual(search.verdict({'min_sdk': 24, 'abis': []}, report=('unexpected', ['line']))['tone'], 'ready')
+
+    def test_group_and_offer_rank_tolerate_mixed_version_codes_and_non_dict_images(self):
+        first = dict(ENTRIES[0], source='a', version_code='5', images=['not-a-dict'])
+        second = dict(ENTRIES[0], source='b', version_code=2, images={})
+        grouped = search.group([first, second])
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(len(grouped[0]['offers']), 2)
+
+    def test_non_dict_search_entries_skipped_and_thread_start_failure_does_not_hang(self):
+        mod = fake('one', lambda s, q, limit=50: ['bad-row', dict(ENTRIES[0])])
+        with patch.object(search, 'modules', return_value=([mod], [])):
+            res = search.search(timeout=1)
+        self.assertEqual(res['sources'][0]['status'], 'ok')
+        self.assertEqual(len(res['apps']), 1)
+
+        class BrokenThread:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(self):
+                raise RuntimeError('cannot start thread')
+
+        mod2 = fake('two')
+        with patch.object(search, 'modules', return_value=([mod2], [])), \
+                patch.object(search.threading, 'Thread', BrokenThread):
+            res2 = search.search(timeout=1)
+        self.assertEqual(res2['sources'][0]['status'], 'error')
+        self.assertIn('cannot start thread', res2['sources'][0]['error'])
+
 
 class EndpointTests(SettingsTest):
     def setUp(self):
@@ -352,3 +405,78 @@ class EndpointTests(SettingsTest):
                 return job
             time.sleep(.01)
         self.fail('job did not finish')
+
+
+class SourcesHardeningTests(unittest.TestCase):
+    def test_web_checked_url_rejects_control_chars_and_apk_wraps_corrupt_zip_errors(self):
+        import io, struct
+        from apk_sources import _web
+        for bad in ('https://example.com/a\r\nb', 'https://example.com/a\x00b', 'https://example.com/a\x7fb'):
+            with self.subTest(url=bad), self.assertRaises(SourceError):
+                _web.checked_url(bad, ('example.com',))
+        with self.assertRaises(SourceError):
+            _web.read(123, ('example.com',))
+        for exc in (EOFError('eof'), struct.error('unpack'), RuntimeError('bad zip')):
+            with self.subTest(exc=type(exc).__name__), \
+                    patch.object(_web, 'open_url', return_value=io.BytesIO(b'PK\x03\x04')), \
+                    patch.object(_web.zipfile, 'ZipFile', side_effect=exc):
+                with self.assertRaises(SourceError):
+                    _web.apk('https://example.com/app.apk', ('example.com',))
+
+    def test_fdroid_validation_corrupt_cache_and_unhashable_lookups(self):
+        import struct, tempfile
+        from pathlib import Path
+        from apk_sources import fdroid
+        with self.assertRaises(SourceError):
+            fdroid._fingerprint(123)
+        for bad in ('https://repo.example/a\r\nb', 'https://repo.example:bad/repo', None, 123):
+            with self.subTest(url=bad), self.assertRaises(SourceError):
+                fdroid._url(bad)
+        with self.assertRaises(SourceError):
+            fdroid._split_login(None)
+        for exc in (EOFError('eof'), struct.error('bad')):
+            with self.subTest(exc=type(exc).__name__), patch.object(fdroid.zipfile, 'ZipFile', side_effect=exc):
+                with self.assertRaises(SourceError):
+                    fdroid._jar('fake.jar', 'entry.json', None)
+        source = {'id': 'test-repo', 'url': 'https://repo.example/', 'fingerprint': 'ab' * 32, 'enabled': True}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'cache.json'
+            for payload in ('[]', json.dumps({'version': fdroid.CACHE_VERSION, 'url': source['url'],
+                                              'fingerprint': source['fingerprint'], 'apps': []})):
+                cache.write_text(payload, encoding='utf-8')
+                self.assertIsNone(fdroid._cached(source, cache))
+        with patch.object(fdroid, '_cached', return_value=({'org.ok': {'id': 'org.ok'}}, 'ab' * 32, False)):
+            self.assertEqual(fdroid.lookup(source, [['unhashable'], 'org.ok']), {'org.ok': {'id': 'org.ok'}})
+        with patch.object(fdroid, '_load', return_value=({'org.ok': {'id': 'org.ok', 'name': 'Ok', 'summary': ''}}, 'ab' * 32)):
+            with self.assertRaises(SourceError):
+                fdroid.details(source, ['unhashable'])
+            self.assertEqual(len(fdroid.search(source, None)), 1)
+
+    def test_search_report_cache_thread_start_failure_and_unhashable_inputs(self):
+        called = []
+        cache = search.ReportCache(lambda: called.append(1) or [], lambda rows: None, ttl=60)
+        with patch.object(search.threading.Thread, 'start', side_effect=RuntimeError('no thread')):
+            self.assertEqual(cache.read(), {})
+        self.assertFalse(cache._running)
+        with patch.object(search, 'registry', return_value=([(fake('one'), {'id': 'one', 'name': 'One', 'enabled': True})], [])):
+            with self.assertRaises(SourceError):
+                search.set_enabled('one', 'yes')
+            with self.assertRaises(SourceError):
+                search.search(category=['bad'])
+            res = search.search(query=None, source='one')
+            self.assertIn('apps', res)
+        self.assertEqual(search.normalise(123), '')
+        grouped = search.group([{'source': 'one', 'id': 'x', 'package': ['bad'], 'name': 123, 'free': True}], query='x')
+        self.assertEqual(len(grouped), 1)
+        with self.assertRaises(SourceError):
+            search.add_game_data(['bad'])
+
+    def test_images_and_categories_hardening(self):
+        from apk_sources import _categories, _images
+        with self.assertRaises(SourceError):
+            _images.image(['unhashable'])
+        art = _images.artwork({'images': {'screenshots': ['https://example.com/1.png', 'https://example.com/2.png']}}, shots=-1)
+        self.assertEqual(art['screenshots'], [])
+        res = _categories.classify({'categories': 123, 'name': 'Test App'})
+        self.assertIn('category', res)
+        self.assertIn('phone_only', res)

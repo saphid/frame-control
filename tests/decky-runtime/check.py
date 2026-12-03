@@ -75,6 +75,18 @@ def main():
     parser.add_argument('--reproduce-localsend-unload-regression', action='store_true')
     parser.add_argument('--reproduce-download-all-unload-regression', action='store_true')
     parser.add_argument('--reproduce-volume-mixer-user-regression', action='store_true')
+    parser.add_argument('--reproduce-volume-boost-user-regression', action='store_true')
+    parser.add_argument('--reproduce-volume-boost-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-tailscale-runtime-regression', action='store_true')
+    parser.add_argument('--reproduce-tailscale-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-junk-store-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-junk-store-ipc-regression', action='store_true')
+    parser.add_argument('--reproduce-kde-connect-runtime-regression', action='store_true')
+    parser.add_argument('--reproduce-kde-connect-ipc-regression', action='store_true')
+    parser.add_argument('--reproduce-deckpass-runtime-regression', action='store_true')
+    parser.add_argument('--reproduce-deckpass-ipc-regression', action='store_true')
+    parser.add_argument('--reproduce-proton-launch-safety-regression', action='store_true')
+    parser.add_argument('--reproduce-proton-launch-ipc-regression', action='store_true')
     parser.add_argument('--reproduce-bound-method-regression', action='store_true')
     parser.add_argument('--reproduce-music-control-unload-regression', action='store_true')
     parser.add_argument('--reproduce-animation-unload-regression', action='store_true')
@@ -97,6 +109,7 @@ def main():
     parser.add_argument('--terminal-http-candidate', action='store_true')
     parser.add_argument('--reproduce-tabmaster-restore-regression', action='store_true')
     parser.add_argument('--reproduce-tabmaster-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-prefix-manager-101-unload-regression', action='store_true')
     parser.add_argument('--reproduce-prefix-manager-102-unload-regression', action='store_true')
     parser.add_argument('--reproduce-deck-progress-unload-regression', action='store_true')
     parser.add_argument('--reproduce-wine-cellar-unload-regression', action='store_true')
@@ -111,6 +124,9 @@ def main():
     parser.add_argument('--reproduce-deckyparty-unload-regression', action='store_true')
     parser.add_argument('--reproduce-storage-cleaner-unload-regression', action='store_true')
     parser.add_argument('--reproduce-notebook-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-pause-games-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-playtime-unload-regression', action='store_true')
+    parser.add_argument('--reproduce-mixer-unload-regression', action='store_true')
     args = parser.parse_args()
     if args.terminal_browser_candidate:
         assert args.terminal_candidate
@@ -156,6 +172,21 @@ def main():
         capture_output=True, text=True, env=env, timeout=30)
     assert install.returncode == 0, install.stderr
     plugin = base/'plugins'/record['folder']
+    if args.reproduce_playtime_unload_regression:
+        assert record['id'] == 66
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_mixer_unload_regression:
+        assert record['id'] == 144
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_pause_games_unload_regression:
+        assert record['id'] == 13
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
     if args.reproduce_notebook_unload_regression:
         assert record['id'] == 19
         with zipfile.ZipFile(io.BytesIO(data)) as original:
@@ -203,6 +234,91 @@ def main():
         assert record['id'] == 38
         with zipfile.ZipFile(io.BytesIO(data)) as original:
             (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_volume_boost_user_regression:
+        assert record['id'] == 58
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_volume_boost_unload_regression:
+        assert record['id'] == 58
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        (plugin/'main.py').write_bytes(managed[len(prefix):])
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_tailscale_runtime_regression:
+        assert record['id'] == 43
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_tailscale_unload_regression:
+        assert record['id'] == 43
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        (plugin/'main.py').write_bytes(managed[len(prefix):])
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_junk_store_unload_regression:
+        assert record['id'] == 84
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_junk_store_ipc_regression:
+        assert record['id'] == 84
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        (plugin/'main.py').write_bytes(managed[len(prefix):])
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_kde_connect_runtime_regression:
+        assert record['id'] == 74
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            (plugin/'main.py').write_bytes(original.read(record['folder']+'/main.py'))
+            script = plugin/'run_kde_connect.sh'
+            script.write_bytes(original.read(record['folder']+'/run_kde_connect.sh'))
+            script.chmod(0o644)
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_kde_connect_ipc_regression:
+        assert record['id'] == 74
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        (plugin/'main.py').write_bytes(managed[len(prefix):])
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_deckpass_runtime_regression:
+        assert record['id'] == 121
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            for rel in ('main.py', 'py_modules/utils.py', 'py_modules/keypass_flatpak.py',
+                        'py_modules/keypass_cli.py', 'py_modules/password_manager.py'):
+                (plugin/rel).write_bytes(original.read(record['folder']+'/'+rel))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_deckpass_ipc_regression:
+        assert record['id'] == 121
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        (plugin/'main.py').write_bytes(managed[len(prefix):])
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_proton_launch_safety_regression:
+        assert record['id'] == 137
+        with zipfile.ZipFile(io.BytesIO(data)) as original:
+            for rel in ('main.py', 'py_modules/proton_launch/profile.py',
+                        'py_modules/proton_launch/plugin.py'):
+                (plugin/rel).write_bytes(original.read(record['folder']+'/'+rel))
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_proton_launch_ipc_regression:
+        assert record['id'] == 137
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        (plugin/'main.py').write_bytes(managed[len(prefix):])
         (plugin/'py_modules/framey_decky_ipc.py').unlink()
     if args.reproduce_deck_shelves_unload_regression:
         assert record['id'] == 135
@@ -322,6 +438,16 @@ def main():
         assert hashlib.sha256(previous).hexdigest() == '4bcfb8f3f94636a838dafef963f273b7752b99f4111fa3bed919c3ead49d3356'
         tabmaster_managed_backend = managed
         tabmaster_managed_ipc = (plugin/'py_modules/framey_decky_ipc.py').read_bytes()
+        (plugin/'main.py').write_bytes(previous)
+        (plugin/'py_modules/framey_decky_ipc.py').unlink()
+    if args.reproduce_prefix_manager_101_unload_regression:
+        assert record['id'] == 130 and record['version'] == '1.0.1'
+        prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                  b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+        managed = (plugin/'main.py').read_bytes()
+        assert managed.startswith(prefix)
+        previous = managed[len(prefix):]
+        assert hashlib.sha256(previous).hexdigest() == '5118a1aeae00b0979d501e8e5cdb6c27bf27cae1f3cf5af581f0fb44345519a1'
         (plugin/'main.py').write_bytes(previous)
         (plugin/'py_modules/framey_decky_ipc.py').unlink()
     if args.reproduce_prefix_manager_102_unload_regression:
@@ -564,7 +690,16 @@ def main():
     processes = []
     report = {'id': record['id'], 'name': record['name'], 'version': record['version'],
               'sha256': record['sha256'],
-              'shim': None if (args.reproduce_alarme_pause_regression or args.reproduce_nonsteam_path_regression) else case['shim'], 'calls': []}
+              'shim': None if (args.reproduce_alarme_pause_regression or args.reproduce_nonsteam_path_regression
+                               or args.reproduce_pause_games_unload_regression
+                               or args.reproduce_tailscale_runtime_regression
+                               or args.reproduce_junk_store_unload_regression
+                               or args.reproduce_kde_connect_runtime_regression
+                               or args.reproduce_deckpass_runtime_regression
+                               or args.reproduce_proton_launch_safety_regression
+                               or args.reproduce_playtime_unload_regression
+                               or args.reproduce_volume_boost_user_regression
+                               or args.reproduce_mixer_unload_regression) else case['shim'], 'calls': []}
     if candidate is not None:
         report['candidate'] = candidate
     with (home/'runtime.log').open('w+') as log:
@@ -582,6 +717,12 @@ def main():
             if case['probe'] == 'volume-mixer-private-audio':
                 import volume_mixer_private
                 volume_fixture = volume_mixer_private.start(env, log, processes, until_ready)
+            if case['probe'] == 'volume-boost-private-audio':
+                import volume_boost_private
+                volume_boost_fixture = volume_boost_private.start(env, log, processes, until_ready)
+            if case['probe'] == 'tailscale-private-cli':
+                import tailscale_control_private
+                tailscale_fixture = tailscale_control_private.start(home, env)
             if case['probe'] == 'screensaver-private-bus':
                 import screensaver_private
                 screensaver_oracle = screensaver_private.start(env, log, processes, until_ready)
@@ -601,6 +742,18 @@ def main():
             if case['probe'] == 'surround-private-audio':
                 import surround_private
                 surround_fixture = surround_private.start(env, log, processes, until_ready)
+            if case['probe'] == 'mixer-private-audio':
+                import mixer_private
+                mixer_fixture = mixer_private.start(env, log, processes, until_ready)
+            if case['probe'] == 'kde-connect-private-daemon':
+                import kde_connect_private
+                kde_connect_fixture = kde_connect_private.start(home, env)
+            if case['probe'] == 'deckpass-private-cli':
+                import deckpass_private
+                deckpass_fixture = deckpass_private.start(home, env)
+            if case['probe'] == 'proton-launch-private-wrapper':
+                import proton_launch_private
+                proton_launch_fixture = proton_launch_private.start(home, env)
             backend = subprocess.Popen([str(loader)], env=env, stdout=log, stderr=log, start_new_session=True)
             processes.append(backend)
             discovered = until_ready(lambda: rpc('loader/get_plugins'), 'published Decky plugin discovery',
@@ -668,10 +821,24 @@ def main():
                 import playtime_private
                 report['privateSessions'] = playtime_private.exercise(
                     current, plugin, data, record, base, backend, loader, env, log,
-                    processes, until_ready, rpc)
-                report['result'] = ('published Decky API1 private session writes, pause/resume, '
-                    'per-user SQLite isolation and loader restart persistence passed; '
-                    'automatic recording, browser, real Frame and VR unverified')
+                    processes, until_ready, rpc,
+                    regression=args.reproduce_playtime_unload_regression)
+                report['result'] = (
+                    'expected original PlayTime child IPC forced-kill shutdown; negative only'
+                    if args.reproduce_playtime_unload_regression else
+                    'published Decky API1 private session writes, pause/resume, per-user SQLite '
+                    'isolation, RPC after peer EOF, restart persistence and two clean parent-only '
+                    'stops passed; automatic recording, browser, real Frame and VR unverified')
+            elif case['probe'] == 'mixer-private-audio':
+                report['mixerRuntime'] = mixer_private.probe(
+                    backend, loader, env, log, processes, current, rpc, until_ready,
+                    mixer_fixture, plugin, discovered, data,
+                    regression=args.reproduce_mixer_unload_regression)
+                report['result'] = (
+                    'expected original Mixer child IPC forced-kill shutdown; negative only'
+                    if args.reproduce_mixer_unload_regression else
+                    'published Decky API1 private PipeWire stream volume, regex filter rejection/persistence, '
+                    'boost limit, reset, post-EOF RPC, restart and two strict stops; Bluetooth/audio/UI/Frame unverified')
             elif case['probe'] == 'reshadeck-private-x11':
                 import reshadeck_private
                 report['reshadeckRuntime'] = reshadeck_private.probe(backend, loader, env, log, processes,
@@ -690,6 +857,96 @@ def main():
                     original=args.reproduce_volume_mixer_user_regression)
                 report['result'] = ('expected original wrong-user Pulse connection failure; negative only' if args.reproduce_volume_mixer_user_regression else
                     'private actual-user Pulse stream discovery and stereo volume readback, restart and two strict stops; Bluetooth/audio/UI/Frame unverified')
+            elif case['probe'] == 'volume-boost-private-audio':
+                report['volumeBoostRuntime'] = volume_boost_private.probe(backend, loader, env, log, processes,
+                    legacy, rpc, until_ready, volume_boost_fixture, plugin, discovered, data,
+                    original=args.reproduce_volume_boost_user_regression,
+                    unload_regression=args.reproduce_volume_boost_unload_regression)
+                report['result'] = (
+                    'expected original wrong-user Pulse connection failure; negative only'
+                    if args.reproduce_volume_boost_user_regression
+                    else 'expected original Volume Boost forced SIGKILL after IPC peer EOF; negative only'
+                    if args.reproduce_volume_boost_unload_regression
+                    else 'private actual-user default-sink boost/channel readback, post-EOF RPC, restart and two strict stops; Bluetooth/audio/UI/Frame unverified'
+                )
+            elif case['probe'] == 'tailscale-private-cli':
+                report['tailscaleControlRuntime'] = tailscale_control_private.probe(
+                    backend, loader, env, log, processes, legacy, rpc, until_ready,
+                    tailscale_fixture, plugin, discovered, data,
+                    original=args.reproduce_tailscale_runtime_regression,
+                    unload_regression=args.reproduce_tailscale_unload_regression)
+                report['result'] = (
+                    'expected original ~/.local/bin tailscale discovery failure; negative only'
+                    if args.reproduce_tailscale_runtime_regression
+                    else 'expected original Tailscale Control forced SIGKILL after IPC peer EOF; negative only'
+                    if args.reproduce_tailscale_unload_regression
+                    else 'private ~/.local/bin tailscale stub state/exit-node/device/up/down readback, preserved XDG_RUNTIME_DIR, post-EOF RPC, restart and two strict stops; real tailscaled/network/UI/Frame unverified'
+                )
+            elif case['probe'] == 'junk-store-private-menu':
+                import junk_store_private
+                report['junkStoreRuntime'] = junk_store_private.probe(
+                    backend, loader, env, log, processes, legacy, rpc, until_ready,
+                    plugin, discovered, data,
+                    original_unload=args.reproduce_junk_store_unload_regression,
+                    ipc_regression=args.reproduce_junk_store_ipc_regression)
+                report['result'] = (
+                    'expected original Junk-Store self-cancelling unload RecursionError crash; negative only'
+                    if args.reproduce_junk_store_unload_regression
+                    else 'expected Junk-Store forced SIGKILL after IPC peer EOF; negative only'
+                    if args.reproduce_junk_store_ipc_regression
+                    else 'private static menu actions, websocket port, post-EOF RPC, restart and two strict stops with Junk-Store unload hook; Legendary/login/games/UI/Frame unverified'
+                )
+            elif case['probe'] == 'kde-connect-private-daemon':
+                if args.reproduce_kde_connect_runtime_regression:
+                    report['kdeConnectRuntime'] = kde_connect_private.probe_original_runtime_failure(
+                        backend, log, legacy, until_ready, kde_connect_fixture)
+                    report['result'] = (
+                        'expected original KDE Connect PermissionError on non-executable run_kde_connect.sh and missing _unload; negative only'
+                    )
+                else:
+                    report['kdeConnectRuntime'] = kde_connect_private.probe(
+                        backend, loader, env, log, processes, legacy, rpc, until_ready,
+                        kde_connect_fixture, plugin, discovered, data,
+                        ipc_regression=args.reproduce_kde_connect_ipc_regression)
+                    report['result'] = (
+                        'expected KDE Connect forced SIGKILL after IPC peer EOF; negative only'
+                        if args.reproduce_kde_connect_ipc_regression
+                        else 'private xprop/kdeconnectd stub DISPLAY=:0/:1 switching, preserved user HOME/XDG_RUNTIME_DIR/D-Bus, disable and unload SIGTERM cleanup, post-EOF RPC, restart and two strict stops; real kdeconnectd/pairing/Gamescope/UI/Frame unverified'
+                    )
+            elif case['probe'] == 'deckpass-private-cli':
+                if args.reproduce_deckpass_runtime_regression:
+                    report['deckPassRuntime'] = deckpass_private.probe_original_runtime_failure(
+                        backend, log, current, deckpass_fixture)
+                    report['result'] = (
+                        'expected original DeckPass wiped-env flatpak failure and idle close AttributeError; negative only'
+                    )
+                else:
+                    report['deckPassRuntime'] = deckpass_private.probe(
+                        backend, loader, env, log, processes, current, rpc, until_ready,
+                        deckpass_fixture, plugin, discovered, data,
+                        ipc_regression=args.reproduce_deckpass_ipc_regression)
+                    report['result'] = (
+                        'expected DeckPass forced SIGKILL after IPC peer EOF skipping _unload; negative only'
+                        if args.reproduce_deckpass_ipc_regression
+                        else 'private flatpak/keepassxc-cli stub env preservation, empty-token and injection rejection, CRUD, active-vault and idle unload SIGTERM cleanup, post-EOF RPC, restart and two strict stops; real Flatpak/KeePassXC/clipboard/UI/Frame unverified'
+                    )
+            elif case['probe'] == 'proton-launch-private-wrapper':
+                if args.reproduce_proton_launch_safety_regression:
+                    report['protonLaunchRuntime'] = proton_launch_private.probe_original_safety_failure(
+                        backend, log, current, env, proton_launch_fixture)
+                    report['result'] = (
+                        'expected original Decky Proton Launch unowned-script overwrite, shell injection and /tmp log write; negative only'
+                    )
+                else:
+                    report['protonLaunchRuntime'] = proton_launch_private.probe(
+                        backend, loader, env, log, processes, current, rpc, until_ready,
+                        proton_launch_fixture, plugin, discovered, data,
+                        ipc_regression=args.reproduce_proton_launch_ipc_regression)
+                    report['result'] = (
+                        'expected Decky Proton Launch forced SIGKILL after IPC peer EOF; negative only'
+                        if args.reproduce_proton_launch_ipc_regression
+                        else 'private ~/proton-launch execution, unowned-script and shell-injection refusals, private log reads, post-EOF RPC, restart and two strict stops; real Steam/Proton/UI/Frame unverified'
+                    )
             elif case['probe'] == 'screensaver-private-bus':
                 import screensaver_private
                 report['screensaverRuntime'] = screensaver_private.probe(backend, loader, env, log, processes,
@@ -1383,10 +1640,11 @@ def main():
                 assert legacy('delete_prefix', appid='4343', do_backup=False) == [True, 'Success']
                 assert not unidentified.exists() and (outside/'keep.dat').read_bytes() == marker
                 assert legacy('get_games') == []
-                if record['version'] == '1.0.2':
-                    import prefix_manager_private
-                    prefix_manager_private.probe(backend, loader, env, log, processes, legacy,
-                        rpc, until_ready, report, regression=args.reproduce_prefix_manager_102_unload_regression)
+                prefix_regression = (args.reproduce_prefix_manager_101_unload_regression
+                                     or args.reproduce_prefix_manager_102_unload_regression)
+                import prefix_manager_private
+                prefix_manager_private.probe(backend, loader, env, log, processes, legacy,
+                    rpc, until_ready, report, regression=prefix_regression, version=record['version'])
                 report['independentState'] = {'backupBytesMatch': True, 'oldBackupPreserved': True,
                     'outsideMarkerPreserved': True, 'symlinkAndTraversalRejected': True,
                     'privatePrefixesRemoved': True, 'bulkCleanupAlwaysRefused': True,
@@ -1395,17 +1653,16 @@ def main():
                 report['result'] = ('published Decky legacy discovery, current-user/multi-library discovery, '
                     'private backup/delete, two-user/malformed/unreadable shortcut bulk-cleanup refusals '
                     'and duplicate-library-ID/symlink/traversal refusals passed; no real saves or VR')
-                if record['version'] == '1.0.2':
-                    report['backendSha256'] = hashlib.sha256((plugin/'main.py').read_bytes()).hexdigest()
-                    report['ipcAdapterSha256'] = (None if args.reproduce_prefix_manager_102_unload_regression else
-                        hashlib.sha256((plugin/'py_modules/framey_decky_ipc.py').read_bytes()).hexdigest())
-                    report['result'] += ('; prior managed peer EOF and forced plugin kill reproduced; expected negative only'
-                        if args.reproduce_prefix_manager_102_unload_regression else
-                        '; peer EOF RPC readback, restart and two clean parent-only plugin unloads passed')
-                    if args.reproduce_prefix_manager_102_unload_regression:
-                        report['expectedRegression'] = dict(success=False, phase='plugin unload',
-                            previousManagedSourceRestored=True, forcedPluginKills=1,
-                            qualifiedCompatibilityPass=False)
+                report['backendSha256'] = hashlib.sha256((plugin/'main.py').read_bytes()).hexdigest()
+                report['ipcAdapterSha256'] = (None if prefix_regression else
+                    hashlib.sha256((plugin/'py_modules/framey_decky_ipc.py').read_bytes()).hexdigest())
+                report['result'] += ('; prior managed peer EOF and forced plugin kill reproduced; expected negative only'
+                    if prefix_regression else
+                    '; peer EOF RPC readback, restart and two clean parent-only plugin unloads passed')
+                if prefix_regression:
+                    report['expectedRegression'] = dict(success=False, phase='plugin unload',
+                        previousManagedSourceRestored=True, forcedPluginKills=1,
+                        qualifiedCompatibilityPass=False)
             elif case['probe'] == 'nonsteam-private-shortcuts':
                 # Only this container user's synthetic Steam files are read.
                 assert str(home) == '/home/tester' and not Path('/home/deck').exists()
@@ -2569,6 +2826,19 @@ def main():
                     'byte preservation, original unload hook and restart passed; '
                     'real Steam saves, automatic triggers, Frame and VR unverified')
             elif case['probe'] == 'toggle-settings':
+                prefix = (b'from framey_decky_ipc import install as _framey_install_ipc_eof\n'
+                          b'_framey_install_ipc_eof()\ndel _framey_install_ipc_eof\n')
+                with zipfile.ZipFile(io.BytesIO(data)) as original:
+                    for entry in original.infolist():
+                        if entry.is_dir():
+                            continue
+                        relative = entry.filename.split('/', 1)[1]
+                        expected = original.read(entry)
+                        if relative == 'main.py' and not args.reproduce_pause_games_unload_regression:
+                            expected = prefix+expected
+                        assert (plugin/relative).read_bytes() == expected, relative
+                report['originalArchiveFilesPreserved'] = True
+
                 def call(method, *values):
                     result = rpc('loader/call_plugin_method', record['name'], method, *values)
                     report['calls'].append({'method': method, 'result': result})
@@ -2585,7 +2855,14 @@ def main():
                 assert call('load_settings')['noAutoPauseSet'] == []
                 settings = json.loads((base/'settings'/record['folder']/'settings.json').read_text())
                 assert settings['autoPause'] is True and settings['noAutoPauseSet'] == []
-                report['result'] = 'discovery and Toggle-backed private settings persistence passed; no process actions'
+                from pause_games_private import probe
+                report['pauseGamesLifecycle'] = probe(backend, loader, env, log, processes, call, rpc,
+                    until_ready, base/'settings'/record['folder']/'settings.json',
+                    regression=args.reproduce_pause_games_unload_regression)
+                report['result'] = ('expected original child IPC forced-kill shutdown; negative only'
+                    if args.reproduce_pause_games_unload_regression else
+                    'private settings/exclusions, RPC after peer EOF, restart persistence and two '
+                    'clean parent-only stops passed; no process actions, Frame or VR test')
             elif case['probe'] == 'timer-lifecycle':
                 from timer_lifecycle import probe
 

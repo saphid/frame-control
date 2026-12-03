@@ -342,6 +342,57 @@ class ArtworkTests(unittest.TestCase):
         # time.monotonic() flaked on Windows, whose clock ticks coarsely.)
         self.assertLessEqual(get.call_args.kwargs['deadline'], deadline)
 
+    def test_steamgriddb_settings_reject_non_dict_and_corrupt_saved_key(self):
+        import frame_steamgriddb as sgdb
+        for bad_body in (None, [], 'nope', 42):
+            with self.assertRaises(ValueError):
+                sgdb.save_settings(bad_body)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'artwork-settings.json'
+            with patch.object(sgdb, 'settings_path', return_value=cfg), \
+                 patch.dict(os.environ, {'STEAMGRIDDB_API_KEY': '', 'FRAME_STEAMGRIDDB_API_KEY': ''}):
+                for payload in ({'steamgriddb_api_key': 123},
+                                {'steamgriddb_api_key': 'bad\r\nX-Inject: 1'},
+                                {'steamgriddb_api_key': ['x']}):
+                    cfg.write_text(json.dumps(payload), encoding='utf-8')
+                    self.assertEqual(sgdb.api_key(), '')
+                sgdb.save_settings({'steamgriddb_api_key': 'good_key-123'})
+                self.assertEqual(sgdb.api_key(), 'good_key-123')
+            with patch.object(sgdb, 'settings_path', return_value=cfg), \
+                 patch.dict(os.environ, {'STEAMGRIDDB_API_KEY': 'bad\r\nkey', 'FRAME_STEAMGRIDDB_API_KEY': ''}):
+                self.assertEqual(sgdb.api_key(), '')
+
+    def test_steamgriddb_lookup_guards_non_string_name_bool_id_and_bad_scores(self):
+        import frame_steamgriddb as sgdb
+        with patch.object(sgdb, 'api_key', return_value='secret_key'):
+            self.assertEqual(sgdb.lookup(None), ({}, []))
+            self.assertEqual(sgdb.lookup(123), ({}, []))
+
+            # Boolean game id must not query /grids/game/1.
+            def fake_get_bool(path, key, deadline=None):
+                if path.startswith('/search/autocomplete/'):
+                    return [{'name': 'Demo', 'id': True}]
+                raise AssertionError('unexpected slot fetch for bool id: ' + path)
+
+            with patch.object(sgdb, '_get', side_effect=fake_get_bool):
+                self.assertEqual(sgdb.lookup('Demo'), ({}, []))
+
+            # A single malformed score in a slot must not discard valid records.
+            def fake_get_scores(path, key, deadline=None):
+                if path.startswith('/search/autocomplete/'):
+                    return [{'name': 'Demo', 'id': 42}]
+                if path.startswith('/heroes/game/42'):
+                    return [
+                        {'url': 'https://cdn.example/bad.png', 'score': 'n/a', 'upvotes': None},
+                        {'url': 'https://cdn.example/good.png', 'score': 5, 'upvotes': 3},
+                    ]
+                return []
+
+            with patch.object(sgdb, '_get', side_effect=fake_get_scores):
+                art_urls, warnings = sgdb.lookup('Demo')
+            self.assertEqual(art_urls, {'hero': 'https://cdn.example/good.png'})
+            self.assertEqual(warnings, [])
+
     def test_supplied_jpeg(self):
         data = (FIXTURES / 'icon.jpg').read_bytes()
         self.assertEqual(art.image_type(data), 'jpg')
@@ -404,9 +455,45 @@ class ArtworkTests(unittest.TestCase):
             art.image_type(art.PNG + b'junk')
 
     def test_bad_artwork_arguments(self):
-        for value in ({'bad': b'bad'}, ['hero']):
+        for value in ({'bad': b'bad'}, ['hero'], [], '', 0, False):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 art.prepare('Game', artwork=value)
+
+    def test_png_size_rejects_bad_signature_depth_color_and_ihdr_flags(self):
+        def raw_png(sig, w, h, depth, color, comp=0, filt=0, interlace=0):
+            return sig + art.chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, depth, color, comp, filt, interlace)) + \
+                art.chunk(b'IEND', b'')
+        self.assertEqual(art.png_size(raw_png(art.PNG, 16, 16, 1, 0)), (16, 16))
+        self.assertEqual(art.png_size(raw_png(art.PNG, 16, 16, 8, 3)), (16, 16))
+        self.assertEqual(art.png_size(raw_png(art.PNG, 16, 16, 8, 4, interlace=1)), (16, 16))
+        for bad in (raw_png(b'NOTAPNG!', 16, 16, 8, 6), 'not-bytes'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'header'):
+                art.png_size(bad)
+        for params in ((1, 6, 0, 0, 0), (4, 2, 0, 0, 0), (2, 4, 0, 0, 0), (16, 3, 0, 0, 0),
+                       (8, 6, 1, 0, 0), (8, 6, 0, 1, 0), (8, 6, 0, 0, 2)):
+            with self.subTest(params=params), self.assertRaisesRegex(ValueError, 'encoding'):
+                art.png_size(raw_png(art.PNG, 16, 16, *params))
+
+    def test_jpeg_parser_handles_standalone_markers_and_stops_at_sos_or_eoi(self):
+        sof0 = b'\xff\xc0' + struct.pack('>HBHHB', 8, 8, 16, 16, 3) + b'\x00'
+        with_standalone = b'\xff\xd8\xff\x01\xff\xd0' + sof0 + b'\xff\xd9'
+        self.assertEqual(art.image_type(with_standalone), 'jpg')
+        for bad in (b'\xff\xd8\xff\xda' + struct.pack('>H', 2) + sof0 + b'\xff\xd9',
+                    b'\xff\xd8\xff\xd9' + sof0):
+            with self.subTest(bad=bad[:8]), self.assertRaises(ValueError):
+                art.image_type(bad)
+
+    def test_prepare_guards_malformed_provider_results(self):
+        import frame_steamgriddb as sgdb
+        png = (FIXTURES / 'icon.png').read_bytes()
+        with patch.object(sgdb, 'lookup', return_value=({'grid': png, 'unknown': png, 123: png}, ['note'])):
+            supplied, warnings = art.prepare('Game')
+        self.assertEqual(list(supplied), ['grid'])
+        self.assertEqual(warnings, ['note'])
+        with patch.object(sgdb, 'lookup', return_value=(['not-a-dict'], 'not-a-list')):
+            supplied, warnings = art.prepare('Game')
+        self.assertEqual(supplied, {})
+        self.assertEqual(warnings, [])
 
     def test_godot_project_icon(self):
         import io
@@ -566,6 +653,187 @@ class InstallTests(unittest.TestCase):
             android.stop('org.test.vr')
         api.assert_called_once_with('stop', '3346865537')
         self.assertIn('podman stop -t 5 lepton-steamlaunch-2800000001', ssh.call_args.args[0])
+
+
+class AndroidGuardsTests(unittest.TestCase):
+    def test_package_validation_rejects_trailing_newline_and_non_strings(self):
+        with patch.object(android, 'ssh') as ssh:
+            for bad in ('org.test.app\n', '../evil', 123, ['org.test.app']):
+                with self.subTest(read_meta=bad):
+                    self.assertIsNone(android.read_meta(bad))
+            for fn in (android._meta_or_fail, android.installed_version_code, android.refresh_art):
+                for bad in ('org.test.app\n', 123, ['org.test.app']):
+                    with self.subTest(fn=fn.__name__, bad=bad), self.assertRaises(android.FrameError):
+                        fn(bad)
+            ssh.assert_not_called()
+        self.assertIsNone(android._clean_meta({'package': 'org.test.app\n', 'instance': 2800000001}))
+        bad_info = {'package': 'org.test.app\n', 'label': 'Bad', 'version': '1', 'icon_png': None,
+                    'vr': False, 'launchable': True, 'repairable': False, 'abis': [], 'min_sdk': 24}
+        with patch.object(android, 'apk_info', return_value=bad_info), \
+                patch.object(android, '_install') as inner:
+            with self.assertRaisesRegex(android.FrameError, 'unexpected package name'):
+                android.install('bad.apk')
+            inner.assert_not_called()
+
+    def test_int_and_art_missing_reject_booleans_and_malformed_artwork(self):
+        self.assertIsNone(android._int(True))
+        self.assertIsNone(android._int(False))
+        self.assertIsNone(android._clean_meta({'package': 'org.test.app', 'instance': True, 'shortcut': True}))
+        for bad in ({'artwork': 123}, {'artwork': list(art.SLOTS)}, 'not-a-dict', None):
+            with self.subTest(bad=bad):
+                self.assertTrue(android.art_missing(bad))
+
+    def test_apply_library_wraps_malformed_render_and_configure_output(self):
+        good_render = json.dumps({'paths': {s: f'/tmp/{s}.png' for s in art.SLOTS}, 'warnings': []})
+        cases = [
+            (['not-json'], 'invalid output'),
+            (['[]'], 'every slot'),
+            ([json.dumps({'paths': []})], 'every slot'),
+            ([good_render, 'not-json'], 'invalid output'),
+            ([good_render, '[]'], 'invalid output'),
+        ]
+        for replies, expected in cases:
+            with self.subTest(replies=replies), \
+                    patch.object(android, 'ssh', return_value='/home/steamos'), \
+                    patch.object(android, 'shortcut_tool', side_effect=replies):
+                with self.assertRaisesRegex(android.FrameError, expected):
+                    android.apply_library(42, 'Game', 'Applications/Android/org.test.app', {}, home='/home/steamos')
+
+    def test_refresh_art_guards_corrupt_recovery_and_malformed_frame_info(self):
+        meta = {'package': 'org.test.app', 'label': 'App', 'instance': 2800000001, 'shortcut': 42, 'flatscreen': False}
+        for bad_rec in ('{', '[]'):
+            def ssh_rec(cmd, input=None, **kw):
+                if 'update-recovery.json &&' in cmd:
+                    return 'yes'
+                if 'cat ' in cmd and 'update-recovery.json' in cmd:
+                    return bad_rec
+                return ''
+            with self.subTest(bad_rec=bad_rec), patch.object(android, 'ssh', side_effect=ssh_rec):
+                with self.assertRaisesRegex(android.FrameError, 'Corrupt update recovery record'):
+                    android.refresh_art('org.test.app')
+
+        def make_ssh(info_reply):
+            def fake(cmd, input=None, **kw):
+                if 'test -' in cmd:
+                    return ''
+                if cmd == 'python3 -':
+                    return info_reply
+                if cmd == 'echo $HOME':
+                    return '/home/steamos'
+                return ''
+            return fake
+
+        with patch.object(android, '_meta_or_fail', return_value=dict(meta)), \
+                patch.object(android, 'ssh', side_effect=make_ssh('[]')):
+            with self.assertRaisesRegex(android.FrameError, 'could not read installed APK info'):
+                android.refresh_art('org.test.app')
+
+        corrupt = json.dumps({'icon_png': '!!!', 'artwork': {'grid': 'YmFubmVy', 'bad': '!!!', 'num': 7}})
+        with patch.object(android, '_meta_or_fail', return_value=dict(meta)), \
+                patch.object(android, 'ssh', side_effect=make_ssh(corrupt)), \
+                patch.object(android, '_shortcut_ids', return_value=set()), \
+                patch.object(android, 'shortcut_tool', return_value='banner\n99\n'), \
+                patch.object(android.frame_artwork, 'prepare', return_value=({}, [])) as prep, \
+                patch.object(android, 'apply_library', return_value={'artwork': {}, 'warnings': []}), \
+                patch.object(android, '_write_meta'):
+            updated = android.refresh_art('org.test.app')
+        self.assertEqual(prep.call_args.args[1], b'')
+        self.assertEqual(prep.call_args.args[2], {'grid': b'banner'})
+        self.assertEqual(updated['shortcut'], 99)
+
+        with patch.object(android, '_meta_or_fail', return_value=dict(meta)), \
+                patch.object(android, 'ssh', side_effect=make_ssh(json.dumps({'icon_png': ''}))):
+            with self.assertRaisesRegex(android.FrameError, 'could not prepare artwork'):
+                android.refresh_art('org.test.app', artwork={'bogus': b'x'})
+
+    def test_script_loaders_use_utf8_encoding(self):
+        import builtins
+        real_open = builtins.open
+        encodings = []
+
+        def tracked_open(file, mode='r', *args, **kwargs):
+            if str(file).endswith(('steam_shortcuts.py', 'library_artwork.js', 'frame_apk.py', 'frame_apk_vr.py')):
+                encodings.append((os.path.basename(str(file)), kwargs.get('encoding')))
+            return real_open(file, mode, *args, **kwargs)
+
+        with patch.object(builtins, 'open', side_effect=tracked_open), \
+                patch.object(android, 'ssh', return_value='{}'):
+            android.shortcut_tool('render', '/tmp/in.json')
+            android._apk_parser_script()
+        self.assertEqual({name for name, _ in encodings},
+                         {'steam_shortcuts.py', 'library_artwork.js', 'frame_apk.py', 'frame_apk_vr.py'})
+        self.assertTrue(all(enc == 'utf-8' for _, enc in encodings), encodings)
+
+    def test_cli_missing_args_and_remove_flag_order(self):
+        for cmd in ('info', 'versions', 'launch', 'stop', 'probe', 'remove'):
+            with self.subTest(cmd=cmd), patch.object(sys, 'argv', ['frame_android.py', cmd]):
+                with self.assertRaises(SystemExit) as caught:
+                    android.main()
+                self.assertIn('error:', str(caught.exception))
+        with patch.object(sys, 'argv', ['frame_android.py', 'remove', '--keep-data', 'org.test.app']), \
+                patch.object(android, 'remove', return_value={'ok': True}) as rem, \
+                patch('builtins.print'):
+            android.main()
+        rem.assert_called_once_with('org.test.app', keep_data=True)
+
+    def test_pkg_re_and_split_regexes_reject_unicode_and_trailing_newline(self):
+        for bad_pkg in ('com.ex\u00e4mple.app', 'com.example.app\u00b2'):
+            with self.subTest(bad_pkg=bad_pkg):
+                self.assertFalse(android._valid_pkg(bad_pkg))
+        from test_quest import apk_bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, 'base.apk')
+            split = os.path.join(tmp, 'split.apk')
+            with open(base, 'wb') as f:
+                f.write(apk_bytes('org.test.app', split_required=True))
+            with open(split, 'wb') as f:
+                f.write(apk_bytes('org.test.app', split='config.arm64_v8a',
+                                  files={'lib/arm64-v8a/libx.so\n': b'elf'}))
+            with self.assertRaisesRegex(android.FrameError, 'contains'):
+                android.split_entries(base, [split])
+            self.assertEqual(android.split_size([split]), 0)
+
+    def test_copy_and_ssh_use_utf8_and_wrap_oserror(self):
+        seen = {}
+        with tempfile.NamedTemporaryFile(suffix='.apk') as f, \
+                patch.object(android.frame_host, 'run_ssh', side_effect=lambda argv, **kw: seen.update(kw)):
+            android._copy(f.name, 'x/app.apk.part')
+        self.assertEqual(seen.get('encoding'), 'utf-8')
+        self.assertEqual(seen.get('errors'), 'replace')
+        with tempfile.NamedTemporaryFile(suffix='.apk') as f, \
+                patch.object(android.frame_host, 'run_ssh', side_effect=FileNotFoundError('no scp')):
+            with self.assertRaisesRegex(android.FrameError, 'copying'):
+                android._copy(f.name, 'x/app.apk.part')
+        with patch.object(android.frame_host, 'run_ssh', side_effect=FileNotFoundError('no ssh')):
+            with self.assertRaisesRegex(android.FrameError, 'ssh'):
+                android.ssh('true')
+
+    def test_shortcut_ids_rejects_non_list_and_bool_appid(self):
+        for bad in ('{}', '[{"appid": true}]', '[{"appid": 0}]', '["not-a-dict"]'):
+            with self.subTest(bad=bad), patch.object(android, 'shortcut_tool', return_value=bad):
+                with self.assertRaisesRegex(android.FrameError, 'shortcut list'):
+                    android._shortcut_ids()
+
+    def test_xr_compat_files_read_member_and_split_size_wrap_zip_errors(self):
+        with self.assertRaises(android.FrameError):
+            android.xr_compat_files('/nonexistent/missing.apk')
+        with self.assertRaises(android.FrameError):
+            android.split_size(['/nonexistent/missing-split.apk'])
+        with tempfile.TemporaryDirectory() as tmp:
+            apk_path = os.path.join(tmp, 'sample.apk')
+            with android.zipfile.ZipFile(apk_path, 'w') as z:
+                z.writestr('assets/a', b'1')
+            with self.assertRaises(android.FrameError):
+                android.read_member(apk_path, 'assets/missing')
+
+    def test_remove_guards_non_list_shortcut_warnings(self):
+        meta = {'package': 'org.test.app', 'label': 'App', 'instance': 2800000001, 'shortcut': 42, 'game_id': 1}
+        with patch.object(android, '_meta_or_fail', return_value=dict(meta)), \
+                patch.object(android, 'stop'), \
+                patch.object(android, 'shortcut_tool', return_value='{"warnings": "unexpected"}'), \
+                patch.object(android, 'ssh'):
+            res = android._remove('org.test.app', keep_data=True)
+        self.assertEqual(res['library_warnings'], [])
 
 
 class CopyAndSshTests(unittest.TestCase):

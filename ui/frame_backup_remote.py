@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 
 # FRAME_BACKUP_HOME: the tests point this at a folder laid out like the Frame's home.
 HOME = Path(os.environ.get('FRAME_BACKUP_HOME') or Path.home())
@@ -70,6 +71,8 @@ EXCLUDED = [
 
 
 def is_secret(rel):
+    if not isinstance(rel, str):
+        return False
     parts = PurePosixPath(rel).parts
     name = parts[-1].lower() if parts else ''
     return (name in SECRET_NAMES or name.startswith('ssfn') or name.startswith('id_rsa') or
@@ -78,8 +81,9 @@ def is_secret(rel):
 
 
 def safe_rel(rel):
-    """A relative '/' path with no '..', '.', empty or absolute parts."""
-    if not isinstance(rel, str) or not rel or '\\' in rel or '\0' in rel or rel.startswith('/'):
+    """A relative '/' path with no '..', '.', empty, control-char or absolute parts."""
+    if (not isinstance(rel, str) or not rel or '\\' in rel or rel.startswith('/') or
+            any(ord(c) < 32 or ord(c) == 127 for c in rel)):
         return False
     parts = rel.split('/')
     return all(p not in ('', '.', '..') for p in parts) and not re.match(r'^[A-Za-z]:', rel)
@@ -159,10 +163,14 @@ def game_name(appid):
     if st is None or not stat.S_ISREG(st.st_mode):
         return None
     try:
-        text = (HOME / rel).read_text(errors='replace')
+        text = (HOME / rel).read_text(encoding='utf-8', errors='replace')
     except OSError:
         return None
     return _manifest_field(text, 'name')
+
+
+def _ascii_digits(value):
+    return isinstance(value, str) and value.isascii() and value.isdigit()
 
 
 def accounts():
@@ -170,7 +178,7 @@ def accounts():
     if not _backup_dir(rel):
         return []
     try:
-        return sorted(p.name for p in (HOME / rel).iterdir() if p.name.isdigit() and
+        return sorted(p.name for p in (HOME / rel).iterdir() if _ascii_digits(p.name) and
                       p.name != '0' and _backup_dir(rel + '/' + p.name))
     except OSError:
         return []
@@ -181,14 +189,16 @@ def _prefixes():
         return []
     try:
         return sorted((p.name for p in (HOME / COMPAT).iterdir()
-                       if p.name.isdigit() and _backup_dir(COMPAT + '/' + p.name + '/' + PREFIX_USER)), key=int)
+                       if _ascii_digits(p.name) and _backup_dir(COMPAT + '/' + p.name + '/' + PREFIX_USER)), key=int)
     except OSError:
         return []
 
 
 def part_roots(part):
     """(roots to save, roots that a restore may write) for a part id, or None if unknown."""
-    if part.startswith('saves:') and part[6:].isdigit():
+    if not isinstance(part, str):
+        return None
+    if part.startswith('saves:') and _ascii_digits(part[6:]):
         user = '%s/%s/%s' % (COMPAT, part[6:], PREFIX_USER)
         roots = tuple(user + '/' + d for d in SAVE_DIRS)
         return roots, roots
@@ -209,7 +219,7 @@ def part_roots(part):
 def restore_roots(part, rel):
     """The restore roots for rel within part; the Steam ones don't depend on today's accounts."""
     if part == 'settings:steam':
-        m = re.match(r'^(?:%s/userdata/(\d+)/|%s/(\d+)/)' % (re.escape(STEAM), re.escape(STEAM_CONTROLLER)), rel)
+        m = re.match(r'^(?:%s/userdata/(\d+)/|%s/(\d+)/)' % (re.escape(STEAM), re.escape(STEAM_CONTROLLER)), rel, re.ASCII)
         acct = m and (m.group(1) or m.group(2))
         if not acct:
             return ()
@@ -257,7 +267,7 @@ def plan():
             continue
         parts.append({'id': part, 'kind': part.split(':')[0], 'label': part_label(part),
                       'files': len(files), 'bytes': sum(s for _, s in files), 'skipped': skipped,
-                      'appid': part[6:] if part[6:].isdigit() else None,
+                      'appid': part[6:] if _ascii_digits(part[6:]) else None,
                       'restorable': sum(1 for rel, _ in files
                                         if any(_under(rel, r) for r in restore_roots(part, rel)))})
     return {'build': os_release().get('BUILD_ID'), 'version': os_release().get('VERSION_ID'),
@@ -267,7 +277,8 @@ def plan():
 def os_release():
     out = {}
     try:
-        for line in Path(os.environ.get('FRAME_BACKUP_OS_RELEASE') or '/etc/os-release').read_text().splitlines():
+        for line in Path(os.environ.get('FRAME_BACKUP_OS_RELEASE') or '/etc/os-release').read_text(
+                encoding='utf-8', errors='replace').splitlines():
             k, _, v = line.partition('=')
             out[k.strip()] = v.strip().strip('"')
     except OSError:
@@ -299,7 +310,7 @@ def pack(part, output):
 
 def target_status(part, rel):
     """None if rel may be restored now, else why not (a short code)."""
-    if is_secret(rel) or not safe_rel(rel):
+    if not safe_rel(rel) or is_secret(rel):
         return 'refused'
     if not any(_under(rel, r) for r in restore_roots(part, rel)):
         return 'reference'
@@ -311,7 +322,7 @@ def target_status(part, rel):
         if not (HOME / COMPAT / appid / PREFIX_USER).is_dir():
             return 'no_prefix'
     if part == 'settings:steam':
-        acct = re.search(r'/(\d+)/', rel[len(STEAM):])
+        acct = re.search(r'/(\d+)/', rel[len(STEAM):], re.ASCII)
         if not acct or not (HOME / STEAM / 'userdata' / acct.group(1)).is_dir():
             return 'no_account'
     # A link anywhere on the way could send the write somewhere else.
@@ -327,8 +338,13 @@ def target_status(part, rel):
 
 def check(request):
     out = []
-    for item in request.get('parts', []):
-        part, files = item.get('id'), item.get('files') or []
+    raw_parts = request.get('parts') if isinstance(request, dict) else []
+    for item in (raw_parts if isinstance(raw_parts, list) else []):
+        if not isinstance(item, dict):
+            continue
+        part = item.get('id')
+        raw_files = item.get('files')
+        files = raw_files if isinstance(raw_files, list) else []
         if not isinstance(part, str) or part_roots(part) is None:
             out.append({'id': part, 'status': 'unknown'})
             continue
@@ -359,7 +375,7 @@ def _sha256(path):
 def restore(part, stamp, source):
     if part_roots(part) is None:
         raise ValueError('unknown backup part %r' % part)
-    if not re.fullmatch(r'\d{8}-\d{6}', stamp):
+    if not isinstance(stamp, str) or not re.fullmatch(r'\d{8}-\d{6}', stamp, re.ASCII):
         raise ValueError('bad restore stamp')
     # Spool first: everything is checked before anything is written.
     spool_dir = HOME / '.cache/frame-control'
@@ -367,14 +383,24 @@ def restore(part, stamp, source):
     written, replaced, held = [], [], {}
     with tempfile.TemporaryDirectory(prefix='restore-', dir=str(spool_dir)) as tmp:
         spool = Path(tmp) / 'part.tar.gz'
+        spooled = 0
         with open(str(spool), 'wb') as dst:
-            shutil.copyfileobj(source, dst, 1024 * 1024)
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                spooled += len(chunk)
+                if spooled > MAX_PART:
+                    raise ValueError('backup part is too big')
+                dst.write(chunk)
         todo, names, total = [], set(), 0
         with tarfile.open(str(spool), 'r:gz') as archive:
             for member in archive:
                 if not member.isfile() or not safe_rel(member.name) or member.name in names:
                     raise ValueError('backup has an unsafe, duplicate or non-file entry: %r' % member.name[:200])
                 names.add(member.name)
+                if member.size < 0 or member.size > MAX_FILE:
+                    raise ValueError('backup file is too big')
                 total += member.size
                 if len(names) > MAX_FILES or total > MAX_PART:
                     raise ValueError('backup part is too big')
@@ -392,21 +418,35 @@ def restore(part, stamp, source):
                 target = HOME / member.name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 part_file = target.parent / ('.frame-restore-%d.part' % os.getpid())
-                with archive.extractfile(member) as src, open(str(part_file), 'wb') as dst:
-                    shutil.copyfileobj(src, dst, 1024 * 1024)
-                os.chmod(str(part_file), (member.mode & 0o755) | 0o600)
-                os.utime(str(part_file), (member.mtime, member.mtime))
-                if target.exists():
-                    if _sha256(target) == _sha256(part_file):
-                        os.unlink(str(part_file))
-                        held['same'] = held.get('same', 0) + 1
-                        continue
-                    keep_copy = previous / member.name
-                    keep_copy.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(str(target), str(keep_copy))
-                    replaced.append(member.name)
-                os.replace(str(part_file), str(target))
-                written.append(member.name)
+                moved = False
+                try:
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise ValueError('could not read archive entry: %r' % member.name[:200])
+                    with extracted as src, open(str(part_file), 'wb') as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+                    os.chmod(str(part_file), (member.mode & 0o755) | 0o600)
+                    try:
+                        os.utime(str(part_file), (member.mtime, member.mtime))
+                    except (OSError, OverflowError, ValueError):
+                        pass
+                    if target.exists():
+                        if _sha256(target) == _sha256(part_file):
+                            held['same'] = held.get('same', 0) + 1
+                            continue
+                        keep_copy = previous / member.name
+                        keep_copy.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(target), str(keep_copy))
+                        replaced.append(member.name)
+                    os.replace(str(part_file), str(target))
+                    moved = True
+                    written.append(member.name)
+                finally:
+                    if not moved:
+                        try:
+                            os.unlink(str(part_file))
+                        except OSError:
+                            pass
     return {'id': part, 'written': len(written), 'replaced': len(replaced), 'held': held,
             'previous': (PREVIOUS + '/' + stamp) if replaced else None}
 
@@ -430,7 +470,8 @@ def _session_target(unit):
     try:
         result = subprocess.run(['systemctl', '--user', 'show', unit,
                                  '--property=LoadState', '--property=ActiveState'],
-                                capture_output=True, text=True, timeout=5, env=env)
+                                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                timeout=5, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return 'unknown'
     if result.returncode:
@@ -450,8 +491,8 @@ def _running(name, full=False):
                if full else name)
     try:
         return subprocess.call(['pgrep', '-f' if full else '-x', pattern], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL) == 0
-    except OSError:
+                               stderr=subprocess.DEVNULL, timeout=5) == 0
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -459,12 +500,15 @@ def session():
     configured, conf = None, None
     for path in SDDM_CONFS:
         try:
-            text = Path(path).read_text(errors='replace')
+            text = Path(path).read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
-        m = re.search(r'^\s*Session\s*=\s*(\S+)', text, re.M)
-        conf, configured = path, (m.group(1) if m else None)
-        break
+        if conf is None:
+            conf = path
+        m = re.search(r'^[ \t]*Session[ \t]*=[ \t]*(\S*)', text, re.M)
+        if m:
+            conf, configured = path, (m.group(1) or None)
+            break
     selector = next((s for s in ('steamosctl', 'holo-session-select', 'steamos-session-select') if shutil.which(s)), None)
     # On the Frame gamescope's process is named gamescope-wl (seen on build 20261015.6141207),
     # under the start-gamescope-session script.
@@ -512,7 +556,7 @@ def main(argv):
         else:
             sys.stderr.write('usage: plan | pack PART | check | restore PART STAMP | session\n')
             return 2
-    except (OSError, ValueError, tarfile.TarError) as error:
+    except (OSError, ValueError, EOFError, tarfile.TarError, zlib.error) as error:
         sys.stderr.write(str(error) + '\n')
         return 1
     return 0

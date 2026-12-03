@@ -593,7 +593,8 @@
         "https://github.com/wynn1212/SDH-PauseGames.git"
       ],
       "status": "partial",
-      "reason": "Settings and a synthetic running-game list render locally. Actual Decky 3.3.0 discovery, private settings writes/readback and exclusion-list persistence pass on amd64 and ARM64 Frame; standalone Toggle now honors its value prop. Live empty-list/lifetime checks passed earlier. Real process pause/resume, automatic pausing, suspend integration and worn VR remain unverified/unsupported.",
+      "reason": "Settings and a synthetic running-game list render locally. Actual Decky 3.3.0 discovery, private settings writes/readback and exclusion-list persistence pass on amd64 and ARM64 Frame; standalone Toggle now honors its value prop. Live empty-list/lifetime checks passed earlier. The exact managed archive now includes a child IPC EOF repair for forced shutdown; existing copies need Update/reinstall. Local AMD64 verifies RPC after peer EOF, restart persistence and two clean parent-only stops. Fresh hosted architecture qualification of this repair is pending. Real process pause/resume, automatic pausing, suspend integration and worn VR remain unverified/unsupported.",
+      "requiredShims": ["pause-games-ipc-eof"],
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -3270,12 +3271,13 @@
         "https://github.com/tailscale-dev/deck-tailscale"
       ],
       "status": "partial",
-      "reason": "Settings render locally after the SuspensefulImage fallback. On the real Frame, exact official read-only backend status calls returned live state, exit-node and device entries when ~/.local/bin was in PATH; a transient user unit found the CLI with the proposed managed-service PATH. Live Framey Decky RPC, connection/exit-node changes and worn VR remain unverified; the bundled localhost QR asset is unavailable. No network settings were changed.",
+      "reason": "Settings render locally after the SuspensefulImage fallback. On the real Frame, exact official read-only backend status calls returned live state, exit-node and device entries when ~/.local/bin was in PATH; a transient user unit found the CLI with the proposed managed-service PATH. Exact managed installs now preserve actual user XDG_RUNTIME_DIR, add ~/.local/bin and ~/.nix-profile/bin to PATH, return truthful up/down exit status booleans and repair child IPC EOF shutdown; native AMD64 private ~/.local/bin stub CLI readbacks, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. Live Framey Decky RPC, real tailscaled connection/exit-node changes, adapted ARM64/Frame execution and worn VR remain unverified; the bundled localhost QR asset is unavailable.",
       "blockInstall": false,
       "verification": [
         "static archive",
         "local browser",
         "fake-Frame",
+        "isolated Linux backend",
         "real Frame read-only backend"
       ],
       "browser": {
@@ -3294,13 +3296,22 @@
         "folder": "tailscale-control"
       },
       "backend": "Python",
-      "hardware": "No specific hardware requirement detected statically; runtime requirements unverified.",
+      "hardware": "tailscale CLI (~/.local/bin, /opt/tailscale or ~/.nix-profile/bin); managed install preserves user XDG_RUNTIME_DIR",
       "uiSurfaces": [],
       "fakeFrame": {
         "id": 43,
         "sha256": "06411711b27101d438339000da3d91202d682862710b02ef3ddf2462e642448a",
         "archiveValidation": "accepted",
         "result": "installed-removed"
+      },
+      "requiredShims": [
+        "tailscale-control-user-runtime",
+        "tailscale-control-ipc-eof"
+      ],
+      "tailscaleControlRuntime": {
+        "evidence": "docs/evidence/framey-tailscale-control-runtime-2026-11-21.md",
+        "runtime": "published Decky 3.3.0 native AMD64; private ~/.local/bin/tailscale stub; actual UID 1100; network none",
+        "realFrameContacted": false
       }
     },
     {
@@ -4203,7 +4214,7 @@
         "https://github.com/saumya-banthia/volume-boost.git"
       ],
       "status": "works",
-      "reason": "Default-sink controls pass in local Chromium through real Decky 3.3.0 ARM64: linked slider/keyboard and numeric writes, separate channels, re-link and reopen, with independent Pulse readback including 125%/150% while muted. Exact original volume/mute restored. Audible output, Bluetooth sinks and worn VR unverified.",
+      "reason": "Default-sink controls passed historically in local Chromium through real Decky 3.3.0 ARM64: linked slider/keyboard and numeric writes, separate channels, re-link and reopen, with independent Pulse readback including 125%/150% while muted. Exact managed installs now preserve actual user XDG_RUNTIME_DIR and repair child IPC EOF shutdown; native AMD64 private default-sink boost/channel readback, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. This adapted backend on ARM64/Frame, audible output, Bluetooth sinks and worn VR remain unverified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -4233,7 +4244,7 @@
         "folder": "volume-boost"
       },
       "backend": "Python",
-      "hardware": "PulseAudio/PipeWire and pactl; hard-coded /run/user/1000",
+      "hardware": "PulseAudio/PipeWire and pactl; managed install preserves user XDG_RUNTIME_DIR",
       "uiSurfaces": [],
       "fakeFrame": {
         "id": 58,
@@ -4246,6 +4257,15 @@
         "evidence": "docs/evidence/framey-audio-backends-2026-10-26.json",
         "audio": "private silent virtual targets",
         "realFrame": false
+      },
+      "requiredShims": [
+        "volume-boost-user-audio",
+        "volume-boost-ipc-eof"
+      ],
+      "volumeBoostRuntime": {
+        "evidence": "docs/evidence/framey-volume-boost-user-runtime-2026-11-21.md",
+        "runtime": "published Decky 3.3.0 native AMD64; private silent PipeWire/Pulse null sinks and D-Bus; actual UID 1100; no PULSE_SERVER override",
+        "realFrameContacted": false
       }
     },
     {
@@ -5197,7 +5217,7 @@
         "https://github.com/your-username/PlayTime"
       ],
       "status": "partial",
-      "reason": "Statistics and routed settings render with the earlier detached Frame library/user snapshot. Published Decky 3.3.0 on native AMD64 and ARM64 verifies private session writes, paused-session refusal, per-user SQLite isolation and persistence across loader restart with the unmodified 3.2.5 backend. The two CI artifacts have independently audited RPC results, source hashes, saved databases and parent-only stops. Its private MobX running-app observation remains unsupported; automatic recording, live Frame backend and worn VR remain unverified.",
+      "reason": "Statistics and routed settings render with the earlier detached Frame library/user snapshot. Earlier published Decky 3.3.0 AMD64 and ARM64 runs verified private session writes, paused-session refusal, per-user SQLite isolation and persistence across loader restart on the unmodified 3.2.5 backend. Exact managed 3.2.5 now installs the shared child IPC EOF repair so Decky can run PlayTime's unload hook cleanly after a peer disconnect; existing copies need Update/reinstall. Local AMD64 verifies private session/SQLite isolation, RPC after peer EOF, restart persistence and two clean parent-only stops; restoring the published backend reproduces a forced kill after the same EOF. Fresh hosted architecture qualification of this repair is pending. Its private MobX running-app observation remains unsupported; automatic recording, live Frame backend and worn VR remain unverified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -5255,7 +5275,11 @@
         "evidence": "docs/evidence/framey-running-context-2026-10-26.json",
         "mode": "synthetic nonempty running/library replay; backend and network denied",
         "frontendReady": true
-      }
+      },
+      "requiredShims": [
+        "playtime-ipc-eof"
+      ],
+      "runtimeEvidence": "docs/evidence/framey-playtime-child-ipc-2026-11-21.md"
     },
     {
       "id": 67,
@@ -5814,12 +5838,17 @@
         "https://github.com/safijari/Decky-KDE-Connect"
       ],
       "status": "partial",
-      "reason": "Initializer succeeds; KDE Connect installation/pairing/file transfers unverified.",
+      "reason": "Initializer succeeds. Exact managed 0.1.0-1 installs remove the unused click import and leaked log handles, make run_kde_connect.sh executable and run kdeconnectd unprivileged with the actual user's HOME, XDG_RUNTIME_DIR and D-Bus session (instead of non-executable 0o644, sudo -u deck, /home/deck and /run/user/1000), track and terminate only the managed daemon on disable, display change or _unload, and repair Decky 3.3.0 child IPC EOF shutdown; isolated AMD64 private xprop/kdeconnectd stub switching, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. Live KDE Connect installation, device pairing, file transfers, real Gamescope X11/D-Bus on ARM64 Frame and worn VR remain unverified.",
+      "requiredShims": [
+        "kde-connect-user-runtime",
+        "kde-connect-ipc-eof"
+      ],
       "blockInstall": false,
       "verification": [
         "static archive",
         "local browser",
-        "fake-Frame"
+        "fake-Frame",
+        "isolated Linux backend"
       ],
       "browser": {
         "id": 74,
@@ -6740,7 +6769,7 @@
         "https://github.com/ebenbruyns/junkstore.git"
       ],
       "status": "partial",
-      "reason": "Official Decky 3.3.0 ARM64 static menu/backend calls pass; local Chromium Games/Epic navigation, About/Dependencies tabs, Back and reopen render with real Frame library metadata. Legendary is absent; dependency install, login, game operations, RSS, optional websocket and worn VR remain unverified. Existing installs need update/reinstall for script permissions.",
+      "reason": "Official Decky 3.3.0 ARM64 static menu/backend calls pass; local Chromium Games/Epic navigation, About/Dependencies tabs, Back and reopen render with real Frame library metadata. Exact managed installs now leave Decky's shared event loop and IPC tasks intact during unload (fixing the original RecursionError unload crash) and repair child IPC EOF shutdown; native AMD64 static menu actions, websocket port, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies for script permissions and clean unload. Legendary is absent; dependency install, login, game operations, RSS, optional websocket commands, adapted ARM64/Frame unload and worn VR remain unverified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -6803,6 +6832,15 @@
           "browser": "About/Dependencies, Back, close/reopen; real library projection; static ARM64 backend calls",
           "installedUnknown": "preserved as undefined; no fabricated false"
         }
+      },
+      "requiredShims": [
+        "junk-store-clean-unload",
+        "junk-store-ipc-eof"
+      ],
+      "junkStoreRuntime": {
+        "evidence": "docs/evidence/framey-junk-store-unload-2026-11-21.md",
+        "runtime": "published Decky 3.3.0 native AMD64; static menu actions and websocket teardown; actual UID 1100; network none",
+        "realFrameContacted": false
       }
     },
     {
@@ -10988,12 +11026,17 @@
         "https://github.com/aarron-lee/SimpleDeckyTDP"
       ],
       "status": "partial",
-      "reason": "Initializer succeeds; KeePass Flatpak discovery and secrets integration were not exercised.",
+      "reason": "Initializer succeeds. Exact managed 1.1.1 installs preserve the active user environment (HOME, PATH, XDG_RUNTIME_DIR, XDG_DATA_HOME, D-Bus) while clearing LD_LIBRARY_PATH for Flatpak/KeePassXC CLI calls, initialize KeypassCli.process so idle unload does not error, reject empty security tokens and newline/NUL CLI input injection, fix create_database() tuple decode errors, terminate and reap the vault child on close/_unload, and repair Decky 3.3.0 child IPC EOF shutdown; isolated AMD64 private flatpak/keepassxc-cli stub open/list/show/create/edit/remove/unload/post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. Real KeePassXC Flatpak installation, live KDBX vaults on ARM64 Frame, clipboard integration and worn VR remain unverified.",
+      "requiredShims": [
+        "deckpass-user-runtime",
+        "deckpass-ipc-eof"
+      ],
       "blockInstall": false,
       "verification": [
         "static archive",
         "local browser",
-        "fake-Frame"
+        "fake-Frame",
+        "isolated Linux backend"
       ],
       "browser": {
         "id": 121,
@@ -11980,7 +12023,7 @@
         "https://github.com/Saad-Alareqi/GamesPrefixManager"
       ],
       "status": "partial",
-      "reason": "The exact managed 1.0.1 install removes the unnecessary root flag, uses the actual user home and current Steam library paths, and bounds explicitly selected prefix deletion/backup. Ambiguous app IDs appearing in multiple rows are refused without backup or deletion. Automatic orphan cleanup is disabled: non-Steam shortcut coverage is incomplete, and unmatched prefixes are labeled Unidentified because they may still be in use. Published Decky 3.3.0 x86_64 passes disposable multi-library backup/delete and two-user, malformed/unreadable shortcut cleanup refusals. Earlier ARM64 Frame discovery and read-only listing passed under the shared lock. Local Chromium checks use only disposable prefixes. Symlink prefixes and backups containing symlinks or special files are refused. Real prefix changes, complete non-Steam names, Frame panel controls and worn VR remain unverified; existing copies need Update.",
+      "reason": "The exact managed 1.0.1 install removes the unnecessary root flag, uses the actual user home and current Steam library paths, bounds explicitly selected prefix deletion/backup, and installs the shared child IPC EOF repair so Decky can stop cleanly after a peer disconnect. Ambiguous app IDs appearing in multiple rows are refused without backup or deletion. Automatic orphan cleanup is disabled: non-Steam shortcut coverage is incomplete, and unmatched prefixes are labeled Unidentified because they may still be in use. Published Decky 3.3.0 x86_64 passes disposable multi-library backup/delete, two-user and malformed/unreadable shortcut cleanup refusals, RPC after peer EOF, restart and two clean parent-only stops; restoring the prior managed backend reproduces a forced plugin kill. Earlier ARM64 Frame discovery and read-only listing passed under the shared lock. Local Chromium checks use only disposable prefixes. Symlink prefixes and backups containing symlinks or special files are refused. Fresh hosted architecture qualification of this IPC repair is pending. Real prefix changes, complete non-Steam names, Frame panel controls and worn VR remain unverified; existing copies need Update/reinstall.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -12012,10 +12055,11 @@
         "result": "installed-removed"
       },
       "requiredShims": [
-        "prefix-manager-user-paths"
+        "prefix-manager-user-paths",
+        "prefix-manager-101-ipc-eof"
       ],
       "missingShimStatus": "broken",
-      "runtimeEvidence": "docs/evidence/framey-prefix-manager-2026-10-29.md"
+      "runtimeEvidence": "docs/evidence/framey-prefix-manager-101-child-ipc-2026-11-21.md"
     },
     {
       "id": 131,
@@ -13265,12 +13309,17 @@
         "https://github.com/moi952/decky-proton-launch.git"
       ],
       "status": "partial",
-      "reason": "Initializer succeeds; Proton wrapper installation and launch changes were not run.",
+      "reason": "Initializer succeeds. Exact managed 0.9.0 installs route launch logs to private ~/.config/decky-proton-launch/proton-launch.log instead of shared /tmp/proton-launch.log, validate positive integer app IDs, shell-identifier variable names and single-line values in profile writes, refuse symlinks and unowned existing ~/proton-launch scripts, restrict wrapper/profile permissions to owner-only (0o700/0o600), and repair Decky 3.3.0 child IPC EOF shutdown; isolated AMD64 private wrapper execution, injection/unowned-script refusals, private log reads, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. Live Steam localconfig/shortcuts edits, real Proton game launches on ARM64 Frame and worn VR remain unverified.",
+      "requiredShims": [
+        "proton-launch-safe-profiles",
+        "proton-launch-ipc-eof"
+      ],
       "blockInstall": false,
       "verification": [
         "static archive",
         "local browser",
-        "fake-Frame"
+        "fake-Frame",
+        "isolated Linux backend"
       ],
       "browser": {
         "id": 137,
@@ -13877,7 +13926,7 @@
         "https://github.com/allmazz/decky-volume-mixer.git"
       ],
       "status": "works",
-      "reason": "Per-app discovery and numeric volume changes pass in local Chromium through real Decky 3.3.0 ARM64 on the Frame audio session, independently read back on a silent test stream. Filters persist on amd64; ARM64 filter persistence, Reset, internal audio nodes, audible output and worn VR unverified.",
+      "reason": "Per-app discovery and numeric volume changes passed historically in local Chromium through real Decky 3.3.0 ARM64 on the Frame audio session, independently read back on a silent test stream. Exact managed installs now repair child IPC EOF shutdown; native AMD64 private PipeWire stream volume, regex filter rejection/persistence, boost limit, Reset, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. This adapted backend on ARM64/Frame, internal audio nodes, audible output and worn VR remain unverified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -13927,6 +13976,14 @@
         "evidence": "docs/evidence/framey-audio-backends-2026-10-26.json",
         "audio": "private silent virtual targets",
         "realFrame": false
+      },
+      "requiredShims": [
+        "mixer-ipc-eof"
+      ],
+      "mixerRuntime": {
+        "evidence": "docs/evidence/framey-mixer-child-ipc-2026-11-21.md",
+        "runtime": "published Decky 3.3.0 native AMD64; private silent PipeWire/WirePlumber streams and D-Bus; actual UID 1100; no PULSE_SERVER override",
+        "realFrameContacted": false
       }
     },
     {

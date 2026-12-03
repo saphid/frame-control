@@ -177,10 +177,13 @@ class Compatibility(unittest.TestCase):
     def test_old_prefix_manager_copy_requires_user_service_adaptation(self):
         plugin = next(p for p in json.loads(compatibility.DATA.read_text())['plugins'] if p['id'] == 130)
         old = dict(storeId=130, version=plugin['version'], sha256=plugin['sha256'])
-        updated = dict(old, compatShims=['prefix-manager-user-paths'])
-        result = frame_decky.status(lambda *a, **k: json.dumps({'plugins': [old, updated]}))['plugins']
-        self.assertEqual([p['compatibility']['status'] for p in result], ['broken', 'partial'])
+        paths_only = dict(old, compatShims=['prefix-manager-user-paths'])
+        updated = dict(old, compatShims=['prefix-manager-user-paths', 'prefix-manager-101-ipc-eof'])
+        result = frame_decky.status(lambda *a, **k: json.dumps({'plugins': [old, paths_only, updated]}))['plugins']
+        self.assertEqual([p['compatibility']['status'] for p in result], ['broken', 'broken', 'partial'])
         self.assertIn('Update or reinstall', result[0]['compatibility']['reason'])
+        self.assertIn('Update or reinstall', result[1]['compatibility']['reason'])
+        self.assertNotIn('Update or reinstall', result[2]['compatibility']['reason'])
 
     def test_old_nonsteam_badges_copy_requires_user_paths_and_child_ipc_repair(self):
         record = next(p for p in json.loads(compatibility.DATA.read_text())['plugins'] if p['id'] == 133)
@@ -362,3 +365,11 @@ class Compatibility(unittest.TestCase):
     def test_missing_audit_data_is_unverified(self):
         with patch.object(compatibility, 'DATA', Path('/nonexistent/framey-audit.json')):
             self.assertEqual(compatibility.lookup(12, 'a'*64, '1.0')['status'], 'unverified')
+
+    def test_lookup_returns_isolated_verification_copy(self):
+        record = json.loads(compatibility.DATA.read_text(encoding='utf-8'))['plugins'][0]
+        first = compatibility.lookup(record['id'], record['sha256'], record['version'])
+        original = list(first['verification'])
+        first['verification'].append('mutated-by-caller')
+        second = compatibility.lookup(record['id'], record['sha256'], record['version'])
+        self.assertEqual(second['verification'], original)

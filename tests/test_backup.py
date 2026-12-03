@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'ui'))
@@ -306,6 +307,89 @@ class Remote(unittest.TestCase):
         self.assertEqual(result['written'], 0)
         self.assertEqual(result['held'], {'refused': 1, 'reference': 1})
 
+    def test_restore_cleans_part_file_on_failure_and_enforces_max_file(self):
+        manifest(self.home, 1234, 'Test Game')
+        save = USER % 1234 + '/AppData/Roaming/Studio/Game/save1.dat'
+        write(self.home, save, b'current save')
+        with patch.object(remote.shutil, 'copy2', side_effect=OSError('No space left on device')):
+            with self.assertRaises(OSError):
+                remote.restore('saves:1234', '20261023-120000', self.archive([(save, b'restored save')]))
+        self.assertEqual((self.home / save).read_bytes(), b'current save')
+        self.assertEqual([p.name for p in (self.home / save).parent.iterdir() if p.name.endswith('.part')], [])
+
+        new_save = USER % 1234 + '/Documents/new.sav'
+        with patch.object(remote.os, 'replace', side_effect=OSError('Permission denied')):
+            with self.assertRaises(OSError):
+                remote.restore('saves:1234', '20261023-120000', self.archive([(new_save, b'new bytes')]))
+        self.assertFalse((self.home / new_save).exists())
+        self.assertEqual([p.name for p in (self.home / new_save).parent.iterdir() if p.name.endswith('.part')], [])
+
+        with patch.object(remote, 'MAX_FILE', 4):
+            with self.assertRaisesRegex(ValueError, 'too big'):
+                remote.restore('saves:1234', '20261023-120000', self.archive([(new_save, b'12345')]))
+        self.assertFalse((self.home / new_save).exists())
+
+    def test_safe_rel_target_status_check_and_restore_guard_control_chars_and_malformed_inputs(self):
+        for bad in ('dir/bad\nfile', 'dir/bad\x01file', 'dir/bad\x7ffile'):
+            self.assertFalse(remote.safe_rel(bad), repr(bad))
+        self.assertEqual(remote.target_status('saves:1234', 123), 'refused')
+        self.assertEqual(remote.target_status('saves:1234', None), 'refused')
+        self.assertEqual(remote.check('not-a-dict'), {'parts': []})
+        checked = remote.check({'parts': ['bogus', {'id': 'saves:1234', 'files': 'not-a-list'},
+                                          {'id': 'saves:1234', 'files': [123]}]})
+        self.assertEqual([p['status'] for p in checked['parts']], ['empty', 'refused'])
+        with self.assertRaises(ValueError):
+            remote.restore(123, '20261023-120000', io.BytesIO())
+        with self.assertRaises(ValueError):
+            remote.restore('saves:1234', 123, io.BytesIO())
+
+        manifest(self.home, 1234, 'Test Game')
+        (self.home / (USER % 1234)).mkdir(parents=True)
+        save = USER % 1234 + '/Documents/new.sav'
+        with patch.object(tarfile.TarFile, 'extractfile', return_value=None):
+            with self.assertRaises(ValueError):
+                remote.restore('saves:1234', '20261023-120000', self.archive([(save, b'data')]))
+
+    def test_remote_text_reads_and_systemctl_use_utf8_and_main_catches_zlib_error(self):
+        manifest(self.home, 1234, 'Test Game')
+        os_rel = write(self.home, 'os-release', 'BUILD_ID=1\n')
+        sddm = write(self.home, 'sddm.conf', 'Session=gamescope.desktop\n')
+        orig_read = Path.read_text
+        seen = []
+
+        def tracked_read(path_self, *args, **kwargs):
+            if path_self.name in ('appmanifest_1234.acf', 'os-release', 'sddm.conf'):
+                seen.append((path_self.name, kwargs.get('encoding'), kwargs.get('errors')))
+            return orig_read(path_self, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', tracked_read), \
+                patch.dict(os.environ, {'FRAME_BACKUP_OS_RELEASE': str(os_rel)}), \
+                patch.object(remote, 'SDDM_CONFS', (str(sddm),)), \
+                patch.object(remote, '_session_target', return_value='unknown'), \
+                patch.object(remote, '_running', return_value=False), \
+                patch.object(remote.shutil, 'which', return_value=None):
+            self.assertEqual(remote.game_name('1234'), 'Test Game')
+            self.assertEqual(remote.os_release()['BUILD_ID'], '1')
+            remote.session()
+        self.assertEqual(seen, [
+            ('appmanifest_1234.acf', 'utf-8', 'replace'),
+            ('os-release', 'utf-8', 'replace'),
+            ('sddm.conf', 'utf-8', 'replace'),
+        ])
+
+        with patch.object(remote.os, 'getuid', return_value=1000, create=True), \
+                patch.object(remote.subprocess, 'run',
+                             return_value=subprocess.CompletedProcess([], 0, 'LoadState=not-found\n', '')) as run:
+            remote._session_target('gamescope-session.target')
+        self.assertEqual(run.call_args.kwargs.get('encoding'), 'utf-8')
+        self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
+
+        for err in (zlib.error('corrupt deflate'), EOFError('truncated')):
+            with patch.object(remote, 'restore', side_effect=err), \
+                    patch.object(remote.sys, 'stderr', io.StringIO()) as stderr:
+                self.assertEqual(remote.main(['restore', 'saves:1234', '20261023-120000']), 1)
+                self.assertTrue(stderr.getvalue().strip())
+
 
 class Session(unittest.TestCase):
     def state(self, targets, running=(), configured=None):
@@ -413,6 +497,27 @@ class Session(unittest.TestCase):
                         '/bin/sh -c pgrep -f steamos-nested-desktop',
                         '/usr/bin/steamos-nested-desktop-other'):
             self.assertIsNone(re.search(pattern, command), command)
+
+    def test_sddm_dropin_without_session_key_falls_back_to_base_conf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            override = write(folder, 'zz-steamos-autologin.conf', '[Autologin]\nRelogin=false\n')
+            base = write(folder, 'steamos.conf', '[Autologin]\nSession=gamescope-wayland.desktop\n')
+            with patch.object(remote, 'SDDM_CONFS', (str(override), str(base))), \
+                    patch.object(remote, '_session_target', return_value='unknown'), \
+                    patch.object(remote, '_running', return_value=False), \
+                    patch.object(remote.shutil, 'which', return_value=None):
+                state = remote.session()
+            self.assertEqual(state['configured'], 'gamescope-wayland.desktop')
+            self.assertEqual(state['config_file'], str(base))
+
+            override.write_text('[Autologin]\nSession=\nUser=deck\n')
+            with patch.object(remote, 'SDDM_CONFS', (str(override), str(base))), \
+                    patch.object(remote, '_session_target', return_value='unknown'), \
+                    patch.object(remote, '_running', return_value=False), \
+                    patch.object(remote.shutil, 'which', return_value=None):
+                cleared = remote.session()
+            self.assertIsNone(cleared['configured'])
+            self.assertEqual(cleared['config_file'], str(override))
 
 
 def fake_ssh(home, os_release):
@@ -564,6 +669,210 @@ class Local(unittest.TestCase):
         self.assertEqual([b['name'] for b in listed], ['2026-10-23-120000'])
         self.assertEqual(listed[0]['build'], '20260925.6191901')
 
+    def test_restore_plan_and_restore_survive_android_unavailable_and_deduplicate_ids(self):
+        self.make()
+        self.reset()
+        manifest(self.home, 1234, 'Test Game')
+        (self.home / (USER % 1234)).mkdir(parents=True)
+        with patch.object(android, 'list_apps', side_effect=android.FrameError('Android container is not running')):
+            plan = {p['id']: p for p in backup.restore_plan('2026-10-23-120000')['parts']}
+            self.assertEqual(plan['saves:1234']['status'], 'ok')
+            self.assertEqual(plan['android:org.example.game']['status'], 'unavailable')
+            self.assertEqual(plan['android:org.example.game']['reason'], 'Android container is not running')
+            result = backup.restore(
+                '2026-10-23-120000',
+                ['saves:1234', 'saves:1234', 'android:org.example.game'],
+                confirmed=True,
+            )
+        self.assertEqual([r['id'] for r in result['restored']], ['saves:1234'])
+        self.assertEqual(len(result['skipped']), 1)
+        self.assertEqual(result['skipped'][0]['id'], 'android:org.example.game')
+        self.assertEqual(result['skipped'][0]['reason'], 'Android container is not running')
+        self.assertEqual((self.home / (USER % 1234) / 'AppData/Roaming/Studio/Game/save1.dat').read_bytes(), b'save one')
+
+    def test_failed_android_backup_removes_partial_archive_from_completed_backup(self):
+        def partial_then_fail(pkg, dest):
+            Path(dest).write_bytes(b'partial-android-data')
+            raise android.FrameError('adb stream cut off')
+
+        with patch.object(backup.time, 'strftime', return_value='2026-10-23-120001'), \
+                patch.object(android, 'list_apps',
+                             return_value=[{'package': 'org.example.broken', 'label': 'Broken', 'running': False}]), \
+                patch.object(android, 'backup_data', side_effect=partial_then_fail):
+            result = backup.backup(kinds=['saves', 'android'])
+        folder = Path(result['path'])
+        self.assertFalse((folder / 'android' / 'org.example.broken.tar.gz').exists())
+        self.assertEqual([s['id'] for s in result['skipped']], ['android:org.example.broken'])
+
+    def test_text_io_uses_utf8_encoding(self):
+        orig_read = Path.read_text
+        orig_write = Path.write_text
+        seen = []
+
+        def tracked_read(path_self, *args, **kwargs):
+            if path_self == backup.REMOTE or path_self.name == 'manifest.json':
+                seen.append(('read', path_self.name, kwargs.get('encoding')))
+            return orig_read(path_self, *args, **kwargs)
+
+        def tracked_write(path_self, *args, **kwargs):
+            if path_self.name == 'manifest.json':
+                seen.append(('write', path_self.name, kwargs.get('encoding')))
+            return orig_write(path_self, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', tracked_read), patch.object(Path, 'write_text', tracked_write):
+            backup.remote_command('plan')
+            self.make()
+            backup.read_manifest('2026-10-23-120000')
+        self.assertTrue(any(op == 'read' and name == 'frame_backup_remote.py' for op, name, _ in seen))
+        self.assertTrue(any(op == 'write' and name == 'manifest.json' for op, name, _ in seen))
+        self.assertTrue(any(op == 'read' and name == 'manifest.json' for op, name, _ in seen))
+        for op, name, enc in seen:
+            self.assertEqual(enc, 'utf-8', (op, name, enc))
+
+    def test_remote_json_rejects_non_dict_payloads(self):
+        for payload in (b'[]', b'"ok"', b'123', b'null', b'true'):
+            with patch.object(backup, '_ssh', return_value=payload):
+                with self.assertRaisesRegex(backup.BackupError, 'unexpected answer'):
+                    backup.remote_json('plan')
+
+    def test_inspect_archive_guards_control_chars_none_stream_and_zlib_error(self):
+        for bad_name in ('dir/bad\x01name.dat', 'dir/bad\nname.dat', 'dir/bad\x7fname.dat'):
+            archive = self.store / 'ctrl.tar.gz'
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(str(archive), 'w:gz') as tar:
+                info = tarfile.TarInfo(bad_name)
+                info.size = 2
+                tar.addfile(info, io.BytesIO(b'hi'))
+            with self.assertRaisesRegex(backup.BackupError, 'unsafe entry'):
+                backup.inspect_archive(archive)
+
+        good = self.store / 'good.tar.gz'
+        with tarfile.open(str(good), 'w:gz') as tar:
+            info = tarfile.TarInfo('a/b.dat')
+            info.size = 4
+            tar.addfile(info, io.BytesIO(b'data'))
+
+        with patch.object(tarfile.TarFile, 'extractfile', return_value=None):
+            with self.assertRaisesRegex(backup.BackupError, 'could not read'):
+                backup.inspect_archive(good)
+
+        class ExplodingStream(io.BytesIO):
+            def read(self, *args, **kwargs):
+                raise zlib.error('corrupt deflate stream')
+
+        with patch.object(tarfile.TarFile, 'extractfile', return_value=ExplodingStream(b'data')):
+            with self.assertRaisesRegex(backup.BackupError, 'could not read'):
+                backup.inspect_archive(good)
+
+        closed = []
+        orig_extract = tarfile.TarFile.extractfile
+
+        class TrackedStream:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def read(self, n=-1):
+                return self._inner.read(n)
+
+            def close(self):
+                closed.append(True)
+                self._inner.close()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+
+        with patch.object(tarfile.TarFile, 'extractfile',
+                          side_effect=lambda tf, m: TrackedStream(orig_extract(tf, m)),
+                          autospec=True):
+            files = backup.inspect_archive(good)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(closed, [True])
+
+    def test_read_manifest_rejects_bool_format_and_missing_or_mismatched_kind(self):
+        self.make()
+        path = self.store / '2026-10-23-120000' / 'manifest.json'
+        original = json.loads(path.read_text(encoding='utf-8'))
+
+        bool_fmt = dict(original, format=True)
+        path.write_text(json.dumps(bool_fmt), encoding='utf-8')
+        with self.assertRaises(backup.BackupError):
+            backup.read_manifest('2026-10-23-120000')
+
+        missing_kind = json.loads(json.dumps(original))
+        del missing_kind['parts'][0]['kind']
+        path.write_text(json.dumps(missing_kind), encoding='utf-8')
+        with self.assertRaises(backup.BackupError):
+            backup.read_manifest('2026-10-23-120000')
+
+        wrong_kind = json.loads(json.dumps(original))
+        wrong_kind['parts'][0]['kind'] = 'android'
+        path.write_text(json.dumps(wrong_kind), encoding='utf-8')
+        with self.assertRaises(backup.BackupError):
+            backup.read_manifest('2026-10-23-120000')
+
+    def test_list_backups_restore_plan_and_restore_tolerate_malformed_optional_fields(self):
+        self.make()
+        path = self.store / '2026-10-23-120000' / 'manifest.json'
+        m = json.loads(path.read_text(encoding='utf-8'))
+        m['headset'] = 'not-a-dict'
+        m['parts'] = [m['parts'][0], m['parts'][1]]
+        m['parts'][0]['archive_bytes'] = 'bad'
+        m['parts'][0]['label'] = None
+        m['parts'][0]['files'] = ['not-a-dict', {'no_path': 1}, {'path': 'a/b.dat'}]
+        m['parts'][1]['archive_bytes'] = True
+        path.write_text(json.dumps(m), encoding='utf-8')
+
+        listed = backup.list_backups()['backups']
+        self.assertEqual(len(listed), 1)
+        self.assertIsNone(listed[0]['build'])
+        self.assertIsNone(listed[0]['headset'])
+        self.assertEqual(listed[0]['bytes'], 0)
+
+        seen_check = {}
+
+        def fake_remote_json(cmd, *args, src=None, timeout=120):
+            if cmd == 'check':
+                seen_check['payload'] = json.loads(src.decode('utf-8'))
+                return {'parts': ['bogus', {'id': 'saves:1234', 'status': 'ok', 'replace': 1, 'new': 0, 'held': {}}]}
+            return {'restored': 1}
+
+        stages = []
+        with patch.object(backup, 'remote_json', side_effect=fake_remote_json):
+            plan = backup.restore_plan('2026-10-23-120000')
+            self.assertEqual(seen_check['payload']['parts'][0]['files'], ['a/b.dat'])
+            self.assertEqual(plan['parts'][0]['status'], 'ok')
+            result = backup.restore('2026-10-23-120000', ['saves:1234'], confirmed=True,
+                                    report=lambda stage, pct=None: stages.append(stage))
+        self.assertEqual(stages, ['Restoring saves:1234'])
+        self.assertEqual(result['restored'][0]['label'], 'saves:1234')
+
+        with patch.object(backup, 'restore_plan',
+                          return_value={'parts': [{'id': 'saves:1234', 'kind': 'saves', 'label': None, 'status': 'ok'}]}), \
+                patch('builtins.open', side_effect=OSError('vanished')):
+            result = backup.restore('2026-10-23-120000', ['saves:1234'], confirmed=True)
+        self.assertEqual(result['restored'], [])
+        self.assertEqual(result['skipped'][0]['id'], 'saves:1234')
+        self.assertIn('vanished', result['skipped'][0]['reason'])
+
+    def test_backup_guards_invalid_kinds_and_existing_staging_dir(self):
+        for bad_kinds in (None, 123, 'saves', True):
+            with self.assertRaisesRegex(backup.BackupError, 'choose something'):
+                backup.backup(kinds=bad_kinds)
+
+        self.store.mkdir(parents=True, exist_ok=True)
+        existing_staging = self.store / '.2026-10-23-120000.partial'
+        existing_staging.mkdir()
+        sentinel = existing_staging / 'keep.txt'
+        sentinel.write_text('keep', encoding='utf-8')
+        with patch.object(backup.time, 'strftime', return_value='2026-10-23-120000'), \
+                patch.object(android, 'list_apps', return_value=[]):
+            with self.assertRaisesRegex(backup.BackupError, 'try again'):
+                backup.backup(kinds=['saves'])
+        self.assertTrue(sentinel.exists())
+
 
 class Ssh(unittest.TestCase):
     def test_bytes_go_as_input_and_files_as_stdin(self):
@@ -639,6 +948,100 @@ class Endpoint(unittest.TestCase):
             with patch.object(server, 'LOCAL', True):
                 with self.assertRaises(server.Failure):
                     server.backup_action({'action': 'list'})
+
+
+class Hardening(unittest.TestCase):
+    def test_ascii_only_backup_names_parts_and_remote_ids(self):
+        with self.assertRaises(backup.BackupError):
+            backup.backup_path('٢٠٢٦-١٠-٢٣-١٢٠٠٠٠')
+        self.assertIsNone(backup.PART.fullmatch('saves:١٢٣٤'))
+        self.assertIsNone(backup.PART.fullmatch('android:com.example.ü'))
+        self.assertIsNone(remote.part_roots('saves:١٢٣٤'))
+        self.assertEqual(
+            remote.restore_roots('settings:steam', f'{remote.STEAM}/userdata/١٢٣/241100/remote/controller_config/a.vdf'),
+            (),
+        )
+        with self.assertRaisesRegex(ValueError, 'bad restore stamp'):
+            remote.restore('saves:linux', '٢٠٢٦١٠٢٣-١٢٠٠٠٠', io.BytesIO())
+
+    def test_backup_handles_non_list_skipped_and_invalid_android_package_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / 'backups'
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+                info = tarfile.TarInfo('.config/unity3d/Game/save.dat')
+                info.size = 4
+                tar.addfile(info, io.BytesIO(b'data'))
+            archive_bytes = buf.getvalue()
+
+            def fake_remote_json(cmd, *args, **kwargs):
+                return {'build': '1', 'version': '1', 'parts': [
+                    {'id': 'saves:linux', 'kind': 'saves', 'label': 'Linux', 'skipped': None}
+                ]}
+
+            def fake_ssh_pack(command, src=None, dst=None, timeout=1800):
+                dst.write(archive_bytes)
+                return None
+
+            with patch.dict(os.environ, FRAME_BACKUP_DIR=str(store)), \
+                    patch.object(backup, 'remote_json', side_effect=fake_remote_json), \
+                    patch.object(backup, '_ssh', side_effect=fake_ssh_pack), \
+                    patch.object(android, 'list_apps', return_value=[
+                        {'package': '../evil', 'label': 'Bad', 'running': False}
+                    ]), \
+                    patch.object(backup.time, 'strftime', side_effect=lambda f: '2026-10-23-120001' if f == '%Y-%m-%d-%H%M%S' else '2026-10-23T12:00:01+0000'):
+                res = backup.backup(kinds=('saves', 'android'))
+                _, manifest_data = backup.read_manifest('2026-10-23-120001')
+            self.assertEqual(res['parts'], 1)
+            self.assertTrue(any(s['id'] == 'android:../evil' for s in res['skipped']))
+            self.assertEqual([p['id'] for p in manifest_data['parts']], ['saves:linux'])
+
+    def test_restore_plan_ignores_unhashable_remote_id_and_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / 'backups'
+            folder = store / '2026-10-23-120002'
+            (folder / 'saves').mkdir(parents=True)
+            archive = folder / 'saves' / 'saves-linux.tar.gz'
+            archive.write_bytes(b'dummy')
+            manifest_data = {
+                'format': backup.FORMAT,
+                'parts': [{
+                    'id': 'saves:linux', 'kind': 'saves', 'label': 'Linux',
+                    'archive': 'saves/saves-linux.tar.gz', 'sha256': backup._sha256(archive),
+                    'files': [{'path': '.config/unity3d/Game/save.dat'}],
+                }],
+            }
+            (folder / 'manifest.json').write_text(json.dumps(manifest_data), encoding='utf-8')
+            with patch.dict(os.environ, FRAME_BACKUP_DIR=str(store)), \
+                    patch.object(backup, 'remote_json', return_value={'parts': [
+                        {'id': ['bad'], 'status': 'ok'},
+                        {'id': 'saves:linux', 'status': ['bad']},
+                    ]}):
+                plan = backup.restore_plan('2026-10-23-120002')
+            self.assertEqual(plan['parts'][0]['status'], 'unknown')
+
+    def test_remote_restore_bounds_spool_and_tolerates_overflow_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with patch.object(remote, 'HOME', home), patch.object(remote, 'MAX_PART', 64):
+                with self.assertRaisesRegex(ValueError, 'too big'):
+                    remote.restore('saves:linux', '20261023-120000', io.BytesIO(b'x' * 128))
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+                info = tarfile.TarInfo('.config/unity3d/Game/save.dat')
+                info.size = 4
+                tar.addfile(info, io.BytesIO(b'data'))
+            buf.seek(0)
+            with patch.object(remote, 'HOME', home), \
+                    patch.object(remote.os, 'utime', side_effect=OverflowError('mtime too large')):
+                res = remote.restore('saves:linux', '20261023-120000', buf)
+            self.assertEqual(res['written'], 1)
+            self.assertEqual((home / '.config/unity3d/Game/save.dat').read_bytes(), b'data')
+
+    def test_remote_running_passes_timeout_and_handles_timeout_expired(self):
+        with patch.object(remote.subprocess, 'call', side_effect=subprocess.TimeoutExpired(['pgrep'], 5)) as call:
+            self.assertFalse(remote._running('gamescope'))
+        self.assertEqual(call.call_args.kwargs.get('timeout'), 5)
 
 
 if __name__ == '__main__':

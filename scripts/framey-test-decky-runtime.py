@@ -100,6 +100,7 @@ def main():
     data, digest = loader_bytes(args.loader)
     tag = 'framey-decky-runtime:'+uuid.uuid4().hex[:12]
     inputs = ['scripts/framey-test-decky-runtime.py', 'ui/framey_decky_ipc.py', 'tests/decky-runtime/check.py',
+              'tests/decky-runtime/pause_games_private.py',
               'ui/framey_discord_lifecycle.py', 'tests/decky-runtime/discord_private.py',
               'tests/decky-runtime/runtime_console.py', 'tests/decky-runtime/timer_lifecycle.py',
               'tests/decky-runtime/alarme_lifecycle.py',
@@ -134,11 +135,18 @@ def main():
               'tests/decky-runtime/surround_private.py', 'ui/framey_surround.py',
               'tests/decky-runtime/surround_route_diagnostic.py',
               'tests/decky-runtime/volume_mixer_private.py',
+              'tests/decky-runtime/volume_boost_private.py',
+              'tests/decky-runtime/tailscale_control_private.py',
+              'tests/decky-runtime/junk_store_private.py',
+              'tests/decky-runtime/kde_connect_private.py',
+              'tests/decky-runtime/deckpass_private.py',
+              'tests/decky-runtime/proton_launch_private.py',
               'tests/decky-runtime/animation_private.py', 'ui/framey_animation_overrides.py',
               'tests/decky-runtime/Containerfile', 'tests/decky-runtime/cases.json',
               'tests/decky-runtime/mangopeel.py',
               'tests/framey_official.py', 'ui/frame_decky_store.py',
               'tests/decky-runtime/playtime_private.py',
+              'tests/decky-runtime/mixer_private.py',
               'tests/decky-runtime/ludusavi_private.py',
               'tests/decky-runtime/notebook_pages.py',
               'tests/decky-runtime/protondb_private.py',
@@ -166,10 +174,25 @@ def main():
             loader.chmod(0o644)  # Private container user copies/chmods its own executable.
             probes = [(case['id'], case.get('version'), None) for case in cases] + [
                 (plugin_id, None, negative) for plugin_id, negative in [
+                    (13, '--reproduce-pause-games-unload-regression'),
+                    (66, '--reproduce-playtime-unload-regression'),
+                    (144, '--reproduce-mixer-unload-regression'),
                     (19, '--reproduce-notebook-unload-regression'),
                     (23, '--reproduce-animation-unload-regression'),
                     (143, '--reproduce-desktop-apps-unload-regression'),
                     (38, '--reproduce-volume-mixer-user-regression'),
+                    (58, '--reproduce-volume-boost-user-regression'),
+                    (58, '--reproduce-volume-boost-unload-regression'),
+                    (43, '--reproduce-tailscale-runtime-regression'),
+                    (43, '--reproduce-tailscale-unload-regression'),
+                    (84, '--reproduce-junk-store-unload-regression'),
+                    (84, '--reproduce-junk-store-ipc-regression'),
+                    (74, '--reproduce-kde-connect-runtime-regression'),
+                    (74, '--reproduce-kde-connect-ipc-regression'),
+                    (121, '--reproduce-deckpass-runtime-regression'),
+                    (121, '--reproduce-deckpass-ipc-regression'),
+                    (137, '--reproduce-proton-launch-safety-regression'),
+                    (137, '--reproduce-proton-launch-ipc-regression'),
                     (131, '--reproduce-download-all-unload-regression'),
                     (125, '--reproduce-localsend-unload-regression'),
                     (123, '--reproduce-steam-status-unload-regression'),
@@ -209,6 +232,7 @@ def main():
             if args.terminal_candidate:
                 probes = [(65, None, '--terminal-candidate')]
             if args.case is None or args.case == 130:
+                probes.append((130, None, '--reproduce-prefix-manager-101-unload-regression'))
                 probes.append((130, '1.0.2', '--reproduce-prefix-manager-102-unload-regression'))
             for plugin_id, version, negative in probes:
                 name = 'framey-decky-'+uuid.uuid4().hex[:12]
@@ -219,7 +243,7 @@ def main():
                     '--mount', f'type=bind,source={ROOT},target=/repo,readonly',
                     '--mount', f'type=bind,source={loader},target=/input/PluginLoader,readonly',
                     ]
-                if plugin_id in (19, 50, 79, 143) and negative:
+                if plugin_id in (13, 19, 50, 66, 79, 143) and negative:
                     # The original EOF spin allocates tasks without yielding.
                     # Keep this negative below OOM pressure until Decky's own
                     # five-second forced-stop deadline proves the regression.

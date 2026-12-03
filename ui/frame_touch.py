@@ -24,6 +24,7 @@ Standard library only (ctypes for libei), like the rest of what runs on the Fram
 """
 import ctypes
 import json
+import math
 import os
 import re
 import select
@@ -75,12 +76,17 @@ def budget(limit=TOOL_TIMEOUT):
     return min(limit, left)
 
 
+def _ascii_digits(value):
+    return isinstance(value, str) and value.isascii() and value.isdigit()
+
+
 def read_props(display, limit=TOOL_TIMEOUT):
     """gamescope's root properties on one display, in one xprop call: {name: [values]} for
     those the display has, {} if none (or xprop didn't answer)."""
     try:
         out = subprocess.run(["xprop", "-root", *PROPS], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, timeout=budget(limit)).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=budget(limit)).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     props = {}
@@ -88,7 +94,7 @@ def read_props(display, limit=TOOL_TIMEOUT):
         name, sep, values = line.partition("=")
         name = name.split("(", 1)[0].strip()
         if sep and name in PROPS:
-            props[name] = [int(v) for v in values.replace(",", " ").split() if v.isdigit()]
+            props[name] = [int(v) for v in values.replace(",", " ").split() if _ascii_digits(v)]
     return props
 
 
@@ -97,7 +103,8 @@ def window_info(display, window):
     try:
         which = ["-root"] if window == "root" else ["-id", str(window)]
         out = subprocess.run(["xwininfo", *which], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, timeout=budget()).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=budget()).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     if "IsViewable" not in out:
@@ -110,8 +117,11 @@ def window_info(display, window):
         for key, field in (("Absolute upper-left X:", "x"), ("Absolute upper-left Y:", "y"),
                            ("Width:", "width"), ("Height:", "height")):
             if line.startswith(key):
-                info[field] = int(line.split(":", 1)[1])
-    return info if "width" in info else None
+                try:
+                    info[field] = int(line.split(":", 1)[1])
+                except ValueError:
+                    return None
+    return info if info.get("width", 0) > 0 and info.get("height", 0) > 0 else None
 
 
 def displays():
@@ -120,12 +130,12 @@ def displays():
     build stops sharing /tmp/.X11-unix with SSH sessions."""
     found = set()
     try:
-        found.update(int(n[1:]) for n in os.listdir("/tmp/.X11-unix") if n[:1] == "X" and n[1:].isdigit())
+        found.update(int(n[1:]) for n in os.listdir("/tmp/.X11-unix") if n[:1] == "X" and _ascii_digits(n[1:]))
     except OSError:
         pass
     try:
-        with open("/proc/net/unix") as f:
-            found.update(int(n) for n in re.findall(r"@/tmp/\.X11-unix/X(\d+)", f.read()))
+        with open("/proc/net/unix", encoding="utf-8", errors="replace") as f:
+            found.update(int(n) for n in re.findall(r"@/tmp/\.X11-unix/X(\d+)", f.read(), re.ASCII))
     except OSError:
         pass
     return [f":{n}" for n in sorted(found)]
@@ -166,11 +176,12 @@ def gamescope():
 def window_pid(display, window):
     try:
         out = subprocess.run(["xprop", "-id", str(window), "_NET_WM_PID"], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, timeout=budget()).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=budget()).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     value = out.rsplit("=", 1)[-1].strip() if "=" in out else ""
-    return int(value) if value.isdigit() else None
+    return int(value) if _ascii_digits(value) else None
 
 
 def locate(window, pid):
@@ -283,12 +294,12 @@ DESKTOP = ("plasmashell", "kwin_wayland", "kwin_wayland_wrapper", "holo-nested-d
 def desktop_running():
     """Whether the headset's Linux desktop (the nested Plasma session) is running."""
     try:
-        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        pids = [p for p in os.listdir("/proc") if _ascii_digits(p)]
     except OSError:
         return False
     for pid in pids:
         try:
-            with open(f"/proc/{pid}/comm") as f:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
                 if f.read().strip() in DESKTOP:
                     return True
         except OSError:
@@ -329,9 +340,14 @@ def to_root(panel, fx, fy):
     """
     rw, rh = panel["root"]
     w, h = panel["width"], panel["height"]
+    for val in (rw, rh, w, h, fx, fy):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("invalid panel geometry or coordinates")
+    if w <= 0 or h <= 0 or rw <= 0 or rh <= 0:
+        raise ValueError("invalid panel geometry")
     s = min(rw / w, rh / h)
     ox, oy = (rw - w * s) / 2, (rh - h * s) / 2
-    fx, fy = min(max(fx, 0.0), 1.0), min(max(fy, 0.0), 1.0)
+    fx, fy = min(max(float(fx), 0.0), 1.0), min(max(float(fy), 0.0), 1.0)
     return ox + fx * (w * s - 1), oy + fy * (h * s - 1)
 
 
@@ -367,8 +383,12 @@ class Gamescope:
     def __init__(self):
         self.L = L = libei()
         self.ei = L.ei_new_sender(None)
+        if not self.ei:
+            raise RuntimeError("Couldn't initialize gamescope input sender")
         L.ei_configure_name(self.ei, b"Frame Control")
         if L.ei_setup_backend_socket(self.ei, SOCKET.format(uid=os.getuid()).encode()) != 0:
+            L.ei_unref(self.ei)
+            self.ei = None
             raise RuntimeError("Couldn't reach gamescope's input socket. Is the headset on?")
         self.fd = L.ei_get_fd(self.ei)
         self.device, self.sequence, self.held, self.keys, self.alive = None, 0, set(), set(), True
@@ -406,8 +426,8 @@ class Gamescope:
             self.L.ei_event_unref(ev)
 
     def wait_ready(self, timeout=5):
-        end = time.time() + timeout
-        while self.device is None and time.time() < end:
+        end = time.monotonic() + timeout
+        while self.device is None and time.monotonic() < end:
             if not self.pump(0.1):
                 break
         if self.device is None:
@@ -459,11 +479,23 @@ class Gamescope:
 
     def release_all(self):
         """Let go of every button and key still down, so nothing stays held in the headset."""
+        if self.device is None:
+            return
         for code in list(self.held):
             name = next(n for n, c in BUTTONS.items() if c == code)
             self.button(name, False)
         for code in list(self.keys):
             self.key(code, False)
+
+    def close(self):
+        try:
+            if self.device is not None:
+                self.release_all()
+        finally:
+            if self.ei:
+                self.L.ei_unref(self.ei)
+                self.ei = None
+            self.device = None
 
 
 # ---- events from the server --------------------------------------------------------
@@ -477,7 +509,7 @@ def events(line):
 
 
 def number(value, limit=100000.0):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError("not a number")
     return max(-limit, min(limit, float(value)))
 
@@ -522,7 +554,7 @@ def apply(gs, event, panel):
         gs.move_to(*to_root(panel, number(event["fx"], 1), number(event["fy"], 1)))
     if "dx" in event or "dy" in event:
         gs.move_by(number(event.get("dx", 0), 2000), number(event.get("dy", 0), 2000))
-    if event.get("button") in BUTTONS:
+    if isinstance(event.get("button"), str) and event["button"] in BUTTONS:
         gs.button(event["button"], event.get("down") is not False)
     if isinstance(event.get("scroll"), list) and len(event["scroll"]) == 2:
         gs.scroll(number(event["scroll"][0], 5000), number(event["scroll"][1], 5000))
@@ -540,10 +572,13 @@ def main():
     if sys.argv[1:] == ["panels"]:
         print(json.dumps(panels()))
         return 0
+    gs = None
     try:
         gs = Gamescope()
         gs.wait_ready()
     except (OSError, RuntimeError) as e:
+        if gs is not None:
+            gs.close()
         say("error", message=str(e))
         return 1
     say("ready", focus=focus().get("window"))
@@ -579,12 +614,11 @@ def main():
                         panel = apply(gs, event, panel)
                     except (ValueError, KeyError, TypeError, OSError):
                         continue  # the server checks events; skip anything odd
-    except RuntimeError as e:
+    except (OSError, RuntimeError) as e:
         say("error", message=str(e))
         return 1
     finally:
-        if gs.device is not None:
-            gs.release_all()  # never leave a button held down in the headset
+        gs.close()  # release held buttons/keys and unref libei sender
 
 
 if __name__ == "__main__":

@@ -90,6 +90,36 @@ class Approvals(unittest.TestCase):
                            ('power', {'action': 'factory-reset'}), ('send_text', {'text': ''})]:
             with self.assertRaises(ValueError): agent.call(server, {'name': name, 'arguments': args})
 
+    def test_unhashable_tokens_names_non_dict_body_missing_file_and_script_timeout(self):
+        gate = agent.Approvals()
+        for bad_token in (['x'], {'k': 1}, 123):
+            with self.assertRaises(ValueError):
+                gate.inspect(bad_token)
+            with self.assertRaises(ValueError):
+                gate.decide(bad_token, True)
+            with self.assertRaises(ValueError):
+                gate.consume(bad_token, {})
+        with self.assertRaises(ValueError):
+            agent.validate(['launch'], {'appid': '1'})
+        with self.assertRaises(ValueError):
+            agent.call(server, 'not-a-dict')
+        for bad_path in ('bad\x00path', str(Path(tempfile.gettempdir()) / 'frame-agent-nonexistent-999999')):
+            with self.assertRaises(ValueError):
+                agent.validate('send_file', {'path': bad_path})
+
+        fake = mock.Mock(FRAME='frame-2', LOCAL=False, HERE=Path(__file__).resolve().parent.parent / 'ui',
+                         SSH=['ssh', '-o', 'BatchMode=yes'])
+        with mock.patch.object(agent.shutil, 'which', return_value='/usr/bin/zsh'):
+            with mock.patch.object(agent.subprocess, 'run',
+                                   return_value=mock.Mock(returncode=0, stdout='ok', stderr='')) as run:
+                agent.run_script(fake, 'keep-awake.sh', ['status'])
+            self.assertEqual(run.call_args.kwargs.get('encoding'), 'utf-8')
+            self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
+            for err in (subprocess.TimeoutExpired(['zsh'], 60), OSError('spawn failed')):
+                with mock.patch.object(agent.subprocess, 'run', side_effect=err):
+                    with self.assertRaises(ValueError):
+                        agent.run_script(fake, 'keep-awake.sh', ['status'])
+
 
 class Assistant(unittest.TestCase):
     def setUp(self):
@@ -150,6 +180,20 @@ class Assistant(unittest.TestCase):
             with self.assertRaises(ValueError): assistant.chat({**self.body, 'endpoint': url, 'screenshot': True}, capture)
             capture.assert_not_called()
 
+    def test_non_dict_body_bad_port_and_control_chars_fail_before_capture(self):
+        capture = mock.Mock()
+        for bad_body in (
+            None,
+            ['not-a-dict'],
+            {**self.body, 'endpoint': 'https://example.com:bad/chat', 'screenshot': True},
+            {**self.body, 'endpoint': 'https://example.com/chat\r\nX-Inject: 1', 'screenshot': True},
+            {**self.body, 'endpoint': 'https://example.com/\x00', 'screenshot': True},
+            {**self.body, 'key': 'abc\x00def', 'screenshot': True},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad_body)):
+                assistant.chat(bad_body, capture)
+            capture.assert_not_called()
+
 
 class AssistantPage(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node is required for the page script regression')
@@ -191,6 +235,47 @@ class Protocol(unittest.TestCase):
 
 
 class ManagedBackend(unittest.TestCase):
+    def test_banner_thread_failure_reaps_backend_and_allows_retry(self):
+        popen = subprocess.Popen
+
+        def cleanup(proc):
+            # Reap only this test's child, including when the regression fails.
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            finally:
+                proc.stdout.close()
+
+        with mock.patch.dict(os.environ, {'FRAME_ALIAS': 'frame-control-test.invalid'}):
+            for phase in ('construct', 'start'):
+                with self.subTest(phase=phase):
+                    children = []
+
+                    def spawn(*args, **kwargs):
+                        proc = popen(*args, **kwargs)
+                        children.append(proc)
+                        self.addCleanup(cleanup, proc)
+                        return proc
+
+                    failure = (mock.patch.object(mcp.threading, 'Thread',
+                                                 side_effect=RuntimeError('banner thread unavailable'))
+                               if phase == 'construct' else
+                               mock.patch.object(mcp.threading.Thread, 'start',
+                                                 side_effect=RuntimeError('banner thread unavailable')))
+                    with mock.patch.object(mcp.subprocess, 'Popen', side_effect=spawn), failure:
+                        with self.assertRaisesRegex(RuntimeError, 'banner thread unavailable'):
+                            with mcp.backend():
+                                self.fail('startup failure must not yield a client')
+                    self.assertEqual(len(children), 1)
+                    self.assertTrue(children[0].stdin.closed)
+                    self.assertTrue(children[0].stdout.closed)
+                    self.assertIsNotNone(children[0].poll(), 'private backend must be reaped')
+            with mcp.backend() as client:
+                self.assertIn('os', client.request('/api/host'))
+
     def test_private_backend_auth_and_cleanup(self):
         from urllib.error import HTTPError, URLError
         from urllib.request import urlopen
@@ -249,6 +334,28 @@ class ComputerState(unittest.TestCase):
         client.request.assert_called_once_with('/api/computer/state')
         spec = next(t for t in mcp.TOOLS if t['name'] == 'computer_state')
         self.assertTrue(spec['annotations']['readOnlyHint'])
+
+
+class AgentHardening(unittest.TestCase):
+    def test_send_file_unreadable_after_approval_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / 'note.txt'
+            sample.write_bytes(b'hello')
+            fake = mock.Mock()
+            fake.working.return_value = mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)
+            fake.agent_target.return_value = {'alias': 'frame'}
+            req = agent.call(fake, {'name': 'send_file', 'arguments': {'path': str(sample)}})
+            token = req['confirmation']
+            agent.approvals.decide(token, True)
+            orig_consume = agent.approvals.consume
+
+            def vanish_after_consume(tok, act):
+                orig_consume(tok, act)
+                sample.unlink()
+
+            with mock.patch.object(agent.approvals, 'consume', side_effect=vanish_after_consume):
+                with self.assertRaisesRegex(ValueError, 'could not be read'):
+                    agent.call(fake, {'name': 'send_file', 'arguments': {'path': str(sample)}, 'confirmation': token})
 
 
 if __name__ == '__main__':

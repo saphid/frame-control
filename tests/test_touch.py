@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -562,6 +563,182 @@ class Script(unittest.TestCase):
         for mod in ("import ctypes", "import json", "import select"):
             self.assertIn(mod, src)
         self.assertNotIn("import requests", src)
+
+
+class Hardening(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import frame_touch
+        cls.t = frame_touch
+
+    def test_x_tools_and_proc_reads_use_utf8_replace(self):
+        t = self.t
+        seen = []
+        saved_run = t.subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            seen.append((cmd[0], kw.get("encoding"), kw.get("errors")))
+            if cmd[0] == "xwininfo":
+                out = 'xwininfo: Window id: 0x1 "App"\n  Width: 1280\n  Height: 720\n  Map State: IsViewable\n'
+            else:
+                out = ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        t.subprocess.run = fake_run
+        try:
+            t.read_props(":0")
+            t.window_info(":0", 1)
+            t.window_pid(":0", 1)
+        finally:
+            t.subprocess.run = saved_run
+        self.assertEqual(seen, [
+            ("xprop", "utf-8", "replace"),
+            ("xwininfo", "utf-8", "replace"),
+            ("xprop", "utf-8", "replace"),
+        ])
+
+    def test_window_info_guards_bad_ints_and_missing_height(self):
+        t = self.t
+        saved_run = t.subprocess.run
+        self.addCleanup(setattr, t.subprocess, "run", saved_run)
+        for bad_out in (
+            'xwininfo: Window id: 0x1 "App"\n  Width: notanint\n  Height: 720\n  Map State: IsViewable\n',
+            'xwininfo: Window id: 0x1 "App"\n  Width: 1280\n  Map State: IsViewable\n',
+            'xwininfo: Window id: 0x1 "App"\n  Width: 0\n  Height: 720\n  Map State: IsViewable\n',
+        ):
+            t.subprocess.run = lambda *a, _o=bad_out, **kw: subprocess.CompletedProcess(a[0], 0, _o, "")
+            self.assertIsNone(t.window_info(":0", 1), bad_out)
+
+    def test_to_root_number_and_apply_guard_zero_geometry_inf_and_unhashable_button(self):
+        t = self.t
+        for bad_panel in (
+            {"root": [1280, 720], "width": 0, "height": 720},
+            {"root": [1280, 720], "width": 1280, "height": 0},
+            {"root": [0, 720], "width": 1280, "height": 720},
+        ):
+            with self.assertRaises(ValueError):
+                t.to_root(bad_panel, 0.5, 0.5)
+
+        for non_finite in (float("inf"), float("-inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                t.number(non_finite)
+
+        gs = FakeGamescope()
+        t.apply(gs, {"button": ["left"], "dx": 2}, None)
+        self.assertEqual(gs.calls, [("move_by", 2.0, 0.0)])
+
+    def test_gamescope_init_unrefs_ei_when_socket_setup_fails(self):
+        t = self.t
+        unreffed = []
+
+        class FakeLib:
+            def ei_new_sender(self, _):
+                return 0x1234
+
+            def ei_configure_name(self, ei, name):
+                pass
+
+            def ei_setup_backend_socket(self, ei, path):
+                return -1
+
+            def ei_unref(self, ei):
+                unreffed.append(ei)
+
+        saved_libei = t.libei
+        saved_getuid = getattr(t.os, "getuid", None)
+        t.libei = lambda: FakeLib()
+        t.os.getuid = lambda: 1000
+        try:
+            with self.assertRaises(RuntimeError):
+                t.Gamescope()
+        finally:
+            t.libei = saved_libei
+            if saved_getuid is None:
+                delattr(t.os, "getuid")
+            else:
+                t.os.getuid = saved_getuid
+        self.assertEqual(unreffed, [0x1234])
+
+
+class TouchHardening(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import frame_touch
+        cls.t = frame_touch
+
+    def test_ascii_only_digits_in_props_displays_pid_and_proc(self):
+        t = self.t
+        with mock.patch.object(t.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "GAMESCOPE_FOCUSED_WINDOW(CARDINAL) = ١٢٣, 45\n", "")):
+            self.assertEqual(t.read_props(":0"), {"GAMESCOPE_FOCUSED_WINDOW": [45]})
+        with mock.patch.object(t.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "_NET_WM_PID(CARDINAL) = ١٢٣\n", "")):
+            self.assertIsNone(t.window_pid(":0", 1))
+        with mock.patch.object(t.os, "listdir", return_value=["X١", "X0"]), \
+                mock.patch("builtins.open", mock.mock_open(read_data="0: 0 0 0 0 0 0 @/tmp/.X11-unix/X٢\n0: 0 0 0 0 0 0 @/tmp/.X11-unix/X1\n")):
+            self.assertEqual(t.displays(), [":0", ":1"])
+        opened = []
+        with mock.patch.object(t.os, "listdir", return_value=["١٢٣"]), \
+                mock.patch("builtins.open", side_effect=lambda p, *a, **kw: opened.append(p) or io.StringIO("plasmashell")):
+            self.assertFalse(t.desktop_running())
+        self.assertEqual(opened, [])
+
+    def test_to_root_rejects_non_finite_and_bool_inputs(self):
+        t = self.t
+        good = {"root": [1280, 720], "width": 1280, "height": 720}
+        for fx, fy in ((float("nan"), 0.5), (0.5, float("inf")), (True, 0.5)):
+            with self.subTest(fx=fx, fy=fy), self.assertRaises(ValueError):
+                t.to_root(good, fx, fy)
+        with self.assertRaises(ValueError):
+            t.to_root({"root": [1280, 720], "width": True, "height": 720}, 0.5, 0.5)
+
+    def test_main_unrefs_ei_on_wait_ready_failure_and_handles_oserror_in_loop(self):
+        t = self.t
+        unreffed = []
+        real_close = t.Gamescope.close
+
+        class FakeGS:
+            def __init__(self, fail_ready=False):
+                self.ei = 0x5555
+                self.fd = 99
+                self.device = None if fail_ready else 0x7777
+                self.alive = True
+                self.released = False
+                self.L = mock.Mock(ei_unref=lambda ptr: unreffed.append(ptr))
+                self._fail = fail_ready
+
+            def wait_ready(self, timeout=5):
+                if self._fail:
+                    raise RuntimeError("no device")
+
+            def release_all(self):
+                self.released = True
+
+            def close(self):
+                real_close(self)
+
+        messages = []
+        with mock.patch.object(t.sys, "argv", ["frame_touch.py"]), \
+                mock.patch.object(t, "Gamescope", return_value=FakeGS(fail_ready=True)), \
+                mock.patch.object(t, "say", side_effect=lambda s, **kw: messages.append((s, kw))):
+            rc = t.main()
+        self.assertEqual(rc, 1)
+        self.assertEqual(unreffed, [0x5555])
+
+        unreffed.clear()
+        messages.clear()
+        gs = FakeGS(fail_ready=False)
+        with mock.patch.object(t.sys, "argv", ["frame_touch.py"]), \
+                mock.patch.object(t, "Gamescope", return_value=gs), \
+                mock.patch.object(t, "focus", return_value={"window": 1}), \
+                mock.patch.object(t.sys, "stdin", mock.Mock(fileno=lambda: 0)), \
+                mock.patch.object(t.select, "select", side_effect=OSError("bad fd")), \
+                mock.patch.object(t, "say", side_effect=lambda s, **kw: messages.append((s, kw))):
+            rc = t.main()
+        self.assertEqual(rc, 1)
+        self.assertTrue(any(s == "error" for s, _ in messages))
+        self.assertTrue(gs.released)
+        self.assertEqual(unreffed, [0x5555])
 
 
 if __name__ == "__main__":

@@ -199,6 +199,158 @@ class AssetAudit(unittest.TestCase):
                     audit.audit("v9.8.7", report)
             self.assertFalse(report.exists())
 
+    def test_release_scripts_hardening_bools_unicode_tags_unhashable_and_malformed_json(self):
+        # 1. audit-release-assets: reject bool id/size, unhashable asset name, non-ASCII tag, non-dict Info.plist
+        assets, _ = release_assets()
+        for bad_asset in (
+            dict(assets[0], id=True),
+            dict(assets[0], size=True),
+            dict(assets[0], name=["unhashable"]),
+        ):
+            with self.subTest(bad_asset=bad_asset), self.assertRaises(audit.AuditError):
+                audit.validate_assets({"assets": [bad_asset, *assets[1:]]})
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report.json"
+            with self.assertRaisesRegex(audit.AuditError, "version tag"):
+                audit.audit("v⁰.⁴.⁶", report)
+            mac_zip = Path(directory) / "mac.zip"
+            with zipfile.ZipFile(mac_zip, "w") as archive:
+                archive.writestr("Frame Control.app/Contents/Info.plist", plistlib.dumps(["not-a-dict"]))
+            with self.assertRaisesRegex(audit.AuditError, "Info.plist"):
+                audit.inspect_package(mac_zip, "Frame-Control-mac-arm64.zip", "9.8.7")
+
+        # 2. verify-release-gates: non-dict API response, bool run_attempt, unhashable job name / run id
+        gates_spec = importlib.util.spec_from_file_location(
+            "verify_release_gates_test", SCRIPT.with_name("verify-release-gates.py")
+        )
+        gates = importlib.util.module_from_spec(gates_spec)
+        gates_spec.loader.exec_module(gates)
+
+        with mock.patch.object(gates, "api", return_value=["not-a-dict"]):
+            with self.assertRaises(gates.GateError):
+                gates.tag_commit("v9.8.7")
+        with self.assertRaises(gates.GateError):
+            gates.successful_jobs({"id": 1, "run_attempt": True}, {"checks"})
+        with mock.patch.object(gates, "api", return_value={"total_count": 1, "jobs": [{"name": ["bad"], "status": "completed", "conclusion": "success"}]}):
+            with self.assertRaises(gates.GateError):
+                gates.successful_jobs({"id": 1, "run_attempt": 1}, {"checks"})
+        with mock.patch.object(gates, "api", return_value={"total_count": 1, "workflow_runs": [{"id": ["bad"], "head_sha": "a" * 40, "head_branch": "main", "event": "push"}]}):
+            with self.assertRaises(gates.GateError):
+                gates.exact_runs("checks.yml", "main", "a" * 40, "push")
+
+        # 3. verify-frame-smoke-result: reject integer clean=1 and boolean skipped/failed/passed counts
+        smoke_spec = importlib.util.spec_from_file_location(
+            "verify_frame_smoke_test", SCRIPT.with_name("verify-frame-smoke-result.py")
+        )
+        smoke = importlib.util.module_from_spec(smoke_spec)
+        smoke_spec.loader.exec_module(smoke)
+
+        commit = "a" * 40
+        valid_steps = [{"step": name, "ok": True, "skipped": False} for name in sorted(smoke.REQUIRED_STEPS)]
+        base_smoke = {
+            "source": {"commit": commit, "clean": True},
+            "simulated": False,
+            "lock_released": True,
+            "steps": valid_steps,
+            "passed": len(valid_steps),
+            "skipped": 0,
+            "failed": 0,
+            "preflight": {"activity": 3, "proximity": [1.0], "battery": [80]},
+        }
+        smoke.verify(base_smoke, commit)
+        for bad_smoke in (
+            {**base_smoke, "source": {"commit": commit, "clean": 1}},
+            {**base_smoke, "skipped": False},
+            {**base_smoke, "failed": False},
+        ):
+            with self.subTest(bad_smoke=bad_smoke["source"] if bad_smoke["source"] != base_smoke["source"] else bad_smoke["skipped"]):
+                with self.assertRaises(ValueError):
+                    smoke.verify(bad_smoke, commit)
+
+        # 4. release-checksums: reject non-dict release lines, non-str name/digest, non-list assets
+        checksums_spec = importlib.util.spec_from_file_location(
+            "release_checksums_test", SCRIPT.with_name("release-checksums.py")
+        )
+        rc = importlib.util.module_from_spec(checksums_spec)
+        checksums_spec.loader.exec_module(rc)
+
+        with self.assertRaises(ValueError):
+            rc.find_release(['["not-a-dict"]'], "v9.8.7")
+        with self.assertRaises(ValueError):
+            rc.find_release([json.dumps({"draft": True, "tag_name": "untagged-1", "name": 123})], "v9.8.7")
+        with self.assertRaises(ValueError):
+            rc.checksums({"assets": "not-a-list"})
+        with self.assertRaises(ValueError):
+            rc.checksums({"assets": [{"name": rc.INSTALLERS[0], "digest": 12345}]})
+
+    def test_verify_release_asset_audit_rejects_null_ids_unicode_tags_unhashable_names_and_non_str_digests(self):
+        gate_spec = importlib.util.spec_from_file_location(
+            "verify_release_asset_audit_test", SCRIPT.with_name("verify-release-asset-audit.py")
+        )
+        gate = importlib.util.module_from_spec(gate_spec)
+        gate_spec.loader.exec_module(gate)
+
+        assets, sums = release_assets()
+        sums_sha = hashlib.sha256(sums).hexdigest()
+        base_release = {"id": 42, "tag_name": "untagged-1", "draft": True, "assets": assets}
+        rows = []
+        for asset in assets:
+            name = asset["name"]
+            if name == "SHA256SUMS":
+                continue
+            row = {"name": name, "sha256": asset["digest"][7:], "size": asset["size"]}
+            if name.endswith(".dmg"):
+                row["udifTrailer"] = "ok"
+            elif name.endswith(".zip"):
+                row.update({"zipCrc": "ok", "members": 3})
+                if "-mac-" in name:
+                    row["bundleVersion"] = "9.8.7"
+            elif name.endswith(".exe"):
+                row["peMachine"] = 0x8664
+            elif name.endswith(".AppImage"):
+                row["elfMachine"] = 183 if "arm64" in name else 62
+                if "x86_64" in name:
+                    row["appimageLaunch"] = gate.APPIMAGE_LAUNCH
+            elif name.endswith(".deb"):
+                row.update({"debVersion": "9.8.7", "architecture": "arm64" if "arm64" in name else "amd64"})
+            rows.append(row)
+        base_report = {
+            "tag": "v9.8.7",
+            "releaseId": 42,
+            "draftAtAudit": True,
+            "tagNameAtAudit": "untagged-1",
+            "updateManifest": None,
+            "sha256sumsSha256": sums_sha,
+            "assets": rows,
+        }
+        gate.verify(base_report, base_release, "v9.8.7")
+
+        # 1. Both release.id and report.releaseId are None or bool must fail
+        for bad_id in (None, True, 0, "42"):
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaises(ValueError):
+                    gate.verify({**base_report, "releaseId": bad_id}, {**base_release, "id": bad_id}, "v9.8.7")
+
+        # 2. Invalid / non-ASCII tag must fail
+        with self.assertRaises(ValueError):
+            gate.verify({**base_report, "tag": "v\u2070.\u2074.\u2076"}, base_release, "v\u2070.\u2074.\u2076")
+
+        # 3. Unhashable asset name must raise ValueError (not TypeError)
+        bad_assets = [dict(assets[0], name=["unhashable"]), *assets[1:]]
+        with self.assertRaises(ValueError):
+            gate.verify(base_report, {**base_release, "assets": bad_assets}, "v9.8.7")
+
+        # 4. Non-string SHA256SUMS digest must raise ValueError (not TypeError)
+        bad_sums = [*assets[:-1], dict(assets[-1], digest=12345)]
+        with self.assertRaises(ValueError):
+            gate.verify(base_report, {**base_release, "assets": bad_sums}, "v9.8.7")
+
+        # 5. Boolean row size must not match integer 1
+        bad_rows = [dict(rows[0], size=True), *rows[1:]]
+        with self.assertRaises(ValueError):
+            gate.verify({**base_report, "assets": bad_rows}, base_release, "v9.8.7")
+
 
 if __name__ == "__main__":
     unittest.main()

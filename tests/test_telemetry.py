@@ -1041,6 +1041,191 @@ class ReportProblem(Base):
             with self.assertRaisesRegex(fr.ReportError, "no PostHog project key"):
                 fr.send({"title": "Live view stops", "message": "It stops after a minute."})
 
+    def test_report_rejects_non_dict_bodies_and_non_string_fields(self):
+        for bad in (None, [], "nope", 42):
+            with self.assertRaises(ValueError):
+                fr.compose(bad)
+            with self.assertRaises(ValueError):
+                fr.send(bad)
+        with self.assertRaises(ValueError):
+            fr.compose({"title": ["bad title"], "message": "Long enough message."})
+        with self.assertRaises(ValueError):
+            fr.compose({"title": "Valid title", "message": 1234567890})
+        with self.assertRaises(ValueError):
+            fr.send({"title": "Valid title", "message": "Long enough message.",
+                     "contact": ["me@example.com"], "contactFollowup": True})
+
+    def test_diagnostics_ignores_non_list_activity(self):
+        text_int = fr.diagnostics(activity=123, include_logs=True)
+        self.assertIn("Frame Control", text_int)
+        text_str = fr.diagnostics(activity="single-string", include_logs=True)
+        self.assertNotIn("Recent activity (newest first):", text_str)
+
+    def test_inbox_and_contacts_handle_malformed_query_responses(self):
+        for bad_res in (None, [], {"results": 123}):
+            with mock.patch.object(db, "_posthog_query", return_value=bad_res):
+                self.assertEqual(fr.inbox(), [])
+                self.assertEqual(fr.contacts(), {"updates": [], "followup": []})
+        for bad_days in (0, -3):
+            with self.assertRaises(ValueError):
+                fr.inbox(days=bad_days)
+
+    def test_cut_non_positive_limit_returns_empty(self):
+        self.assertEqual(fr.cut("hello", 0), "")
+        self.assertEqual(fr.cut("hello", -5), "")
+
+    def test_ssh_version_thread_start_inbox_bool_and_connection_lines_guards(self):
+        # ssh_version passes encoding="utf-8" and parse_ssh_version handles non-str input.
+        self.assertEqual(fr.parse_ssh_version(123), "unknown")
+        with mock.patch.object(fr.frame_host, "run_ssh",
+                               return_value=subprocess.CompletedProcess([], 0, "", "OpenSSH_9.9p1\n")) as run:
+            self.assertEqual(fr.ssh_version("/usr/bin/ssh"), "OpenSSH 9.9p1")
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+        # start_ssh_check() must not poison _ssh["thread"] if Thread.start() fails.
+        saved_ssh = dict(fr._ssh)
+        fr._ssh.update(thread=None, line=None)
+        try:
+            with mock.patch.object(fr.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                with self.assertRaises(RuntimeError):
+                    fr.start_ssh_check()
+            self.assertIsNone(fr._ssh["thread"])
+        finally:
+            fr._ssh.update(saved_ssh)
+
+        # inbox() rejects boolean days; mark_withdrawn() skips malformed rows and bool rev.
+        for bad_days in (True, False):
+            with self.assertRaises(ValueError):
+                fr.inbox(days=bad_days)
+        fr.mark_withdrawn(["not-a-row"], [["c1", "a@b.com", False, True]])
+
+        # connection_lines() tolerates non-numeric rtt_ms and null last_failure.at.
+        fake_link = mock.MagicMock()
+        fake_link.snapshot.return_value = {
+            "phase": "connected",
+            "via": {"host": "192.168.1.5", "ip": "192.168.1.5", "rtt_ms": "fast"},
+            "attempt": 1,
+            "probes": [],
+        }
+        fake_link.active_device.return_value = {"alias": "frame", "addresses": []}
+        fake_link.reg.devices.return_value = []
+        fake_link.last_failure = {"stage": "find", "category": "timeout", "at": None}
+        with mock.patch.object(fr, "link", fake_link), \
+             mock.patch.object(fr, "ssh_line", return_value="SSH: ok"), \
+             mock.patch.object(fr, "config_line", return_value="~/.ssh/config: ok"):
+            lines = fr.connection_lines()
+        self.assertTrue(any(line.startswith("Connection: connected") for line in lines))
+
+
+class Hardening(Base):
+    def test_corrupt_settings_telemetry_and_package_json_fall_back_safely(self):
+        tm.SETTINGS.write_text(json.dumps({
+            "id": "", "usage": "yes", "compat": 1, "diagnostics": [],
+            "notice_shown": "no", "notice_version": "bad",
+            "frames_seen": None, "compat_sent": "nope",
+        }), encoding="utf-8")
+        s = tm.settings()
+        self.assertTrue(isinstance(s["id"], str) and s["id"])
+        self.assertIs(s["usage"], True)
+        self.assertEqual(s["notice_version"], 0)
+        self.assertEqual(s["frames_seen"], [])
+        self.assertEqual(s["compat_sent"], [])
+        self.assertFalse(tm.state()["noticeShown"])
+        tm.frame_seen("20260101", "3.7")
+        self.assertEqual(tm.settings()["frames_seen"], ["20260101/3.7"])
+
+        fake_root = tm.STATE / "root"
+        (fake_root / "ui").mkdir(parents=True)
+        (fake_root / "app").mkdir(parents=True)
+        (fake_root / "ui" / "telemetry.json").write_text("[]", encoding="utf-8")
+        (fake_root / "app" / "package.json").write_text("[]", encoding="utf-8")
+        with mock.patch.object(tm, "HERE", fake_root / "ui"), \
+             mock.patch.dict(os.environ, {"FRAME_CONTROL_VERSION": "", "FRAME_CONTROL_POSTHOG_HOST": "",
+                                          "FRAME_CONTROL_POSTHOG_KEY": "", "FRAME_CONTROL_POSTHOG_PROJECT": ""}):
+            self.assertEqual(tm.config()["host"], tm.DEFAULT_HOST)
+            self.assertEqual(tm.app_version(), "dev")
+
+    def test_non_dict_bodies_and_properties_raise_value_error(self):
+        for bad in (None, [], "nope", 42):
+            with self.assertRaises(ValueError):
+                tm.update_settings(bad)
+            with self.assertRaises(ValueError):
+                tm.page_event(bad)
+        with self.assertRaises(ValueError):
+            tm.page_event({"event": "tab_viewed", "properties": ["bad"]})
+
+    def test_read_lines_and_drop_unwanted_tolerate_corrupt_utf8_and_non_dict_rows(self):
+        good = {"event": "app_opened", "uuid": "u-1", "properties": {"level": "usage"}}
+        with open(tm.OUTBOX, "wb") as f:
+            f.write(b"\xff\xfe bad-bytes\n")
+            f.write(b'"not-a-dict"\n')
+            f.write(b'{"event": "bad", "properties": "not-a-dict"}\n')
+            f.write((json.dumps(good) + "\n").encode("utf-8"))
+        rows = tm._read_lines(tm.OUTBOX)
+        self.assertTrue(all(isinstance(r, dict) for r in rows))
+        tm.update_settings({"usage": True})
+        self.assertEqual([e["uuid"] for e in self.queued()], ["u-1"])
+
+    def test_write_lines_cleans_tmp_file_on_replace_failure(self):
+        tmp = Path(str(tm.OUTBOX) + ".tmp")
+        with mock.patch.object(tm.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                tm._write_lines(tm.OUTBOX, [{"event": "x"}])
+        self.assertFalse(tmp.exists())
+
+    def test_diagnostic_prunes_expired_seen_errors(self):
+        tm.update_settings({"diagnostics": True})
+        old = time.time() - tm.REPEAT_WINDOW - 10
+        tm._seen_errors["expected|frame_unreachable"] = old
+        for i in range(520):
+            tm._seen_errors[f"where|err-{i}"] = old
+        tm.diagnostic("fresh", RuntimeError("boom"))
+        self.assertIn("expected|frame_unreachable", tm._seen_errors)
+        self.assertLess(len(tm._seen_errors), 10)
+
+    def test_post_wraps_http_exception_and_flush_handles_unhashable_uuid(self):
+        import http.client
+        for exc in (http.client.BadStatusLine("bad"), http.client.HTTPException("protocol error")):
+            with mock.patch.object(tm.urllib.request, "urlopen", side_effect=exc):
+                with self.assertRaises(tm.SendError):
+                    tm.post([{"event": "app_opened", "properties": {}}])
+
+        tm.update_settings({"noticeShown": True, "usage": True})
+        rows = [
+            {"event": "app_opened", "uuid": ["unhashable"], "properties": {"level": "usage"}},
+            {"event": "app_opened", "uuid": "u-ok", "properties": {"level": "usage"}},
+        ]
+        tm._write_lines(tm.OUTBOX, rows)
+        with mock.patch.object(tm, "post") as post_mock:
+            sent = tm.flush()
+        self.assertEqual(sent, 2)
+        post_mock.assert_called_once()
+        self.assertNotIn("u-ok", [e.get("uuid") for e in self.queued()])
+
+    def test_page_event_frame_seen_compat_report_and_start_guard_inputs_and_thread_failure(self):
+        with self.assertRaises(ValueError):
+            tm.page_event({"event": ["tab_viewed"]})
+
+        tm.frame_seen("20260925.1", "0.4.1", saved=True)
+        connected = [e for e in self.queued() if e["event"] == "frame_connected"]
+        self.assertEqual(len(connected), 1)
+        self.assertNotIn("headsets_saved", connected[0]["properties"])
+
+        tm.update_settings({"compat": True})
+        self.assertFalse(tm.compat_report("not-a-dict"))
+        self.assertFalse(tm.compat_report(None))
+
+        saved_flusher = tm._flusher
+        tm._flusher = None
+        try:
+            with mock.patch.object(tm.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                with self.assertRaises(RuntimeError):
+                    tm.start()
+            self.assertIsNone(tm._flusher)
+        finally:
+            tm._flusher = saved_flusher
+
 
 if __name__ == "__main__":
     unittest.main()

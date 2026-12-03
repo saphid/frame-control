@@ -623,6 +623,76 @@ class Recording(unittest.TestCase):
         self.assertFalse(self.here.exists() and any(self.here.iterdir()))
         self.assertEqual(list((self.frame / clips.WORK).iterdir()), [])
 
+    def test_start_cleanup_closes_error_file_and_releases_proc_on_unexpected_errors(self):
+        opened_files = []
+        orig_temp = clips.tempfile.TemporaryFile
+
+        def track_temp(*args, **kwargs):
+            fh = orig_temp(*args, **kwargs)
+            opened_files.append(fh)
+            return fh
+
+        # 1. open_channel raises: TemporaryFile must still be closed.
+        rec = clips.Recorder(mock.Mock(side_effect=OSError("spawn failed")), lambda cmd, t: "audio=1",
+                             self.fetch, lambda fn: fn(), release=self.released.append, folder=self.here)
+        with mock.patch.object(clips.tempfile, "TemporaryFile", side_effect=track_temp):
+            with self.assertRaises(OSError):
+                rec.start()
+        self.assertTrue(opened_files[-1].closed)
+        self.assertEqual(rec.status()["state"], "failed")
+
+        # 2. _next_line raises after open_channel succeeds: proc ended & released, temp file closed.
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = mock.Mock()
+        fake_proc.stdout = mock.Mock()
+        rec2 = clips.Recorder(lambda cmd, err: fake_proc, lambda cmd, t: "audio=1",
+                              self.fetch, lambda fn: fn(), release=self.released.append, folder=self.here)
+        with mock.patch.object(clips.tempfile, "TemporaryFile", side_effect=track_temp), \
+                mock.patch.object(clips, "_line_reader", return_value=mock.Mock()), \
+                mock.patch.object(clips, "_next_line", side_effect=RuntimeError("reader failed")), \
+                mock.patch.object(clips, "_end") as end_mock:
+            with self.assertRaises(RuntimeError):
+                rec2.start()
+        end_mock.assert_called_once_with(fake_proc)
+        self.assertIn(fake_proc, self.released)
+        self.assertTrue(opened_files[-1].closed)
+        self.assertEqual(rec2.status()["state"], "failed")
+
+        # 3. start_thread raises: proc ended & released, temp file closed.
+        fake_proc2 = mock.Mock()
+        fake_proc2.poll.return_value = None
+        fake_proc2.stdin = mock.Mock()
+        fake_proc2.stdout = mock.Mock()
+        rec3 = clips.Recorder(lambda cmd, err: fake_proc2, lambda cmd, t: "audio=1",
+                              self.fetch, mock.Mock(side_effect=RuntimeError("no threads")),
+                              release=self.released.append, folder=self.here)
+        with mock.patch.object(clips.tempfile, "TemporaryFile", side_effect=track_temp), \
+                mock.patch.object(clips, "_line_reader", return_value=mock.Mock()), \
+                mock.patch.object(clips, "_next_line", return_value="started"), \
+                mock.patch.object(clips, "_end") as end_mock2:
+            with self.assertRaises(RuntimeError):
+                rec3.start()
+        end_mock2.assert_called_once_with(fake_proc2)
+        self.assertIn(fake_proc2, self.released)
+        self.assertTrue(opened_files[-1].closed)
+        self.assertEqual(rec3.status()["state"], "failed")
+
+    def test_shutdown_tolerates_state_transition_before_stop(self):
+        rec = clips.Recorder(mock.Mock(), lambda cmd, t: "audio=1", self.fetch, lambda fn: fn(), folder=self.here)
+        states = iter([
+            {"state": "recording", "started": time.time()},
+            {"state": "saving"},
+            {"state": "saved", "file": "x.mp4"},
+            {"state": "saved", "file": "x.mp4"},
+        ])
+        rec.status = lambda: next(states)
+        rec.stop = mock.Mock(side_effect=clips.ClipError("Not recording", 409))
+        with mock.patch.object(clips.time, "sleep"):
+            final = rec.shutdown(timeout=5)
+        rec.stop.assert_called_once_with()
+        self.assertEqual(final["state"], "saved")
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
 class RealFfmpeg(unittest.TestCase):
@@ -651,6 +721,147 @@ class RealFfmpeg(unittest.TestCase):
                                           capture_output=True, text=True, check=True).stdout)
         self.assertEqual(sorted(s["codec_type"] for s in probe["streams"]), ["audio", "video"])
         self.assertGreater(float(probe["format"]["duration"]), 64)
+
+
+class Hardening(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def test_non_string_names_paths_and_bool_max_seconds_raise_value_error(self):
+        for fn in (clips.finish_command, clips.cleanup_command, lambda n: clips.record_command(n, True)):
+            for bad in (None, 123, ["rec-20261020-201950"]):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    fn(bad)
+        for bad in (123, ["x"], True):
+            with self.subTest(remove=bad), self.assertRaises(ValueError):
+                clips.remove_command(bad)
+        for bad_sec in (True, False, 1.5, "10", None):
+            with self.subTest(max_seconds=bad_sec), self.assertRaises(ValueError):
+                clips.record_command("rec-20261020-201950", True, max_seconds=bad_sec)
+
+    def test_mpd_duration_guards_non_string_and_overflow(self):
+        self.assertIsNone(clips.mpd_duration(123))
+        self.assertIsNone(clips.mpd_duration(["PT1S"]))
+        self.assertIsNone(clips.mpd_duration(f'mediaPresentationDuration="PT{"9" * 400}S"'))
+
+    def test_describe_uses_utf8_and_skips_symlink_mpd(self):
+        ud = self.dir / "userdata"
+        folder = ud / "123" / "gamerecordings" / "video" / "bg_620_20261020_201950"
+        session(folder, streams=(0,), chunks=1, mpd='<MPD mediaPresentationDuration="PT42S">')
+        if POSIX:
+            secret = write(self.dir / "outside.mpd", b'<MPD mediaPresentationDuration="PT999S">')
+            os.symlink(secret, folder / "00_link.mpd")
+        encodings = []
+        orig_read = Path.read_text
+
+        def tracked_read(path_self, *args, **kwargs):
+            if path_self.suffix == ".mpd":
+                encodings.append(kwargs.get("encoding"))
+            return orig_read(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", tracked_read):
+            info = clips.describe(ud, "123/video/bg_620_20261020_201950")
+        self.assertEqual(info["duration"], 42.0)
+        self.assertEqual(encodings, ["utf-8"])
+
+    def test_export_passes_utf8_encoding_to_ffmpeg(self):
+        home = self.dir / "home"
+        ud = home / clips.STEAM_USERDATA
+        cid = "123/video/bg_620_20261020_201950"
+        session(ud / "123" / "gamerecordings" / "video" / "bg_620_20261020_201950", streams=(0,), chunks=1)
+        seen_enc = []
+
+        def fake_run(cmd, **kw):
+            seen_enc.append(kw.get("encoding"))
+            Path(cmd[-1]).write_bytes(b"mp4")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(clips.subprocess, "run", fake_run):
+            clips.export(ud, cid, home=home)
+        self.assertEqual(seen_enc, ["utf-8"])
+
+    def test_list_clips_export_clip_save_and_close_guard_malformed_payloads(self):
+        for bad in (None, [], "nope", {}, {"clips": "nope"}):
+            with self.subTest(bad=bad), self.assertRaises(clips.ClipError):
+                clips.list_clips(lambda args, t: bad, folder=self.dir, device_id="frame-a")
+
+        valid_id = "1/video/bg_620_20261020_201950"
+        got = clips.list_clips(
+            lambda args, t: {"clips": ["bogus", {"id": "../evil"}, {"no_id": 1}, {"id": valid_id}]},
+            folder=self.dir,
+            device_id="frame-a",
+        )
+        self.assertEqual([c["id"] for c in got["clips"]], [valid_id])
+        self.assertFalse(got["clips"][0]["saved"])
+
+        never = mock.Mock(side_effect=AssertionError("should not run"))
+        for bad_made in (None, [], "bad"):
+            with self.subTest(made=bad_made), self.assertRaises(clips.ClipError):
+                clips.export_clip(valid_id, lambda a, t: bad_made, never, never, folder=self.dir, device_id="frame-a")
+
+        remote_path = f"{clips.WORK}/export-0123456789abcdef/bg_620_20261020_201950.mp4"
+        for bad_size in ("not-a-number", True, -10, ["x"]):
+            cleaned = []
+            res = clips.export_clip(
+                valid_id,
+                lambda a, t, s=bad_size: {"path": remote_path, "size": s},
+                lambda cmd, t: cleaned.append(cmd),
+                lambda r, local: Path(local).write_bytes(b"mp4"),
+                folder=self.dir,
+                device_id="frame-a",
+            )
+            self.assertTrue(Path(res["file"]).is_file())
+            self.assertEqual(cleaned, [clips.remove_command(remote_path)])
+
+        rec = clips.Recorder(
+            mock.Mock(),
+            lambda cmd, t: "warning: non-numeric output\n",
+            lambda r, local: Path(local).write_bytes(b"mp4"),
+            lambda fn: fn(),
+            folder=self.dir / "rec",
+        )
+        rec.save("rec-20261020-201950")
+        self.assertEqual((self.dir / "rec" / "rec-20261020-201950.mp4").read_bytes(), b"mp4")
+
+        clips._close(None)
+
+
+class ClipsHardening(unittest.TestCase):
+    def test_ascii_only_recording_clip_and_segment_regexes(self):
+        with self.assertRaises(ValueError):
+            clips.record_command("rec-٢٠٢٦١٠٢٠-٢٠١٩٥٠", False)
+        with self.assertRaises(ValueError):
+            clips.parse_id("١٢٣/video/bg_620_20261020_201950")
+        self.assertIsNone(clips.INIT.fullmatch("init-stream٠.m4s"))
+        self.assertIsNone(clips.CHUNK.fullmatch("chunk-stream0-٠٠٠٠١.m4s"))
+        self.assertIsNone(clips.STAMP.search("bg_٦٢٠_٢٠٢٦١٠٢٠_٢٠١٩٥٠"))
+        self.assertIsNone(clips.mpd_duration('mediaPresentationDuration="PT١M٢S"'))
+
+    def test_work_path_rejects_shell_metacharacters_and_traversal(self):
+        for bad in ('bad"; id #', '../outside', '$(id)', '/abs/path', 'a\\b', ''):
+            with self.subTest(work=bad):
+                with self.assertRaises(ValueError):
+                    clips.probe_command(bad)
+                with self.assertRaises(ValueError):
+                    clips.record_command("rec-20261020-201950", False, work=bad)
+                with self.assertRaises(ValueError):
+                    clips.finish_command("rec-20261020-201950", work=bad)
+                with self.assertRaises(ValueError):
+                    clips.cleanup_command("rec-20261020-201950", work=bad)
+
+    def test_end_tolerates_process_exiting_before_terminate_or_kill(self):
+        proc = mock.Mock()
+        proc.wait.side_effect = subprocess.TimeoutExpired(["ssh"], 10)
+        proc.terminate.side_effect = ProcessLookupError("gone")
+        clips._end(proc)
+        proc.stdin.close.assert_called_once()
+        proc.stdout.close.assert_called_once()
+
+    def test_recorder_status_clamps_negative_elapsed_on_clock_step(self):
+        rec = clips.Recorder(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+        rec._state = {"state": "recording", "name": "rec-20261020-201950", "started": time.time() + 60}
+        self.assertGreaterEqual(rec.status()["elapsed"], 0.0)
 
 
 if __name__ == "__main__":

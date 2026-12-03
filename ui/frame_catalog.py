@@ -2,7 +2,7 @@
 list, verified downloads, installs into per-app Lepton instances, and
 compatibility reports. Python stdlib only.
 """
-import hashlib, json, os, shutil, sys, tempfile, threading, time, urllib.error, urllib.request
+import hashlib, http.client, json, os, shutil, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CATALOG = os.path.join(ROOT, 'apk-catalog')
@@ -22,6 +22,7 @@ INDEX_FILES = {'https://f-droid.org/repo/': 'index-v2.json',
                'https://f-droid.org/archive/': 'index-v2.archive.json',
                'https://apt.izzysoft.de/fdroid/repo/': 'index-v2.izzy.json'}
 APK_HOSTS = tuple(INDEX_FILES)
+MAX_APK = 2 * 1024**3
 _lock = threading.Lock()
 _cache = {'mtime': None, 'sig': None, 'apps': None, 'by_pkg': None}
 _env = {}
@@ -102,9 +103,10 @@ def _reduce_index(path):
                     if not installable(v):
                         continue
                     m, file = v['manifest'], v['file']
+                    uses_sdk = m.get('usesSdk') if isinstance(m.get('usesSdk'), dict) else {}
                     records.append({'version': m.get('versionName', ''),
                                     'version_code': m.get('versionCode', 0),
-                                    'min_sdk': m.get('usesSdk', {}).get('minSdkVersion', 1),
+                                    'min_sdk': uses_sdk.get('minSdkVersion', 1),
                                     'abis': m.get('nativecode') or [],
                                     'name': file['name'], 'sha256': file.get('sha256')})
                 if records:
@@ -130,11 +132,17 @@ def load_index(repo, cached_only=False):
         newer_raw = mtime is not None and os.path.exists(raw) and os.stat(raw).st_mtime_ns > mtime
         if mtime is not None and (cached_only or (time.time() - mtime / 1e9 < 86400 and not newer_raw)):
             cached = _indexes.get(path)
-            if cached is None or cached[0] != mtime:
-                with open(path) as f:
-                    cached = (mtime, json.load(f))
-                _indexes[path] = cached
-            return cached[1]
+            if cached is not None and cached[0] == mtime:
+                return cached[1]
+            try:
+                with open(path, encoding='utf-8') as f:
+                    loaded = json.load(f)
+            except (OSError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict):
+                _indexes[path] = (mtime, loaded)
+                return loaded
+            _indexes.pop(path, None)
         if cached_only:
             return {}
         os.makedirs(directory, exist_ok=True)
@@ -149,7 +157,7 @@ def load_index(repo, cached_only=False):
                     shutil.copyfileobj(r, f, 1 << 20)
                 index = _reduce_index(tmp)
                 refreshed = time.time_ns()
-            with open(tmp, 'w') as f:
+            with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(index, f, separators=(',', ':'))
             os.utime(tmp, ns=(refreshed, refreshed))
             os.replace(tmp, path)
@@ -157,14 +165,18 @@ def load_index(repo, cached_only=False):
             return index
         finally:
             if os.path.exists(tmp):
-                os.remove(tmp)
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 def catalog():
     """Rated apps with the database's reports applied."""
     path = os.path.join(CATALOG, 'site', 'apps.js')
-    reps = compat_db.load()
-    sig = (len(reps), max((r.get('date') or '' for r in reps), default=''))
+    raw_reps = compat_db.load()
+    reps = [r for r in raw_reps if isinstance(r, dict)] if isinstance(raw_reps, list) else []
+    sig = (len(reps), max((r.get('date') if isinstance(r.get('date'), str) else '' for r in reps), default=''))
     with _lock:
         mtime = os.path.getmtime(path)
         if _cache['mtime'] != mtime:
@@ -180,7 +192,7 @@ def catalog():
 
 def app(pkg):
     catalog()
-    a = _cache['by_pkg'].get(pkg)
+    a = _cache['by_pkg'].get(pkg) if isinstance(pkg, str) else None
     if not a:
         raise frame_android.FrameError(f'{pkg} is not in the catalogue')
     return a
@@ -196,36 +208,58 @@ def _sha256(path):
 
 def fetch_apk(a):
     """Download (or reuse) the APK and verify it against the F-Droid index's SHA-256."""
-    if not a['a'].startswith(APK_HOSTS):
+    if not isinstance(a, dict) or not isinstance(a.get('a'), str) or not a['a'].startswith(APK_HOSTS):
         raise frame_android.FrameError('unexpected APK URL')
-    if not a.get('h'):
-        raise frame_android.FrameError(f"{a['n']}: the F-Droid index has no SHA-256 for this APK, so it can't be verified")
+    label = a.get('n') or a.get('p') or 'APK'
+    expected = a.get('h').strip().lower() if isinstance(a.get('h'), str) else ''
+    if not expected:
+        raise frame_android.FrameError(f"{label}: the F-Droid index has no SHA-256 for this APK, so it can't be verified")
+    name = urllib.parse.urlsplit(a['a']).path.rsplit('/', 1)[-1]
+    if (not name or name in ('.', '..') or name.startswith('.') or '/' in name or '\\' in name or ':' in name
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise frame_android.FrameError('unexpected APK filename')
     os.makedirs(CACHE, exist_ok=True)
-    path = os.path.join(CACHE, os.path.basename(a['a']))
-    if os.path.exists(path) and _sha256(path) == a['h']:
-        return path
+    path = os.path.join(CACHE, name)
+    try:
+        if os.path.isfile(path) and _sha256(path) == expected:
+            return path
+    except OSError:
+        pass
     # Own temp file per download: concurrent downloads can't clobber or delete each other's.
-    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.', suffix='.part', dir=CACHE)
+    fd, tmp = tempfile.mkstemp(prefix=name + '.', suffix='.part', dir=CACHE)
     os.close(fd)
     try:
+        h, written = hashlib.sha256(), 0
         with urllib.request.urlopen(a['a'], timeout=60) as r, open(tmp, 'wb') as f:
-            shutil.copyfileobj(r, f, 1 << 20)
-        if _sha256(tmp) != a['h']:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_APK:
+                    raise frame_android.FrameError(f"{label}: APK download too large")
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != expected:
             raise frame_android.FrameError('SHA-256 mismatch against the F-Droid index; download discarded')
         os.replace(tmp, path)  # only a verified file ever reaches the cache name
         return path
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise frame_android.FrameError(f"couldn't download {a['n']}: {e}")
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+        raise frame_android.FrameError(f"couldn't download {label}: {e}")
     finally:
         if os.path.exists(tmp):
-            os.remove(tmp)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def fetch_icon(a):
-    if not a.get('i', '').startswith('https://f-droid.org/repo/'):
+    icon = a.get('i') if isinstance(a, dict) else None
+    if not isinstance(icon, str) or not icon.startswith('https://f-droid.org/repo/'):
         return None
     try:
-        with urllib.request.urlopen(a['i'], timeout=15) as r:
+        with urllib.request.urlopen(icon, timeout=15) as r:
             data = r.read(2_000_000)
         return data if data[:8] == b'\x89PNG\r\n\x1a\n' else None
     except Exception:
@@ -235,7 +269,8 @@ def fetch_icon(a):
 def install(pkg):
     a = app(pkg)
     if a['r'] == 'no' and not a['t']:
-        raise frame_android.FrameError(f"{a['n']} can't run on the Frame: {a['why'][0]}")
+        why = (a.get('why') or ['not compatible'])[0]
+        raise frame_android.FrameError(f"{a['n']} can't run on the Frame: {why}")
     return frame_android.install(fetch_apk(a), name=a['n'], icon_png=fetch_icon(a), source='F-Droid')
 
 
@@ -245,8 +280,10 @@ def environment():
         out = frame_android.ssh('. /etc/os-release; echo "$BUILD_ID"; '
                                 'sed -n \'s/.*"buildid"[[:space:]]*"\\([0-9]*\\)".*/\\1/p\' '
                                 '~/.local/share/Steam/steamapps/appmanifest_3056000.acf')
-        lines = out.split()
-        _env.update(steamos=lines[0] if lines else None, lepton=lines[1] if len(lines) > 1 else None)
+        lines = out.splitlines()
+        steamos = lines[0].strip() if lines else ''
+        lepton = lines[1].strip() if len(lines) > 1 else ''
+        _env.update(steamos=steamos or None, lepton=lepton or None)
     return _env
 
 
@@ -256,7 +293,7 @@ RUNTIMES = ('instance', 'lepton-dev', 'other')
 def add_report(pkg, version, result=None, rating=None, notes='', via='user', runtime='instance',
                label=None, source=None):
     """One report for any APK (F-Droid or not): did it work, and how was it run."""
-    if not frame_android.PKG_RE.match(pkg or '') or len(pkg) > 200:
+    if not isinstance(pkg, str) or not frame_android.PKG_RE.fullmatch(pkg) or len(pkg) > 200:
         raise ValueError('a report needs a valid package name, e.g. org.example.app')
     if rating not in (None, 'works', 'issues', 'broken'):
         raise ValueError('rating must be works, issues or broken')
@@ -280,9 +317,13 @@ def add_report(pkg, version, result=None, rating=None, notes='', via='user', run
 def recent_reports(limit=200):
     """Newest first, with a display name from the report or the catalogue."""
     catalog()
+    cap = limit if type(limit) is int else 200
+    if cap <= 0:
+        return []
     names = {p: a['n'] for p, a in (_cache['by_pkg'] or {}).items()}
+    rows = [r for r in compat_db.load() if isinstance(r, dict) and isinstance(r.get('package'), str) and r['package']]
     out = []
-    for r in sorted(compat_db.load(), key=lambda r: r.get('date') or '', reverse=True)[:limit]:
+    for r in sorted(rows, key=lambda r: r.get('date') if isinstance(r.get('date'), str) else '', reverse=True)[:cap]:
         out.append({**r, 'name': r.get('label') or names.get(r['package']) or r['package'],
                     'inCatalog': r['package'] in names})
     return out

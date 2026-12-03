@@ -772,5 +772,353 @@ class StatusProbe(unittest.TestCase):
             self.assertIn(key, data)
 
 
+class ServerHardeningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "ui"))
+        import server
+        cls.server = server
+
+    def test_trailing_newlines_rejected_across_validators(self):
+        from unittest.mock import patch
+        s = self.server
+        calls = [
+            ("launch", lambda: s.launch({"appid": "620\n"})),
+            ("force_quit", lambda: s.force_quit({"action": "quit", "appid": "620\n"})),
+            ("steam", lambda: s.steam({"action": "store", "appid": "620\n"})),
+            ("mods", lambda: s.mods({"action": "status", "appid": "620\n"})),
+            ("panel_window", lambda: s.panel_target({"window": ["123\n"], "display": [":1"]})),
+            ("panel_display", lambda: s.panel_target({"window": ["123"], "display": [":1\n"]})),
+            ("touch_display", lambda: s.touch_event({"window": 123, "display": ":1\n", "button": "left"})),
+            ("flatpak", lambda: s.flatpak({"id": "org.example.App\n", "action": "install"})),
+            ("apk_versions", lambda: s.apk_versions("package=org.example.app%0A")),
+            ("quest_serial", lambda: s.quest_serial("ABC123\n")),
+            ("quest_pkg", lambda: s.quest({"action": "import", "package": "org.example.app\n"})),
+            ("meta_app", lambda: s.meta({"action": "install", "app": "12345\n"})),
+            ("meta_pkg", lambda: s.meta({"action": "test", "package": "org.example.app\n"})),
+            ("titles_id", lambda: s.titles({"action": "launch", "id": "MyGame\n"})),
+        ]
+        with patch.object(s, "ssh", side_effect=AssertionError("ssh called")), \
+                patch.object(s, "steam_frame", side_effect=AssertionError("steam_frame called")), \
+                patch.object(s, "running_frame", side_effect=AssertionError("running_frame called")), \
+                patch.object(s, "start_job", side_effect=AssertionError("start_job called")), \
+                patch.object(s, "queue_job", side_effect=AssertionError("queue_job called")), \
+                patch.object(s.frame_apk_versions, "alternatives", side_effect=AssertionError("alternatives called")), \
+                patch.object(s.frame_titles, "launch", side_effect=AssertionError("titles.launch called")):
+            for label, fn in calls:
+                with self.subTest(label=label):
+                    with self.assertRaises(s.Failure) as caught:
+                        fn()
+                    self.assertEqual(caught.exception.status, 400)
+
+    def test_upload_rejects_backslashes_and_control_chars_in_filename(self):
+        from unittest.mock import patch
+        s = self.server
+        for bad in ("a\\evil.bin", "..\\evil.bin", "bad%00.bin", "bad%0A.bin", "bad%7F.bin"):
+            with self.subTest(bad=bad):
+                h = object.__new__(s.Handler)
+                h.headers = {"X-Filename": bad, "X-Mode": "push", "Content-Length": "4"}
+                h.rfile = io.BytesIO(b"data")
+                with patch.object(s, "push_file", side_effect=AssertionError("push_file called")):
+                    with self.assertRaises(s.Failure) as caught:
+                        h.upload()
+                self.assertEqual(caught.exception.status, 400)
+
+    def test_parse_display_non_finite_font_and_macview_bool_dimensions(self):
+        s = self.server
+        for raw in ("NaN", "inf", "-inf"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(s.parse_display(f"@@font\n{raw}\n")["fontScale"])
+        for payload in ({"action": "show", "src": "0", "w": True}, {"action": "show", "src": "0", "h": False}):
+            with self.subTest(payload=payload):
+                with self.assertRaises(s.Failure) as caught:
+                    s.macview_action(payload)
+                self.assertEqual(caught.exception.status, 400)
+
+    def test_ssh_and_helper_reads_use_utf8_encoding(self):
+        from unittest.mock import patch
+        s = self.server
+        seen = {}
+
+        def fake_run_ssh(cmd, **kwargs):
+            seen.update(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+        with patch.object(s, "ensure_master"), patch.object(s.frame_host, "run_ssh", side_effect=fake_run_ssh):
+            self.assertEqual(s.ssh("echo ok"), '{"ok": true}')
+        self.assertEqual(seen.get("encoding"), "utf-8")
+        self.assertEqual(seen.get("errors"), "replace")
+
+        encodings = []
+        real_read_text = Path.read_text
+
+        def tracked_read_text(path_obj, *args, **kwargs):
+            if path_obj.name in ("frame_status.py", "frame_touch.py"):
+                enc = args[0] if args else kwargs.get("encoding")
+                encodings.append((path_obj.name, enc))
+            return real_read_text(path_obj, *args, **kwargs)
+
+        with patch.object(Path, "read_text", tracked_read_text), \
+                patch.object(s, "ssh", return_value="{}"):
+            s.status({})
+            s.panels()
+        self.assertEqual(encodings, [("frame_status.py", "utf-8"), ("frame_touch.py", "utf-8")])
+
+    def test_ascii_only_appid_shot_id_and_capture_path(self):
+        from unittest.mock import patch
+        s = self.server
+        self.assertIsNone(s.APPID.fullmatch("١٢٣"))
+        self.assertIsNone(s.SHOT_ID.fullmatch("١/٢/٢٠٢٦١٠٢٠١٢٠٠٠٠_١.png"))
+        with patch.object(s, "ssh", return_value='{"path": "/tmp/frame-vrcap/shot-١٢٣-vr.png"}\n'):
+            with self.assertRaises(s.Failure):
+                s._headset_view()
+
+    def test_queue_job_resets_worker_flag_if_thread_start_fails(self):
+        import threading
+        from unittest.mock import patch
+        s = self.server
+        with s._jobs_lock:
+            saved_queue = list(s._queue)
+            saved_state = dict(s._queue_state)
+            s._queue.clear()
+            s._queue_state.update(worker=False, running=None)
+        try:
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+                with self.assertRaises(RuntimeError):
+                    s.queue_job("Install App", lambda: {"message": "ok"})
+            with s._jobs_lock:
+                self.assertFalse(s._queue_state["worker"])
+                self.assertEqual(s._queue, [])
+            done = threading.Event()
+            queued = s.queue_job("Install App", lambda: done.set() or {"message": "ok"})
+            self.assertTrue(done.wait(3), "subsequent queued job never started after start failure")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                with s._jobs_lock:
+                    if s._jobs.get(queued["job"], {}).get("done") and not s._queue_state["worker"]:
+                        break
+                time.sleep(0.01)
+        finally:
+            with s._jobs_lock:
+                s._queue[:] = saved_queue
+                s._queue_state.update(saved_state)
+
+    def test_status_and_comfort_wrap_malformed_remote_json_as_failure(self):
+        from unittest.mock import patch
+        s = self.server
+        for bad in ("not-json", "[]", "null"):
+            with self.subTest(bad=bad), patch.object(s, "ssh", return_value=bad):
+                with self.assertRaises(s.Failure):
+                    s.status({})
+                with self.assertRaises(s.Failure):
+                    s.comfort({"action": "status"})
+
+    def test_framey_check_action_rejects_bool_and_non_finite_started(self):
+        from unittest.mock import patch
+        s = self.server
+        for raw in ('{"nonce": "n", "started": true}', '{"nonce": "n", "started": NaN}'):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                p = home / ".local/share/frame-control/headset/worn-check.json"
+                p.parent.mkdir(parents=True)
+                p.write_text(raw, encoding="utf-8")
+                with patch.object(s, "HEADSET_RUNTIME", True), \
+                        patch.object(Path, "home", return_value=home), \
+                        patch.object(s.time, "time", return_value=10.0):
+                    with self.assertRaises(s.Failure) as caught:
+                        s.framey_check_action({"kind": "input"})
+                    self.assertEqual(caught.exception.status, 409)
+
+    def test_list_shots_rejects_unicode_size_and_non_finite_mtime(self):
+        from unittest.mock import patch
+        s = self.server
+        lines = "\n".join([
+            "1/760/remote/620/screenshots/20261020120000_1.png\t١٢٣\t1000.0",
+            "1/760/remote/620/screenshots/20261020120001_1.png\t123\tnan",
+            "1/760/remote/620/screenshots/20261020120002_1.png\t123\tinf",
+            "1/760/remote/620/screenshots/20261020120003_1.png\t123\t1000.0",
+        ])
+        with patch.object(s, "ssh", return_value=lines), \
+                patch.object(s, "agent_target", return_value={"id": "frame-a"}):
+            got = s.list_shots()
+        self.assertEqual([x["id"] for x in got["shots"]], ["1/620/20261020120003_1.png"])
+
+    def test_endpoints_and_input_hardening(self):
+        from unittest.mock import Mock, patch
+        s = self.server
+
+        # 1. steam_frame, vr, and panels wrap malformed/non-dict remote JSON as Failure (502)
+        for bad in ("not-json", "[]", "null"):
+            with self.subTest(remote_json=bad), patch.object(s, "ssh", return_value=bad):
+                with self.assertRaises(s.Failure) as e1:
+                    s.steam_frame("list")
+                self.assertEqual(e1.exception.status, 502)
+                with self.assertRaises(s.Failure) as e2:
+                    s.vr({"action": "hud-stop"})
+                self.assertEqual(e2.exception.status, 502)
+                with self.assertRaises(s.Failure) as e3:
+                    s.panels()
+                self.assertEqual(e3.exception.status, 502)
+
+        # 2. _headset_record_run wraps TimeoutExpired/OSError as ClipError and passes UTF-8 replace
+        with patch.object(s.subprocess, "run", side_effect=s.subprocess.TimeoutExpired("bash", 1)):
+            with self.assertRaises(s.frame_clips.ClipError):
+                s._headset_record_run("true", 1)
+
+        # 3. input_event, touch_event, and num_value reject non-finite floats (Inf/-Inf)
+        for val in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(val=val):
+                with self.assertRaises(s.Failure):
+                    s.input_event({"dx": val})
+                with self.assertRaises(s.Failure):
+                    s.touch_event({"dx": val})
+                with self.assertRaises(s.Failure):
+                    s.touch_event({"scroll": [val, 0]})
+
+        # 4. PANEL_WINDOW and PANEL_DISPLAY reject non-ASCII Unicode digits
+        self.assertIsNone(s.PANEL_WINDOW.fullmatch("١٢٣"))
+        self.assertIsNone(s.PANEL_DISPLAY.fullmatch(":١"))
+
+        # 5. InputAgent.close and TouchAgent.close tolerate OSError on terminate()
+        dead_proc = Mock()
+        dead_proc.terminate.side_effect = ProcessLookupError("already exited")
+        dead_proc.stdin.close.side_effect = OSError("broken pipe")
+        s.InputAgent(packages=[]).close(dead_proc)
+        s.TouchAgent().close(dead_proc)
+
+        # 6. power() rejects CR in password and wraps OSError as Failure
+        with self.assertRaises(s.Failure) as pe:
+            s.power("suspend", "secret\r")
+        self.assertEqual(pe.exception.status, 400)
+        with patch.object(s.subprocess, "run", side_effect=FileNotFoundError("no sudo")):
+            with self.assertRaises(s.Failure):
+                s.power("suspend", "secret")
+
+        # 7. android_backup and titles reject NUL bytes cleanly with Failure (400), not ValueError
+        with self.assertRaises(s.Failure) as ab_err:
+            s.android_backup({"action": "begin", "paths": ["/tmp/bad\x00path"]})
+        self.assertEqual(ab_err.exception.status, 400)
+        with self.assertRaises(s.Failure) as ti_err:
+            s.titles({"action": "inspect", "path": "/tmp/bad\x00path"})
+        self.assertEqual(ti_err.exception.status, 400)
+
+        # 8. titles(action="install") cleans up staged entry and job slot if ensure_master() fails
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp) / "staged"
+            stage_dir.mkdir()
+            (stage_dir / "game.zip").write_bytes(b"zip")
+            token = "tok-cleanup-test"
+            entry = {"plan": {"source": "game.zip"}, "dir": str(stage_dir), "time": s.time.time(), "device": None}
+            with s._titles_lock:
+                s._staged[token] = entry
+            try:
+                with patch.object(s, "LINK", None), \
+                        patch.object(s.frame_titles, "discard") as discard_mock, \
+                        patch.object(s, "ensure_master", side_effect=s.Failure("offline")):
+                    with self.assertRaises(s.Failure):
+                        s.titles({"action": "install", "token": token})
+                discard_mock.assert_called_once_with(entry["plan"])
+                self.assertFalse(stage_dir.exists(), "staged temp dir must be removed on install startup failure")
+                with s._titles_lock:
+                    self.assertNotIn(token, s._title_jobs, "orphaned job entry must be removed on startup failure")
+            finally:
+                with s._titles_lock:
+                    s._staged.pop(token, None)
+                    s._title_jobs.pop(token, None)
+
+    def test_server_adb_webinstall_media_panels_macview_and_transfer_hardening(self):
+        from unittest.mock import Mock, patch
+        s = self.server
+
+        # 1. SIZE_RE, parse_display, lepton_ports, and _sweep_one reject non-ASCII Unicode digits
+        self.assertIsNone(s.SIZE_RE.fullmatch("١٢٨٠x٧٢٠"))
+        parsed = s.parse_display("@@density\nPhysical density: ²⁴⁰\nOverride density: ³²⁰\n")
+        self.assertIsNone(parsed["physicalDensity"])
+        self.assertIsNone(parsed["overrideDensity"])
+        with patch.object(s, "ssh", return_value="LISTEN 0 128 127.0.0.1:٥٥٥٥ 0.0.0.0:*\n@@podman\nctr ٥٥٥٥\n@@meta\n"):
+            ports, containers, _ = s.lepton_ports()
+        self.assertEqual(ports, [])
+        self.assertEqual(containers, {})
+        # _sweep_one ignores directory with non-ASCII digits instead of crashing int()
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = Path(tmp) / "frame-webinstall-²³-abc"
+            bad_dir.mkdir()
+            s._sweep_one("frame-webinstall-", bad_dir, own=False)
+            self.assertTrue(bad_dir.exists())
+
+        # 2. adb() wraps OSError as Failure
+        with patch.object(s.subprocess, "run", side_effect=FileNotFoundError("no adb")):
+            with self.assertRaises(s.Failure):
+                s.adb("/missing/adb", "devices")
+
+        # 3. AdbTunnel._stop_ssh tolerates TimeoutExpired after kill and OSError on stderr.close
+        tunnel = object.__new__(s.AdbTunnel)
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [s.subprocess.TimeoutExpired("ssh", 5), s.subprocess.TimeoutExpired("ssh", 5)]
+        proc.stderr.close.side_effect = OSError("already closed")
+        tunnel.proc = proc
+        tunnel._stop_ssh()
+        proc.kill.assert_called_once()
+
+        # 4. webinstall_start rolls back _web_jobs and _web_workers if worker.start() raises
+        fake_worker = Mock()
+        fake_worker.start.side_effect = RuntimeError("can't start new thread")
+        plan = {"name": "App", "size": 10, "url": "https://example.invalid/a.apk", "exe": None, "kind": "apk"}
+        with s._web_lock:
+            saved_plans, saved_jobs = dict(s._web_plans), dict(s._web_jobs)
+            saved_workers, saved_closing = set(s._web_workers), s._web_closing
+            s._web_plans.clear()
+            s._web_jobs.clear()
+            s._web_workers.clear()
+            s._web_closing = False
+            s._web_plans["p1"] = plan
+        try:
+            with patch.object(s, "busy_thread", return_value=fake_worker):
+                with self.assertRaises(RuntimeError):
+                    s.webinstall_start({"id": "p1"})
+            with s._web_lock:
+                self.assertEqual(s._web_jobs, {}, "failed start must not leave a stuck job blocking future web installs")
+                self.assertEqual(s._web_workers, set(), "failed start must not leave an unstarted thread in _web_workers")
+        finally:
+            with s._web_lock:
+                s._web_plans.clear(); s._web_plans.update(saved_plans)
+                s._web_jobs.clear(); s._web_jobs.update(saved_jobs)
+                s._web_workers.clear(); s._web_workers.update(saved_workers)
+                s._web_closing = saved_closing
+
+        # 5. panels_action and media wrap malformed/non-dict remote JSON as Failure (502)
+        for bad in ("not-json", "[]", "null"):
+            with self.subTest(bad=bad), patch.object(s, "ssh", return_value=bad):
+                with self.assertRaises(s.Failure) as e1:
+                    s.panels_action({"action": "list"})
+                self.assertEqual(e1.exception.status, 502)
+                with self.assertRaises(s.Failure) as e2:
+                    s.media({"action": "list"})
+                self.assertEqual(e2.exception.status, 502)
+
+        # 6. media layout and backup kinds reject unhashable values cleanly with Failure (400)
+        with self.assertRaises(s.Failure) as me:
+            s.media({"action": "play", "id": "a" * 32 + "/video.mp4", "layout": ["bad"]})
+        self.assertEqual(me.exception.status, 400)
+        with patch.object(s, "LOCAL", False):
+            with self.assertRaises(s.Failure) as be:
+                s.backup_action({"action": "backup", "kinds": [["bad"]]})
+            self.assertEqual(be.exception.status, 400)
+
+        # 7. macview_action rejects non-int/non-finite w/h with Failure (400)
+        with patch.object(s, "LOCAL", False):
+            for bad_w in ("abc", float("inf"), ["1920"]):
+                with self.subTest(bad_w=bad_w), self.assertRaises(s.Failure) as mve:
+                    s.macview_action({"action": "show", "src": "display:1", "w": bad_w, "h": 1080})
+                self.assertEqual(mve.exception.status, 400)
+
+        # 8. transfer_local rejects NUL bytes in path cleanly with Failure (400)
+        with patch.dict(s.os.environ, {"FRAME_CONTROL_APP": "1"}):
+            with self.assertRaises(s.Failure) as te:
+                s.transfer_local({"action": "copy-local", "path": "/tmp/bad\x00file.bin"})
+            self.assertEqual(te.exception.status, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

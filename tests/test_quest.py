@@ -1140,5 +1140,142 @@ class Server(unittest.TestCase):
             self.assertIn('runs on your computer', s.quest_status('')['guidance'])
 
 
+class Hardening(unittest.TestCase):
+    def test_package_name_validation_rejects_trailing_newline_and_non_strings(self):
+        with patch.object(quest, 'adb') as adb, patch.object(android, 'ssh') as ssh:
+            for bad in (PKG + '\n', 123, ['com.a.b'], 'com.a; id'):
+                with self.subTest(bad=bad):
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid package'):
+                        quest.import_game(bad)
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid package'):
+                        quest.package('SER', bad)
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid package'):
+                        quest.push_data({'package': bad, 'instance': 1}, '.')
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid package'):
+                        quest._check_android_package({'package': bad, 'instance': 1}, 100)
+        adb.assert_not_called()
+        ssh.assert_not_called()
+
+    def test_status_returns_guidance_when_quest_disconnects_during_package_list(self):
+        found = [dict(QUEST)]
+        with patch.object(quest, 'devices', return_value=found), \
+                patch.object(quest, 'find_quest', return_value=found[0]), \
+                patch.object(quest, 'packages', side_effect=quest.QuestError('Quest disconnected')):
+            res = quest.status()
+        self.assertIsNone(res['quest'])
+        self.assertEqual(res['devices'], found)
+        self.assertEqual(res['guidance'], 'Quest disconnected')
+        self.assertEqual(res['apps'], [])
+
+    def test_inspect_wraps_corrupt_zip_struct_and_eof_errors(self):
+        for exc in (EOFError('short'), struct.error('bad'), RuntimeError('bad')):
+            with self.subTest(exc=type(exc).__name__), \
+                    patch.object(quest.zipfile, 'ZipFile', side_effect=exc):
+                with self.assertRaisesRegex(quest.QuestError, 'not a readable APK'):
+                    quest.inspect(PKG, '/tmp/base.apk')
+
+    def test_space_check_wraps_oserror(self):
+        with patch.object(quest.shutil, 'disk_usage', side_effect=OSError('disk gone')):
+            with self.assertRaisesRegex(quest.QuestError, 'free space'):
+                quest._check_space(Path('/tmp/work'), 1024, PKG)
+
+    def test_version_code_checks_reject_booleans_and_none(self):
+        with self.assertRaisesRegex(quest.QuestError, "can't tell which version"):
+            quest._check_downgrade({'package': PKG, 'version_code': 10},
+                                   {'label': 'G', 'version': '1', 'version_code': True}, False)
+        with self.assertRaisesRegex(quest.QuestError, 'different version'):
+            quest._check_target(PKG, {'package': PKG, 'instance': android.instance_id(PKG), 'version_code': 1},
+                                {'label': 'G', 'version': '1', 'version_code': True})
+        dump = f'Packages:\n  Package [{PKG}] (abc):\n    versionCode=1 minSdk=29\n'
+        with patch.object(android, 'ssh', return_value=dump):
+            for bad_code in (None, True):
+                with self.subTest(bad_code=bad_code):
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid version code'):
+                        quest._check_android_package({'package': PKG, 'instance': 2800000001}, bad_code)
+
+    def test_parse_packages_ignores_blank_package_lines(self):
+        apps = quest._parse_packages('@@com.a.b\npackage:\npackage:   \npackage:/data/app/base.apk\n', ['com.a.b'])
+        self.assertEqual(len(apps), 1)
+        self.assertEqual(apps[0]['apks'], ['/data/app/base.apk'])
+        self.assertFalse(apps[0]['split'])
+
+    def test_adb_uses_utf8_encoding_and_rejects_non_string_serial(self):
+        ok = SimpleNamespace(returncode=0, stdout='ok\n', stderr='')
+        with patch.object(quest, '_adb_cmd', return_value=['adb']), \
+                patch.object(quest.subprocess, 'run', return_value=ok) as run:
+            self.assertEqual(quest.adb('devices'), 'ok\n')
+            self.assertEqual(run.call_args.kwargs.get('encoding'), 'utf-8')
+            self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
+            run.reset_mock()
+            for bad_serial in (123, ['SER'], True):
+                with self.subTest(bad_serial=bad_serial):
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid adb serial'):
+                        quest.adb('devices', serial=bad_serial)
+            run.assert_not_called()
+
+    def test_unicode_digits_do_not_crash_parsing_or_version_check(self):
+        apps = quest._parse_packages('@@com.a.b\npackage:/base.apk\n\u00b2\t/sdcard/Android/obb/com.a.b\n', ['com.a.b'])
+        self.assertEqual(len(apps), 1)
+        self.assertIsNone(apps[0]['obb'])
+        with patch.object(quest, 'adb', return_value='\u00b2 1024\n'):
+            self.assertEqual(quest._remote_sizes('SER', ['/a']), 1024)
+        dump = f'Packages:\n  Package [{PKG}] (abc):\n    versionCode=\u00b2\n'
+        with patch.object(android, 'ssh', return_value=dump):
+            with self.assertRaisesRegex(quest.QuestError, 'does not have'):
+                quest._check_android_package({'package': PKG, 'instance': 1}, 2)
+        self.assertIsNone(quest.TUNNEL_RE.fullmatch('127.0.0.1:5555\n'))
+        self.assertIsNone(quest.TUNNEL_RE.fullmatch('127.0.0.1:\u00b2'))
+
+    def test_instance_id_validation_rejects_missing_bool_and_non_int(self):
+        with patch.object(android, 'ssh', return_value='1') as ssh, \
+                patch.object(quest, '_sleep'), \
+                patch.object(quest.os, 'pipe', side_effect=AssertionError('pipe should not run')) as pipe:
+            for bad in (None, {'package': PKG}, {'package': PKG, 'instance': True},
+                        {'package': PKG, 'instance': 'abc'}):
+                with self.subTest(bad=bad):
+                    with self.assertRaisesRegex(quest.QuestError, 'instance'):
+                        quest._wait_ready(bad)
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid package|instance'):
+                        quest.push_data(bad, '.')
+                    with self.assertRaisesRegex(quest.QuestError, 'invalid package|instance'):
+                        quest._check_android_package(bad, 100)
+        ssh.assert_not_called()
+        pipe.assert_not_called()
+
+    def test_push_data_closes_pipe_fds_if_writer_thread_fails_to_start(self):
+        closed = []
+        with patch.object(quest.os, 'pipe', return_value=(101, 102)), \
+                patch.object(quest.os, 'close', side_effect=closed.append), \
+                patch.object(quest.threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaisesRegex(quest.QuestError, 'app data stream'):
+                quest.push_data({'package': PKG, 'instance': 2800000001}, '.')
+        self.assertEqual(sorted(closed), [101, 102])
+
+    def test_inspect_rejects_string_splits_and_sweep_cache_respects_zero_now(self):
+        with self.assertRaisesRegex(quest.QuestError, 'splits'):
+            quest.inspect(PKG, '/tmp/base.apk', splits='/tmp/split.apk')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = root / 'org.example.app-0000'
+            entry.mkdir()
+            os.utime(str(entry), (100, 100))
+            with patch.object(quest, 'cache_root', return_value=root):
+                quest.sweep_cache(now=0)
+            self.assertTrue(entry.exists())
+
+    def test_cli_rejects_dangling_serial_and_handles_serial_matching_package(self):
+        with patch.object(quest, 'find_quest') as find_quest, \
+                patch.object(sys, 'argv', ['frame_quest.py', 'list', '--serial']):
+            with self.assertRaises(SystemExit) as e:
+                quest.main()
+        self.assertIn('--serial', str(e.exception))
+        find_quest.assert_not_called()
+        with patch.object(quest, 'import_game', return_value={}) as imp, \
+                patch.object(sys, 'argv', ['frame_quest.py', 'import', 'com.a.b', '--serial', 'com.a.b']), \
+                patch('builtins.print'):
+            quest.main()
+        self.assertEqual(imp.call_args.args[:2], ('com.a.b', 'com.a.b'))
+
+
 if __name__ == '__main__':
     unittest.main()

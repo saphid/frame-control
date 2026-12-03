@@ -9,6 +9,7 @@ failure; FRAME_PC_INSTALLER_BUNDLE=1 checks the installer's bundle instead.
 """
 import ctypes
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ import frame_pc_agent as agent
 import frame_pc_capture as capture
 import frame_pcview
 import frame_macview
-from frame_stream_stats import Stats
+from frame_stream_stats import Stats, distribution
 from test_macview import WS
 
 
@@ -148,6 +149,168 @@ class PageTests(unittest.TestCase):
         self.assertIn("const keys = ['mvSeparate', 'padUsed', 'pcView']", self.page)
         prefs = (ROOT / 'app' / 'preferences.js').read_text(encoding='utf-8')
         self.assertIn('const KEYS = ["mvSeparate", "padUsed", "pcView"];', prefs)
+
+
+class UpgradeCleanupTests(unittest.TestCase):
+    def request(self, host, output, *, path='/stream?src=test&k=master', headers=None):
+        # Exercise the production HTTP header flush, Session, controller
+        # and WebSocket lifecycle with private in-memory transport only.
+        handler = object.__new__(agent.Handler)
+        handler.server = mock.Mock(agent=host)
+        handler.connection = mock.Mock()
+        handler.rfile, handler.wfile = io.BytesIO(), output
+        handler.request_version, handler.command = 'HTTP/1.1', 'GET'
+        handler.path = path
+        handler.requestline = 'GET '+path+' HTTP/1.1'
+        handler.headers = {'Upgrade': 'websocket', 'Sec-WebSocket-Version': '13',
+                           'Sec-WebSocket-Key': 'MDEyMzQ1Njc4OWFiY2RlZg=='}
+        handler.headers.update(headers or {})
+        handler.close_connection = False
+        handler.dispatch('GET')
+        return handler
+
+    def test_failed_upgrade_releases_each_session_and_allows_a_fresh_viewer(self):
+        native = mock.Mock()
+        native.lib.fc_new.side_effect = range(1, 10)
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT/'ui/mac-view.html')
+
+        class DisconnectedViewer(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError('viewer left during the HTTP upgrade')
+
+        # Eight failed upgrades used to retain all eight slots and controllers.
+        # No source capture or desktop input is permitted by this test.
+        with mock.patch.object(agent.Session, 'produce', side_effect=AssertionError('unexpected capture')):
+            for attempt in range(8):
+                with self.subTest(attempt=attempt):
+                    handler = self.request(host, DisconnectedViewer())
+                    self.assertTrue(handler.close_connection)
+                    self.assertEqual(host.sessions, {})
+                    self.assertEqual(native.lib.fc_free.call_args_list,
+                                     [mock.call(i) for i in range(1, attempt+2)])
+                    handler.connection.shutdown.assert_called()
+
+        # The next upgrade is admitted, then the private viewer immediately
+        # reaches EOF. Only its producer is a no-op; normal cleanup still runs.
+        output = io.BytesIO()
+        with mock.patch.object(agent.Session, 'produce') as produce:
+            handler = self.request(host, output)
+        self.assertTrue(output.getvalue().startswith(b'HTTP/1.1 101 '))
+        produce.assert_called_once_with()
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(host.sessions, {})
+        self.assertEqual(native.lib.fc_free.call_args_list, [mock.call(i) for i in range(1, 10)])
+
+    def test_validation_errors_preserve_an_existing_session_and_http_status(self):
+        native, existing = mock.Mock(), mock.Mock()
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT/'ui/mac-view.html')
+        host.sessions[99] = existing
+        for path, headers, status in [
+                ('/stream?src=test&k=wrong', {}, 403),
+                ('/stream?src=test&k=master', {'Sec-WebSocket-Version': '12'}, 400),
+                ('/stream?src=test&k=master', {'Sec-WebSocket-Key': 'eA=='}, 400)]:
+            with self.subTest(status=status, headers=headers):
+                output = io.BytesIO()
+                handler = self.request(host, output, path=path, headers=headers)
+                self.assertTrue(output.getvalue().startswith(('HTTP/1.1 %s ' % status).encode()))
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(host.sessions, {99: existing})
+                existing.end.assert_not_called()
+                native.lib.fc_new.assert_not_called()
+                native.lib.fc_free.assert_not_called()
+
+    def test_producer_startup_failure_releases_session_and_allows_retry(self):
+        native = mock.Mock()
+        native.lib.fc_new.side_effect = range(1, 4)
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT/'ui/mac-view.html')
+        for count, phase in enumerate(('construct', 'start'), 1):
+            with self.subTest(phase=phase):
+                failure = (mock.patch.object(agent.threading, 'Thread',
+                                             side_effect=RuntimeError('producer unavailable'))
+                           if phase == 'construct' else
+                           mock.patch.object(agent.threading.Thread, 'start',
+                                             side_effect=RuntimeError('producer unavailable')))
+                with failure, mock.patch.object(agent.Session, 'produce') as produce:
+                    handler = self.request(host, io.BytesIO())
+                produce.assert_not_called()
+                self.assertTrue(handler.close_connection)
+                handler.connection.shutdown.assert_called()
+                self.assertEqual(host.sessions, {})
+                self.assertEqual(native.lib.fc_free.call_args_list,
+                                 [mock.call(i) for i in range(1, count+1)])
+        output = io.BytesIO()
+        with mock.patch.object(agent.Session, 'produce') as produce:
+            handler = self.request(host, output)
+        produce.assert_called_once_with()
+        self.assertTrue(output.getvalue().startswith(b'HTTP/1.1 101 '))
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(host.sessions, {})
+        self.assertEqual(native.lib.fc_free.call_args_list, [mock.call(i) for i in range(1, 4)])
+
+    def test_portal_select_failures_reset_selecting_and_close_partial_portal(self):
+        native = mock.Mock()
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT/'ui/mac-view.html')
+
+        # 1. Thread construction and start failures must not leave host.selecting stuck True.
+        for phase in ('construct', 'start'):
+            with self.subTest(phase=phase):
+                failure = (mock.patch.object(agent.threading, 'Thread',
+                                             side_effect=RuntimeError('picker thread unavailable'))
+                           if phase == 'construct' else
+                           mock.patch.object(agent.threading.Thread, 'start',
+                                             side_effect=RuntimeError('picker thread unavailable')))
+                with failure:
+                    with self.assertRaises(RuntimeError):
+                        host.select()
+                self.assertFalse(host.selecting)
+                self.assertEqual(host.sources, {})
+
+        # Helper to run the spawned Thread synchronously via a real Thread + join.
+        spawned = []
+        orig_thread = agent.threading.Thread
+        def capture_thread(*args, **kwargs):
+            t = orig_thread(*args, **kwargs)
+            spawned.append(t)
+            return t
+
+        # 2. fc_portal_select raising must reset selecting and record selection_error.
+        native.lib.fc_portal_select.side_effect = RuntimeError('portal dbus unavailable')
+        with mock.patch.object(agent.threading, 'Thread', side_effect=capture_thread):
+            host.select()
+        spawned.pop().join(5)
+        self.assertFalse(host.selecting)
+        self.assertIn('portal dbus unavailable', host.selection_error)
+        self.assertEqual(host.sources, {})
+        native.lib.fc_portal_close.assert_not_called()
+
+        # 3. fc_portal_value raising after portal open must close the leaked portal handle.
+        native.lib.fc_portal_select.side_effect = None
+        native.lib.fc_portal_select.return_value = 99
+        native.lib.fc_portal_value.side_effect = RuntimeError('bad portal metadata')
+        with mock.patch.object(agent.threading, 'Thread', side_effect=capture_thread):
+            host.select()
+        spawned.pop().join(5)
+        self.assertFalse(host.selecting)
+        self.assertIn('bad portal metadata', host.selection_error)
+        self.assertEqual(host.sources, {})
+        native.lib.fc_portal_close.assert_called_once_with(99)
+
+        # 4. Subsequent clean selection succeeds and clears selection_error.
+        native.lib.fc_portal_select.return_value = 100
+        native.lib.fc_portal_value.side_effect = [12, 34, 1920, 1080, 3]
+        with mock.patch.object(agent.threading, 'Thread', side_effect=capture_thread):
+            host.select()
+        spawned.pop().join(5)
+        self.assertFalse(host.selecting)
+        self.assertEqual(host.selection_error, '')
+        self.assertEqual(len(host.sources), 1)
+        source = next(iter(host.sources.values()))
+        self.assertEqual((source['fd'], source['node'], source['w'], source['h'], source['portal'], source['devices']),
+                         (12, 34, 1920, 1080, 100, 3))
 
 
 class AdapterTests(unittest.TestCase):
@@ -354,6 +517,83 @@ class AdapterTests(unittest.TestCase):
         for _ in range(4100):
             stats.add(cap=10000001)
         self.assertEqual(len(stats.frames), 4096)
+
+    def test_stats_ignore_malformed_nonfinite_and_bool_reports(self):
+        stats = Stats(lambda: 10000000)
+        f1 = stats.add(cap=10000001)
+        f2 = stats.add(cap=10000002)
+        stats.report(None)
+        stats.report({})
+        stats.report(dict(t='rx', s=True, r=999))
+        stats.report(dict(t='rx', s=[1], r=999))
+        stats.report(dict(t='rx', s=f1['s'], r=True))
+        stats.report(dict(t='rx', s=f1['s'], r=float('nan')))
+        stats.report(dict(t='rx', s=f1['s'], r=float('inf')))
+        self.assertEqual(f1['rx'], 0)
+        stats.report(dict(t='rx', s=f1['s'], r=10000010))
+        self.assertEqual(f1['rx'], 10000010)
+
+        stats.report(dict(t='fd', f=None, drop=2))
+        self.assertEqual(stats.dropped, 2)
+        stats.report(dict(t='fd', f=[
+            [True, 11, 12, 13],
+            [[1], 14, 15, 16],
+            [f1['s'], float('nan'), float('inf'), True],
+            [f2['s'], 21, 22, 23],
+        ], drop=3))
+        self.assertEqual((f1['dec'], f1['drw'], f1['vs']), (0, 0, 0))
+        self.assertEqual((f2['dec'], f2['drw'], f2['vs']), (21, 22, 23))
+        self.assertEqual(stats.dropped, 5)
+        for bad_drop in (True, False, -4, 'many', None, float('nan'), float('inf')):
+            stats.report(dict(t='fd', f=[], drop=bad_drop))
+        self.assertEqual(stats.dropped, 5)
+
+        for bad_rtt in (float('nan'), float('inf'), float('-inf'), -1, True, 'bad', None):
+            stats.report(dict(t='clock', rtt=bad_rtt, dec='bad'))
+        self.assertEqual((stats.rtt, stats.decoder, stats.synced), (0, '', False))
+        stats.report(dict(t='clock', rtt=4.25, dec=None))
+        self.assertEqual((stats.rtt, stats.decoder, stats.synced), (4.25, '', True))
+        self.assertEqual(distribution([1.0, float('nan'), float('inf'), True, None, 3.0]), {'p50': 3.0, 'p95': 3.0})
+
+    def test_stats_input_bounds_and_sequence_wrap_skip_zero(self):
+        now = [10000000]
+        stats = Stats(lambda: now[0])
+        for bad in (None, dict(t='m', i=True), dict(t='m', i=0), dict(t='m', i=-1), dict(t='m', i=1 << 32)):
+            stats.input(bad)
+        self.assertEqual(stats.inputs, {})
+
+        stats.input(dict(t='m', i=7, tv=float('nan')))
+        self.assertEqual(stats.inputs[7]['tv'], 0)
+
+        stats.sequence = 0xffffffff
+        wrapped = stats.add(cap=10000001)
+        self.assertEqual(wrapped['s'], 1)
+        self.assertEqual(wrapped['echo'], 7)
+        self.assertEqual(stats.inputs[7]['frame'], 1)
+        later = stats.add(cap=10000002)
+        self.assertEqual(later['s'], 2)
+        self.assertEqual(later['echo'], 0)
+        now[0] = 10000010
+        self.assertEqual([f['s'] for f in stats.snapshot(since=0, settle=0)['frames']], [1, 2])
+
+    def test_rx_bool_sequence_does_not_ack_controller(self):
+        session = agent.Session.__new__(agent.Session)
+        session.lock, session.input_lock = threading.RLock(), threading.RLock()
+        session.stop_event, session.key_event = threading.Event(), threading.Event()
+        session.src, session.codec, session.key, session.w, session.h = 'display:1', 'h264', 'r', 100, 100
+        session.source = dict(src='display:1', w=100, h=100, portal=1)
+        session.input_enabled, session.released = True, False
+        session.native = mock.Mock()
+        session.native.now.return_value = 0
+        session.controller, session.agent = mock.Mock(), mock.Mock()
+        session.stats = Stats(lambda: 0)
+        session.produce = lambda: None
+        session.input = None
+        session.ws = mock.Mock()
+        session.ws.receive.side_effect = [dict(t='rx', s=True, r=100), ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        session.controller.call.assert_not_called()
 
 
 def x264_bundled():
@@ -576,6 +816,118 @@ finally:
             revoked.close()
         finally:
             ws.close()
+
+
+class HardeningTests(unittest.TestCase):
+    def test_dimensions_rejects_non_positive_or_bool_values(self):
+        for args in ((0, 0, 1280), (-10, 100, 1280), (100, 0, 1280), (100, 100, 0), (True, 100, 1280)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                capture.dimensions(*args)
+
+    def test_pipeline_rejects_malformed_windows_src_and_unknown_encoder(self):
+        for bad_src in ('no-colon', 'window:1:2', 123, None):
+            with self.subTest(src=bad_src), self.assertRaisesRegex(ValueError, 'Invalid Windows capture source'):
+                capture.pipeline({'src': bad_src}, 'win32', 'mfh264enc', 640, 360, 30, 1000000)
+        with self.assertRaisesRegex(ValueError, 'Unsupported encoder'):
+            capture.pipeline({'src': 'test'}, 'linux', 'bogus_enc', 640, 360, 30, 1000000)
+
+    def test_portal_and_windows_input_reject_non_finite_and_bool_or_unhashable_buttons(self):
+        native = mock.Mock()
+        native.lib.fc_portal_input.return_value = 1
+        portal = capture.PortalInput(native, dict(portal=123, w=100, h=50))
+        for bad in (
+            dict(t='m', x='nan', y=0.5),
+            dict(t='m', x=0.5, y='inf'),
+            dict(t='m', x=True, y=0.5),
+            dict(t='wheel', x=0.5, y=0.5, dx='nan', dy=0),
+            dict(t='wheel', x=0.5, y=0.5, dx=0, dy='-inf'),
+        ):
+            with self.subTest(portal_bad=bad), self.assertRaises(ValueError):
+                portal.handle(bad)
+        native.lib.fc_portal_input.reset_mock()
+        portal.handle(dict(t='m', e='down', b=True, x=0.5, y=0.5))
+        portal.handle(dict(t='m', e='down', b=['bad'], x=0.5, y=0.5))
+        # Pointer moves emitted, but neither bool nor unhashable button emitted a click.
+        self.assertFalse(any(c.args[1] == 1 for c in native.lib.fc_portal_input.call_args_list))
+        self.assertEqual(portal.buttons, set())
+
+        host = mock.Mock()
+        host.user.GetSystemMetrics.side_effect = lambda i: {76: 0, 77: 0, 78: 1920, 79: 1080}[i]
+        win = capture.WindowsInput(host, dict(src='display:4', x=0, y=0, w=1920, h=1080))
+        for bad in (
+            dict(t='m', x='nan', y=0.5),
+            dict(t='wheel', x=0.5, y=0.5, dy='nan'),
+            dict(t='wheel', x=0.5, y=0.5, dx='inf'),
+        ):
+            with self.subTest(win_bad=bad), self.assertRaises(ValueError):
+                win.handle(bad)
+        host.send.reset_mock()
+        win.handle(dict(t='m', e='down', b=True, x=0.5, y=0.5))
+        win.handle(dict(t='m', e='down', b=['bad'], x=0.5, y=0.5))
+        # Only absolute pointer move calls (flags == 0xc001), never button clicks.
+        self.assertEqual(len(host.send.call_args_list), 2)
+        self.assertTrue(all(c.kwargs['mouse'][3] == 0xc001 for c in host.send.call_args_list))
+        self.assertEqual(win.buttons, set())
+
+    def test_grants_redeem_and_agent_source_guard_unhashable_inputs(self):
+        grants = agent.Grants('master')
+        self.assertIsNone(grants.redeem('test', {'t': ['bad'], 'r': {'bad': 1}}))
+        native = mock.Mock()
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT / 'ui/mac-view.html')
+        for bad in (['bad'], None, 42):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                host.source(bad)
+
+    def test_bench_rejects_non_finite_parameters(self):
+        native = mock.Mock()
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT / 'ui/mac-view.html')
+        session = mock.Mock(src='test')
+        host.sessions[1] = session
+        for query in ('x=nan', 'y=inf', 'interval=-inf'):
+            with self.subTest(query=query):
+                output = io.BytesIO()
+                handler = agent.Handler.__new__(agent.Handler)
+                handler.server = mock.Mock(agent=host)
+                handler.path = f'/bench?src=test&k=master&{query}'
+                handler.headers = {}
+                handler.wfile = output
+                handler.request_version = 'HTTP/1.1'
+                handler.requestline = f'POST {handler.path} HTTP/1.1'
+                handler.command = 'POST'
+                handler.close_connection = False
+                handler.dispatch('POST')
+                self.assertTrue(output.getvalue().startswith(b'HTTP/1.1 400 '), output.getvalue())
+                session.ws.send.assert_not_called()
+
+    def test_stream_closes_new_controller_if_replacement_fails_before_registration(self):
+        native = mock.Mock()
+        native.lib.fc_new.return_value = 77
+        with mock.patch.object(agent.sys, 'platform', 'linux'):
+            host = agent.Agent(native, 'master', ROOT / 'ui/mac-view.html')
+        existing = mock.Mock(key='old-key', src='test', writer=None)
+        existing.end.side_effect = RuntimeError('stop failed')
+        host.sessions[1] = existing
+        output = io.BytesIO()
+        handler = agent.Handler.__new__(agent.Handler)
+        handler.server = mock.Mock(agent=host)
+        handler.path = '/stream?src=test&k=master'
+        handler.headers = {
+            'Upgrade': 'websocket',
+            'Sec-WebSocket-Version': '13',
+            'Sec-WebSocket-Key': agent.base64.b64encode(b'0123456789abcdef').decode(),
+        }
+        handler.connection = mock.Mock()
+        handler.rfile = io.BytesIO()
+        handler.wfile = output
+        handler.request_version = 'HTTP/1.1'
+        handler.requestline = f'GET {handler.path} HTTP/1.1'
+        handler.command = 'GET'
+        handler.close_connection = False
+        handler.dispatch('GET')
+        self.assertTrue(output.getvalue().startswith(b'HTTP/1.1 400 '), output.getvalue())
+        native.lib.fc_free.assert_called_once_with(77)
 
 
 if __name__ == '__main__':

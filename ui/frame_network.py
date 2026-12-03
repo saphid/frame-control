@@ -36,6 +36,8 @@ def run(argv, timeout=TIMEOUT):
 
 
 def valid_ip(text):
+    if not isinstance(text, str):
+        return False
     try:
         ipaddress.ip_address(text)
         return True
@@ -45,7 +47,9 @@ def valid_ip(text):
 
 def norm_mac(text):
     """"b4:fb:e4:1:87:3f" or "B4-FB-E4-01-87-3F" -> "b4:fb:e4:01:87:3f"; None if it isn't a MAC."""
-    parts = re.split(r"[:-]", (text or "").strip())
+    if not isinstance(text, str):
+        return None
+    parts = re.split(r"[:-]", text.strip())
     if len(parts) != 6 or not all(re.fullmatch(r"[0-9A-Fa-f]{1,2}", p) for p in parts):
         return None
     mac = ":".join(p.lower().zfill(2) for p in parts)
@@ -135,11 +139,12 @@ def parse_nmcli(text):
 
 def parse_netsh(text):
     """`netsh wlan show interfaces` -> the connected SSID (not the BSSID line)."""
-    state = re.search(r"^\s*State\s*:\s*(\S+)", text, re.M)
-    ssid = re.search(r"^\s*SSID\s*:\s*(.+?)\s*$", text, re.M)
-    if not ssid or (state and state.group(1).lower() != "connected"):
-        return None
-    return ssid.group(1)
+    for block in re.split(r"(?=^\s*Name\s*:)", text, flags=re.M):
+        state = re.search(r"^\s*State\s*:\s*(\S+)", block, re.M)
+        ssid = re.search(r"^\s*SSID\s*:\s*(.+?)\s*$", block, re.M)
+        if ssid and (not state or state.group(1).lower() == "connected"):
+            return ssid.group(1)
+    return None
 
 
 # ---- Tailscale -----------------------------------------------------------------
@@ -162,22 +167,29 @@ def parse_tailscale(text):
     """
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, TypeError):
         return {"up": False, "peers": []}
     if not isinstance(data, dict):
         return {"up": False, "peers": []}
-    me = data.get("Self") or {}
+    me = data.get("Self") if isinstance(data.get("Self"), dict) else {}
+    me_ips = me.get("TailscaleIPs") if isinstance(me.get("TailscaleIPs"), list) else []
+    me_dns = me.get("DNSName") if isinstance(me.get("DNSName"), str) else ""
     tailnet = (data.get("CurrentTailnet") or {}).get("Name") if isinstance(data.get("CurrentTailnet"), dict) else None
     out = {"up": data.get("BackendState") == "Running",
-           "ip": next((ip for ip in me.get("TailscaleIPs") or [] if "." in ip), None),
-           "name": (me.get("DNSName") or "").rstrip(".") or None,
+           "ip": next((ip for ip in me_ips if isinstance(ip, str) and "." in ip), None),
+           "name": me_dns.rstrip(".") or None,
            "tailnet": tailnet, "peers": []}
-    for p in (data.get("Peer") or {}).values():
+    peers = data.get("Peer") if isinstance(data.get("Peer"), dict) else {}
+    for p in peers.values():
         if not isinstance(p, dict):
             continue
-        out["peers"].append({"name": p.get("HostName") or "", "dns": (p.get("DNSName") or "").rstrip("."),
-                             "ips": [ip for ip in p.get("TailscaleIPs") or [] if isinstance(ip, str)],
-                             "os": p.get("OS") or "", "online": bool(p.get("Online"))})
+        raw_ips = p.get("TailscaleIPs") if isinstance(p.get("TailscaleIPs"), list) else []
+        name = p.get("HostName") if isinstance(p.get("HostName"), str) else ""
+        dns = p.get("DNSName") if isinstance(p.get("DNSName"), str) else ""
+        os_name = p.get("OS") if isinstance(p.get("OS"), str) else ""
+        out["peers"].append({"name": name, "dns": dns.rstrip("."),
+                             "ips": [ip for ip in raw_ips if isinstance(ip, str)],
+                             "os": os_name, "online": bool(p.get("Online"))})
     return out
 
 
@@ -195,6 +207,8 @@ TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
 def is_tailscale(host):
+    if not isinstance(host, str):
+        return False
     host = host.lower().rstrip(".")
     if host.endswith(".ts.net"):
         return True
@@ -207,6 +221,8 @@ def is_tailscale(host):
 
 def guess_kind(host):
     """What sort of address a host is: mdns, tailscale, lan or manual."""
+    if not isinstance(host, str):
+        return "manual"
     h = host.lower().rstrip(".")
     if h.endswith(".local"):
         return "mdns"
@@ -240,32 +256,54 @@ def local_ip(towards="192.0.2.1"):
         return None
 
 
+def _ipv4(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    return ip if ip.version == 4 else None
+
+
 def parse_neighbours(text, local, gateway=None):
     """Numeric IPv4 neighbours on this host's /24, excluding itself and its router.
 
     Accepts Linux `ip neigh`, macOS `arp -an` and Windows `arp -a`. The active
     search uses the same /24; the cache just puts recently seen peers first.
     """
-    if not valid_ip(local):
+    local_addr = _ipv4(local)
+    if local_addr is None:
         return []
-    subnet = ipaddress.ip_network(local + "/24", strict=False)
+    subnet = ipaddress.ip_network(f"{local_addr}/24", strict=False)
+    skip = {local_addr, subnet.network_address, subnet.broadcast_address}
+    gw_addr = _ipv4(gateway)
+    if gw_addr is not None:
+        skip.add(gw_addr)
     found = []
     for match in re.finditer(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", text):
-        ip = match.group()
-        if valid_ip(ip) and ipaddress.ip_address(ip) in subnet and ip not in (local, gateway) and ip not in found:
-            found.append(ip)
+        addr = _ipv4(match.group())
+        if addr is not None and addr in subnet and addr not in skip:
+            ip = str(addr)
+            if ip not in found:
+                found.append(ip)
     return found
 
 
 def local_scan_candidates(local=None, gateway_ip=None, neighbours=""):
     """Bounded IPv4 search order for an explicit Find action; never scan a WAN."""
-    local = local or local_ip()
-    if (not valid_ip(local) or not ipaddress.ip_address(local).is_private or
-            ipaddress.ip_address(local).is_loopback or is_tailscale(local)):
+    addr = _ipv4(local or local_ip())
+    if (addr is None or not addr.is_private or addr.is_loopback or
+            addr.is_unspecified or is_tailscale(str(addr))):
         return []
-    subnet = ipaddress.ip_network(local + "/24", strict=False)
-    recent = parse_neighbours(neighbours, local, gateway_ip)
-    return recent + [str(ip) for ip in subnet.hosts() if str(ip) not in recent and str(ip) not in (local, gateway_ip)]
+    local_str = str(addr)
+    subnet = ipaddress.ip_network(f"{local_str}/24", strict=False)
+    recent = parse_neighbours(neighbours, local_str, gateway_ip)
+    gw_addr = _ipv4(gateway_ip)
+    excluded = set(recent) | {local_str}
+    if gw_addr is not None:
+        excluded.add(str(gw_addr))
+    return recent + [str(ip) for ip in subnet.hosts() if str(ip) not in excluded]
 
 
 def neighbour_cache():

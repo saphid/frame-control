@@ -2446,7 +2446,7 @@ async function loadDecky(reviewUnknown = false) {
       const row=document.createElement('div');row.className='hint';
       const label=document.createElement('span');label.textContent=`${plugin.name} ${plugin.version||''} · ${deckyCompatibilityText(plugin)}`;
       const remove=document.createElement('button');remove.className='small danger';remove.textContent='Remove plugin';
-      remove.disabled=deckyPluginBusy||!d.managed||!$('deckyAck').checked;
+      remove.disabled=deckyPluginBusy||!!deckyPluginRequest||!d.managed||!$('deckyAck').checked;
       remove.onclick=()=>changeDeckyPlugin('remove',
         {id:plugin.storeId,name:plugin.name,installedSha256:plugin.sha256});
       row.append(label,remove);managedList.append(row);}
@@ -2509,15 +2509,20 @@ function showDeckyStore() {
       button.disabled=deckyPluginBusy || !!deckyPluginRequest || !deckyInfo?.managed || !deckyInfo?.running || !$('deckyAck').checked;
       button.onclick=()=>changeDeckyPlugin(entry?'update':'install',{...plugin,installedSha256:entry?.sha256});
       row.append(button);
-      if(entry){const remove=document.createElement('button');remove.className='small danger';remove.textContent='Remove';
-        remove.disabled=deckyPluginBusy || !!deckyPluginRequest || !deckyInfo?.managed || !$('deckyAck').checked;
-        remove.onclick=()=>changeDeckyPlugin('remove',{...plugin,installedSha256:entry.sha256});row.append(remove);}
     }
+    // A new release's install restrictions must not strand an older managed
+    // copy. Remove the installed identity, even when Decky cannot start.
+    const managedEntry=(deckyInfo?.plugins||[]).find(p=>p.storeId===plugin.id);
+    if(managedEntry){const remove=document.createElement('button');remove.className='small danger';remove.textContent='Remove';
+      remove.disabled=deckyPluginBusy || !!deckyPluginRequest || !deckyInfo?.managed || !$('deckyAck').checked;
+      remove.onclick=()=>changeDeckyPlugin('remove',
+        {id:plugin.id,name:managedEntry.name,installedSha256:managedEntry.sha256});row.append(remove);}
     list.append(row);
   }
 }
 async function changeDeckyPlugin(action, plugin) {
   if (deckyPluginBusy || deckyPluginRequest || !$('deckyAck').checked) return;
+  if (action !== 'remove' && (plugin.root || plugin.compatibility?.blockInstall)) return;
   if (!deckyInfo?.managed || (action !== 'remove' && !deckyInfo.running)) {
     $('deckyStoreState').textContent = 'Refresh plugins to check Decky status before changing plugins.';
     return;
@@ -2600,37 +2605,72 @@ for (const action of ['Install', 'Update', 'Remove']) {
   $(`decky${action}`).onclick = async () => {
     if (deckyPluginBusy || deckyPluginRequest || !$('deckyAck').checked || !deckyInfo) return;
     const verb = action.toLowerCase();
+    const ready = deckyInfo.arch === 'aarch64' && deckyInfo.variant === 'vr' && deckyInfo.cef && !deckyInfo.upstreamInstall;
+    if ((verb === 'install' && (!ready || deckyInfo.managed)) ||
+        (verb === 'update' && (!ready || !deckyInfo.managed)) ||
+        (verb === 'remove' && !deckyInfo.managed)) return;
     if (verb === 'remove' && !confirm('Remove the Frame Control managed Decky service and binary? Plugin files will stay.')) return;
-    await runJob(`${action} Decky Loader`, 'decky', () => api('/api/decky', {action:verb, acknowledged:true}));
-    loadDecky();
+    deckyPluginBusy = true; deckyButtons(); showDeckyStore();
+    try {
+      await runJob(`${action} Decky Loader`, 'decky', () => api('/api/decky', {action:verb, acknowledged:true}));
+    } finally {
+      await loadDecky();
+      deckyPluginBusy = false; deckyButtons(); showDeckyStore();
+    }
   };
 }
 let headsetInfo = null;
+let headsetBusy = false, headsetStatusRequest = 0;
 async function loadHeadsetPanel() {
+  const request = ++headsetStatusRequest;
+  headsetInfo = null;
+  $('headsetState').textContent = 'Checking…';
+  headsetButtons();
   try {
-    const d = headsetInfo = await api('/api/headset');
+    const d = await api('/api/headset');
+    if (request !== headsetStatusRequest) return;
+    if (!d || typeof d.managed !== 'boolean' || typeof d.running !== 'boolean')
+      throw Error('Headset panel status is incomplete');
+    headsetInfo = d;
     $('headsetState').textContent = `${d.os || 'Unknown Frame OS'} · ${d.arch} · ${d.managed ? `installed ${d.version || ''}` : 'not installed'} · ${d.running ? d.overlayRegistered ? 'SteamVR panel registered' : 'service starting' : 'stopped'}`;
-  } catch (error) { headsetInfo = null; $('headsetState').textContent = error.message; }
+  } catch (error) {
+    if (request !== headsetStatusRequest) return;
+    headsetInfo = null;
+    $('headsetState').textContent = error.message;
+  }
   headsetButtons();
 }
 function headsetButtons() {
   const d = headsetInfo, ready = !!d && d.arch === 'aarch64' && d.variant === 'vr';
-  $('headsetInstall').disabled = !ready || !!d.managed || !$('headsetAck').checked;
-  $('headsetUpdate').disabled = !ready || !d.managed || !$('headsetAck').checked;
-  $('headsetOpen').disabled = !ready || !d.managed;
-  $('headsetClose').disabled = !d?.running;
-  $('headsetRemove').disabled = !d?.managed || !$('headsetAck').checked;
+  const locked = headsetBusy, ack = $('headsetAck').checked;
+  $('headsetInstall').disabled = locked || !ready || !!d.managed || !ack;
+  $('headsetUpdate').disabled = locked || !ready || !d.managed || !ack;
+  $('headsetOpen').disabled = locked || !ready || !d.managed;
+  $('headsetClose').disabled = locked || !d?.managed || !d?.running;
+  $('headsetRemove').disabled = locked || !d?.managed || !ack;
 }
 $('headsetAck').onchange = headsetButtons;
 $('headsetRefresh').onclick = loadHeadsetPanel;
 for (const action of ['Install', 'Update', 'Open', 'Close', 'Remove']) {
   $(`headset${action}`).onclick = async () => {
-    if (!headsetInfo) return;
+    if (headsetBusy || !headsetInfo) return;
     const verb = action.toLowerCase();
+    const ready = headsetInfo.arch === 'aarch64' && headsetInfo.variant === 'vr';
+    const ack = $('headsetAck').checked;
+    if ((verb === 'install' && (!ready || headsetInfo.managed || !ack)) ||
+        (verb === 'update' && (!ready || !headsetInfo.managed || !ack)) ||
+        (verb === 'open' && (!ready || !headsetInfo.managed)) ||
+        (verb === 'close' && (!headsetInfo.managed || !headsetInfo.running)) ||
+        (verb === 'remove' && (!headsetInfo.managed || !ack))) return;
     if (verb === 'remove' && !confirm('Remove the Frame Control headset user service and app bundle? Your extensions and browser profile will stay.')) return;
-    await runJob(`${action} Frame Control in VR`, 'headset-panel',
-      () => api('/api/headset', {action:verb, acknowledged:$('headsetAck').checked}));
-    loadHeadsetPanel();
+    headsetBusy = true; headsetButtons();
+    try {
+      await runJob(`${action} Frame Control in VR`, 'headset-panel',
+        () => api('/api/headset', {action:verb, acknowledged:ack}));
+    } finally {
+      await loadHeadsetPanel();
+      headsetBusy = false; headsetButtons();
+    }
   };
 }
 window.addEventListener('message', event => {
@@ -2921,6 +2961,7 @@ $("vrUtilities").onclick = async e => {
 // The Frame owns the clock. Poll independently of the selected tab, from the first status check on.
 let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
 let comfortRevision = 0, comfortChanging = 0;
+let comfortGeneration = null;
 async function localNotification(message, request = false) {
   try {
     if (window.frameApp?.notify) await window.frameApp.notify(message, request);
@@ -2939,7 +2980,9 @@ async function localNotification(message, request = false) {
 }
 
 function renderComfort(s) {
-  const firstSnapshot = !comfortHydrated;
+  // Switching away and back also starts a new history snapshot for that headset.
+  const firstSnapshot = !comfortHydrated || comfortGeneration !== devGen;
+  comfortGeneration = devGen;
   comfortHydrated = true;
   $("sessionStart").disabled = !!s.active;
   for (const id of ["sessionMinutes", "breakMinutes", "stillMinutes", "batteryAlert", "heatAlert"])
@@ -6425,7 +6468,10 @@ function renderAutoSync(s) {
   if (s.copied_time) lines.push(`Last copied ${s.copied} file${s.copied === 1 ? "" : "s"} on ${syncWhen(s.copied_time)}.`);
   if (on && s.checked) lines.push(`Last checked ${syncWhen(s.checked)}.`);
   if (on && s.waiting) lines.push(`${s.waiting} clip${s.waiting === 1 ? " is" : "s are"} still being written; copied once Steam finishes.`);
-  if (on && s.since) lines.push(`Copying what's new since ${syncWhen(s.since)}.`);
+  for (const [key, kind, label] of [["screenshots", "shots", "screenshots"], ["clips", "clips", "Steam clips"]]) {
+    const since = s.sinceByKind?.[kind] ?? s.since;
+    if (s[key] && since) lines.push(`Copying new ${label} since ${syncWhen(since)}.`);
+  }
   $("syncStatus").textContent = lines.length ? lines.join(" ") : "Off.";
   for (const [id, key, what] of [["shotsSyncNote", "screenshots", "New screenshots"], ["clipsSyncNote", "clips", "New Steam clips"]]) {
     $(id).hidden = !s[key] || !!HOST.mobile;
