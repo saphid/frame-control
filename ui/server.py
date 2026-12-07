@@ -2872,6 +2872,16 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/artwork/custom/image":
                 with working(self.headers.get("X-Frame-Device")):
                     self.send_bytes(*custom_artwork_image(url.query))
+            elif path == "/app.css":
+                self.send_bytes((HERE / 'app.css').read_bytes(), 'text/css; charset=utf-8')
+            elif path == "/connection-ui.js":
+                self.send_bytes((HERE / 'connection-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/capture-ui.js":
+                self.send_bytes((HERE / 'capture-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/store-ui.js":
+                self.send_bytes((HERE / 'store-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/input-pad.js":
+                self.send_bytes((HERE / 'input-pad.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/artwork-settings.js":
                 self.send_bytes((HERE / 'artwork-settings.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/custom-artwork.js":

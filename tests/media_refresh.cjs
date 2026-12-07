@@ -27,7 +27,7 @@ function page() {
     setOnline(){}, setTimeout(){},
   };
   const api = html.slice(html.indexOf('let devGen = 0;'), html.indexOf('// What a panel shows'));
-  const act = html.slice(html.indexOf('async function act('), html.indexOf('function setConn('));
+  const act = html.slice(html.indexOf('async function act('), html.indexOf('\nfunction setOnline('));
   const media = html.slice(html.indexOf('function copyToDownloads('), html.indexOf('let apkLookup ='));
   vm.createContext(context);
   vm.runInContext(api + '\n' + act + '\n' + media, context);

@@ -182,8 +182,9 @@ class FlatpakArm64Precheck(unittest.TestCase):
 class FlatpakQuickPicksUI(unittest.TestCase):
     def test_quick_picks_are_valid_expanded_and_exclude_x86_64_only_apps(self):
         html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
-        m = re.search(r"const QUICK\s*=\s*(\[[\s\S]*?\]);", html)
-        self.assertIsNotNone(m, "QUICK array not found in ui/index.html")
+        store_ui = (ROOT / "ui" / "store-ui.js").read_text(encoding="utf-8")
+        m = re.search(r"const QUICK\s*=\s*(\[[\s\S]*?\]);", store_ui)
+        self.assertIsNotNone(m, "QUICK array not found in ui/store-ui.js")
         picks = json.loads(m.group(1))
         ids = [app_id for _, app_id in picks]
         self.assertEqual(len(ids), len(set(ids)), "duplicate IDs in QUICK")
