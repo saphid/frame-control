@@ -4138,10 +4138,17 @@ async function runTransferJob(label, key, start, ui) {
       if (started.cancellable && started.job) {
         cancelBtn.disabled = false;
         cancelBtn.onclick = async () => {
+          const prevText = text.textContent;
           cancelBtn.disabled = true;
           text.textContent = `Cancelling ${label}…`;
           try { await api("/api/job/cancel", { job: started.job }); }
-          catch (e) { toast(e.message, true); }
+          catch (e) {
+            if (!row.hidden) {
+              cancelBtn.disabled = false;
+              text.textContent = prevText;
+            }
+            toast(e.message, true);
+          }
         };
       }
     });
@@ -4303,13 +4310,21 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
     xhr.setRequestHeader("X-Mode", mode);
     if (backupToken) xhr.setRequestHeader("X-Android-Backup", backupToken);
     if (mode === "apk") xhr.setRequestHeader("X-APK-Display", $("apkDisplay").value);
-    const bar = $("prog").firstElementChild;
-    $("prog").style.display = "block"; bar.style.width = "0";
-    xhr.upload.onprogress = e => { if (e.lengthComputable) { bar.style.width = (100 * e.loaded / e.total) + "%"; progress(100 * e.loaded / e.total); } };
+    const useMainProg = mode !== "media" && mode !== "android-backup";
+    const bar = useMainProg ? $("prog").firstElementChild : null;
+    if (useMainProg) { $("prog").style.display = "block"; bar.style.width = "0"; }
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const pct = 100 * e.loaded / e.total;
+        if (bar) bar.style.width = pct + "%";
+        progress(pct);
+      }
+    };
+    const hideProg = () => { if (useMainProg) $("prog").style.display = "none"; };
     const gen = devGen;
     xhr.onload = () => {
       cleanup();
-      $("prog").style.display = "none";
+      hideProg();
       let data; try { data = JSON.parse(xhr.responseText); } catch { data = { error: `HTTP ${xhr.status}` }; }
       if (gen !== devGen) {  // the app switched headsets meanwhile: nothing to offer about this one here
         const err = new Error(data.error || "Switched headsets");
@@ -4319,8 +4334,8 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
       if (data.apk?.blocker && xhr.status >= 300) checkApkAlternatives(data.apk, dev);
       xhr.status < 300 ? resolve(data) : reject(new Error(data.error));
     };
-    xhr.onerror = () => { cleanup(); $("prog").style.display = "none"; reject(new Error("network error")); };
-    xhr.onabort = () => { cleanup(); $("prog").style.display = "none"; reject(new Error("Import cancelled")); };
+    xhr.onerror = () => { cleanup(); hideProg(); reject(new Error("network error")); };
+    xhr.onabort = () => { cleanup(); hideProg(); reject(new Error("Import cancelled")); };
     signal?.addEventListener("abort", abort, {once:true});
     xhr.send(file);
   });
@@ -4379,7 +4394,14 @@ $("mediaInput").onchange = async () => {
   $("mediaChoose").disabled = true;
   try {
     const result = await sendMedia(file, path, dev);
-    if (result && result.id) await refreshMedia(result.id);
+    if (result && result.id) {
+      try { await refreshMedia(result.id); }
+      catch (e) {
+        const msg = `Refresh media failed: ${e.message}`;
+        log(msg, "e");
+        toast(msg, true);
+      }
+    }
   } finally {
     $("mediaChoose").disabled = false;
   }

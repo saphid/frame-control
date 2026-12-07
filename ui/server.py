@@ -406,16 +406,25 @@ class _CancelHandle:
             except ValueError:
                 pass
 
-    def trigger(self):
-        with self._lock:
-            self._event.set()
-            hooks = list(self._hooks)
-            self._hooks.clear()
+    def trigger_locked(self):
+        """Mark cancelled and pop cleanup hooks while self._lock is held."""
+        self._event.set()
+        hooks = list(self._hooks)
+        self._hooks.clear()
+        return hooks
+
+    @staticmethod
+    def run_hooks(hooks):
         for fn in hooks:
             try:
                 fn()
             except Exception:
                 pass
+
+    def trigger(self):
+        with self._lock:
+            hooks = self.trigger_locked()
+        self.run_hooks(hooks)
 
 
 def _run_job(job, label, work, progress, cancel=None):
@@ -436,10 +445,7 @@ def _run_job(job, label, work, progress, cancel=None):
             result = work(cancel)
         else:
             result = work()
-        if cancel is not None and cancel.is_set():
-            fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
-        else:
-            fields = {"message": result.get("message") or f"{label}: done", "result": result}
+        fields = {"message": result.get("message") or f"{label}: done", "result": result}
     except JobCancelled:
         fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
     except (Failure, frame_android.FrameError) as e:
@@ -499,6 +505,7 @@ def cancel_job(body):
     job_id = body.get("job")
     if not isinstance(job_id, str) or not job_id:
         raise Failure("missing job id", 400)
+    hooks = []
     with _jobs_lock:
         entry = _jobs.get(job_id)
         if not entry:
@@ -511,9 +518,11 @@ def cancel_job(body):
             raise Failure("this job has already finished", 409)
         entry["cancelling"] = True
         handle = entry.get("_cancel")
+        if handle:
+            hooks = handle.trigger_locked()
         label = entry["label"]
-    if handle:
-        handle.trigger()
+    if hooks:
+        _CancelHandle.run_hooks(hooks)
     return {"message": f"Cancelling {label}…", "cancelled": True}
 
 
@@ -3918,6 +3927,8 @@ def _validate_local_file(body):
     path = Path(raw)
     if not path.is_absolute() or not path.name or path.name.startswith("."):
         raise Failure("Choose a regular file with a visible name", 400)
+    if any(ord(c) < 32 or ord(c) == 127 for c in path.name):
+        raise Failure("Choose a file whose name has no control characters", 400)
     try:
         info = path.stat()
     except OSError:
@@ -4094,24 +4105,42 @@ def _rsync_supports_progress2(rsync_exe):
     return supported
 
 
+_STOP_KILL_GRACE = 2.0
+
+
+def _force_kill_if_alive(proc):
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _stop_proc(proc):
     if proc.poll() is None:
         try:
             proc.terminate()
         except OSError:
             pass
+    if proc.poll() is None:
+        timer = threading.Timer(_STOP_KILL_GRACE, _force_kill_if_alive, args=(proc,))
+        timer.daemon = True
+        timer.start()
+        return timer
+    return None
 
 
 def _kill_proc(proc):
-    _stop_proc(proc)
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     if proc.poll() is None:
         try:
             proc.wait(timeout=2)
         except (subprocess.TimeoutExpired, OSError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            _force_kill_if_alive(proc)
             try:
                 proc.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
@@ -4159,7 +4188,7 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
     ssh(f"mkdir -p -- {dest_dir_q}", timeout=30)
     if cancel:
         cancel.check()
-    argv = ["rsync", "-a", "--inplace", "--no-human-readable", "--info=progress2",
+    argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2",
             "-e", shlex.join(SSH), str(path), f"{FRAME}:{remote_part}"]
     deadline = time.monotonic() + timeout
     errors = tempfile.TemporaryFile()
@@ -4251,7 +4280,13 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
         _cleanup_remote_part(remote_part_q)
         raise JobCancelled()
     try:
-        ssh(f"mv -f -- {remote_part_q} {remote_final_q}", timeout=60)
+        ssh(
+            f"test -f {remote_part_q} && ! test -L {remote_part_q} "
+            f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
+            f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
+            f"mv -f -- {remote_part_q} {remote_final_q}",
+            timeout=60,
+        )
     except BaseException:
         _cleanup_remote_part(remote_part_q)
         raise
@@ -4276,8 +4311,10 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
             f"set -eu; mkdir -p -- {dest_dir_q}; "
             f"part={remote_part_q}; final={remote_final_q}; "
             f"trap 'rm -f -- \"$part\"' EXIT; "
+            f"trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
             f"cat > \"$part\"; "
-            f"test \"$(wc -c < \"$part\")\" -eq {total_bytes}; "
+            f"test \"$(wc -c < \"$part\")\" -eq {total_bytes} "
+            f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"mv -f -- \"$part\" \"$final\"; "
             f"trap - EXIT"
         )
@@ -4290,11 +4327,21 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
         errors = tempfile.TemporaryFile()
         proc = None
         stop_hook = None
+        deadline_timer = None
+        timed_out = threading.Event()
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
             _live_tunnels.add(proc)
             if cancel:
                 stop_hook = cancel.on_cancel(lambda p=proc: _stop_proc(p))
+
+            def _on_timeout(p=proc, flag=timed_out):
+                flag.set()
+                _kill_proc(p)
+
+            deadline_timer = threading.Timer(timeout, _on_timeout)
+            deadline_timer.daemon = True
+            deadline_timer.start()
             emit(0, 0, force=True)
             sent = 0
             while True:
@@ -4302,7 +4349,7 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                     _kill_proc(proc)
                     _cleanup_remote_part(remote_part_q)
                     raise JobCancelled()
-                if time.monotonic() > deadline:
+                if timed_out.is_set() or time.monotonic() > deadline:
                     _kill_proc(proc)
                     _cleanup_remote_part(remote_part_q)
                     raise Failure(f"Copying {name} timed out")
@@ -4320,6 +4367,10 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                 _kill_proc(proc)
                 _cleanup_remote_part(remote_part_q)
                 raise JobCancelled()
+            if timed_out.is_set() or time.monotonic() > deadline:
+                _kill_proc(proc)
+                _cleanup_remote_part(remote_part_q)
+                raise Failure(f"Copying {name} timed out")
             try:
                 proc.stdin.close()
             except (BrokenPipeError, OSError):
@@ -4327,11 +4378,15 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
             while proc.poll() is None:
                 if cancel and cancel.is_set():
                     _kill_proc(proc)
+                    if proc.returncode == 0:
+                        break
                     _cleanup_remote_part(remote_part_q)
                     raise JobCancelled()
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if timed_out.is_set() or remaining <= 0:
                     _kill_proc(proc)
+                    if proc.returncode == 0:
+                        break
                     _cleanup_remote_part(remote_part_q)
                     raise Failure(f"Copying {name} timed out")
                 try:
@@ -4340,21 +4395,30 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                     continue
             errors.seek(0)
             stderr_text = errors.read().decode("utf-8", errors="replace")
-            if cancel and cancel.is_set():
-                _cleanup_remote_part(remote_part_q)
-                raise JobCancelled()
             if proc.returncode == 0:
                 emit(total_bytes, 100, force=True)
                 return f"Sent {name} to ~/{dest}"
+            if cancel and cancel.is_set():
+                _cleanup_remote_part(remote_part_q)
+                raise JobCancelled()
+            if timed_out.is_set():
+                _cleanup_remote_part(remote_part_q)
+                raise Failure(f"Copying {name} timed out")
             result = subprocess.CompletedProcess(argv, proc.returncode, "", stderr_text)
             if attempt == 0 and _retryable_windows_ssh(result):
                 if LINK:
                     LINK.lost(strip_ansi(stderr_text or "The connection dropped"), route_gen)
                     ensure_master()
                 if FRAME == alias:
+                    _cleanup_remote_part(remote_part_q)
                     continue
-            raise openssh_failure("ssh", result)
+            failure = openssh_failure("ssh", result)
+            if not getattr(failure, "frame_link_failed", False) and not _retryable_windows_ssh(result):
+                _cleanup_remote_part(remote_part_q)
+            raise failure
         finally:
+            if deadline_timer is not None:
+                deadline_timer.cancel()
             if stop_hook is not None and cancel is not None:
                 cancel.clear_hook(stop_hook)
             try:

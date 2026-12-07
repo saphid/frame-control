@@ -239,6 +239,11 @@ class LargeTransfer(unittest.TestCase):
                          str(empty), str(hidden)):
                 with self.subTest(path=path), self.assertRaises(server.Failure):
                     server.transfer_local({"action": "copy-local", "path": path})
+            for bad_name in ("bad\nname.bin", "bad\rname.bin", "bad\x1bname.bin",
+                             "bad\x07name.bin", "bad\x7fname.bin"):
+                with self.subTest(bad_name=bad_name), self.assertRaises(server.Failure) as ctx:
+                    server.transfer_local({"action": "copy-local", "path": os.path.join(tmp, bad_name)})
+                self.assertEqual(ctx.exception.status, 400)
         push.assert_not_called()
 
     def test_ssh_stream_reports_progress_verifies_size_and_renames_atomically(self):
@@ -267,8 +272,10 @@ class LargeTransfer(unittest.TestCase):
             remote_cmd = procs[0].argv[-1]
             self.assertIn("cat > \"$part\"", remote_cmd)
             self.assertIn(f"-eq {len(payload)}", remote_cmd)
+            self.assertIn('|| { echo "Incomplete copy: size mismatch" >&2; exit 1; }', remote_cmd)
             self.assertIn("mv -f -- \"$part\" \"$final\"", remote_cmd)
             self.assertIn("trap 'rm -f -- \"$part\"' EXIT", remote_cmd)
+            self.assertIn("trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM", remote_cmd)
             self.assertEqual(progress[0][1], 0.0)
             self.assertEqual(progress[-1][1], 100.0)
             self.assertEqual(progress[-1][2]["bytes_sent"], len(payload))
@@ -279,9 +286,20 @@ class LargeTransfer(unittest.TestCase):
             source = Path(tmp) / "file.bin"
             source.write_bytes(b"payload")
             attempts = []
+            events = []
+            link = mock.Mock(gen=3)
+            link.lost.side_effect = lambda *a, **kw: events.append("lost")
+
+            def fake_ensure():
+                events.append("ensure_master")
+
+            def fake_ssh(cmd, **kw):
+                events.append(("ssh", cmd))
+                return ""
 
             def fake_popen(argv, **kw):
                 n = len(attempts)
+                events.append(f"popen:{n}")
                 p = FakeStreamProc(
                     argv,
                     returncode=1 if n == 0 else 0,
@@ -293,17 +311,23 @@ class LargeTransfer(unittest.TestCase):
                 return p
 
             with mock.patch.object(server.frame_host, "WINDOWS", True), \
-                 mock.patch.object(server, "LINK", None), \
+                 mock.patch.object(server, "LINK", link), \
+                 mock.patch.object(server, "ensure_master", side_effect=fake_ensure), \
+                 mock.patch.object(server, "ssh", side_effect=fake_ssh), \
                  mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
                 self.assertEqual(server.push_file(source), "Sent file.bin to ~/Downloads/")
         self.assertEqual(len(attempts), 2)
         self.assertEqual(bytes(attempts[1].received), b"payload")
+        cleanup_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[1].startswith("rm -f -- ") and ".part" in e[1])
+        self.assertLess(events.index("ensure_master"), cleanup_idx)
+        self.assertLess(cleanup_idx, events.index("popen:1"))
 
     def test_windows_copy_does_not_retry_a_remote_file_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "file.bin"
             source.write_bytes(b"payload")
             attempts = []
+            ssh_cmds = []
 
             def fake_popen(argv, **kw):
                 p = FakeStreamProc(argv, returncode=1, stderr_text="cat: write error: No space left on device\n",
@@ -313,10 +337,31 @@ class LargeTransfer(unittest.TestCase):
 
             with mock.patch.object(server.frame_host, "WINDOWS", True), \
                  mock.patch.object(server, "LINK", None), \
+                 mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw: ssh_cmds.append(cmd) or ""), \
                  mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen), \
                  self.assertRaisesRegex(server.Failure, "No space left on device"):
                 server.push_file(source)
         self.assertEqual(len(attempts), 1)
+        self.assertTrue(any(cmd.startswith("rm -f -- ") and ".part" in cmd for cmd in ssh_cmds), ssh_cmds)
+
+    def test_ssh_stream_link_drop_skips_remote_part_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "file.bin"
+            source.write_bytes(b"payload")
+            ssh_cmds = []
+
+            def fake_popen(argv, **kw):
+                return FakeStreamProc(argv, returncode=255,
+                                      stderr_text="ssh: connect to host frame port 22: Connection timed out\n",
+                                      fail_on_write=True, stderr=kw.get("stderr"))
+
+            with mock.patch.object(server.frame_host, "WINDOWS", True), \
+                 mock.patch.object(server, "LINK", None), \
+                 mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw: ssh_cmds.append(cmd) or ""), \
+                 mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen), \
+                 self.assertRaises(server.Failure):
+                server.push_file(source)
+        self.assertEqual(ssh_cmds, [])
 
     def test_large_copy_gets_more_than_one_hour_without_loading_file(self):
         self.assertGreater(server._push_timeout(27 * 1024 ** 3), 3600)
@@ -334,6 +379,7 @@ class LargeTransfer(unittest.TestCase):
                 return "yes" if "command -v rsync" in cmd else ""
 
             def fake_popen(argv, **kw):
+                self.assertIn("-aL", argv)
                 self.assertIn("--info=progress2", argv)
                 self.assertIn("--inplace", argv)
                 chunks = [
@@ -353,9 +399,193 @@ class LargeTransfer(unittest.TestCase):
                 )
             self.assertEqual(msg, "Sent big clip.mp4 to ~/Downloads/")
             self.assertTrue(any(cmd.startswith("mkdir -p -- ") for cmd in ssh_cmds))
-            self.assertTrue(any(cmd.startswith("mv -f -- ") and "big clip.mp4" in cmd for cmd in ssh_cmds))
+            rename_cmds = [cmd for cmd in ssh_cmds if "mv -f -- " in cmd and "big clip.mp4" in cmd]
+            self.assertEqual(len(rename_cmds), 1, ssh_cmds)
+            rename_cmd = rename_cmds[0]
+            self.assertIn("test -f ", rename_cmd)
+            self.assertIn("! test -L ", rename_cmd)
+            self.assertIn("-eq 2048", rename_cmd)
+            self.assertIn('|| { echo "Incomplete copy: size mismatch" >&2; exit 1; }', rename_cmd)
             self.assertTrue(any(p[1] == 50.0 and p[2]["bytes_sent"] == 1024 for p in progress), progress)
             self.assertEqual(progress[-1][1], 100.0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX /bin/sh")
+    def test_rsync_rename_gate_rejects_symlink_and_size_mismatch_in_sh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"12345678")
+            captured = []
+
+            def fake_ssh(cmd, **kw):
+                captured.append(cmd)
+                return "yes" if "command -v rsync" in cmd else ""
+
+            with mock.patch.object(server.frame_host, "WINDOWS", False), \
+                 mock.patch.object(server.shutil, "which", return_value="/usr/bin/rsync"), \
+                 mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                 mock.patch.object(server, "ssh", side_effect=fake_ssh), \
+                 mock.patch.object(server.subprocess, "Popen",
+                                   side_effect=lambda argv, **kw: FakeRsyncProc(argv, [], stderr=kw.get("stderr"))):
+                server.push_file(source)
+
+            rename_cmd = next(cmd for cmd in captured if "mv -f -- " in cmd)
+            # Extract the relative .part path from `"$HOME"/<quoted>`
+            part_rel = rename_cmd.split('"$HOME"/', 1)[1].split(" ", 1)[0].strip("'")
+
+            with tempfile.TemporaryDirectory() as fake_home:
+                downloads = Path(fake_home) / "Downloads"
+                downloads.mkdir()
+                part_path = Path(fake_home) / part_rel
+                final_path = downloads / "clip.mp4"
+                env = {**os.environ, "HOME": fake_home}
+
+                # 1. Symlink with matching target size must be refused
+                target = Path(fake_home) / "target.bin"
+                target.write_bytes(b"12345678")
+                os.symlink(target, part_path)
+                r = subprocess.run(["/bin/sh", "-c", rename_cmd], env=env, capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("Incomplete copy: size mismatch", r.stderr)
+                self.assertFalse(final_path.exists())
+                part_path.unlink()
+
+                # 2. Truncated regular file must be refused
+                part_path.write_bytes(b"1234")
+                r = subprocess.run(["/bin/sh", "-c", rename_cmd], env=env, capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("Incomplete copy: size mismatch", r.stderr)
+                self.assertFalse(final_path.exists())
+                part_path.unlink()
+
+                # 3. Exact-size regular file succeeds and renames atomically
+                part_path.write_bytes(b"12345678")
+                r = subprocess.run(["/bin/sh", "-c", rename_cmd], env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertFalse(part_path.exists())
+                self.assertEqual(final_path.read_bytes(), b"12345678")
+
+    def test_cancel_race_after_completion_stays_completed_and_hooks_run_unlocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "done.bin"
+            source.write_bytes(b"abcdef")
+            ssh_cmds = []
+            cancel = server._CancelHandle(threading.Event(), server._jobs_lock)
+
+            class RaceProc(FakeStreamProc):
+                def _finish(self):
+                    super()._finish()
+                    # Cancel arrives right as ssh finishes with exit code 0
+                    cancel._event.set()
+
+            with mock.patch.object(server.frame_host, "WINDOWS", True), \
+                 mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw: ssh_cmds.append(cmd) or ""), \
+                 mock.patch.object(server.subprocess, "Popen",
+                                   side_effect=lambda argv, **kw: RaceProc(argv, stderr=kw.get("stderr"))):
+                msg = server.push_file(source, cancel=cancel)
+            self.assertEqual(msg, "Sent done.bin to ~/Downloads/")
+            self.assertEqual(ssh_cmds, [])
+
+        # _run_job treats a normal work() return as completed even if cancel raced after completion
+        hook_state = {}
+        started_work = threading.Event()
+        release_work = threading.Event()
+
+        def work(cancel_handle):
+            def on_cancel():
+                acquired = server._jobs_lock.acquire(blocking=False)
+                if acquired:
+                    server._jobs_lock.release()
+                hook_state["lock_was_free"] = acquired
+                hook_state["event_already_set"] = cancel_handle.is_set()
+                release_work.set()
+
+            cancel_handle.on_cancel(on_cancel)
+            started_work.set()
+            release_work.wait(timeout=5)
+            return {"message": "Completed before cancel took effect"}
+
+        started = server.start_job("Race job", work, cancellable=True)
+        self.assertTrue(started_work.wait(timeout=5))
+        server.cancel_job({"job": started["job"]})
+        done = _wait_job(started["job"])
+        self.assertTrue(hook_state.get("lock_was_free"), "cancel hooks must run outside _jobs_lock")
+        self.assertTrue(hook_state.get("event_already_set"), "_event must be set before hooks run")
+        self.assertTrue(done["done"])
+        self.assertFalse(done.get("cancelled"))
+        self.assertIsNone(done["error"])
+        self.assertEqual(done["message"], "Completed before cancel took effect")
+
+    def test_ssh_stream_stalled_pipe_times_out_via_timer_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "stall.bin"
+            source.write_bytes(b"X" * 512)
+            ssh_cmds = []
+            procs = []
+
+            class StalledProc(FakeStreamProc):
+                def __init__(self, argv, **kw):
+                    super().__init__(argv, **kw)
+                    self._unblock = threading.Event()
+                    orig_write = self.stdin.write
+
+                    def blocking_write(data):
+                        self._unblock.wait(timeout=5)
+                        return orig_write(data)
+
+                    self.stdin.write = blocking_write
+
+                def terminate(self):
+                    self.terminated = True
+                    self._finish()
+                    self._unblock.set()
+
+                def kill(self):
+                    self.killed = True
+                    self._finish()
+                    self._unblock.set()
+
+            def fake_popen(argv, **kw):
+                p = StalledProc(argv, stderr=kw.get("stderr"))
+                procs.append(p)
+                return p
+
+            with mock.patch.object(server.frame_host, "WINDOWS", True), \
+                 mock.patch.object(server, "_push_timeout", return_value=0.05), \
+                 mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw: ssh_cmds.append(cmd) or ""), \
+                 mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen), \
+                 self.assertRaisesRegex(server.Failure, "timed out"):
+                server.push_file(source)
+            self.assertEqual(len(procs), 1)
+            self.assertTrue(procs[0].terminated or procs[0].killed)
+            self.assertTrue(any(cmd.startswith("rm -f -- ") and ".part" in cmd for cmd in ssh_cmds), ssh_cmds)
+
+    def test_stop_proc_escalates_to_sigkill_when_terminate_ignored(self):
+        killed = threading.Event()
+
+        class StubbornProc:
+            def __init__(self):
+                self.terminated = False
+                self.killed = False
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+                killed.set()
+
+        proc = StubbornProc()
+        with mock.patch.object(server, "_STOP_KILL_GRACE", 0.02):
+            timer = server._stop_proc(proc)
+            self.assertTrue(proc.terminated)
+            self.assertIsNotNone(timer)
+            self.assertTrue(killed.wait(timeout=2), "_stop_proc should escalate to SIGKILL")
+            self.assertTrue(proc.killed)
 
     def test_cancel_job_kills_streaming_transfer_and_cleans_remote_part(self):
         with tempfile.TemporaryDirectory() as tmp:

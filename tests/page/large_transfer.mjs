@@ -33,11 +33,23 @@ function makeElements() {
 }
 
 const calls = [];
+const toasts = [];
+let failNextCancel = false;
 const $ = makeElements();
 const fakeRunJob = async (label, key, start, onProgress, onError, onStart) => {
   const started = await start();
   onStart?.(started);
   onProgress?.({ done: false, stage: `Copying (${label})`, percent: 50 });
+  if (started.transientCancelFail) {
+    failNextCancel = true;
+    await $(started.cancelBtn).onclick();
+    assert.equal($(started.cancelBtn).disabled, false, "cancel button re-enables after transient cancel error");
+    assert.match($(started.textEl).textContent, /Copying/, "progress text restores after transient cancel error");
+    assert.equal(toasts.at(-1)?.isErr, true, "transient cancel error shows error toast");
+    await $(started.cancelBtn).onclick();
+    onProgress?.({ done: true, cancelled: true, message: `Cancelled ${label}` });
+    return null;
+  }
   if (started.cancelDuringTest) {
     await $(started.cancelBtn).onclick();
     onProgress?.({ done: true, cancelled: true, message: `Cancelled ${label}` });
@@ -50,7 +62,14 @@ const fakeRunJob = async (label, key, start, onProgress, onError, onStart) => {
 const api = async (...args) => {
   calls.push(["api", ...args]);
   if (args[0] === "/api/transfer") {
-    return { job: "job-transfer-1", cancellable: true, result: { message: "sent" } };
+    return {
+      job: "job-transfer-1",
+      cancellable: true,
+      transientCancelFail: args[1].path.includes("retry-cancel"),
+      cancelBtn: "transferCancel",
+      textEl: "transferProgressText",
+      result: { message: "sent" },
+    };
   }
   if (args[0] === "/api/media") {
     return {
@@ -62,13 +81,17 @@ const api = async (...args) => {
     };
   }
   if (args[0] === "/api/job/cancel") {
+    if (failNextCancel) {
+      failNextCancel = false;
+      throw new Error("Transient cancel error");
+    }
     return { message: "Cancelling…", cancelled: true };
   }
   return { message: "ok" };
 };
 const upload = async (...args) => { calls.push(["upload", ...args]); return { message: "uploaded" }; };
 const act = async (_label, fn) => fn();
-const toast = () => {};
+const toast = (msg, isErr = false) => { toasts.push({ msg, isErr }); };
 
 const { copyToDownloads, sendMedia } = new Function(
   "$", "api", "upload", "act", "toast", "runJob", "window",
@@ -104,10 +127,57 @@ assert.equal(mediaUploadCall[0], "upload");
 assert.equal(mediaUploadCall[2], "media");
 assert.equal(mediaUploadCall[3], "frame-a");
 
+// Transient cancel failure re-enables the cancel button so the user can retry
+assert.equal(await copyToDownloads(large, "/media/usb/retry-cancel.bin", "frame-a"), null);
+assert.equal($("transferCancel").disabled, false);
+
 // Browser 8 GiB size guard stays enforced before opening XHR
 let opened = false;
 const browserUpload = new Function("XMLHttpRequest", grab("upload") + "\nreturn upload;")(
   class { constructor() { opened = true; } });
 await assert.rejects(browserUpload(large, "push", "frame-a"), /limited to 8 GiB/);
 assert.equal(opened, false, "oversized browser file is refused before creating a request");
+
+// upload() skips #prog for modes that own their own progress UI (media, android-backup)
+const $u = makeElements();
+class FakeXHR {
+  constructor() { this.upload = {}; this.headers = {}; this.status = 200; this.responseText = JSON.stringify({ message: "ok" }); }
+  open() {}
+  setRequestHeader(k, v) { this.headers[k] = v; }
+  send() {
+    this.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 });
+    this.onload?.();
+  }
+}
+const realUpload = new Function(
+  "$", "UI_KEY", "devGen", "window", "XMLHttpRequest", "checkApkAlternatives",
+  grab("upload") + "\nreturn upload;"
+)($u, "test-key", 1, { connDevice: "frame-a" }, FakeXHR, () => {});
+
+for (const mode of ["media", "android-backup"]) {
+  $u("prog").style.display = "block";
+  $u("prog").firstElementChild.style.width = "42%";
+  const pcts = [];
+  await realUpload({ name: "clip.mp4", size: 100 }, mode, "frame-a", null, p => pcts.push(p));
+  assert.deepEqual(pcts, [50], `${mode} still invokes its own progress callback`);
+  assert.equal($u("prog").style.display, "block", `${mode} upload does not hide #prog`);
+  assert.equal($u("prog").firstElementChild.style.width, "42%", `${mode} upload does not overwrite #prog width`);
+}
+
+let widthMidPush = null;
+class ObservingXHR extends FakeXHR {
+  send() {
+    this.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 });
+    widthMidPush = $u("prog").firstElementChild.style.width;
+    this.onload?.();
+  }
+}
+const realPushUpload = new Function(
+  "$", "UI_KEY", "devGen", "window", "XMLHttpRequest", "checkApkAlternatives",
+  grab("upload") + "\nreturn upload;"
+)($u, "test-key", 1, { connDevice: "frame-a" }, ObservingXHR, () => {});
+$u("prog").style.display = "none";
+await realPushUpload({ name: "file.bin", size: 100 }, "push", "frame-a");
+assert.equal(widthMidPush, "50%", "push upload drives #prog");
+assert.equal($u("prog").style.display, "none", "push upload hides #prog on completion");
 console.log("ok");
