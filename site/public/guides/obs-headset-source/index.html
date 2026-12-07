@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stream Steam Frame Headset View to OBS · Frame Control</title>
-<meta name="description" content="Send SteamVR’s headset mirror and output audio from your Valve Steam Frame to OBS on Linux or macOS over local loopback MPEG-TS with Frame Control — no LAN port or OBS plugin required.">
+<meta name="description" content="Send SteamVR’s headset mirror and output audio from your Valve Steam Frame to OBS on Windows, macOS or Linux over local loopback MPEG-TS with Frame Control — no LAN port or OBS plugin required.">
 <meta name="theme-color" content="#0e141b">
 <link rel="icon" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta property="og:type" content="article">
 <meta property="og:title" content="Headset view in OBS · Steam Frame Guide">
-<meta property="og:description" content="Stream SteamVR’s headset mirror and output audio from your Valve Steam Frame to OBS on Linux or macOS over local loopback MPEG-TS.">
+<meta property="og:description" content="Stream SteamVR’s headset mirror and output audio from your Valve Steam Frame to OBS on Windows, macOS or Linux over local loopback MPEG-TS.">
 <meta property="og:image" content="https://framecontrol.fun/img/og.jpg">
 <link rel="canonical" href="https://framecontrol.fun/guides/obs-headset-source/">
 <meta property="og:url" content="https://framecontrol.fun/guides/obs-headset-source/">
@@ -54,9 +54,9 @@
     <div class="guide-head">
       <span class="kicker">Streaming &amp; Capture</span>
       <h1>Headset view in OBS</h1>
-      <p class="guide-lede">Send SteamVR’s headset mirror and the Frame’s output audio to OBS on a Linux or macOS computer as a local loopback MPEG-TS stream — no open LAN port and no OBS plugin required.</p>
+      <p class="guide-lede">Send SteamVR’s headset mirror and the Frame’s output audio to OBS on a Windows, macOS or Linux computer as a local loopback MPEG-TS stream — no open LAN port and no OBS plugin required.</p>
       <div class="guide-meta">
-        <span>Linux &amp; macOS desktop app · Local UDP loopback · Verified 2026-10-25</span>
+        <span>Windows, macOS &amp; Linux desktop app · Local UDP loopback · Linux+OBS 30 verified 2026-10-25</span>
         <a href="https://github.com/saphid/frame-control/blob/main/docs/obs-headset-source.md">Source doc on GitHub</a>
       </div>
     </div>
@@ -86,8 +86,8 @@ python3 scripts/obs-headset-source.py --port 15100 --no-audio</code></pre>
           <p><strong>Stall safeguards:</strong> If no first packet arrives within 20 seconds, or an active stream sends no packet for 10 seconds, the helper closes SSH and reports an error rather than hanging or leaving a frozen source running indefinitely.</p>
 
           <div class="callout warn">
-            <span class="callout-title">Platform note: Windows button is hidden</span>
-            <p>Native Windows/Frame streaming and OBS have not passed an end-to-end test, so the desktop app hides the OBS source button on Windows. A checkout helper exists for Windows tests (a Windows 11 VM passed the control-pipe, late UDP receiver and child-cleanup fixture, but its real-headset bridge delivered zero packets). Those are separate results, not native Windows support.</p>
+            <span class="callout-title">Platform note: Windows &amp; macOS verification limits</span>
+            <p>The desktop app enables <strong>Start OBS source</strong> on Windows, macOS and Linux, binding to the headset’s active verified SSH route (including alternate LAN IPs and Tailscale) and using Windows’ OpenSSH Client (<code>ssh.exe</code>) on Windows. End-to-end OBS recording is verified on Linux + OBS 30; physical Windows PC and real-headset macOS OBS captures remain unverified.</p>
           </div>
         </section>
 
@@ -140,16 +140,16 @@ python3 scripts/obs-headset-source.py --port 15100 --no-audio</code></pre>
             <h2>Start capturing your Steam Frame in OBS</h2>
             <span class="os-badge" data-os-badge hidden></span>
           </div>
-          <p>Frame Control bundles the OBS source helper on Linux and macOS under Capture &amp; Live — no FFmpeg install or OBS plugin needed on your computer.</p>
+          <p>Frame Control bundles the OBS source helper on Windows, macOS and Linux under Capture &amp; Live — no FFmpeg install or OBS plugin needed on your computer.</p>
           <div class="dl-cta-actions">
             <a class="btn primary" data-download-cta href="/#download">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 20h16"/></svg>
               <span data-label>Choose your computer’s download</span>
             </a>
             <div class="dl-platforms" aria-label="Downloads by platform">
-              <a href="/#download-mac" data-os-link="mac">macOS</a>
               <a href="/#download-windows" data-os-link="windows">Windows</a>
               <a href="/#download-linux" data-os-link="linux">Linux</a>
+              <a href="/#download-mac" data-os-link="mac">macOS</a>
               <a href="https://github.com/saphid/frame-control/releases">Releases</a>
             </div>
           </div>
@@ -192,15 +192,15 @@ python3 scripts/obs-headset-source.py --port 15100 --no-audio</code></pre>
             <h2>Download Frame Control</h2>
             <span class="os-badge" data-os-badge hidden></span>
           </div>
-          <p>Bundled OBS headset mirror &amp; audio source on Linux and macOS, plus live view and screenshots.</p>
+          <p>Bundled OBS headset mirror &amp; audio source on Windows, macOS and Linux, plus live view and screenshots.</p>
           <a class="btn primary" data-download-cta href="/#download">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 20h16"/></svg>
             <span data-label>Choose your computer’s download</span>
           </a>
           <div class="dl-platforms" aria-label="Downloads by platform">
-            <a href="/#download-mac" data-os-link="mac">macOS</a>
             <a href="/#download-windows" data-os-link="windows">Windows</a>
             <a href="/#download-linux" data-os-link="linux">Linux</a>
+            <a href="/#download-mac" data-os-link="mac">macOS</a>
             <a href="https://github.com/saphid/frame-control/releases">Releases</a>
           </div>
           <p class="dl-meta"><span hidden>Latest: <span data-version></span> · </span>MIT licence</p>

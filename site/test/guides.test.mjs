@@ -152,12 +152,13 @@ test('all internal links, assets and hash fragments across site/public resolve c
     const relFile = path.relative(publicDir, file);
     const html = readFileSync(file, 'utf8');
 
-    // Enforce CSP: no inline <script> blocks without a src attribute.
+    // Enforce CSP: no inline <script> blocks without a src attribute and no inline event handlers.
     for (const scriptMatch of html.matchAll(/<script\b([^>]*)>/gi)) {
       assert.match(scriptMatch[1], /\bsrc="/, `${relFile}: inline <script> violates CSP`);
     }
+    assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${relFile}: inline event handler violates CSP`);
 
-    for (const match of html.matchAll(/\b(?:href|src)="([^"]+)"/g)) {
+    for (const match of html.matchAll(/\b(?:href|src|poster)="([^"]+)"/g)) {
       const raw = match[1];
       if (
         raw === '#' ||
@@ -223,6 +224,13 @@ test('homepage and navigation expose /guides/ and all 4 guides', () => {
   for (const route of GUIDE_ROUTES) {
     assert.ok(home.includes(`href="${route}"`), `index.html missing link to ${route}`);
   }
+  for (const route of GUIDE_ROUTES.slice(1)) {
+    const count = home.split(`href="${route}"`).length - 1;
+    assert.ok(count >= 3, `expected ${route} to be cross-linked from features/spotlights and #guides (found ${count})`);
+  }
+  const obsGuide = readFileSync(path.join(publicDir, 'guides/obs-headset-source/index.html'), 'utf8');
+  assert.ok(!obsGuide.includes('Windows button is hidden'), 'OBS guide should reflect Windows OBS headset source support');
+  assert.ok(obsGuide.includes('Windows, macOS and Linux'), 'OBS guide should mention Windows, macOS and Linux');
   for (const page of ['privacy/index.html', 'feedback/index.html', '404.html']) {
     const html = readFileSync(path.join(publicDir, page), 'utf8');
     assert.ok(html.includes('href="/guides/"'), `${page} missing link to /guides/`);
