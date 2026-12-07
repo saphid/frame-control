@@ -11,7 +11,7 @@ function fixture() {
     FCLASS:{0:'f-0',1:'v-no',2:'v-maybe',3:'v-works'},storeText:s=>String(s).replace(/<[^>]*>/g,' '),
     api:async()=>({results:[]}),loadOwned:async()=>{},clearTimeout(){},setTimeout(){},gb:()=>'',act:async(label,fn)=>fn()});
   f.el('gmGrid').insertAdjacentHTML=(where,s)=>f.el('gmGrid').innerHTML+=s;
-  const start=html.indexOf('function renderChips()'),end=html.indexOf('\nloadOwned();',start);
+  const start=html.indexOf('function renderChips()'),end=html.indexOf('// ---- VR mod (UEVR)',start);
   f.run(html.slice(start,end));
   return Object.assign(f,{gm});
 }

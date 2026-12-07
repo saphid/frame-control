@@ -2940,7 +2940,7 @@ function setOnline(ok, why) {
     reloadAll();
   }
 }
-function reloadAll() { loadTitles(); loadOwned(); loadAndroid(); loadDisplays(); loadShots(); loadClips(); }
+function reloadAll() { markTabsDirty(); loadActiveTab(); }
 $("offRetry").onclick = () => refresh();
 if (window.frameApp && window.frameApp.setUpConnection) {
   $("offSetup").hidden = false;
@@ -2948,7 +2948,7 @@ if (window.frameApp && window.frameApp.setUpConnection) {
 }
 $("conn").onclick = () => { if (online === false) refresh(); };
 
-let refreshing = null, pollTimer = null;
+let refreshing = null, pollTimer = null, statusReady = false;
 function schedule() {  // every 30 s while connected, every 8 s while not
   clearTimeout(pollTimer);
   pollTimer = setTimeout(() => { if (document.hidden) schedule(); else refresh(); }, online === false ? 8000 : 30000);
@@ -2964,6 +2964,7 @@ function refresh() {
       render(state);
       setConn(true, state.hostname);
       setOnline(true);
+      if (typeof syncComfortPolling === "function") syncComfortPolling(state);
     } catch (e) {
       desktopBattery.invalidate();
       renderPerformance(null);
@@ -3018,10 +3019,11 @@ $("vrUtilities").onclick = async e => {
   await loadUtilities();
 };
 
-// The Frame owns the clock. Poll independently of the selected tab, from the first status check on.
+// The Frame owns the clock. Poll /api/comfort only while a session is active or the comfort view is open.
 let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
 let comfortRevision = 0, comfortChanging = 0;
 let comfortGeneration = null;
+let comfortTimer = null;
 async function localNotification(message, request = false) {
   try {
     if (window.frameApp?.notify) await window.frameApp.notify(message, request);
@@ -3094,10 +3096,24 @@ async function changeComfort(label, body, button) {
   comfortChanging++;
   try {
     const result = await act(label, () => api("/api/comfort", body), button);
-    if (result && revision === comfortRevision && generation === devGen) renderComfort(result);
+    if (result && revision === comfortRevision && generation === devGen) {
+      renderComfort(result);
+      if (typeof scheduleComfortPoll === "function") scheduleComfortPoll();
+    }
   } finally { comfortChanging--; }
 }
 async function pollComfort() {
+  const force = arguments[0] === true;
+  if (typeof comfortTimer !== "undefined" && comfortTimer) {
+    if (typeof clearTimeout === "function") clearTimeout(comfortTimer);
+    comfortTimer = null;
+  }
+  const standalone = typeof location === "undefined";
+  const hidden = typeof document !== "undefined" && document.hidden;
+  const active = typeof comfortActive !== "undefined" && comfortActive;
+  const open = !standalone && location.hash === "#comfort";
+  if (!standalone && !force && !active && !open) return;
+  if (!standalone && !force && hidden && !active) return;
   // Not while the Frame can't be reached: each poll would be another ssh attempt waiting to
   // time out, and the banner already says why. Status checks bring it back (setOnline).
   if (online === false) {
@@ -3116,9 +3132,80 @@ async function pollComfort() {
         if ($("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
       }
     }
-    finally { comfortBusy = false; }
+    finally { if (generation === devGen) comfortBusy = false; }
+    if (generation !== devGen) return;
   }
-  setTimeout(pollComfort, 5000);
+  scheduleComfortPoll();
+}
+function comfortViewOpen() {
+  return typeof location !== "undefined" && location.hash === "#comfort";
+}
+function comfortShouldPoll() {
+  return (typeof comfortActive !== "undefined" && comfortActive) || comfortViewOpen();
+}
+function scheduleComfortPoll(delay) {
+  if (typeof comfortTimer !== "undefined" && comfortTimer) {
+    if (typeof clearTimeout === "function") clearTimeout(comfortTimer);
+    comfortTimer = null;
+  }
+  const standalone = typeof location === "undefined";
+  const hidden = typeof document !== "undefined" && document.hidden;
+  const active = typeof comfortActive !== "undefined" && comfortActive;
+  const open = comfortViewOpen();
+  if (!standalone && !active && !open) return;
+  if (!standalone && hidden && !active) return;
+  const ms = delay ?? (hidden ? 30000 : 5000);
+  const id = setTimeout(pollComfort, ms);
+  if (typeof comfortTimer !== "undefined") comfortTimer = id;
+}
+function resetComfort() {
+  if (comfortTimer) { clearTimeout(comfortTimer); comfortTimer = null; }
+  comfortBusy = false;
+  comfortActive = false;
+  comfortHydrated = false;
+  if (typeof comfortSession !== "undefined") comfortSession = null;
+  if (typeof comfortSeen !== "undefined") comfortSeen.clear();
+  for (const id of ["sessionMinutes", "breakMinutes", "stillMinutes", "batteryAlert", "heatAlert"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = false;
+    if (el.type === "checkbox") el.checked = el.defaultChecked; else el.value = el.defaultValue;
+  }
+  if ($("sessionStart")) $("sessionStart").disabled = false;
+  if ($("sessionCancel")) $("sessionCancel").disabled = true;
+  if ($("comfortEvents")) $("comfortEvents").textContent = "";
+  if ($("comfortAnnouncement")) $("comfortAnnouncement").textContent = "";
+  if ($("comfortStatus")) $("comfortStatus").textContent = "Checking session…";
+  if (comfortViewOpen()) scheduleComfortPoll();
+}
+function syncComfortPolling(s) {
+  if (!s) return;
+  if (s.comfortActive === true) {
+    if (!comfortTimer && !comfortBusy) pollComfort(true);
+  } else if (s.comfortActive === false && !comfortActive && !comfortViewOpen()) {
+    if (comfortTimer) { clearTimeout(comfortTimer); comfortTimer = null; }
+    if (!comfortHydrated) {
+      const idleMsg = "No session running.";
+      if ($("comfortStatus").textContent !== idleMsg) $("comfortStatus").textContent = idleMsg;
+    }
+  }
+}
+function syncComfortForPage(tool) {
+  if (tool === "comfort") {
+    if (!comfortBusy && (!comfortTimer || !comfortHydrated)) pollComfort();
+  } else if (!comfortActive && comfortTimer) {
+    clearTimeout(comfortTimer);
+    comfortTimer = null;
+  }
+}
+function handleComfortVisibility() {
+  if (typeof document === "undefined") return;
+  if (document.hidden) {
+    if (comfortActive) scheduleComfortPoll(30000);
+    else if (comfortTimer) { clearTimeout(comfortTimer); comfortTimer = null; }
+  } else if (comfortShouldPoll()) {
+    if (!comfortBusy) pollComfort();
+  }
 }
 $("comfortForm").onsubmit = async e => {
   e.preventDefault();
@@ -4104,7 +4191,7 @@ $("ctrlKeys").addEventListener("click", e => {
 });
 
 // ---- controls ----
-$("refreshAll").onclick = () => { refresh(); loadTitles(); loadAndroid(); loadRunning().catch(() => {}); };  // titles too: the Frame may have been asleep at start
+$("refreshAll").onclick = () => { refresh(); reloadAll(); if (page === "games" || page === "home") loadRunning().catch(() => {}); };  // active view too: the Frame may have been asleep at start
 document.addEventListener("keydown", e => {
   if (e.key === "r" && !e.metaKey && !e.ctrlKey && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) $("refreshAll").onclick();
 });
@@ -4787,11 +4874,15 @@ async function installTitle(token, choice) {
 }
 let titlesSeq = 0;  // a slower, older request mustn't overwrite a newer list
 async function loadTitles() {
+  if (typeof tabDirty !== "undefined") tabDirty.titles = false;
   const seq = ++titlesSeq;
   let list, err;
   try { list = (await api("/api/titles")).titles; } catch (e) { err = e; }
   if (seq !== titlesSeq) return;
-  if (err) return failed($("titleList"), err);
+  if (err) {
+    if (typeof tabDirty !== "undefined") tabDirty.titles = true;
+    return failed($("titleList"), err);
+  }
   $("titleCount").textContent = list.length ? `${list.length}` : "";
   $("titleList").innerHTML = list.length ? list.map(t => `
     <div class="item">
@@ -4823,7 +4914,6 @@ $("titleList").onclick = async e => {
     loadTitles();
   } else await act(`Launch ${id}`, () => api("/api/titles", { action: "launch", id }), b);
 };
-loadTitles();
 $("titleAdd").onclick = () => $("fileInput").click();
 
 // ---- what's running, and force quit (frame_running.py on the Frame) ----
@@ -4879,6 +4969,7 @@ const gm = { src: "owned", owned: null, byId: new Map(), country: null, dl: null
              type: "all", sort: "relevance", vr:"all", price:"any", discount:false, tags:[], hidef2p:false, catalog:false, mediaIndex:0, start:0, total:null, pageSize:50, hasMore:false, browseLoaded: false, loading: false, error: "", detail: null, detailSeq: 0 };
 
 async function loadOwned() {
+  if (typeof tabDirty !== "undefined") tabDirty.owned = false;
   const generation = devGen;
   $("gmReload").disabled = true;
   try {
@@ -4888,6 +4979,7 @@ async function loadOwned() {
     gm.byId = new Map(gm.owned.map(g => [g.id, g]));
   } catch (e) {
     if (generation !== devGen) return;
+    if (typeof tabDirty !== "undefined") tabDirty.owned = true;
     if (!gm.owned) failed($("gmGrid"), e);
     if (!e.offline) log("Steam library: " + e.message, "e");
     // Keep trying while a download was in progress; one failed poll shouldn't freeze it.
@@ -5288,7 +5380,6 @@ document.body.addEventListener("click", async e => {
                         () => api("/api/steam", { action, appid }), b);
   if (action === "install" && res) loadOwned();
 });
-loadOwned();
 
 // ---- VR mod (UEVR) for one installed game; frame_mods.py does the work ----
 const mod = { appid: null, name: "" };
@@ -5695,6 +5786,7 @@ $("andApps").addEventListener("click", e => {
 });
 document.addEventListener("click", e => { document.querySelectorAll(".lib-more[open]").forEach(d => { if (!d.contains(e.target)) d.open = false; }); });
 async function loadAndroid() {
+  if (typeof tabDirty !== "undefined") tabDirty.android = false;
   const seq = ++androidSeq;
   $('andApps').setAttribute('aria-busy', 'true');
   try {
@@ -5714,6 +5806,7 @@ async function loadAndroid() {
     }
   } catch (e) {
     if (seq !== androidSeq || e.stale) return;
+    if (typeof tabDirty !== "undefined") tabDirty.android = true;
     $('androidLoadError').hidden = false;
     $('androidLoadMessage').textContent = `Couldn't refresh installed apps: ${e.message}`;
     if (!androidApps.length) $('andApps').innerHTML = '<p class="sub">Installed apps will appear after a successful refresh.</p>';
@@ -6051,7 +6144,6 @@ document.body.addEventListener("click", async e => {
   }
   if (cat.apps) { const y = scroller().scrollTop; filterCatalog(); scrollToY(y); }
 });
-loadAndroid();
 
 // ---- Android display (wm size / wm density / font_scale per Lepton instance) ----
 const disp = { list: [], port: null, error: null, seq: 0 };
@@ -6075,6 +6167,7 @@ function dispCalc(i) {
   return { phys, size, physD, curD, factor, baseD, userScale: baseD ? curD / baseD : 1 };
 }
 async function loadDisplays() {
+  if (typeof tabDirty !== "undefined") tabDirty.displays = false;
   $("dispReload").disabled = true;
   const seq = ++disp.seq;  // an older, slower request mustn't overwrite a newer answer
   let list = [], error = null;
@@ -6082,6 +6175,7 @@ async function loadDisplays() {
     list = (await api("/api/android/displays")).instances;
   } catch (e) {
     error = e;
+    if (typeof tabDirty !== "undefined" && seq === disp.seq) tabDirty.displays = true;
     if (!e.offline) log("Android display: " + e.message, "e");
   } finally { $("dispReload").disabled = false; }
   if (seq !== disp.seq) return;
@@ -6157,7 +6251,6 @@ $("dispText").onclick = e => {
   applyDisplay(`Text size ${f}×`, { fontScale: f === 1 ? "reset" : f }, b);
 };
 $("dispReset").onclick = () => applyDisplay("Reset Android display", { size: "reset", density: "reset", fontScale: "reset" }, $("dispReset"));
-loadDisplays();
 
 
 // ---- compatibility reports: any APK, did it work ----
@@ -6291,13 +6384,17 @@ function resetShots() {
   shots.thumbs = new Map();
 }
 async function readShots(quiet) {
+  if (typeof tabDirty !== "undefined") tabDirty.shots = false;
   const gen = shots.gen;
   if (!quiet) $("shotsRefresh").disabled = true;
   let got;
   try {
     got = await api("/api/shots");
   } catch (e) {
-    if (!quiet && gen === shots.gen) { shots.sig = null; failed($("shotGrid"), e); }
+    if (gen === shots.gen) {
+      if (typeof tabDirty !== "undefined" && (!quiet || shots.sig === null)) tabDirty.shots = true;
+      if (!quiet) { shots.sig = null; failed($("shotGrid"), e); }
+    }
     return;
   } finally { $("shotsRefresh").disabled = false; }
   if (gen !== shots.gen) return;
@@ -6463,9 +6560,12 @@ function copyText(text) {
 $("shotsRefresh").onclick = () => loadShots();
 $("shotsSaveNew").onclick = e => saveShots(shots.list.filter(s => !s.saved), e.currentTarget);
 $("shotsFolder").onclick = e => act($("shotsFolder").textContent, () => api("/api/open", { what: "shots" }), e.currentTarget);
-// Watch for new shots: a cheap listing over the shared SSH connection while the
-// window is visible and the Frame is reachable, and again on coming back to it.
-setInterval(() => { if (!document.hidden && online) loadShots(true); }, SHOTS_POLL_MS);
+// Watch for new shots only while Capture is visible (or screenshot auto-sync is enabled),
+// paused when the window is hidden.
+function shouldPollShots() {
+  return !document.hidden && !!online && (page === "capture" || !!(typeof autoSync !== "undefined" && autoSync.s && autoSync.s.screenshots));
+}
+setInterval(() => { if (shouldPollShots()) loadShots(true); }, SHOTS_POLL_MS);
 
 // ---- Copying new screenshots and clips here on their own (ui/frame_autosync.py) ----
 const autoSync = { s: null, copied: null };
@@ -6491,8 +6591,11 @@ function renderAutoSync(s) {
     $(id).innerHTML = s.paused ? `${esc(s.paused)} <a href="#autoSync">Settings</a>`
       : `${what} are copied to this ${esc(HOST.computer)} automatically${s.copied_time ? `; last copy ${esc(syncWhen(s.copied_time))}` : ""}. <a href="#autoSync">Change</a>`;
   }
-  // Something new arrived here: show it as saved.
-  if (autoSync.copied !== null && s.copied_time !== autoSync.copied) { loadShots(true); if (!HOST.mobile) loadClips(); }
+  // Something new arrived here: refresh Capture if visible, else mark dirty for next visit.
+  if (autoSync.copied !== null && s.copied_time !== autoSync.copied) {
+    if (typeof page === "undefined" || page === "capture") { loadShots(true); if (!HOST.mobile) loadClips(); }
+    else if (typeof tabDirty !== "undefined") { tabDirty.shots = true; tabDirty.clips = true; }
+  }
   autoSync.copied = s.copied_time;
 }
 async function loadAutoSync() {
@@ -6589,11 +6692,18 @@ if (window.frameApp?.obs) {
 const clipsState = { list: [], gen: 0, exporting: new Set() };
 async function loadClips() {
   if (HOST.mobile) return;
+  if (typeof tabDirty !== "undefined") tabDirty.clips = false;
   const gen = clipsState.gen;
   $("clipsRefresh").disabled = true;
   let got;
   try { got = await api("/api/clips"); }
-  catch (e) { if (gen === clipsState.gen) failed($("clipList"), e); return; }
+  catch (e) {
+    if (gen === clipsState.gen) {
+      if (typeof tabDirty !== "undefined") tabDirty.clips = true;
+      failed($("clipList"), e);
+    }
+    return;
+  }
   finally { $("clipsRefresh").disabled = false; }
   if (gen !== clipsState.gen) return;
   clipsState.list = got.clips;
@@ -6644,7 +6754,7 @@ $("clipList").onclick = e => {
 };
 $("clipsRefresh").onclick = () => loadClips();
 $("videosFolder").onclick = e => act($("videosFolder").textContent, () => api("/api/open", { what: "videos" }), e.currentTarget);
-document.addEventListener("visibilitychange", () => { if (!document.hidden && online) loadShots(true); });
+document.addEventListener("visibilitychange", () => { if (shouldPollShots()) loadShots(true); });
 
 // ---- Panel switcher: our UI over SteamVR's panel API ----
 let panelSeq = 0;
@@ -7150,7 +7260,48 @@ const SECTION_PAGE = {library:"games", discover:"apps", android:"apps", view:"ca
 const TOOL_TITLES = {steamPipewire:"Steam desktop sharing", transfer:"Send to Frame", media:"Media player", artworkSettings:"Library artwork", autoSync:"Copy to this computer",
   pad:"Type on the headset", panels:"Panel switcher", vrTools:"VR tools", comfort:"Family & comfort", androidSettings:"App display & reports",
   power:"Remote & power", macview:"Mac in the headset", privacy:"Privacy & updates", storage:"Game storage", wireless:"Wireless Adapter doctor", powerReport:"Power & heat report", backup:"Backup & recovery", extensions:"Extensions", decky:"Decky Loader", headsetPanel:"Frame Control in VR"};
-const workspace = {source:"all", scope:"installed", apps:"installed", scroll:new Map(), key:null, hash:null, y:0};
+const workspace = {source:"all", scope:"installed", apps:"installed", scroll:new Map(), key:null, hash:null, y:0, tool:null};
+const tabDirty = {titles:true, owned:true, android:true, displays:true, shots:true, clips:true};
+const tabsSeen = new Set();
+const tabsPending = new Set();
+let telemetryReady = false;
+function recordTabViewed(tab) {
+  if (!tab || tabsSeen.has(tab)) return;
+  if (!telemetryReady) { tabsPending.add(tab); return; }
+  tabsSeen.add(tab);
+  if (typeof pageEvent === "function") pageEvent("tab_viewed", { tab });
+}
+function flushPendingTabs() {
+  if (!telemetryReady) return;
+  for (const tab of tabsPending) {
+    tabsPending.delete(tab);
+    recordTabViewed(tab);
+  }
+}
+function markTabsDirty() {
+  for (const k of Object.keys(tabDirty)) tabDirty[k] = true;
+}
+function loadActiveTab() {
+  if (page === "games") {
+    if (workspace.scope === "installed" && tabDirty.titles && typeof loadTitles === "function") { tabDirty.titles = false; loadTitles(); }
+    if (workspace.scope === "owned" && tabDirty.owned && typeof loadOwned === "function") { tabDirty.owned = false; loadOwned(); }
+    if (workspace.scope === "store" && tabDirty.owned) {
+      if (typeof searchStore === "function" && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading) searchStore();
+      else if (typeof loadOwned === "function") { tabDirty.owned = false; loadOwned(); }
+    }
+  } else if (page === "apps") {
+    if ((workspace.apps === "installed" || workspace.apps === "browse") && tabDirty.android && typeof loadAndroid === "function") { tabDirty.android = false; loadAndroid(); }
+  } else if (page === "home") {
+    if (tabDirty.android && typeof loadAndroid === "function") { tabDirty.android = false; loadAndroid(); }
+  } else if (page === "capture") {
+    if (tabDirty.shots && typeof loadShots === "function") { tabDirty.shots = false; loadShots(); }
+    if (tabDirty.clips && typeof loadClips === "function") { tabDirty.clips = false; loadClips(); }
+  } else if (page === "settings") {
+    if (workspace.tool === "androidSettings" && tabDirty.displays && typeof loadDisplays === "function") { tabDirty.displays = false; loadDisplays(); }
+  } else if (page === "tools") {
+    if (workspace.tool === "comfort" && typeof syncComfortForPage === "function") syncComfortForPage("comfort");
+  }
+}
 let page = "apps";
 // Reuse the existing live lists and form handlers in their new destinations.
 $('appsInstalled').append($('androidLibrary'));
@@ -7188,6 +7339,12 @@ function selectLibrary(source = workspace.source, scope = workspace.scope, resto
     const src = store ? 'store' : 'owned';
     if (gm.src !== src) setGameSource(src);
   }
+  if (workspace.scope === 'installed' && tabDirty.titles && typeof loadTitles === 'function') { tabDirty.titles = false; loadTitles(); }
+  if (workspace.scope === 'owned' && tabDirty.owned && typeof loadOwned === 'function') { tabDirty.owned = false; loadOwned(); }
+  if (workspace.scope === 'store' && tabDirty.owned) {
+    if (typeof searchStore === 'function' && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading) searchStore();
+    else if (typeof loadOwned === 'function') { tabDirty.owned = false; loadOwned(); }
+  }
   $('getgames').hidden = installed;
   $('steamScopeTitle').textContent = store ? 'Steam store' : 'Owned, not installed';
   if (restore) { workspace.key = `games:${workspace.scope}:${workspace.source}`; restoreWorkspaceScroll(workspace.key); }
@@ -7202,7 +7359,7 @@ function selectApps(view = workspace.apps, restore = true) {
   $('appsLinux').hidden = workspace.apps !== 'linux';
   document.querySelectorAll('[data-app-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.appView === workspace.apps)));
   if (restore) {
-    if (workspace.apps === 'installed') loadAndroid();
+    if (workspace.apps === 'installed' || (workspace.apps === 'browse' && tabDirty.android)) { tabDirty.android = false; loadAndroid(); }
     workspace.key = `apps:${workspace.apps}`; restoreWorkspaceScroll(workspace.key);
   }
 }
@@ -7233,15 +7390,33 @@ function showPage(e) {
     a.classList.toggle('on', selected);
     if (selected) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
   });
+  const titlesWereDirty = tabDirty.titles;
   if (page === 'games') selectLibrary(workspace.source, workspace.scope, false);
   // Another computer may have added or removed a title: phones have no Refresh button. Only
   // on navigating here (e: the hashchange); at startup the first load is already on its way.
-  if (e && page === 'games' && previousPage !== 'games') { loadTitles(); loadRunning().catch(() => {}); }
+  if (e && page === 'games' && previousPage !== 'games') {
+    if (!titlesWereDirty && workspace.scope === 'installed' && typeof loadTitles === 'function') { tabDirty.titles = false; loadTitles(); }
+    if (typeof loadRunning === 'function') loadRunning().catch(() => {});
+  }
   if (page === 'apps') {
     selectApps(workspace.apps, false);
-    if ((previousPage !== 'apps' || id === 'androidLibrary') && workspace.apps === 'installed') loadAndroid();
+    if ((workspace.apps === 'installed' && (tabDirty.android || previousPage !== 'apps' || id === 'androidLibrary')) ||
+        (workspace.apps === 'browse' && tabDirty.android)) {
+      tabDirty.android = false;
+      loadAndroid();
+    }
   }
+  if (page === 'home' && tabDirty.android) {
+    tabDirty.android = false;
+    loadAndroid();
+  }
+  if (page === 'capture' && (typeof statusReady === 'undefined' || statusReady)) {
+    if (tabDirty.shots && typeof loadShots === 'function') { tabDirty.shots = false; loadShots(); }
+    if (tabDirty.clips && typeof loadClips === 'function') { tabDirty.clips = false; loadClips(); }
+  }
+  const previousTool = workspace.tool;
   const tool = id === 'display' ? 'androidSettings' : TOOL_TITLES[id] ? id : null;
+  workspace.tool = tool;
   Object.keys(TOOL_TITLES).forEach(key => { $(key).hidden = key !== tool; });
   for (const kind of ['tools','settings']) {
     const activeTool = page === kind ? tool : null;
@@ -7264,9 +7439,17 @@ function showPage(e) {
   if (tool === 'storage') loadStorage();
   if (tool === 'powerReport') loadPower();
   if (tool === 'androidSettings') {
-    $('repNew').hidden = false; $('androidSettings').prepend($('repNew')); loadDisplays();
+    $('repNew').hidden = false; $('androidSettings').prepend($('repNew'));
+    if (tabDirty.displays || previousTool !== 'androidSettings') {
+      tabDirty.displays = false;
+      loadDisplays();
+    }
+  }
+  if (typeof syncComfortForPage === 'function' && (typeof statusReady === 'undefined' || statusReady)) {
+    syncComfortForPage(tool);
   }
   document.title = `${tool ? TOOL_TITLES[tool] : page === 'home' ? 'Frame activity' : page[0].toUpperCase()+page.slice(1)} · Frame Control`;
+  recordTabViewed(page);
   workspace.hash = location.hash;
   workspace.key = page === 'games' ? `games:${workspace.scope}:${workspace.source}` : page === 'apps' ? `apps:${workspace.apps}` : tool ? `${page}:${tool}` : page;
   const section = ['view','shots','device','display'].includes(id) ? $(id) : null;
@@ -7686,6 +7869,8 @@ const telemetry = { usage: false, compat: false, blocked: "not loaded" };
 let privacyNoticeShown = false;  // this visit: then the contact prompt waits for another one
 function renderTelemetry(s) {
   Object.assign(telemetry, s);
+  telemetryReady = true;
+  flushPendingTabs();
   setRepHint();
   $("tUsage").checked = s.usage; $("tCompat").checked = s.compat; $("tDiag").checked = s.diagnostics;
   $("tStatus").textContent = s.blocked ? `Nothing is being sent: ${s.blocked}.`
@@ -7781,12 +7966,7 @@ loadContact();
 function pageEvent(event, properties) {
   if (telemetry.usage && !telemetry.blocked) api("/api/telemetry/event", { event, properties }).catch(() => {});
 }
-// Which tabs get used: once per tab per session.
-const tabsSeen = new Set();
-document.querySelectorAll("nav a").forEach(a => a.addEventListener("click", () => {
-  const tab = a.getAttribute("href").slice(1);
-  if (!tabsSeen.has(tab)) { tabsSeen.add(tab); pageEvent("tab_viewed", { tab }); }
-}));
+// Tab views are emitted centrally from showPage() via recordTabViewed() (deduplicated per session in tabsSeen).
 
 // ---- report a problem (ui/frame_report.py): sent privately to PostHog, with diagnostics ----
 const bug = { preview: '', generation: 0, consent: null };
@@ -8174,8 +8354,11 @@ if (window.frameApp && window.frameApp.onInstallLink) {
 }
 
 setView("headset");
-refresh().then(() => { loadShots(); loadClips(); pollRec(); pollComfort(); });  // after status, so app names resolve and comfort knows if the Frame answers
-document.addEventListener("visibilitychange", () => { if (!document.hidden && online === false) refresh(); });
+refresh().then(() => { statusReady = true; pollRec(); loadActiveTab(); });  // after status, so app names resolve and comfort knows if the Frame answers
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && online === false) refresh();
+  handleComfortVisibility();
+});
 </script>
 <script>
 // ---- the connection and the Devices tab (ui/frame_link.py, ui/frame_devices.py, docs/devices.md) ----
@@ -8450,6 +8633,8 @@ function onConnection(s) {
     desktopBattery.latched = false;
     $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
     devGen++;               // answers still on their way are about the other headset
+    if (typeof resetComfort === "function") resetComfort();
+    if (typeof markTabsDirty === "function") markTabsDirty();
     padReset(); ctrlReset();
     sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
     $('appDetail').close();
