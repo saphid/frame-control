@@ -445,6 +445,10 @@ class LinkParsing(unittest.TestCase):
         self.assertEqual(res["parsed"][len(good):], [None] * len(bad))
         self.assertEqual(res["argv"], good[0])
 
+    def test_user_agent_uses_canonical_repo_url(self):
+        self.assertIn("https://github.com/saphid/frame-control", wi.USER_AGENT)
+        self.assertNotIn("saphid/steam-frame", wi.USER_AGENT)
+
 
 if __name__ == "__main__":
     unittest.main()
