@@ -14,6 +14,9 @@ const crypto = require("crypto");
 
 const REQUIRED = [
   "ui/server.py",
+  "ui/server_ssh.py",
+  "ui/server_input.py",
+  "ui/server_android_adb.py",
   "ui/vendor/hls-1.6.13.light.min.js",
   "ui/vendor/hls-LICENSE",
   "ui/vendor/react-18.3.1.min.js",
