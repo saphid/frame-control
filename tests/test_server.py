@@ -1129,6 +1129,23 @@ class ServerHardeningTests(unittest.TestCase):
             s.cancel_job({"job": started["job"]})
         self.assertEqual(ce.exception.status, 409)
 
+    def test_open_setup_uses_frame_connect_on_macos(self):
+        from unittest.mock import patch
+        s = self.server
+        seen = []
+        with patch.object(s.frame_host, "MAC", True), \
+             patch.object(s, "terminal", side_effect=lambda argv: seen.append(argv) or "Terminal"):
+            where = s.open_setup("frame-2", "192.168.1.50")
+        self.assertEqual(where, "Terminal")
+        self.assertEqual(len(seen), 1)
+        argv = seen[0]
+        self.assertEqual(argv[0], s.sys.executable)
+        self.assertIn(str(s.HERE / "frame_connect.py"), argv)
+        self.assertIn("--alias", argv)
+        self.assertEqual(argv[argv.index("--alias") + 1], "frame-2")
+        self.assertEqual(argv[-1], "192.168.1.50")
+        self.assertFalse(any("connect.sh" in part for part in argv))
+
 
 if __name__ == "__main__":
     unittest.main()

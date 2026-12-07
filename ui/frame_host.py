@@ -285,8 +285,14 @@ def open_terminal(argv, title="Frame Control"):
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise HostError(f"Couldn't open Terminal: {exc}") from None
         if r.returncode != 0:
-            # Usually macOS Automation consent for Terminal was denied.
-            raise HostError(f"Couldn't open Terminal: {r.stderr.strip()}")
+            # Usually macOS Automation consent for Terminal was denied (-1743 / -1744).
+            detail = r.stderr.strip()
+            hint = ("Check System Settings -> Privacy & Security -> Automation "
+                    "(allow Frame Control to control Terminal) and Privacy & Security -> "
+                    "Local Network (allow Frame Control to reach your headset).")
+            if detail:
+                raise HostError(f"Couldn't open Terminal: {detail}. {hint}")
+            raise HostError(f"Couldn't open Terminal. {hint}")
         return "Terminal"
     if WINDOWS:
         # `start` gives the command its own console window; cmd /k keeps it open.

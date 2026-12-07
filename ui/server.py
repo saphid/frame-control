@@ -248,10 +248,11 @@ exit 1
 
 
 class Failure(Exception):
-    def __init__(self, message, status=502, apk=None):
+    def __init__(self, message, status=502, apk=None, extra=None):
         super().__init__(message)
         self.status = status
         self.apk = apk
+        self.extra = extra
 
 
 # What ssh prints when it never reached the Frame, and what to tell the user
@@ -2381,6 +2382,78 @@ def remote_touch(body):
     return _touch.send([touch_event(e) for e in events])
 
 
+FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+FLATPAK_NO_MATCH = re.compile(r"(?i)Nothing matches .+ in remote|No remote refs found")
+FLATPAK_ALTERNATIVES = {
+    "com.discordapp.Discord": "Try Vesktop (dev.vencord.Vesktop), Discord in Chromium/Firefox, or the Discord Android APK.",
+    "tv.plex.PlexHTPC": "Try Plex in Chromium/Firefox, the Plex Android APK, Jellyfin Desktop (org.jellyfin.JellyfinDesktop), or FramePlayerX.",
+    "tv.plex.PlexDesktop": "Try Plex in Chromium/Firefox, the Plex Android APK, Jellyfin Desktop (org.jellyfin.JellyfinDesktop), or FramePlayerX.",
+    "com.spotify.Client": "Try Spotify in Chromium/Firefox (open.spotify.com) or the Spotify Android APK.",
+    "com.google.Chrome": "Try Chromium (org.chromium.Chromium) or Firefox (org.mozilla.firefox).",
+    "com.microsoft.Edge": "Try Chromium (org.chromium.Chromium) or Firefox (org.mozilla.firefox).",
+    "com.obsproject.Studio": "Try Steam's built-in Game Recording or Frame Control's capture tools.",
+    "com.slack.Slack": "Try Slack in Chromium/Firefox or the Slack Android APK.",
+    "us.zoom.Zoom": "Try Zoom in Chromium/Firefox or the Zoom Android APK.",
+    "com.valvesoftware.Steam": "Steam is already built into SteamOS on the Frame.",
+}
+# Verified x86_64-only on Flathub; used only as a fallback classifier when remote-info is inconclusive
+# and `flatpak install` subsequently fails with a missing-ref error.
+FLATPAK_KNOWN_X86_64_ONLY = frozenset((
+    "com.discordapp.Discord",
+    "tv.plex.PlexHTPC",
+    "tv.plex.PlexDesktop",
+    "com.spotify.Client",
+    "com.microsoft.Edge",
+    "com.obsproject.Studio",
+    "com.slack.Slack",
+    "us.zoom.Zoom",
+    "com.valvesoftware.Steam",
+))
+
+
+def flatpak_arm64_unsupported_message(app):
+    """Plain-language guidance when a Flathub app only publishes x86_64 builds."""
+    alt = FLATPAK_ALTERNATIVES.get(
+        app,
+        "Try an ARM64 Flatpak, web app in Chromium/Firefox, or Android APK instead.",
+    )
+    return (
+        f"{app} has no ARM64 (aarch64) Linux build on Flathub (x86_64 only), "
+        f"so it can't be installed on the Steam Frame. {alt}"
+    )
+
+
+def _flatpak_check_arm64(app):
+    """Check Flathub on the headset for an aarch64 build.
+
+    Returns 'aarch64', 'x86_64_only', or 'unknown'. Raises Failure if the headset is unreachable
+    or ensuring the user Flathub remote fails.
+    """
+    if not FLATPAK_ID.fullmatch(app):
+        raise Failure("bad Flatpak app ID", 400)
+    q = shlex.quote(app)
+    # Per-user, so it survives SteamOS updates and needs no sudo (as install-apps.sh).
+    # Bound each remote-info probe on the headset so slow Flathub metadata never looks like an SSH timeout.
+    cmd = (
+        f"flatpak remote-add --user --if-not-exists flathub {shlex.quote(FLATHUB_REPO_URL)} && "
+        f"if timeout 15 flatpak remote-info --user --arch=aarch64 flathub {q} >/dev/null 2>&1; then "
+        "printf 'FRAME_FLATPAK_CHECK=aarch64\\n'; "
+        f"elif timeout 15 flatpak remote-info --user --arch=x86_64 flathub {q} >/dev/null 2>&1; then "
+        "printf 'FRAME_FLATPAK_CHECK=x86_64_only\\n'; "
+        "else "
+        "printf 'FRAME_FLATPAK_CHECK=unknown\\n'; "
+        "fi"
+    )
+    out = ssh(cmd, timeout=45)
+    for line in out.splitlines():
+        token = line.strip()
+        if token == "FRAME_FLATPAK_CHECK=aarch64":
+            return "aarch64"
+        if token == "FRAME_FLATPAK_CHECK=x86_64_only":
+            return "x86_64_only"
+    return "unknown"
+
+
 def flatpak(body):
     app, action = str(body.get("id", "")), body.get("action")
     if not FLATPAK_ID.fullmatch(app):
@@ -2389,10 +2462,17 @@ def flatpak(body):
         def work():
             start = time.time()
             try:
-                # Per-user, so it survives SteamOS updates and needs no sudo (as install-apps.sh).
-                ssh("flatpak remote-add --user --if-not-exists flathub "
-                    "https://dl.flathub.org/repo/flathub.flatpakrepo && "
-                    f"flatpak install --user -y --noninteractive flathub {shlex.quote(app)}", timeout=1800)
+                arch_status = _flatpak_check_arm64(app)
+                if arch_status == "x86_64_only":
+                    raise Failure(flatpak_arm64_unsupported_message(app), 400)
+                try:
+                    ssh(f"flatpak install --user -y --noninteractive flathub {shlex.quote(app)}", timeout=1800)
+                except Failure as install_err:
+                    if (arch_status == "unknown"
+                            and app in FLATPAK_KNOWN_X86_64_ONLY
+                            and FLATPAK_NO_MATCH.search(str(install_err))):
+                        raise Failure(flatpak_arm64_unsupported_message(app), 400) from None
+                    raise
             except Failure as e:
                 frame_telemetry.install_finished("flatpak", False, time.time() - start, e, flatpak_id=app)
                 raise
@@ -2735,13 +2815,17 @@ def android_backup(body):
         if not isinstance(paths, list) or len(paths) > 100 or any(
                 not isinstance(p, str) or '\x00' in p or not os.path.isabs(p) for p in paths):
             raise Failure('Choose local Android backup files.', 400)
-        # A dropped PC-game folder continues through the existing title importer.
-        if body.get('probe') and len(paths) == 1 and Path(paths[0]).is_dir():
-            try:
-                has_android = any(p.suffix.lower() in ('.apk', '.obb') for p in Path(paths[0]).iterdir())
-            except OSError as exc:
-                raise Failure(f'Could not read that folder: {exc}', 400) from exc
-            if not has_android:
+        # A dropped PC-game folder or PC .zip continues through the existing title importer.
+        if body.get('probe') and len(paths) == 1:
+            single = Path(paths[0])
+            if single.is_dir():
+                try:
+                    has_android = frame_android_import.folder_has_android(single)
+                except OSError as exc:
+                    raise Failure(f'Could not read that folder: {exc}', 400) from exc
+                if not has_android:
+                    return {'android': False}
+            elif single.suffix.lower() == '.zip' and not frame_android_import.is_android_zip(single):
                 return {'android': False}
         token = secrets.token_hex(12)
         entry = {'paths': paths, 'dirs': [], 'plan': None, 'time': time.time(),
@@ -2757,10 +2841,15 @@ def android_backup(body):
     if action == 'inspect':
         try:
             paths = entry['paths']
-            bundles = [p for p in paths if Path(p).suffix.lower() in frame_android_import.ARCHIVES]
+            bundles = [p for p in paths if Path(p).suffix.lower() in frame_android_import.BUNDLE_EXTENSIONS]
             if bundles:
                 if len(paths) != 1:
                     raise frame_android.FrameError('Choose one complete Android bundle, or loose APK/OBB files together.')
+                if Path(bundles[0]).suffix.lower() == '.zip' and not frame_android_import.is_android_zip(bundles[0]):
+                    raise frame_android.FrameError(
+                        f'{Path(bundles[0]).name} is not an Android APK/OBB bundle. '
+                        'Choose an Android .apk/.xapk/.apks/.apkm/.zip backup, or sideload PC .zip games as a title.'
+                    )
                 folder = tempfile.mkdtemp(prefix=f'{ANDROID_BACKUP_TMP}{os.getpid()}-')
                 entry['dirs'].append(folder)
                 paths = frame_android_import.unpack_bundle(bundles[0], folder)
@@ -3271,6 +3360,97 @@ MAX_WEB_PLANS = 8
 WEB_TMP_PREFIX = "frame-webinstall-"  # then the server's PID, for sweep_tmp
 
 
+def _webinstall_frame_status():
+    """Current headset readiness for web-link installs, without blocking."""
+    if LOCAL or LINK is None:
+        return {"ready": True, "state": "connected", "message": "", "action": None}
+    snap = LINK.snapshot()
+    phase = snap.get("phase")
+    dev = snap.get("device") or {}
+    name = dev.get("name") or "the Frame"
+    if phase == "connected":
+        return {"ready": True, "state": "connected", "device": name, "message": "", "action": None}
+    if phase == "connecting":
+        return {
+            "ready": False,
+            "state": "connecting",
+            "device": name,
+            "message": f"Connecting to {name}… Wait a moment, or choose Install when connected.",
+            "action": "wait",
+        }
+    err = snap.get("error") or {}
+    raw_msg = err.get("message") or ""
+    raw = err.get("raw") or ""
+    cat = frame_link.failure_category(raw_msg, raw)
+    if err.get("hostkey"):
+        return {
+            "ready": False,
+            "state": "hostkey",
+            "device": name,
+            "deviceId": dev.get("id"),
+            "message": raw_msg or f"{name}'s SSH identity needs to be checked before installing.",
+            "action": "trust",
+        }
+    if err.get("auth") == "denied" or cat == "frame_auth":
+        return {
+            "ready": False,
+            "state": "auth",
+            "device": name,
+            "message": raw_msg or f"{name} didn't accept this computer's SSH key. Run Set Up Connection to pair again.",
+            "action": "setup",
+        }
+    if (dev.get("id") == "none" or cat == "frame_not_set_up"
+            or "no headset is set up" in raw_msg.lower()
+            or "has no addresses" in raw_msg.lower()):
+        return {
+            "ready": False,
+            "state": "not_set_up",
+            "device": name,
+            "message": raw_msg or "No Steam Frame is set up on this computer yet. Run Set Up Connection first.",
+            "action": "setup",
+        }
+    return {
+        "ready": False,
+        "state": "unreachable",
+        "device": name,
+        "message": raw_msg or f"Can't reach {name}. It may be asleep or switched off — wake the headset, then retry.",
+        "action": "wake",
+    }
+
+
+def _webinstall_error_recovery(err):
+    """Structured recovery guidance when a web-link install fails because the Frame can't be reached."""
+    text = str(err)
+    friendly = unreachable(text)
+    cat = frame_telemetry.categorize(err)[0]
+    fs = _webinstall_frame_status()
+    if not fs["ready"]:
+        return {
+            "state": fs["state"],
+            "action": fs["action"],
+            "message": friendly or fs["message"],
+            "retryable": True,
+            **({"deviceId": fs["deviceId"]} if fs.get("deviceId") else {}),
+        }
+    if friendly or cat in frame_telemetry.EXPECTED_CATEGORIES:
+        if cat == "frame_not_set_up":
+            state, action = "not_set_up", "setup"
+        elif cat == "frame_auth":
+            if re.search(r"host key|REMOTE HOST IDENTIFICATION", text, re.I):
+                state, action = "hostkey", "trust"
+            else:
+                state, action = "auth", "setup"
+        else:
+            state, action = "unreachable", "wake"
+        return {
+            "state": state,
+            "action": action,
+            "message": friendly or text,
+            "retryable": True,
+        }
+    return None
+
+
 def webinstall_check(body):
     manifest, url = body.get("manifest"), body.get("url")
     for v in (manifest, url):
@@ -3286,7 +3466,8 @@ def webinstall_check(body):
             _web_plans.pop(next(iter(_web_plans)))
         _web_plans[pid] = plan
     shown = ("name", "file", "kind", "kindLabel", "host", "linkHost", "size", "source")
-    return {"id": pid, **{k: plan[k] for k in shown}, "sha256": bool(plan["sha256"])}
+    return {"id": pid, **{k: plan[k] for k in shown}, "sha256": bool(plan["sha256"]),
+            "frame": _webinstall_frame_status()}
 
 
 def webinstall_start(body):
@@ -3294,18 +3475,24 @@ def webinstall_start(body):
     with _web_lock:
         if any(j["phase"] in ("download", "install") for j in _web_jobs.values()):
             raise Failure("another install from a link is still running", 409)
-        # One use per check: the page can only install what it showed.
-        plan = _web_plans.pop(pid, None) if isinstance(pid, str) else None
-        if not plan:
+        if not isinstance(pid, str) or pid not in _web_plans:
             raise Failure("unknown or already used install id; open the link again", 400)
-        job = {"phase": "download", "done": 0, "total": plan["size"], "detail": "", "message": None,
-               "error": None, "cancel": False}
         if _web_closing:
+            _web_plans.pop(pid, None)
             raise Failure("Frame Control is quitting", 503)
+        frame_status = _webinstall_frame_status()
+        if not frame_status["ready"]:
+            # Keep the checked plan intact so the user can retry once the Frame is awake or paired.
+            raise Failure(frame_status["message"], 409,
+                          extra={"offline": True, "retryable": True, "frame": frame_status})
+        # One use per check: the page can only install what it showed.
+        plan = _web_plans.pop(pid)
+        job = {"phase": "download", "done": 0, "total": plan["size"], "detail": "", "message": None,
+               "error": None, "recovery": None, "cancel": False}
         _web_jobs.clear()
         _web_jobs[pid] = job
         # Started under the lock, so shutdown never sees a thread it can't join.
-        worker = busy_thread(_webinstall_run, plan, job)
+        worker = busy_thread(_webinstall_run, plan, job, pid)
         _web_workers.add(worker)
         try:
             worker.start()
@@ -3316,7 +3503,7 @@ def webinstall_start(body):
     return {"job": pid}
 
 
-def _webinstall_run(plan, job):
+def _webinstall_run(plan, job, pid=None):
     tmp = None
     try:
         tmp = tempfile.mkdtemp(prefix=f"{WEB_TMP_PREFIX}{os.getpid()}-")
@@ -3345,6 +3532,10 @@ def _webinstall_run(plan, job):
             job["phase"] = "install"
             job.pop("_conn", None)
         ensure_master()
+        if not LOCAL and LINK is not None:
+            fs = _webinstall_frame_status()
+            if not fs["ready"]:
+                raise frame_host.link_failure(Failure(fs["message"], 503))
         res = frame_webinstall.dispatch(path, name=plan["name"], exe=plan["exe"], progress=detail, source=plan["url"])
         job["message"], job["phase"] = res["message"], "done"
         if res.get("kind") != "apk":  # APKs are counted by apk_installed
@@ -3352,7 +3543,18 @@ def _webinstall_run(plan, job):
     except Exception as e:
         stage = job.get("phase")  # download or install, before it becomes "error"
         known = (frame_webinstall.WebInstallError, Failure, frame_android.FrameError)
-        job["error"] = str(e) if isinstance(e, known) else f"{type(e).__name__}: {e}"
+        recovery = _webinstall_error_recovery(e) if stage == "install" and not isinstance(e, frame_webinstall.WebInstallError) else None
+        if recovery:
+            job["error"] = recovery["message"]
+            job["recovery"] = recovery
+            if pid is not None:
+                with _web_lock:
+                    if not _web_closing:
+                        while len(_web_plans) >= MAX_WEB_PLANS:
+                            _web_plans.pop(next(iter(_web_plans)))
+                        _web_plans[pid] = plan
+        else:
+            job["error"] = str(e) if isinstance(e, known) else f"{type(e).__name__}: {e}"
         job["phase"] = "error"
         # An APK that failed to install was counted by apk_installed.
         apk_install = stage == "install" and plan.get("kind") == "apk"
@@ -3992,10 +4194,7 @@ POST = {
 
 def open_setup(alias, host=None):
     """Set Up Connection for `alias` in a terminal window, as the app's menu does."""
-    if frame_host.MAC:
-        argv = ["env", f"FRAME_ALIAS={alias}", "zsh", str(HERE.parent / "scripts" / "connect.sh")]
-    else:
-        argv = [sys.executable, str(HERE / "frame_connect.py"), "--alias", alias]
+    argv = [sys.executable, "-I", "-u", "-B", "-X", "utf8", str(HERE / "frame_connect.py"), "--alias", alias]
     return terminal(argv + ([host] if host else []))
 
 
@@ -4516,10 +4715,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, obj, status=200):
         self.send_bytes(json.dumps(obj).encode(), "application/json", status)
 
-    def send_error_json(self, message, status, apk=None):
+    def send_error_json(self, message, status, apk=None, extra=None):
         body, offline_status = error_body(message)
         if apk is not None:
             body["apk"] = apk
+        if extra:
+            body.update(extra)
         self.send_json(body, offline_status or status)
 
     def do_GET(self):
@@ -4790,7 +4991,7 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:
             raise
         except Failure as e:
-            self.send_error_json(str(e), e.status, e.apk)
+            self.send_error_json(str(e), e.status, e.apk, e.extra)
         except ValueError as e:
             self.send_json({"error": str(e)}, 400)
         except frame_android.FrameError as e:
@@ -4837,7 +5038,7 @@ class Handler(BaseHTTPRequestHandler):
             polled = (path, action_of(body)) in POLLS and frame_telemetry.link_failed(e)
             if e.status >= 500 and not polled:
                 frame_telemetry.diagnostic(f"POST {path} {action_of(body)}", e)
-            self.send_error_json(str(e), e.status, e.apk)
+            self.send_error_json(str(e), e.status, e.apk, e.extra)
         except (ValueError, TypeError) as e:
             self.send_json({"error": f"bad request: {e}"}, 400)
         except frame_android.FrameError as e:
@@ -4977,7 +5178,7 @@ class Handler(BaseHTTPRequestHandler):
         backup = None
         if mode == 'android-backup':
             backup = _android_backup(self.headers.get('X-Android-Backup'))
-            if (not name.lower().endswith(('.apk', '.obb', '.xapk', '.apks', '.apkm')) or '/' in name or '\\' in name
+            if (not name.lower().endswith(('.apk', '.obb', '.xapk', '.apks', '.apkm', '.zip')) or '/' in name or '\\' in name
                     or len(backup['paths']) >= 100 or any(Path(p).name == name for p in backup['paths'])):
                 raise Failure('Choose one APK and its game data, with no duplicate filenames.', 400)
         prefix = f'{ANDROID_BACKUP_TMP}{os.getpid()}-' if backup is not None else 'frame-ui-'

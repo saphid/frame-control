@@ -2,7 +2,7 @@
 
 The Frame Control website, <https://framecontrol.fun>, on Cloudflare Pages.
 
-- `public/`: static pages. `/` is the landing page, `/feedback/` the feedback form, `/privacy/` the privacy note.
+- `public/`: static pages. `/` is the landing page, `/guides/` the Steam Frame guide hub and individual guides, `/feedback/` the feedback form, `/privacy/` the privacy note, plus `sitemap.xml` and `robots.txt`.
 - `functions/api/feedback.js`: `POST /api/feedback`, which turns the form into a GitHub issue labelled `feedback`.
 - `lib/feedback.js`: validation and issue formatting, tested by `test/feedback.test.mjs`.
 - `public/js/site.js`: settings, including the Ko-fi page name for the donate buttons, OS hints and opening-help deep links. OS hints lead to instructions, never directly to an architecture-specific installer.
