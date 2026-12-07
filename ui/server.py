@@ -57,6 +57,7 @@ import frame_catalog  # noqa: E402
 import frame_clips  # noqa: E402
 import frame_autosync  # noqa: E402
 import frame_devices  # noqa: E402
+import frame_artwork  # noqa: E402
 import frame_steamgriddb
 import frame_comfort  # noqa: E402
 import frame_contact  # noqa: E402
@@ -228,6 +229,7 @@ APPID = re.compile(r"^\d{1,10}$", re.ASCII)
 FLATPAK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+){2,}$", re.ASCII)
 MAX_UPLOAD = 8 * 1024**3
 MAX_JSON = 1024**2
+MAX_ARTWORK_JSON = 17 * 1024**2  # 12 MiB image as base64 + JSON envelope
 
 # gamescope writes the PNG asynchronously; wait until its size stops changing.
 SCREENSHOT = r"""
@@ -2901,6 +2903,123 @@ def title_job(query):
     return snapshot
 
 
+# ---- Custom Steam artwork for sideloaded titles & installed Android apps ----
+
+def _custom_artwork_target(kind, item_id):
+    if kind not in ("title", "android"):
+        raise Failure("artwork kind must be 'title' or 'android'", 400)
+    if not isinstance(item_id, str) or not item_id:
+        raise Failure("missing title or app id", 400)
+    if kind == "title":
+        if not frame_titles.ID_RE.fullmatch(item_id) or item_id.lower() in frame_titles.RESERVED_IDS:
+            raise Failure("bad title id", 400)
+        return frame_titles, item_id
+    if not frame_android._valid_pkg(item_id):
+        raise Failure("bad package name", 400)
+    return frame_android, item_id
+
+
+def custom_artwork_status(query):
+    args = parse_qs(query)
+    kind = (args.get("kind") or [""])[0]
+    item_id = (args.get("id") or [""])[0]
+    mod, target = _custom_artwork_target(kind, item_id)
+    ensure_master()
+    try:
+        return mod.artwork_status(target)
+    except frame_android.FrameError as e:
+        raise Failure(str(e)) from e
+
+
+def custom_artwork_image(query):
+    args = parse_qs(query)
+    kind = (args.get("kind") or [""])[0]
+    item_id = (args.get("id") or [""])[0]
+    slot = (args.get("slot") or [""])[0]
+    mod, target = _custom_artwork_target(kind, item_id)
+    try:
+        frame_artwork.validate_slot(slot)
+    except ValueError as e:
+        raise Failure(str(e), 400) from e
+    ensure_master()
+    try:
+        found = mod.artwork_image(target, slot)
+    except frame_android.FrameError as e:
+        raise Failure(str(e)) from e
+    if not found:
+        raise Failure("No artwork image for this slot yet", 404)
+    return found
+
+
+def custom_artwork_upload(kind, item_id, slot, raw):
+    mod, target = _custom_artwork_target(kind, item_id)
+    try:
+        slot = frame_artwork.validate_slot(slot)
+    except ValueError as e:
+        raise Failure(str(e), 400) from e
+    if len(raw) > frame_artwork.MAX_IMAGE:
+        mib = len(raw) / (1024 * 1024)
+        raise Failure(f"Image is too large ({mib:.1f} MiB). Maximum file size is 12 MiB.", 413)
+    try:
+        frame_artwork.validate_custom_image(raw)
+    except ValueError as e:
+        raise Failure(str(e), 400) from e
+    ensure_master()
+    try:
+        result = mod.set_custom_artwork(target, slot, raw)
+    except ValueError as e:
+        raise Failure(str(e), 400) from e
+    except frame_android.FrameError as e:
+        raise Failure(str(e)) from e
+    label = frame_artwork.SLOT_INFO[slot]["label"]
+    result["message"] = f"Updated {label} for {result['name']}"
+    return result
+
+
+def custom_artwork_post(body):
+    action = body.get("action")
+    kind = body.get("kind")
+    item_id = body.get("id")
+    if action in ("upload", "set"):
+        slot = body.get("slot")
+        encoded = body.get("data")
+        if not isinstance(encoded, str) or not encoded.strip():
+            raise Failure("Image data is required", 400)
+        encoded = encoded.strip()
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        if len(encoded) > (frame_artwork.MAX_IMAGE * 4) // 3 + 16:
+            raise Failure("Image is too large. Maximum file size is 12 MiB.", 413)
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except ValueError as e:
+            raise Failure("Invalid base64 image data", 400) from e
+        return custom_artwork_upload(kind, item_id, slot, raw)
+    if action == "reset":
+        mod, target = _custom_artwork_target(kind, item_id)
+        reset_all = bool(body.get("all")) or body.get("slot") == "all"
+        slot = None
+        if not reset_all:
+            try:
+                slot = frame_artwork.validate_slot(body.get("slot"))
+            except ValueError as e:
+                raise Failure(str(e), 400) from e
+        ensure_master()
+        try:
+            result = mod.reset_custom_artwork(target, slot)
+        except ValueError as e:
+            raise Failure(str(e), 400) from e
+        except frame_android.FrameError as e:
+            raise Failure(str(e)) from e
+        if slot is None:
+            result["message"] = f"Reset all artwork slots to Auto for {result['name']}"
+        else:
+            label = frame_artwork.SLOT_INFO[slot]["label"]
+            result["message"] = f"Reset {label} to Auto for {result['name']}"
+        return result
+    raise Failure("unknown action", 400)
+
+
 # ---- Android display (wm size / wm density / font_scale over ADB) -----------
 #
 # Each running Lepton instance listens for ADB on the Frame (5555 is Lepton
@@ -4027,6 +4146,7 @@ POST = {
     "/api/agent/approval": agent_approval, "/api/assistant/chat": assistant_chat,
     "/api/input": remote_input, "/api/touch": remote_touch,
     "/api/settings/artwork": frame_steamgriddb.save_settings,
+    "/api/artwork/custom": custom_artwork_post,
     "/api/sources": source_manage, "/api/sources/install": source_install, "/api/android/display": android_display, "/api/android": android, "/api/quest": quest, "/api/meta": meta, "/api/queue": queue_action, "/api/titles": titles, "/api/launch": launch, "/api/running": force_quit, "/api/steam": steam, "/api/mods": mods, "/api/volume": set_volume, "/api/clipboard": clipboard,
         "/api/flatpak": flatpak, "/api/open": open_thing, "/api/shots/save": save_shots,
         "/api/record": record, "/api/clips/export": export_clip, "/api/autosync": auto_sync,
@@ -4294,8 +4414,16 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_bytes(data, ctype, extension=True)
             elif path == "/api/settings/artwork":
                 self.send_json(frame_steamgriddb.settings())
+            elif path == "/api/artwork/custom":
+                with working(self.headers.get("X-Frame-Device")):
+                    self.send_json(custom_artwork_status(url.query))
+            elif path == "/api/artwork/custom/image":
+                with working(self.headers.get("X-Frame-Device")):
+                    self.send_bytes(*custom_artwork_image(url.query))
             elif path == "/artwork-settings.js":
                 self.send_bytes((HERE / 'artwork-settings.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/custom-artwork.js":
+                self.send_bytes((HERE / 'custom-artwork.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/steam-hls.js":
                 self.send_bytes((HERE / 'vendor/hls-1.6.13.light.min.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/control-center.js":
@@ -4508,6 +4636,37 @@ class Handler(BaseHTTPRequestHandler):
                 with working(meant):
                     self.send_json(self.upload())
                 return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if path == "/api/artwork/custom" and (
+                ctype.startswith("image/")
+                or ctype == "application/octet-stream"
+                or (not ctype.startswith("application/json")
+                    and ("slot=" in urlparse(self.path).query or self.headers.get("X-Artwork-Slot")))
+            ):
+                args = parse_qs(urlparse(self.path).query)
+                kind = (args.get("kind") or [self.headers.get("X-Artwork-Kind") or ""])[0]
+                item_id = (args.get("id") or [self.headers.get("X-Artwork-Id") or ""])[0]
+                slot = (args.get("slot") or [self.headers.get("X-Artwork-Slot") or ""])[0]
+                _custom_artwork_target(kind, item_id)
+                try:
+                    frame_artwork.validate_slot(slot)
+                except ValueError as e:
+                    raise Failure(str(e), 400) from e
+                raw_len = (self.headers.get("Content-Length") or "0").strip()
+                if not (raw_len.isascii() and raw_len.isdigit()):
+                    raise Failure("invalid Content-Length", 400)
+                length = int(raw_len)
+                if length <= 0:
+                    raise Failure("Image file is empty. Upload a PNG, JPEG, or GIF image.", 400)
+                if length > frame_artwork.MAX_IMAGE:
+                    mib = length / (1024 * 1024)
+                    raise Failure(f"Image is too large ({mib:.1f} MiB). Maximum file size is 12 MiB.", 413)
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise Failure("upload interrupted", 400)
+                with working(meant):
+                    self.send_json(custom_artwork_upload(kind, item_id, slot, raw))
+                return
             handler = POST.get(path)
             if not handler:
                 self.send_json({"error": "not found"}, 404)
@@ -4516,8 +4675,9 @@ class Handler(BaseHTTPRequestHandler):
             if not (raw_len.isascii() and raw_len.isdigit()):
                 raise Failure("invalid Content-Length", 400)
             length = int(raw_len)
-            if not 0 <= length <= MAX_JSON:
-                raise Failure("request body too large", 413)
+            limit = MAX_ARTWORK_JSON if path == "/api/artwork/custom" else MAX_JSON
+            if not 0 <= length <= limit:
+                raise Failure("Image is too large. Maximum file size is 12 MiB." if path == "/api/artwork/custom" else "request body too large", 413)
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise Failure("request body must be a JSON object", 400)

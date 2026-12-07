@@ -4799,6 +4799,7 @@ async function loadTitles() {
         <div class="s" title="${esc(t.target)}">${esc(t.runtime_label)}${t.target ? " · " + esc(t.target) : ""}</div></div>
       <button class="play small" data-title="launch" data-id="${esc(t.id)}" title="Launch in the headset">Play</button>
       <details class="lib-more"><summary aria-label="More for ${esc(t.id)}">⋯</summary><div class="lib-menu">
+        ${t.frame_control ? `<button data-title="artwork" data-id="${esc(t.id)}" data-name="${esc(t.name)}">Custom artwork…<small>${(t.custom_artwork || []).length ? `${t.custom_artwork.length} custom slot${t.custom_artwork.length === 1 ? "" : "s"}` : "Upload, preview or reset Steam art"}</small></button>` : ""}
         ${t.art_missing ? `<button data-title="refresh-art" data-id="${esc(t.id)}">Add artwork<small>Its Steam library tile has none yet</small></button>` : ""}
         <button class="danger" data-title="force-quit" data-id="${esc(t.id)}">Force quit…<small>If it has stopped responding</small></button>
         <button class="danger" data-title="remove" data-id="${esc(t.id)}">Remove…<small>Deletes the game and its files</small></button>
@@ -4815,6 +4816,8 @@ $("titleList").onclick = async e => {
     loadTitles();
   } else if (b.dataset.title === "force-quit") {
     forceQuitFrom(g => g.kind === "devkit" && g.title === id, id, b);
+  } else if (b.dataset.title === "artwork") {
+    window.frameCustomArtwork?.open({ kind: "title", id, name: b.dataset.name || id });
   } else if (b.dataset.title === "refresh-art") {
     await runJob(`Add Steam artwork for ${id}`, "art-" + id, () => api("/api/titles", { action: "refresh-art", id }));
     loadTitles();
@@ -5669,7 +5672,7 @@ function openInstalledApp(pkg) {
     <div class="row"><button class="${a.running ? 'stop' : 'play'}" data-and="${a.running ? 'stop' : 'launch'}" ${data} ${pending ? 'disabled aria-busy="true"' : ''}>${pending ? 'Wait…' : a.running ? 'Stop' : 'Open'}</button><a href="#display" class="workspace-link" data-installed-display>Display settings</a></div>
     ${(a.vr_issues || []).length ? `<p class="hint">${esc(a.vr_issues.join(' '))}</p>` : ''}
     <h3>App information</h3><dl class="facts"><dt>Package</dt><dd>${esc(pkg)}</dd><dt>Version</dt><dd>${esc(a.version || 'Unknown')}</dd><dt>Source</dt><dd>${esc(a.source || 'Sideloaded APK')}</dd></dl>
-    <h3>Compatibility &amp; maintenance</h3><div class="detail-actions"><button data-and="probe" ${data}>Test on Frame</button><button data-and="rate" ${data} data-ver="${esc(a.version)}" data-src="${esc(a.source || '')}">Report how it worked</button>${a.art_missing ? `<button data-and="refresh-art" ${data}>Add artwork</button>` : ''}<button class="danger" data-and="remove" ${data}>Remove app &amp; data…</button></div>`;
+    <h3>Compatibility &amp; maintenance</h3><div class="detail-actions"><button data-and="artwork" ${data}>Custom artwork…${(a.custom_artwork || []).length ? ` (${a.custom_artwork.length})` : ''}</button><button data-and="probe" ${data}>Test on Frame</button><button data-and="rate" ${data} data-ver="${esc(a.version)}" data-src="${esc(a.source || '')}">Report how it worked</button>${a.art_missing ? `<button data-and="refresh-art" ${data}>Add artwork</button>` : ''}<button class="danger" data-and="remove" ${data}>Remove app &amp; data…</button></div>`;
   if (!$('installedDetail').open) $('installedDetail').showModal();
 }
 function renderLibrary() {
@@ -5998,6 +6001,11 @@ document.body.addEventListener("click", async e => {
   if (action === 'rate') {
     $('installedDetail').close();
     openReport({package:pkg, version:b.dataset.ver, label:b.dataset.name, source:b.dataset.src});
+    return;
+  }
+  if (action === 'artwork') {
+    $('installedDetail').close();
+    window.frameCustomArtwork?.open({kind:'android', id:pkg, name:b.dataset.name || pkg});
     return;
   }
   const actionGeneration = devGen;
@@ -8463,7 +8471,7 @@ function onConnection(s) {
     // The lists behind those panels too, so filters can't bring the old ones back.
     gm.loading = false; gm.error = ""; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++; $('steamDetail').close(); gm.country = null; gm.dl = null; clearTimeout(gm.poll);
     gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = ""; gm.owned = null; gm.byId = new Map(); gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = {owned:0, store:0}; gm.seq++;
-    androidApps = []; androidSeq++; androidPending.clear(); $('installedDetail').close(); resetShots(); resetClips();
+    androidApps = []; androidSeq++; androidPending.clear(); $('installedDetail').close(); window.frameCustomArtwork?.close(); resetShots(); resetClips();
     renderHome();
     titlesSeq++; disp.seq++; runningSeq++;  // answers to loads already on their way are ignored
     $('storageResult').textContent = 'Headset changed. Open Game storage or Refresh to read this headset.';
@@ -8899,6 +8907,23 @@ api("/api/host").then(h => {
 <script src="/nxnative.js"></script>
 <script>FrameNxNative.mount({document, api, mobile: () => !!HOST.mobile, onInstallApk: openInstallChooser, onInstalled: () => { loadAndroid(); loadTitles(); }});</script>
 <script src="/artwork-settings.js"></script>
+<script src="/custom-artwork.js"></script>
+<script>
+window.frameCustomArtwork = FrameCustomArtwork.mount({
+  document,
+  api,
+  fetchRaw: (url, {method = "GET", device = window.connDevice, contentType, filename, body} = {}) => {
+    const headers = {"X-Frame-UI": UI_KEY, ...(device ? {"X-Frame-Device": device} : {})};
+    if (contentType) headers["Content-Type"] = contentType;
+    if (filename) headers["X-Filename"] = encodeURIComponent(filename);
+    return fetch(url, {method, headers, ...(body !== undefined ? {body} : {})});
+  },
+  getContext: () => ({generation: devGen, device: window.connDevice}),
+  onUpdated: kind => { if (kind === "android") loadAndroid(); else loadTitles(); },
+  confirm: text => confirm(text),
+  toast,
+});
+</script>
 <script src="/control-center.js"></script>
 <script>
 window.frameControlCenter = FrameControlCenter.mount({document, api, refresh, refreshAudio: refreshAfterAudio,
