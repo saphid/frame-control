@@ -1,0 +1,339 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const wizard = require("../ui/setup-wizard.js");
+
+function makeDom() {
+  const elements = new Map();
+  const listeners = {};
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add(k) { set.add(k); },
+      remove(k) { set.delete(k); },
+      toggle(k, on) { if (on === undefined) on = !set.has(k); on ? set.add(k) : set.delete(k); return on; },
+      contains(k) { return set.has(k); },
+    };
+  }
+  function makeEl(id, tag = "div") {
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      open: false,
+      value: "",
+      textContent: "",
+      className: "",
+      dataset: {},
+      classList: makeClassList(),
+      _innerHTML: "",
+      set innerHTML(html) {
+        this._innerHTML = html;
+        for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) {
+            const child = makeEl(m[1]);
+            if (m[1] === "setupAlias") child.value = "frame";
+            if (m[1] === "setupPort") child.value = "22";
+            elements.set(m[1], child);
+          }
+        }
+      },
+      get innerHTML() { return this._innerHTML; },
+      setAttribute(k, v) { this[k] = v; },
+      showModal() { this.open = true; },
+      close() {
+        this.open = false;
+        if (listeners[id + "-close"]) listeners[id + "-close"]();
+      },
+      focus() {},
+      addEventListener(k, fn) { listeners[id + "-" + k] = fn; },
+      appendChild(node) { if (node && node.id) elements.set(node.id, node); return node; },
+    };
+    if (id) elements.set(id, el);
+    return el;
+  }
+  const head = makeEl("__head", "head");
+  const body = makeEl("__body", "body");
+  const document = {
+    head,
+    body,
+    getElementById(id) { return elements.get(id) || null; },
+    createElement(tag) { return makeEl("", tag); },
+  };
+  return { document, elements, listeners };
+}
+
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); },
+    removeItem(k) { map.delete(k); },
+  };
+}
+
+test("validation helpers accept valid inputs and reject unsafe values", () => {
+  assert.equal(wizard.validateAlias("frame").ok, true);
+  assert.equal(wizard.validateAlias("").alias, "frame");
+  assert.equal(wizard.validateAlias("-bad").ok, false);
+  assert.equal(wizard.validateAlias("bad alias").ok, false);
+
+  assert.equal(wizard.validatePort("").port, 22);
+  assert.equal(wizard.validatePort("2222").port, 2222);
+  assert.equal(wizard.validatePort("0").ok, false);
+  assert.equal(wizard.validatePort("70000").ok, false);
+  assert.equal(wizard.validatePort("abc").ok, false);
+
+  assert.deepEqual(wizard.validateHost("192.168.1.40"), { ok: true, host: "192.168.1.40", embeddedPort: null, error: null });
+  assert.deepEqual(wizard.validateHost("192.168.1.40:2222"), { ok: true, host: "192.168.1.40", embeddedPort: 2222, error: null });
+  assert.deepEqual(wizard.validateHost("[fe80::1]:2222"), { ok: true, host: "fe80::1", embeddedPort: 2222, error: null });
+  assert.deepEqual(wizard.validateHost("[fe80::1%en0]"), { ok: true, host: "fe80::1%en0", embeddedPort: null, error: null });
+  assert.equal(wizard.validateHost("").ok, false);
+  assert.equal(wizard.validateHost("192.168.1.1:99999").ok, false);
+  assert.equal(wizard.validateHost("[fe80::1]:0").ok, false);
+  assert.equal(wizard.validateHost("[fe80::1]:70000").ok, false);
+  assert.equal(wizard.validateHost("[192.168.1.1]:22").ok, false);
+  assert.equal(wizard.validateHost("-oProxyCommand=x").ok, false);
+});
+
+test("candidateRows escapes untrusted text and highlights selected candidate", () => {
+  const html = wizard.candidateRows([
+    { host: "192.168.1.42", ip: "192.168.1.42", port: 22, devkit_reachable: true, advertised: true, login: "<script>", rtt_ms: 5 },
+  ], "192.168.1.42");
+  assert.match(html, /Devkit ready/);
+  assert.match(html, /Selected/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;/);
+});
+
+test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and completes pairing", async () => {
+  const { document } = makeDom();
+  const calls = [];
+  let pairCount = 0;
+  let pairedResult = null;
+  const api = async (endpoint, body) => {
+    calls.push([endpoint, body]);
+    if (endpoint === "/api/setup/discover") {
+      return {
+        candidates: [{ host: "192.168.1.42", ip: "192.168.1.42", port: 22, devkit_reachable: true, ssh_reachable: true, rtt_ms: 4 }],
+      };
+    }
+    if (endpoint === "/api/setup/pair-devkit") {
+      pairCount += 1;
+      if (pairCount === 1) {
+        return { ok: false, status: "waiting_for_pairing_mode", retry_after_ms: 10, message: "Open Pair new host" };
+      }
+      return { ok: true, status: "paired", alias: body.alias, host: body.host, message: "Paired!" };
+    }
+    throw new Error("unexpected endpoint " + endpoint);
+  };
+
+  const ctrl = wizard.mount({
+    document,
+    api,
+    onPaired: res => { pairedResult = res; },
+    sleep: async () => {},
+    storage: makeStorage(),
+  });
+
+  await ctrl.open({ reason: "menu", autoDiscover: false });
+  assert.equal(document.getElementById("setupWizardDlg").open, true);
+
+  await ctrl.discover();
+  assert.equal(document.getElementById("setupHost").value, "192.168.1.42");
+  assert.equal(document.getElementById("setupStep1Badge").textContent, "✓");
+
+  const res = await ctrl.pair();
+  assert.equal(res.ok, true);
+  assert.equal(pairCount, 2);
+  assert.equal(pairedResult.alias, "frame");
+  assert.equal(document.getElementById("setupStep2Badge").textContent, "✓");
+  assert.equal(document.getElementById("setupDoneBtn").textContent, "Done");
+});
+
+test("unreachable devkit recommends terminal fallback and fallback button invokes callback", async () => {
+  const { document } = makeDom();
+  let fallbackArgs = null;
+  const api = async (endpoint) => {
+    if (endpoint === "/api/setup/pair-devkit") {
+      return { ok: false, status: "unreachable", error: "Devkit not reachable", fallback_recommended: true };
+    }
+    return { candidates: [] };
+  };
+
+  const ctrl = wizard.mount({
+    document,
+    api,
+    onTerminalFallback: args => { fallbackArgs = args; return true; },
+    sleep: async () => {},
+    storage: makeStorage(),
+  });
+
+  await ctrl.open({ alias: "frame-2", host: "10.0.0.9", port: 2222, autoDiscover: false });
+  const res = await ctrl.pair();
+  assert.equal(res.ok, false);
+  assert.equal(ctrl.state.fallbackRecommended, true);
+  assert.equal(document.getElementById("setupTerminalBtn").classList.contains("highlight"), true);
+
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.deepEqual(fallbackArgs, { alias: "frame-2", host: "10.0.0.9:2222", port: 2222 });
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status ok");
+});
+
+test("embedded host:port and [ipv6]:port send embeddedPort without colliding with collapsed port=22", async () => {
+  const { document } = makeDom();
+  const calls = [];
+  const api = async (endpoint, body) => {
+    calls.push([endpoint, body]);
+    if (endpoint === "/api/setup/discover") return { candidates: [] };
+    return { ok: true, status: "paired", alias: body.alias, host: body.host, message: "Paired!" };
+  };
+  const ctrl = wizard.mount({ document, api, sleep: async () => {}, storage: makeStorage() });
+  await ctrl.open({ autoDiscover: false });
+  document.getElementById("setupHost").value = "192.168.1.40:2222";
+  assert.equal(document.getElementById("setupPort").value, "22");
+
+  await ctrl.discover();
+  assert.deepEqual(calls[0], ["/api/setup/discover", { host: "192.168.1.40", port: 2222 }]);
+
+  await ctrl.pair();
+  assert.deepEqual(calls[1], ["/api/setup/pair-devkit", {
+    host: "192.168.1.40",
+    alias: "frame",
+    port: 2222,
+    wait_for_pairing_mode: false,
+  }]);
+
+  document.getElementById("setupHost").value = "[fe80::1]:2200";
+  await ctrl.pair();
+  assert.deepEqual(calls[2], ["/api/setup/pair-devkit", {
+    host: "fe80::1",
+    alias: "frame",
+    port: 2200,
+    wait_for_pairing_mode: false,
+  }]);
+});
+
+test("terminal fallback never shows green success on falsy/failed callback and normalizes bracketed IPv6", async () => {
+  const { document } = makeDom();
+  let mode = "undefined";
+  const received = [];
+  const ctrl = wizard.mount({
+    document,
+    api: async () => ({ candidates: [] }),
+    onTerminalFallback: async (args) => {
+      received.push(args);
+      if (mode === "undefined") return undefined;
+      if (mode === "false") return false;
+      if (mode === "throw") throw new Error("No terminal available");
+      return { message: "Opened Terminal" };
+    },
+    sleep: async () => {},
+    storage: makeStorage(),
+  });
+
+  await ctrl.open({ alias: "frame", host: "[fe80::1]:2222", autoDiscover: false });
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.deepEqual(received[0], { alias: "frame", host: "fe80::1", port: 2222 });
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
+
+  mode = "false";
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
+
+  mode = "throw";
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
+  assert.match(document.getElementById("setupPairStatus").textContent, /No terminal available/);
+
+  mode = "ok";
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status ok");
+  assert.equal(document.getElementById("setupPairStatus").textContent, "Opened Terminal");
+});
+
+test("open resets stale fields/candidates, candidate click resets port, and close cancels in-flight discovery", async () => {
+  const { document } = makeDom();
+  let resolveDiscover;
+  const api = async (endpoint) => {
+    if (endpoint === "/api/setup/discover") {
+      return new Promise(resolve => { resolveDiscover = resolve; });
+    }
+    return { ok: true };
+  };
+  const ctrl = wizard.mount({ document, api, sleep: async () => {}, storage: makeStorage() });
+
+  await ctrl.open({ alias: "frame-2", host: "10.0.0.8", port: 2222, user: "deck", isNew: true, autoDiscover: false });
+  assert.equal(document.getElementById("setupAlias").value, "frame-2");
+  assert.equal(document.getElementById("setupPort").value, "2222");
+  assert.equal(document.getElementById("setupUser").value, "deck");
+  assert.equal(document.getElementById("setupAdvanced").open, true);
+
+  // Clicking a port-2222 candidate then a port-22 candidate resets #setupPort unconditionally
+  document.getElementById("setupCandidates").onclick({
+    target: { closest: () => ({ dataset: { swHost: "10.0.0.9", swPort: "2222" } }) },
+  });
+  assert.equal(document.getElementById("setupPort").value, "2222");
+  document.getElementById("setupCandidates").onclick({
+    target: { closest: () => ({ dataset: { swHost: "10.0.0.10", swPort: "22" } }) },
+  });
+  assert.equal(document.getElementById("setupHost").value, "10.0.0.10");
+  assert.equal(document.getElementById("setupPort").value, "22");
+
+  // Re-opening resets all stale fields before applying new opts
+  await ctrl.open({ autoDiscover: false });
+  assert.equal(document.getElementById("setupAlias").value, "frame");
+  assert.equal(document.getElementById("setupHost").value, "");
+  assert.equal(document.getElementById("setupPort").value, "22");
+  assert.equal(document.getElementById("setupUser").value, "");
+  assert.equal(document.getElementById("setupAdvanced").open, false);
+  assert.deepEqual(ctrl.state.candidates, []);
+
+  // Closing while discovery is in-flight invalidates runId, clears discovering, and ignores late reply
+  const runBefore = ctrl.state.discoverRunId;
+  const pending = ctrl.discover();
+  assert.equal(ctrl.state.discovering, true);
+  ctrl.close();
+  assert.equal(ctrl.state.discovering, false);
+  assert.ok(ctrl.state.discoverRunId > runBefore + 1);
+  resolveDiscover({ candidates: [{ host: "192.168.1.99", ip: "192.168.1.99", port: 22, devkit_reachable: true }] });
+  await pending;
+  assert.equal(document.getElementById("setupHost").value, "");
+  assert.deepEqual(ctrl.state.candidates, []);
+});
+
+test("checkFirstRun opens once when needs_setup is true and remembers dismissal", async () => {
+  const { document } = makeDom();
+  const storage = makeStorage();
+  const api = async (endpoint) => {
+    if (endpoint === "/api/setup/status") return { local: false, needs_setup: true, active_alias: "frame" };
+    return { candidates: [] };
+  };
+  const ctrl = wizard.mount({ document, api, storage, sleep: async () => {} });
+  await ctrl.checkFirstRun();
+  assert.equal(document.getElementById("setupWizardDlg").open, true);
+  ctrl.close();
+  assert.equal(storage.getItem(wizard.DISMISSED_KEY), "1");
+
+  // Second instance in same session respects dismissal
+  const dom2 = makeDom();
+  const ctrl2 = wizard.mount({ document: dom2.document, api, storage, sleep: async () => {} });
+  await ctrl2.checkFirstRun();
+  assert.equal(dom2.document.getElementById("setupWizardDlg").open, false);
+});
+
+test("inline scripts in ui/index.html parse cleanly with no syntax errors", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "ui", "index.html"), "utf8");
+  assert.match(html, /<script src="\/setup-wizard\.js"><\/script>/);
+  const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)];
+  assert.ok(scripts.length > 0);
+  for (let i = 0; i < scripts.length; i++) {
+    const code = scripts[i][1].trim();
+    if (!code) continue;
+    new vm.Script(code, { filename: `ui/index.html#script-${i}` });
+  }
+});

@@ -54,6 +54,11 @@ contextBridge.exposeInMainWorld("frameApp", {
     ipcRenderer.removeAllListeners("report:open");
     ipcRenderer.on("report:open", () => cb());
   },
+  // Frame → Set Up Connection… and first-run open the in-app Setup Wizard (ui/setup-wizard.js).
+  onSetupOpen: (cb) => {
+    ipcRenderer.removeAllListeners("setup:open");
+    ipcRenderer.on("setup:open", (_e, opts) => cb(opts || {}));
+  },
   // Sign in with Meta (app/meta-signin.js): Meta's login page in its own window. The
   // answer is the server's (connected, display name), never the token.
   meta: {

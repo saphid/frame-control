@@ -255,22 +255,29 @@ async function aliasConfigured(env) {
   }
 }
 
+function openSetupWizard(opts = {}) {
+  const alias = opts.alias || activeAlias();
+  const reason = opts.reason || "menu";
+  if (win && !win.isDestroyed() && url && linkPage === win.webContents) {
+    if (reason !== "first-run") {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    win.webContents.send("setup:open", { reason, alias });
+    return true;
+  }
+  if (reason !== "first-run") setUpConnection(alias);
+  return false;
+}
+
 let setupOffered = false;
 async function firstRunCheck() {
   if (setupOffered || !url) return;  // not on the error page, and once per launch
   if (await aliasConfigured({ ...process.env, PATH: await resolvePath() })) return;
   if (!win || setupOffered) return;
   setupOffered = true;
-  const { response } = await dialog.showMessageBox(win, {
-    type: "info",
-    message: "Connect to your Steam Frame",
-    detail: `There's no "${FRAME}" SSH alias yet. On the Frame, turn on Steam Settings → System → `
-          + "Enable Developer Mode, then Developer → Set User Password. Then run the setup: it finds the "
-          + "headset, creates a key, and asks for that password once in a terminal window.",
-    buttons: ["Set Up Connection…", "Later"],
-    defaultId: 0, cancelId: 1,
-  });
-  if (response === 0) setUpConnection();
+  openSetupWizard({ reason: "first-run", alias: activeAlias() });
 }
 
 // IPC only from our own page in our own window.
@@ -725,7 +732,7 @@ function buildMenu() {
     {
       label: "Frame",
       submenu: [
-        { label: "Set Up Connection…", click: () => setUpConnection() },
+        { label: "Set Up Connection…", click: () => openSetupWizard({ reason: "menu", alias: activeAlias() }) },
         { label: "Open at Login", type: "checkbox", checked: loginItem.enabled(),
           enabled: app.isPackaged, click: toggleLoginItem },
         { label: IS_MAC ? "Open SSH in Terminal" : "Open SSH in a Terminal", click: openSsh },
