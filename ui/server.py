@@ -3851,10 +3851,7 @@ POST = {
 
 def open_setup(alias, host=None):
     """Set Up Connection for `alias` in a terminal window, as the app's menu does."""
-    if frame_host.MAC:
-        argv = ["env", f"FRAME_ALIAS={alias}", "zsh", str(HERE.parent / "scripts" / "connect.sh")]
-    else:
-        argv = [sys.executable, str(HERE / "frame_connect.py"), "--alias", alias]
+    argv = [sys.executable, "-I", "-u", "-B", "-X", "utf8", str(HERE / "frame_connect.py"), "--alias", alias]
     return terminal(argv + ([host] if host else []))
 
 
