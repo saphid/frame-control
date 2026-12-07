@@ -3883,6 +3883,19 @@ def connection_state():
     return LINK.snapshot()
 
 
+def connection_route():
+    if LOCAL:
+        raise Failure("The OBS headset source runs on a computer, not on the headset", 400)
+    if LINK and LINK.thread and LINK.thread.is_alive():
+        LINK.ensure(wait=5)
+    with _route_lock:
+        alias, opts = LINK.ssh_route() if LINK else (FRAME, list(HOST_OPTS))
+    try:
+        return frame_link.safe_ssh_route(alias, opts)
+    except ValueError as e:
+        raise Failure(str(e), 400) from e
+
+
 # ---- HTTP ------------------------------------------------------------------
 
 # POST reads the page repeats on a timer, as (path, action).
@@ -4126,6 +4139,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(frame_wireless.diagnose())
             elif path == "/api/connection":
                 self.send_json(connection_state())
+            elif path == "/api/connection/route":
+                self.send_json(connection_route())
             elif path == "/api/connection/events":
                 self.connection_events()
             elif path in ("/api/devices", "/api/devices/tailscale", "/api/devices/mdns"):

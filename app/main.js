@@ -318,15 +318,19 @@ const OBS_SCRIPT = path.join(SCRIPTS, "obs-headset-source.py");
 const { createObsSource } = require("./obs-source");
 const obsSource = createObsSource({
   spawn,
-  // Keep the button hidden until native Windows/Frame streaming is verified.
-  supported: !IS_WIN,
+  supported: true,
   prepare: async alias => {
     if (!fs.existsSync(OBS_SCRIPT)) throw new Error("The OBS helper is missing; reinstall Frame Control.");
     const env = { ...process.env, PATH: await loginPath() };
     const executable = python || await findPython(env);
     if (!executable) throw new Error(PYTHON_HELP);
-    if (quitting || alias !== activeAlias()) throw new Error("The selected headset changed; try again.");
-    return { executable, args: [...PY_FLAGS, OBS_SCRIPT], env };
+    const { status, data } = await getApi("/api/connection/route");
+    if (status !== 200) throw new Error(data.error || "Could not determine the headset's SSH route.");
+    if (quitting || alias !== activeAlias() || data.alias !== alias) {
+      throw new Error("The selected headset changed; try again.");
+    }
+    const sshOptions = Array.isArray(data.sshOptions) ? data.sshOptions : [];
+    return { executable, args: [...PY_FLAGS, OBS_SCRIPT], env, sshOptions };
   },
   onState: state => {
     if (win && !win.isDestroyed()) win.webContents.send("obs:state", state);
@@ -397,6 +401,28 @@ ipcMain.handle("comfort:notify", (e, message) => {
 // ---- Sign in with Meta (app/meta-signin.js, docs/meta-library.md) ----
 // The token goes from the sign-in window's own session straight to the server's
 // connect path; the page asks for it and only hears the server's answer.
+function getApi(apiPath, timeout = 15000) {
+  return new Promise((resolve, reject) => {
+    if (!url) return reject(new Error("Frame Control's server isn't running."));
+    const req = http.request(new URL(apiPath, url), {
+      method: "GET", timeout,
+      headers: { "X-Frame-UI": process.env.FRAME_UI_KEY || "1" },
+    }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { text += c; });
+      res.on("end", () => {
+        let parsed = {};
+        try { parsed = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, data: parsed });
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("the server didn't answer")));
+    req.end();
+  });
+}
+
 function postApi(apiPath, body) {
   return new Promise((resolve, reject) => {
     if (!url) return reject(new Error("Frame Control's server isn't running."));
