@@ -271,7 +271,8 @@ class WindowsArgvBudget(unittest.TestCase):
             "frame_android_data.py": 1,
             "frame_backup.py": 1,
             "frame_backup_remote.py": 2,  # comments/docstrings only
-            "server.py": 3,
+            "server.py": 1,
+            "server_input.py": 2,
         }
         found = {}
         for path in sorted((ROOT / "ui").glob("*.py")):
