@@ -24,7 +24,7 @@ function workspaceFixture() {
   let hash='#apps';const location={get hash(){return hash;},set hash(value){hash=value&&!String(value).startsWith('#')?'#'+value:String(value);}};
   const context={URL,document:{querySelectorAll:s=>s==='.page'?pages:s==='#nav a'?links:controls[s]||[],title:'',body:{addEventListener(k,fn){listeners['body-'+k]=fn;}}},
     window:win,location,scroller:()=>({get scrollTop(){return win.scrollY;},scrollTo:o=>win.scrollTo(o)}),scrollToY:y=>win.scrollTo({top:y}),requestAnimationFrame:fn=>fn(),$:el,live:false,toggleLive(on){this.live=on;calls.push(['live',on]);},
-    loadAndroid(){calls.push(['android']);},closeDevPop(){},metaLib:{connected:false},renderMetaApps(){},
+    loadAndroid(){calls.push(['android']);},loadTitles(){calls.push(['titles']);},loadOwned(){calls.push(['owned']);},loadShots(){calls.push(['shots']);},loadClips(){calls.push(['clips']);},loadRunning(){calls.push(['running']);return Promise.resolve();},syncComfortForPage(tool){calls.push(['comfort-page',tool]);},pageEvent(event,props){calls.push(['telemetry',event,props]);},closeDevPop(){},metaLib:{connected:false},renderMetaApps(){},
     loadSteamPipewire(){calls.push(['steam-pipewire']);},loadMacView(){calls.push(['macview']);},loadPanelSwitcher(){calls.push(['panels']);},loadDisplays(){calls.push(['displays']);},
     gm:{src:'owned',store:[],type:'all',sort:'relevance',vr:'all',price:'any',discount:false,tags:[],hidef2p:false,dl:null,byId:new Map(),shown:0,shownBySource:{owned:0,store:0}},setGameSource(src){context.gm.src=src;},state:null,stateRead:{valid:false},online:null,devGen:0,androidApps:[],jobsRunning:0,viewGen:0,
     esc:s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))};

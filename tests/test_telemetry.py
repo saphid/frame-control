@@ -161,12 +161,18 @@ class Gates(Base):
         self.assertEqual([e["properties"]["error_category"] for e in self.queued()], ["tool_missing"])
 
     def test_page_events_are_checked(self):
-        self.assertTrue(tm.page_event({"event": "tab_viewed", "properties": {"tab": "android", "extra": "x"}})["queued"])
-        self.assertEqual(self.queued()[0]["properties"].get("extra"), None)
+        expected_tabs = ("home", "apps", "games", "tools", "settings", "capture", "devices", "control", "android")
+        self.assertEqual(tm.TABS, set(expected_tabs))
+        for tab in expected_tabs:
+            self.assertTrue(tm.page_event({"event": "tab_viewed", "properties": {"tab": tab, "extra": "x"}})["queued"], tab)
+        queued = self.queued()
+        self.assertEqual([e["properties"]["tab"] for e in queued], list(expected_tabs))
+        self.assertTrue(all("extra" not in e["properties"] for e in queued))
         with self.assertRaises(ValueError):
             tm.page_event({"event": "anything_else"})
-        with self.assertRaises(ValueError):
-            tm.page_event({"event": "tab_viewed", "properties": {"tab": "/Users/me/secret"}})
+        for bad_tab in ("", "unknown", "privacy", "shots", "/Users/me/secret", None):
+            with self.subTest(bad_tab=bad_tab), self.assertRaises(ValueError):
+                tm.page_event({"event": "tab_viewed", "properties": {"tab": bad_tab}})
 
 
 class Lifecycle(Base):

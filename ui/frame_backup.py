@@ -9,6 +9,7 @@ Backing up only reads the headset. See docs/backup-and-recovery.md.
 
 CLI: python3 ui/frame_backup.py backup | list | plan NAME | restore NAME PART... | session | game-mode
 """
+import base64
 import hashlib
 import json
 import os
@@ -71,8 +72,26 @@ def archive_name(part):
     return '%s/%s.tar.gz' % (kind, rest if kind == 'android' else part.replace(':', '-'))
 
 
-def remote_command(cmd, *args):
-    return shlex.join(['python3', '-c', REMOTE.read_text(encoding='utf-8'), cmd, *args])
+def _remote_source():
+    return REMOTE.read_text(encoding='utf-8')
+
+
+def remote_command(cmd, *args, via_stdin=False):
+    if via_stdin:
+        return shlex.join(['python3', '-', cmd, *args])
+    # Raw source in argv approaches Windows' 32,767-char CreateProcessW limit;
+    # compress the bootstrap when stdin carries check/restore payloads.
+    code = base64.b64encode(zlib.compress(_remote_source().encode('utf-8'), 9)).decode('ascii')
+    loader = (f"import base64,zlib;"
+              f"exec(compile(zlib.decompress(base64.b64decode('{code}')),'frame_backup_remote','exec'))")
+    return shlex.join(['python3', '-c', loader, cmd, *args])
+
+
+def _remote_run(cmd, *args, src=None, dst=None, timeout=1800):
+    if src is None:
+        return _ssh(remote_command(cmd, *args, via_stdin=True),
+                    src=_remote_source().encode('utf-8'), dst=dst, timeout=timeout)
+    return _ssh(remote_command(cmd, *args), src=src, dst=dst, timeout=timeout)
 
 
 def _ssh(command, src=None, dst=None, timeout=1800):
@@ -94,7 +113,7 @@ def _ssh(command, src=None, dst=None, timeout=1800):
 
 
 def remote_json(cmd, *args, src=None, timeout=120):
-    out = _ssh(remote_command(cmd, *args), src=src, timeout=timeout)
+    out = _remote_run(cmd, *args, src=src, timeout=timeout)
     try:
         parsed = json.loads(out)
     except (ValueError, TypeError):
@@ -188,7 +207,7 @@ def backup(report=lambda stage, percent=None: None, kinds=KINDS, headset=None):
             dest = staging / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             with open(str(dest), 'wb') as dst:
-                _ssh(remote_command('pack', part['id']), dst=dst)
+                _remote_run('pack', part['id'], dst=dst)
             files = inspect_archive(dest)
             entries.append({'id': part['id'], 'kind': part['kind'], 'label': label,
                             'appid': part.get('appid'), 'archive': rel, 'sha256': _sha256(dest),

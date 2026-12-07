@@ -55,7 +55,7 @@ computer, exactly as they were sent.
 | `app_updated` | First run of a new version | `from_version`, `country` |
 | `app_opened` | At most once a day | `country` |
 | `frame_connected` | The first time a SteamOS build is seen on each headset | `steamos_build`, `steamos_version`, `headset_id`, `headsets_saved` |
-| `tab_viewed` | The first click on each tab in a session | `tab` |
+| `tab_viewed` | The first visit to each view in a session | `tab` (`home`, `apps`, `games`, `tools`, `settings`, `capture`, `devices`, `control`, or `android` from older builds) |
 | `install_finished` | Any install finishes, working or not | `kind` (apk, flatpak, steam, title, web), `ok`, `seconds`, `error_category` (only when `ok` is false), `installer_code`, `xr_layer_missing`, and see below |
 | `update_offered`, `update_started`, `update_failed` | The update banner | `to_version`, `error_category` |
 

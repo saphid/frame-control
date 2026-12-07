@@ -147,7 +147,9 @@ test('installed load succeeds while optional catalog is unresolved, and errors k
   fail=true;await f.run('loadAndroid()');assert.equal(f.el('andApps').innerHTML,'installed');assert.equal(f.el('androidLoadError').hidden,false);
   assert.match(f.el('androidLoadMessage').textContent,/Temporary network failure/);
   fail=false;await f.run('loadAndroid()');assert.equal(f.el('androidLoadError').hidden,true);
-  assert.ok(html.includes('loadAndroid();\n\n// ---- Android display'),'startup must not wait for catalog completion');
+  assert.ok(!html.includes('\nloadAndroid();\n\n// ---- Android display'),'startup must lazy-load Android via showPage rather than eagerly on script load');
+  const navFixture=workspaceFixture();navFixture.navigate('');
+  assert.equal(navFixture.calls.filter(c=>c[0]==='android').length,1,'Apps landing page still loads installed Android apps without waiting for catalog');
 });
 test('older installed responses cannot replace a newer read',async()=>{
   const f=workspaceFixture(),old=deferred(),next=deferred();let calls=0;
@@ -164,7 +166,7 @@ test('Android Open dispatch is deduplicated while pending and returns to an enab
     api:(path,body)=>{writes.push({path,body});return request.promise;},loadAndroid:async()=>{},renderLibrary(){},cat:{apps:null},loadReports(){}});
   f.run('const androidPending=new Set();let installedPackage=null;');
   const start=html.indexOf('document.body.addEventListener("click", async e => {',html.indexOf('$("catChips").onclick'));
-  const end=html.indexOf('loadAndroid();\n\n// ---- Android display',start);
+  const end=html.indexOf('// ---- Android display',start);
   f.run(html.slice(start,end));
   const button={dataset:{and:'launch',pkg:'org.example.player',name:'Player'},disabled:false,textContent:'Open'};
   const event={target:{closest:()=>button}};
@@ -192,7 +194,7 @@ test('actions from detail synchronize existing rows and stay pending through the
     f.run('const androidPending=new Set();let installedPackage=null;');
     f.run(html.slice(html.indexOf('async function act('),html.indexOf('\nfunction setConn(')));
     const start=html.indexOf('document.body.addEventListener("click", async e => {',html.indexOf('$("catChips").onclick'));
-    f.run(html.slice(start,html.indexOf('loadAndroid();\n\n// ---- Android display',start)));
+    f.run(html.slice(start,html.indexOf('// ---- Android display',start)));
     f.el('installedDetail').showModal();const pending=f.listeners['body-click']({target:{closest:()=>detail}});f.el('installedDetail').close();
     for(const button of [row,detail]){assert.equal(button.disabled,true);assert.equal(button.textContent,'Wait…');assert.equal(button.ariaBusy,'true');}
     assert.equal(other.disabled,false);await f.listeners['body-click']({target:{closest:()=>row}});assert.equal(writes,1);
@@ -332,4 +334,188 @@ test('Cast keeps the Capture scroll and shows Capture once, with frames deferred
   f.run(html.slice(start,end).replace(/showPage\(\)/g,'(globalThis.__shows=(globalThis.__shows||0)+1,showPage())'));
   f.el('castBtn').onclick();flush();
   assert.equal(f.context.window.scrollY,320);assert.equal(f.run('globalThis.__shows'),1);assert.equal(hash,'#capture');
+});
+test('startup and inactive tabs lazy-load on first visit; reloadAll refreshes only the active view',()=>{
+  for (const eager of ['\nloadTitles();\n', '\nloadOwned();\n', '\nloadDisplays();\n', '\nloadAndroid();\n']) {
+    assert.ok(!html.includes(eager), `must not eagerly call ${eager.trim()} at script startup`);
+  }
+  assert.ok(!html.includes('refresh().then(() => { loadShots(); loadClips(); pollRec(); pollComfort(); })'),
+    'startup refresh must not eagerly load shots, clips, or idle comfort');
+  const f=workspaceFixture();
+  f.navigate('#apps');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['android']]);
+  f.calls.length=0;
+  f.context.location.hash='#games';
+  f.run('showPage({type:"hashchange"})');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['titles']]);
+  f.calls.length=0;
+  f.navigate('#getgames');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['owned']]);
+  f.calls.length=0;
+  f.navigate('#capture');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['shots'],['clips']]);
+  // Revisiting Capture when not dirty does not re-fetch shots/clips immediately.
+  f.calls.length=0;
+  f.navigate('#tools');f.navigate('#capture');
+  assert.deepEqual(f.calls.filter(c=>['shots','clips'].includes(c[0])),[]);
+  // reloadAll() refreshes only Capture and marks other tabs dirty for their next visit.
+  f.calls.length=0;
+  f.run('markTabsDirty(); loadActiveTab();');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['shots'],['clips']]);
+  f.calls.length=0;
+  f.navigate('#games');
+  assert.deepEqual(f.calls.filter(c=>['titles','owned'].includes(c[0])),[['owned']]);
+  f.run("selectLibrary('all','installed')");
+  assert.deepEqual(f.calls.filter(c=>['titles','owned'].includes(c[0])),[['owned'],['titles']]);
+  f.calls.length=0;
+  f.navigate('#display');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='displays'),[['displays']]);
+  f.calls.length=0;
+  f.navigate('#comfort');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='comfort-page'),[['comfort-page','comfort']]);
+  f.calls.length=0;
+  f.navigate('#apps');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='comfort-page'),[['comfort-page',null]]);
+});
+test('screenshots background polling runs only on Capture or with screenshot auto-sync and pauses when hidden',()=>{
+  const f=workspaceFixture();
+  f.context.document.hidden=false;
+  f.context.online=true;
+  f.context.autoSync={s:{screenshots:false,clips:false}};
+  const start=html.indexOf('function shouldPollShots()'),end=html.indexOf('setInterval(() => { if (shouldPollShots())',start);
+  f.run(html.slice(start,end));
+  f.navigate('#apps');
+  assert.equal(f.run('shouldPollShots()'),false,'idle on Apps with auto-sync off');
+  f.navigate('#capture');
+  assert.equal(f.run('shouldPollShots()'),true,'active on Capture');
+  f.context.document.hidden=true;
+  assert.equal(f.run('shouldPollShots()'),false,'paused when window is hidden');
+  f.context.document.hidden=false;
+  f.context.online=false;
+  assert.equal(f.run('shouldPollShots()'),false,'paused when offline');
+  f.context.online=true;
+  f.navigate('#games');
+  assert.equal(f.run('shouldPollShots()'),false,'paused off Capture');
+  f.context.autoSync.s.screenshots=true;
+  assert.equal(f.run('shouldPollShots()'),true,'allowed when screenshot auto-sync is explicitly enabled');
+  f.context.document.hidden=true;
+  assert.equal(f.run('shouldPollShots()'),false,'auto-sync still pauses when window is hidden');
+});
+test('showPage emits deduplicated tab_viewed telemetry for all destinations once telemetry is ready',()=>{
+  const f=workspaceFixture();
+  // Initial startup navigation queues tab_viewed until telemetry loads.
+  f.navigate('#apps');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='telemetry'),[]);
+  f.run('telemetryReady = true; flushPendingTabs();');
+  const sent=()=>f.calls.filter(c=>c[0]==='telemetry').map(c=>[c[1],c[2].tab]);
+  assert.deepEqual(sent(),[['tab_viewed','apps']]);
+  // Section hashes and secondary destinations resolve to their destination tab and deduplicate per session.
+  for (const [hash,expected] of [['#games','games'],['#library','games'],['#tools','tools'],['#pad','tools'],
+      ['#settings','settings'],['#display','settings'],['#home','home'],['#capture','capture'],['#shots','capture'],
+      ['#devices','devices'],['#control','control'],['#nowhere','apps'],['#apps','apps']]) {
+    f.navigate(hash);
+    assert.ok(sent().some(([,tab])=>tab===expected),hash);
+  }
+  assert.deepEqual(sent(),[
+    ['tab_viewed','apps'],['tab_viewed','games'],['tab_viewed','tools'],['tab_viewed','settings'],
+    ['tab_viewed','home'],['tab_viewed','capture'],['tab_viewed','devices'],['tab_viewed','control'],
+  ]);
+});
+test('R3: Store scope and Apps Browse refresh dirty data, and onConnection marks tabs dirty on switch',()=>{
+  // Apps Browse loads Android apps when tabDirty.android is true, but not when clean or on Linux.
+  const f=workspaceFixture();
+  f.navigate('#linuxApps');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='android'),[],'linux apps view does not eagerly load Android apps');
+  f.navigate('#appStore');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='android'),[['android']],'first Apps Browse visit loads Android apps for Installed badges');
+  f.calls.length=0;
+  f.navigate('#games');f.navigate('#appStore');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='android'),[],'clean revisit to Apps Browse does not re-fetch Android apps');
+  f.run('markTabsDirty(); loadActiveTab();');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='android'),[['android']],'loadActiveTab refreshes Android apps while on Apps Browse');
+  // Switching from Linux to Browse via pill loads Android apps when dirty.
+  f.calls.length=0;f.navigate('#linuxApps');f.run('markTabsDirty()');f.run("selectApps('browse')");
+  assert.deepEqual(f.calls.filter(c=>c[0]==='android'),[['android']]);
+
+  // Steam Store scope: loadActiveTab re-runs searchStore() when country/browse missing or errored, else loadOwned().
+  const store=workspaceFixture();
+  store.context.searchStore=()=>store.calls.push(['searchStore']);
+  store.navigate('#steamStore');
+  assert.deepEqual(store.calls.filter(c=>c[0]==='searchStore'||c[0]==='owned'),[['searchStore']]);
+  store.calls.length=0;
+  store.context.gm.country=null;store.context.gm.browseLoaded=false;store.context.gm.loading=false;
+  store.run('markTabsDirty(); loadActiveTab();');
+  assert.deepEqual(store.calls.filter(c=>c[0]==='searchStore'||c[0]==='owned'),[['searchStore']]);
+  store.calls.length=0;
+  store.context.gm.country='US';store.context.gm.browseLoaded=true;store.context.gm.error='';
+  store.run('markTabsDirty(); loadActiveTab();');
+  assert.deepEqual(store.calls.filter(c=>c[0]==='searchStore'||c[0]==='owned'),[['owned']]);
+  store.calls.length=0;
+  store.context.gm.error='Temporary failure';
+  store.run('markTabsDirty(); loadActiveTab();');
+  assert.deepEqual(store.calls.filter(c=>c[0]==='searchStore'||c[0]==='owned'),[['searchStore']]);
+
+  // onConnection marks all tabs dirty immediately alongside resetComfort() when headset changes.
+  const conn=workspaceFixture(), c=conn.context;
+  let comfortResets=0;
+  Object.assign(c,{Date,clearTimeout,link:{s:{phase:'connected'},device:'a',phase:'connected',rev:0},disp:{list:[],seq:0},cat:{apps:null},wi:{},
+    devGen:1,androidSeq:0,androidPending:new Set(),titlesSeq:0,runningGames:[],runningSeq:0,volTimer:null,refreshing:null,lastImg:null,lastShot:null,
+    sourceState:{jobs:new Map(),detail:null,detailRequest:0},padReset(){},ctrlReset(){},resetComfort(){comfortResets++;},
+    desktopBattery:{invalidate(){},latched:true},log(){},renderPill(){},renderConnDlg(){},renderHome(){},resetShots(){},resetClips(){},
+    renderBanner(){},loadDevices(){},renderDevices(){},renderTests(){},viaText(){return 'lan';},netLabel(){return 'home';},refresh:()=>Promise.resolve(),reloadAll(){},checkContactPrompt(){}});
+  conn.run(html.slice(html.indexOf('function onConnection(s) {'),html.indexOf('// Read the event stream')));
+  conn.run('for (const k of Object.keys(tabDirty)) tabDirty[k] = false;');
+  conn.run('onConnection({phase:"connecting",device:{id:"b",name:"B"},devices_rev:1,now:0})');
+  assert.equal(comfortResets,1);
+  assert.equal(conn.run('Object.values(tabDirty).every(Boolean)'),true,'headset switch must mark all tabs dirty immediately');
+});
+test('R4 & R5: readShots and loadOwned restore dirty flags on matching-generation errors',async()=>{
+  // R4: readShots restores tabDirty.shots on quiet failure when shots.sig === null, and on non-quiet failure.
+  const f=workspaceFixture();
+  let failCalls=0;
+  Object.assign(f.context,{shots:{gen:0,fill:0,loading:null,list:[],sig:null,thumbs:new Map()},
+    failed(){failCalls++;},drawShots(){},fillThumbs(){},shotApp:()=>'',
+    api:()=>Promise.reject(Error('offline'))});
+  const shotsStart=html.indexOf('async function readShots(quiet)'),shotsEnd=html.indexOf('// Thumbnails one at a time',shotsStart);
+  f.run(html.slice(shotsStart,shotsEnd));
+  await f.run('readShots(true)');
+  assert.equal(f.run('tabDirty.shots'),true,'quiet failure with shots.sig===null must restore tabDirty.shots');
+  assert.equal(failCalls,0,'quiet failure must not render error card');
+  f.context.shots.sig='loaded';
+  await f.run('readShots(true)');
+  assert.equal(f.run('tabDirty.shots'),false,'quiet failure with cached shots leaves tabDirty.shots clean');
+  assert.equal(failCalls,0);
+  await f.run('readShots(false)');
+  assert.equal(f.run('tabDirty.shots'),true,'non-quiet failure restores tabDirty.shots');
+  assert.equal(f.context.shots.sig,null);
+  assert.equal(failCalls,1);
+  // Stale generation failure leaves tabDirty.shots untouched.
+  const staleShot=deferred();
+  f.context.api=()=>staleShot.promise;
+  const pShot=f.run('readShots(false)');
+  f.context.shots.gen++;
+  f.run('tabDirty.shots = false;');
+  staleShot.reject(Error('old headset'));
+  await pShot;
+  assert.equal(f.run('tabDirty.shots'),false,'stale readShots failure must not dirty new headset');
+
+  // R5: loadOwned restores tabDirty.owned even when gm.owned is already cached, still guarded by devGen.
+  const o=workspaceFixture();
+  let ownedFailed=0;
+  Object.assign(o.context,{clearTimeout(){},setTimeout(){},log(){},failed(){ownedFailed++;},
+    renderChips(){},filterGames(){},renderHome(){},api:()=>Promise.reject(Error('offline'))});
+  o.context.gm.owned=[{id:1,name:'Cached'}];
+  const ownedStart=html.indexOf('async function loadOwned()'),ownedEnd=html.indexOf('function renderChips()',ownedStart);
+  o.run(html.slice(ownedStart,ownedEnd));
+  await o.run('loadOwned()');
+  assert.equal(o.run('tabDirty.owned'),true,'failed loadOwned must restore tabDirty.owned even when gm.owned is populated');
+  assert.equal(ownedFailed,0,'cached gm.owned must not be replaced by error panel');
+  const staleOwned=deferred();
+  o.context.api=()=>staleOwned.promise;
+  const pOwned=o.run('loadOwned()');
+  o.context.devGen++;
+  o.run('tabDirty.owned = false;');
+  staleOwned.reject(Error('old headset'));
+  await pOwned;
+  assert.equal(o.run('tabDirty.owned'),false,'stale loadOwned failure must not dirty new headset');
 });

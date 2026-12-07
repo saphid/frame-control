@@ -72,19 +72,20 @@ const key=location.hash.slice(1)||(()=>{try{return sessionStorage.getItem('frame
 if(key)try{sessionStorage.setItem('frameHeadsetKey',key);}catch(_){}
 history.replaceState(null,'',location.pathname);
 const byId=id=>document.getElementById(id);
-let latestStatus=null, activeExtension=null, recordBusy=false;
+let latestStatus=null, activeExtension=null, recordBusy=false, statusInFlight=0;
 async function api(path,body){const response=await fetch(path,{method:body?'POST':'GET',
   headers:{'X-Frame-UI':key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   const data=await response.json();if(!response.ok){const error=Error(data.error||'Frame request failed');
     error.status=response.status;throw error;}return data;}
-async function refresh(){try{const status=latestStatus=await api('/api/status');
+async function refresh(){statusInFlight++;try{const status=latestStatus=await api('/api/status');
   byId('battery').textContent=status.battery?.percent==null?'Unavailable':`${status.battery.percent}%`;
   const free=status.disk?.home?.free;
   byId('storage').textContent=Number.isFinite(free)?`${(free/1e9).toFixed(1)} GB`:'Unavailable';
   byId('steamvr').textContent=status.services?.steamvr?'Running':'Unavailable';
   byId('message').textContent=`Frame OS ${status.os?.version||'unknown'} · Updated ${new Date().toLocaleTimeString()}`;
   renderLargeStatus(status);
-  }catch(error){latestStatus=null;byId('message').textContent=error.message;renderLargeStatus(null,error.message);}}
+  }catch(error){latestStatus=null;byId('message').textContent=error.message;renderLargeStatus(null,error.message);}
+  finally{statusInFlight--;}}
 function renderLargeStatus(status,error=''){
   const battery=status?.battery?.percent;
   byId('bigBattery').textContent=Number.isFinite(battery)?`${battery}%`:'Unavailable';
@@ -559,5 +560,5 @@ window.addEventListener('message',event=>{if(!activeExtension||event.source!==by
   else return;event.source.postMessage({type:'frame-control:response',id:request.id,value},'*');});
 refresh();refreshGames();refreshRecord();refreshExtensions();refreshDecky();
 checkDeckyJob();
-setInterval(()=>{if(!document.hidden){refresh();refreshRecord();}},15000);
+setInterval(()=>{if(!document.hidden){if(!statusInFlight)refresh();refreshRecord();}},15000);
 </script></body></html>

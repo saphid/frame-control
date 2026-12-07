@@ -46,6 +46,7 @@ const REQUIRED = [
   "ui/nxnative.js",
   "ui/frame_setup.py",
   "ui/setup-wizard.js",
+  "ui/custom-artwork.js",
   "frame/nxnative/stage.py",
   "frame/nxnative/build.py",
   "frame/nxnative/extract_romfs.py",

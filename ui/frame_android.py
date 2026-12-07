@@ -802,12 +802,15 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     apk_size = _local_file_size(apk_path)
     if apk_size:
         check_headset_space(apk_bytes=apk_size, label=name or info['label'], target=APPS_DIR)
-    try:
-        images, art_warnings = frame_artwork.prepare(name or info['label'], info.get('icon_png'), artwork)
-    except (ValueError, OSError) as e:
-        raise FrameError(f'could not prepare artwork: {e}') from e
     iid = instance_id(pkg)
     existing = read_meta(pkg)
+    custom = _read_custom_art(d) if existing and existing.get('custom_artwork') else {}
+    try:
+        images, art_warnings = frame_artwork.prepare(
+            name or info['label'], info.get('icon_png'), artwork,
+            **({'custom': custom} if custom else {}))
+    except (ValueError, OSError) as e:
+        raise FrameError(f'could not prepare artwork: {e}') from e
     ok, created, backed_up, library_started = False, None, False, False
     try:
         ssh(f'mkdir -p {d}')
@@ -832,7 +835,8 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                                      vr=not flatscreen, home=home,
                                      exe=f'{home}/{d}/launch.sh', start_dir=f'{home}/{d}',
                                      details={'package': pkg, 'version': info['version'],
-                                              'source': source or os.path.basename(apk_path)})
+                                              'source': source or os.path.basename(apk_path)},
+                                     **({'custom_slots': set(custom)} if custom else {}))
         presentation['warnings'] = art_warnings + presentation.get('warnings', [])
         meta = {'package': pkg, 'label': name or info['label'], 'version': info['version'],
                 'version_code': info.get('version_code'),
@@ -842,7 +846,8 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                 'flatscreen': flatscreen, 'installed': time.strftime('%Y-%m-%dT%H:%M:%S'),
                 'source': source or os.path.basename(apk_path),
                 'library_warnings': presentation.get('warnings', []),
-                'artwork': presentation.get('artwork', {}), 'library_version': 2}
+                'artwork': presentation.get('artwork', {}),
+                'custom_artwork': sorted(custom), 'library_version': 2}
         _write_meta(d, meta)
         if backed_up:
             ssh(f'rm -rf {d}/.frame-update-backup', timeout=30)
@@ -915,20 +920,30 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
 
 
 def apply_library(shortcut, label, directory, images, vr=None, home=None, exe='', start_dir='', details=None,
-                  category='Android', fill_only=False):
+                  category='Android', fill_only=False, custom_slots=None):
     """Mandatory for every sideload: render all five slots before reporting success.
 
     vr None leaves Steam's VR flag as it is (devkit titles declare their own). fill_only (automatic
-    backfill) sets only slots Steam has no art for, and never the name, exe or flags."""
+    backfill) sets only slots Steam has no art for, and never the name, exe or flags.
+    custom_slots names user-uploaded slots persisted under artwork/custom/ so automatic refresh
+    and backfill never overwrite them."""
     home = home or ssh('echo $HOME').strip()
     d = directory
-    ssh(f'mkdir -p {shlex.quote(d)}/artwork')
+    custom_set = set(custom_slots or ()) & set(frame_artwork.SLOTS)
+    ssh(f'mkdir -p {shlex.quote(d)}/artwork' + ('/custom' if custom_set else ''))
     paths = {}
     for slot, (ext, data) in images.items():
-        path = f'{d}/artwork/source-{slot}.{ext}'
-        ssh(f'cat > {shlex.quote(path)}', input=data)
+        if slot in custom_set:
+            stale = ' '.join(shlex.quote(f'{d}/artwork/custom/{slot}.{e}') for e in ('png', 'jpg', 'gif') if e != ext)
+            path = f'{d}/artwork/custom/{slot}.{ext}'
+            ssh(f'rm -f {stale} && cat > {shlex.quote(path)}', input=data)
+        else:
+            path = f'{d}/artwork/source-{slot}.{ext}'
+            ssh(f'cat > {shlex.quote(path)}', input=data)
         paths[slot] = f'{home}/{path}' if not path.startswith('/') else path
     manifest = {'label': label, 'images': paths}
+    if custom_set:
+        manifest['custom'] = sorted(custom_set)
     plan = f'{d}/artwork/input.json'
     ssh(f'cat > {shlex.quote(plan)}', input=json.dumps(manifest))
     absolute = f'{home}/{plan}' if not plan.startswith('/') else plan
@@ -954,29 +969,190 @@ def apply_library(shortcut, label, directory, images, vr=None, home=None, exe=''
     result['warnings'] = (list(rendered_warnings) if isinstance(rendered_warnings, list) else []) + \
         (list(result_warnings) if isinstance(result_warnings, list) else [])
     result['artwork'] = art
+    result['custom_artwork'] = sorted(custom_set)
     if category == 'Android':
         ssh(f'cat > {shlex.quote(d)}/shortcut.id', input=str(int(shortcut)))
     return result
 
 
 def cached_art_script(d):
-    """Frame-side Python that loads the source images kept beside d's last render into `cached`."""
+    """Frame-side Python that loads source images kept beside d's last render into `cached`
+    and user-uploaded custom slot images from artwork/custom/ into `custom`."""
     return f"""import base64, json, os
-cached = {{}}
+cached, custom = {{}}, {{}}
 directory = os.path.realpath({d!r})
+custom_dir = os.path.realpath(os.path.join(directory, 'artwork', 'custom'))
+try:
+    if os.path.isdir(custom_dir):
+        for slot in ('grid', 'wide', 'hero', 'logo', 'icon'):
+            for ext in ('png', 'jpg', 'gif'):
+                cpath = os.path.join(custom_dir, slot + '.' + ext)
+                if os.path.isfile(cpath) and not os.path.islink(cpath):
+                    with open(cpath, 'rb') as f:
+                        data = f.read(12 * 1024 * 1024 + 1)
+                    if len(data) <= 12 * 1024 * 1024:
+                        custom[slot] = base64.b64encode(data).decode()
+                    break
+except OSError:
+    pass
 try:
     with open(os.path.join(directory, 'artwork/input.json')) as f:
         plan = json.load(f)
     for slot, path in plan.get('images', {{}}).items():
-        if os.path.commonpath([os.path.realpath(path), directory]) != directory:
+        real = os.path.realpath(path)
+        if os.path.commonpath([real, directory]) != directory:
             continue
-        with open(path, 'rb') as f:
+        if os.path.commonpath([real, custom_dir]) == custom_dir:
+            continue
+        with open(real, 'rb') as f:
             data = f.read(12 * 1024 * 1024 + 1)
         if len(data) <= 12 * 1024 * 1024:
             cached[slot] = base64.b64encode(data).decode()
 except (OSError, ValueError, TypeError, AttributeError):
     pass
 """
+
+
+def _decode_art_map(raw, allowed=None):
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and v and (allowed is None or k in allowed):
+            try:
+                out[k] = base64.b64decode(v, validate=True)
+            except ValueError:
+                pass
+    return out
+
+
+def _read_custom_art(d):
+    """Load persisted user-uploaded custom artwork bytes from <d>/artwork/custom/ on the Frame."""
+    script = cached_art_script(d) + "print(json.dumps(custom))\n"
+    try:
+        parsed = json.loads(ssh('python3 -', input=script, timeout=60))
+    except (ValueError, FrameError):
+        return {}
+    return _decode_art_map(parsed, allowed=set(frame_artwork.SLOTS))
+
+
+def clear_custom_art(d, slot=None):
+    """Remove persisted custom artwork file(s) from <d>/artwork/custom/ on the Frame."""
+    if slot is None:
+        ssh(f'rm -rf {shlex.quote(d)}/artwork/custom', timeout=30)
+    else:
+        slot = frame_artwork.validate_slot(slot)
+        files = ' '.join(shlex.quote(f'{d}/artwork/custom/{slot}.{e}') for e in ('png', 'jpg', 'gif'))
+        ssh(f'rm -f {files}', timeout=30)
+
+
+def inspect_artwork_dir(directory, name, kind, item_id):
+    """Return metadata for all five Steam artwork slots under directory/artwork on the Frame."""
+    script = f"""import json, os
+directory = os.path.realpath({directory!r})
+art_dir = os.path.join(directory, 'artwork')
+custom_dir = os.path.join(art_dir, 'custom')
+out = {{}}
+for slot in ('grid', 'wide', 'hero', 'logo', 'icon'):
+    entry = {{'source': 'auto', 'has_image': False, 'ext': None, 'size_bytes': None, 'mtime': None}}
+    for ext in ('png', 'jpg', 'gif'):
+        p = os.path.join(custom_dir, slot + '.' + ext)
+        if os.path.isfile(p) and not os.path.islink(p):
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            entry.update(source='custom', has_image=True, ext=ext, size_bytes=st.st_size, mtime=int(st.st_mtime))
+            break
+    for ext in ('png', 'jpg'):
+        p = os.path.join(art_dir, slot + '.' + ext)
+        if os.path.isfile(p) and not os.path.islink(p):
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            entry['has_image'] = True
+            if entry['ext'] is None:
+                entry.update(ext=ext, size_bytes=st.st_size)
+            entry['mtime'] = max(entry['mtime'] or 0, int(st.st_mtime))
+            break
+    out[slot] = entry
+print(json.dumps(out))
+"""
+    try:
+        raw = json.loads(ssh('python3 -', input=script, timeout=30))
+    except ValueError as e:
+        raise FrameError(f'could not read artwork status: {e}') from e
+    if not isinstance(raw, dict):
+        raise FrameError('could not read artwork status')
+    slots = []
+    for slot in frame_artwork.SLOT_ORDER:
+        info = dict(frame_artwork.SLOT_INFO[slot])
+        state = raw.get(slot) if isinstance(raw.get(slot), dict) else {}
+        info.update(
+            source='custom' if state.get('source') == 'custom' else 'auto',
+            has_image=bool(state.get('has_image')),
+            ext=state.get('ext') if isinstance(state.get('ext'), str) else None,
+            size_bytes=state.get('size_bytes') if isinstance(state.get('size_bytes'), int) else None,
+            mtime=state.get('mtime') if isinstance(state.get('mtime'), int) else None,
+        )
+        slots.append(info)
+    return {
+        'kind': kind,
+        'id': item_id,
+        'name': str(name or item_id),
+        'limits': {
+            'max_bytes': frame_artwork.MAX_IMAGE,
+            'max_pixels': frame_artwork.MAX_PIXELS,
+            'max_side': frame_artwork.MAX_SIDE,
+            'gif_max_side': frame_artwork.MAX_GIF_SIDE,
+            'formats': ['png', 'jpg', 'gif'],
+        },
+        'custom_slots': [s['slot'] for s in slots if s['source'] == 'custom'],
+        'slots': slots,
+    }
+
+
+def read_artwork_image(directory, slot):
+    """Read the current preview image bytes for slot under directory/artwork on the Frame.
+
+    Returns (bytes, content_type) or None if the slot has no image on disk yet."""
+    slot = frame_artwork.validate_slot(slot)
+    script = f"""import base64, json, os
+directory = os.path.realpath({directory!r})
+art_dir = os.path.join(directory, 'artwork')
+custom_dir = os.path.join(art_dir, 'custom')
+slot = {slot!r}
+found = None
+for base, exts in ((art_dir, ('png', 'jpg')), (custom_dir, ('png', 'jpg', 'gif'))):
+    for ext in exts:
+        p = os.path.join(base, slot + '.' + ext)
+        if os.path.isfile(p) and not os.path.islink(p):
+            with open(p, 'rb') as f:
+                data = f.read(12 * 1024 * 1024 + 1)
+            if 0 < len(data) <= 12 * 1024 * 1024:
+                found = {{'ext': ext, 'data': base64.b64encode(data).decode('ascii')}}
+                break
+    if found:
+        break
+print(json.dumps(found))
+"""
+    try:
+        found = json.loads(ssh('python3 -', input=script, timeout=60))
+    except ValueError as e:
+        raise FrameError(f'could not read artwork image: {e}') from e
+    if not isinstance(found, dict) or not isinstance(found.get('data'), str):
+        return None
+    try:
+        data = base64.b64decode(found['data'], validate=True)
+    except ValueError:
+        return None
+    try:
+        kind = frame_artwork.image_type(data)
+    except ValueError:
+        return None
+    mime = {'png': 'image/png', 'jpg': 'image/jpeg', 'gif': 'image/gif'}[kind]
+    return data, mime
 
 
 def _apk_parser_script():
@@ -1065,9 +1241,9 @@ def refresh_art(pkg=None, artwork=None, fill_only=False):
             shortcut_tool('remove', str(orphan))
         # Parse the APK on the Frame, transferring only its icon/label, not the APK.
         script = _apk_parser_script()
-        script += f"info = sys.modules['frame_apk'].apk_info({(d + '/app.apk')!r})\n"
+        script += f"try:\n    info = sys.modules['frame_apk'].apk_info({(d + '/app.apk')!r})\nexcept Exception:\n    info = {{}}\n"
         script += "info['icon_png'] = base64.b64encode(info.get('icon_png') or b'').decode()\n"
-        script += cached_art_script(d) + "info['artwork'] = cached\nprint(json.dumps(info))\n"
+        script += cached_art_script(d) + "info['artwork'] = cached\ninfo['custom_artwork'] = custom\nprint(json.dumps(info))\n"
         try:
             info = json.loads(ssh('python3 -', input=script))
         except ValueError as e:
@@ -1079,16 +1255,12 @@ def refresh_art(pkg=None, artwork=None, fill_only=False):
             icon = base64.b64decode(icon_b64, validate=True) if isinstance(icon_b64, str) and icon_b64 else b''
         except ValueError:
             icon = b''
-        raw_art = info.get('artwork') if isinstance(info.get('artwork'), dict) else {}
-        cached = {}
-        for k, v in raw_art.items():
-            if isinstance(k, str) and isinstance(v, str) and v:
-                try:
-                    cached[k] = base64.b64decode(v, validate=True)
-                except ValueError:
-                    pass
+        cached = _decode_art_map(info.get('artwork'))
+        custom = _decode_art_map(info.get('custom_artwork'), allowed=set(frame_artwork.SLOTS))
         try:
-            images, warnings = frame_artwork.prepare(m['label'], icon, artwork if artwork is not None else cached)
+            images, warnings = frame_artwork.prepare(
+                m['label'], icon, artwork if artwork is not None else cached,
+                **({'custom': custom} if custom else {}))
         except (ValueError, OSError) as e:
             raise FrameError(f'could not prepare artwork: {e}') from e
         home = ssh('echo $HOME').strip()
@@ -1103,7 +1275,8 @@ def refresh_art(pkg=None, artwork=None, fill_only=False):
         try:
             result = apply_library(m['shortcut'], m['label'], d, images, vr=not m.get('flatscreen', True),
                                    home=home, exe=f'{home}/{d}/launch.sh', start_dir=f'{home}/{d}', details=m,
-                                   fill_only=fill_only and not created and not recovering)
+                                   fill_only=fill_only and not created and not recovering,
+                                   **({'custom_slots': set(custom)} if custom else {}))
         except Exception:
             if created:
                 try:
@@ -1111,7 +1284,7 @@ def refresh_art(pkg=None, artwork=None, fill_only=False):
                 except FrameError:
                     pass  # keep the render error, not the cleanup's
             raise
-        m.update(artwork=result.get('artwork', {}), library_version=2, art_pending=False)
+        m.update(artwork=result.get('artwork', {}), custom_artwork=sorted(custom), library_version=2, art_pending=False)
         m['library_warnings'] = warnings + result.get('warnings', [])
         m['artwork_refreshed'] = time.strftime('%Y-%m-%dT%H:%M:%S')
         _write_meta(d, m)
@@ -1124,6 +1297,91 @@ def refresh_art(pkg=None, artwork=None, fill_only=False):
                 f'mv {d}/update-recovery.json.tmp {d}/update-recovery.json', input=json.dumps(recovery))
             _finish_update_recovery(d)
         return m
+
+
+def artwork_status(pkg):
+    m = _meta_or_fail(pkg)
+    return inspect_artwork_dir(f'{APPS_DIR}/{pkg}', m['label'], 'android', pkg)
+
+
+def artwork_image(pkg, slot):
+    _meta_or_fail(pkg)
+    return read_artwork_image(f'{APPS_DIR}/{pkg}', slot)
+
+
+def set_custom_artwork(pkg, slot, data):
+    """Validate and apply a user-uploaded custom image for one Steam artwork slot of an Android app."""
+    slot = frame_artwork.validate_slot(slot)
+    ext, width, height, normalized = frame_artwork.validate_custom_image(data)
+    with _install_lock:
+        m = _meta_or_fail(pkg)
+        d = f'{APPS_DIR}/{pkg}'
+        _check_update_guard(ssh(_update_guard(d)), d)
+        script = _apk_parser_script()
+        script += f"try:\n    info = sys.modules['frame_apk'].apk_info({(d + '/app.apk')!r})\nexcept Exception:\n    info = {{}}\n"
+        script += "info['icon_png'] = base64.b64encode(info.get('icon_png') or b'').decode()\n"
+        script += cached_art_script(d) + "info['artwork'] = cached\ninfo['custom_artwork'] = custom\nprint(json.dumps(info))\n"
+        try:
+            info = json.loads(ssh('python3 -', input=script))
+        except ValueError as e:
+            raise FrameError(f'could not read installed APK info: {e}') from e
+        if not isinstance(info, dict):
+            raise FrameError('could not read installed APK info')
+        icon_b64 = info.get('icon_png')
+        try:
+            icon = base64.b64decode(icon_b64, validate=True) if isinstance(icon_b64, str) and icon_b64 else b''
+        except ValueError:
+            icon = b''
+        cached = _decode_art_map(info.get('artwork'))
+        custom = _decode_art_map(info.get('custom_artwork'), allowed=set(frame_artwork.SLOTS))
+        custom[slot] = normalized
+        try:
+            images, warnings = frame_artwork.prepare(m['label'], icon, cached, custom=custom, use_provider=False)
+        except (ValueError, OSError) as e:
+            raise FrameError(f'could not prepare artwork: {e}') from e
+        home = ssh('echo $HOME').strip()
+        created = False
+        if not m['shortcut'] or m['shortcut'] not in _shortcut_ids():
+            reply = shortcut_tool('add', m['label'], f'{home}/{d}/launch.sh', f'{home}/{d}')
+            m['shortcut'] = _int(reply.strip().splitlines()[-1] if reply.strip() else None)
+            if not m['shortcut']:
+                raise FrameError('Steam did not create the missing shortcut')
+            m['game_id'] = game_id(m['shortcut'])
+            created = True
+        try:
+            result = apply_library(m['shortcut'], m['label'], d, images, vr=not m.get('flatscreen', True),
+                                   home=home, exe=f'{home}/{d}/launch.sh', start_dir=f'{home}/{d}', details=m,
+                                   fill_only=False, custom_slots=set(custom))
+        except Exception:
+            if created:
+                try:
+                    shortcut_tool('remove', str(m['shortcut']))
+                except FrameError:
+                    pass
+            raise
+        m.update(artwork=result.get('artwork', {}), custom_artwork=sorted(custom), library_version=2, art_pending=False)
+        m['library_warnings'] = warnings + result.get('warnings', [])
+        m['artwork_refreshed'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+        _write_meta(d, m)
+        status = inspect_artwork_dir(d, m['label'], 'android', pkg)
+        status['warnings'] = m['library_warnings']
+        status['uploaded'] = {'slot': slot, 'ext': ext, 'width': width, 'height': height, 'size_bytes': len(normalized)}
+        return status
+
+
+def reset_custom_artwork(pkg, slot=None):
+    """Reset one or all custom artwork slots of an Android app back to automatic / SteamGridDB art."""
+    if slot is not None:
+        slot = frame_artwork.validate_slot(slot)
+    with _install_lock:
+        m = _meta_or_fail(pkg)
+        d = f'{APPS_DIR}/{pkg}'
+        _check_update_guard(ssh(_update_guard(d)), d)
+        clear_custom_art(d, slot)
+        updated = refresh_art(pkg)
+        status = inspect_artwork_dir(d, updated['label'], 'android', pkg)
+        status['warnings'] = updated.get('library_warnings', [])
+        return status
 
 def _int(v):
     if isinstance(v, bool):
@@ -1190,6 +1448,8 @@ def list_apps():
         if m:
             m['running'] = f"lepton-steamlaunch-{m['instance']}" in running
             m['art_missing'] = art_missing(m)
+            raw_custom = m.get('custom_artwork')
+            m['custom_artwork'] = [s for s in raw_custom if isinstance(s, str) and s in frame_artwork.SLOTS] if isinstance(raw_custom, list) else []
             apps.append(m)
     return sorted(apps, key=lambda m: m['label'].lower())
 
