@@ -1,7 +1,7 @@
 # Headset view in OBS
 
 Frame Control can send SteamVR's headset mirror and the Frame's output audio to
-OBS on a Linux or macOS computer. A checkout helper is also available for Windows tests. The helper uses the same `/dev/video99` video
+OBS on a Windows, macOS, or Linux computer. The helper uses the same `/dev/video99` video
 source and default-output monitor as **Capture & Live → Record**. It sends a
 local MPEG-TS stream; no port is opened to the LAN or internet.
 
@@ -10,7 +10,8 @@ local MPEG-TS stream; no port is opened to the LAN or internet.
 2. In the **Frame Control desktop app**, open **Capture & Live** and click
    **Start OBS source**. Keep Frame Control open; **Stop OBS source**, switching
    headsets, or quitting the app closes its SSH stream. It uses the selected
-   headset and the app's bundled helper.
+   headset's active verified SSH route (including alternate LAN IPs and
+   Tailscale) and the app's bundled helper.
 3. Expand **OBS setup** in the app to copy the Input URL and format. The port
    can be changed before Start if another program uses 15099. Use that same
    port in OBS. The sender cannot identify which program is listening.
@@ -28,11 +29,10 @@ run:
 
 Ctrl+C stops the checkout helper. The app closes a control pipe when you click
 Stop or quit; the helper then closes its SSH child, including on Windows. Encoding runs on the Frame; the computer does not need FFmpeg. The desktop
-app bundles Python. A source checkout needs Python 3.8+ and OpenSSH Client.
-The Windows button is hidden: native Windows/Frame streaming and OBS have
-not passed an end-to-end test. A Windows 11 VM passed the helper control-pipe,
-late UDP receiver and child-cleanup fixture; its real-headset bridge delivered
-zero packets. These are separate results, not native Windows support.
+app bundles Python and enables **Start OBS source** on Windows, macOS, and
+Linux, using Windows' OpenSSH Client (`ssh.exe`) on Windows. A source checkout
+needs Python 3.8+ and OpenSSH Client, and still works standalone with
+`--frame <alias>`.
 If no first packet arrives within 20 seconds, or an active stream sends no
 packet for 10 seconds, the helper closes SSH and shows an error instead of
 leaving **Start OBS source** waiting or a frozen source running indefinitely.
