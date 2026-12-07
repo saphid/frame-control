@@ -202,6 +202,7 @@
   .sub { color: var(--muted); font-size: 12.5px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .hint { color: var(--muted); font-size: 12.5px; margin-top: 11px; line-height: 1.5; }
+  .hint.err { color: var(--bad); }
 
   /* ---- buttons ---- */
   button { appearance: none; border: 0; border-radius: 3px; padding: 0 14px; height: 34px; font: inherit; font-size: 14px;
@@ -1885,13 +1886,14 @@
     </section>
 
     <section class="panel" id="apps">
-      <div class="shelf-head"><h2>Linux apps</h2><span class="count">Flatpak</span><span class="spacer"></span><a href="https://flathub.org" target="_blank" rel="noopener">Browse Flathub ↗</a></div>
+      <div class="shelf-head"><h2>Linux apps</h2><span class="count">Flatpak · ARM64</span><span class="spacer"></span><a href="https://flathub.org" target="_blank" rel="noopener">Browse Flathub ↗</a></div>
       <div class="list" id="flatpaks"><div class="sub">Loading…</div></div>
       <div class="row" style="margin-top:14px; flex-wrap:nowrap">
         <input type="text" id="fpId" placeholder="Flathub ID, e.g. org.mozilla.firefox">
         <button class="action" id="fpInstall">Install</button>
       </div>
       <div class="row" style="margin-top:8px" id="fpQuick"></div>
+      <div class="hint" id="fpMsg" role="status" aria-live="polite">Quick picks are verified ARM64 builds for the Steam Frame. Some Flathub apps are x86_64-only.</div>
     </section>
 
 
@@ -2690,7 +2692,10 @@ window.addEventListener('message', event => {
 // iPhone app's server, on the Frame, takes a fresh key it puts in the page URL.
 const UI_KEY = new URLSearchParams(location.search).get("key") || "1";
 const QUICK = [["Remmina", "org.remmina.Remmina"], ["Moonlight", "com.moonlight_stream.Moonlight"],
-               ["Firefox", "org.mozilla.firefox"], ["VLC", "org.videolan.VLC"]];
+               ["Firefox", "org.mozilla.firefox"], ["Chromium", "org.chromium.Chromium"],
+               ["VLC", "org.videolan.VLC"], ["Vesktop", "dev.vencord.Vesktop"],
+               ["Jellyfin", "org.jellyfin.JellyfinDesktop"], ["RetroArch", "org.libretro.RetroArch"],
+               ["Flatseal", "com.github.tchx84.Flatseal"]];
 const CDN = "https://cdn.cloudflare.steamstatic.com/steam/apps";
 const HINTS = {
   headset: "What the lenses show, composited by SteamVR: the room, floating panels, dashboard and controllers. Live streams it as video (one eye, about 30 fps); Capture takes a still of both eyes. Captures show everything on screen, including anything private.",
@@ -4151,8 +4156,19 @@ $("changeHeadset").onclick = () => window.frameApp?.setUpConnection && window.fr
 
 function installFlatpak(id) {
   if (installing.has(id)) return;
+  const msg = $("fpMsg");
+  if (msg) { msg.textContent = `Checking and installing ${id}…`; msg.className = "hint"; }
   toast(`Installing ${id}. This can take a few minutes…`);
-  const done = runJob(`Install ${id}`, id, () => api("/api/flatpak", { action: "install", id })).then(refresh);
+  const done = runJob(
+    `Install ${id}`,
+    id,
+    () => api("/api/flatpak", { action: "install", id }),
+    () => {},
+    e => { if (msg) { msg.textContent = e.message; msg.className = "hint err"; } }
+  ).then(res => {
+    if (res && msg) { msg.textContent = res.message || `Installed ${id}`; msg.className = "hint"; }
+    return refresh();
+  });
   if (state) render(state);  // show it as installing
   return done;
 }

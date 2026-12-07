@@ -62,7 +62,7 @@ computer, exactly as they were sent.
 `install_finished` never includes a file name, path or error message. An
 error becomes one category from this fixed list, plus Android's own
 `INSTALL_FAILED_…` code (`installer_code`) when there is one:
-`android_installer`, `apk_needs_newer_android`, `apk_wrong_abi`,
+`android_installer`, `apk_needs_newer_android`, `apk_wrong_abi`, `flatpak_wrong_arch`,
 `layer_missing`, `apk_repack_failed`, `rdp_client_missing`, `tool_missing`, `apk_unreadable`,
 `cant_run_on_frame`, `steam_shortcut`, `steam_not_running`,
 `steam_not_responding`, `steam_js_error`, `artwork_failed`, `copy_timeout`,
