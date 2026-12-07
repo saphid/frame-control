@@ -339,7 +339,7 @@ CATEGORIES = [
                                      r'ssh: connect to host |mux_client_|client_loop: |'
                                      r'close - IO is still pending on closed socket')),
     ('ssh_crashed', re.compile(r'ssh (?:exited 3221226091|crashed on this computer)')),
-    ('frame_disk_full', re.compile(r'(?i)No space left|disk full|ENOSPC')),
+    ('frame_disk_full', re.compile(r'(?i)No space left|disk full|ENOSPC|Not enough free space on the Frame')),
     # rsync or scp failed for another reason ("connection unexpectedly closed", or no words at all).
     ('copy_failed', re.compile(r'\Acopying .+ to the Frame failed: ')),
     ('download_failed', re.compile(r'(?i)HTTP (?:Error )?\d{3}|URLError|download|certificate verify failed')),
