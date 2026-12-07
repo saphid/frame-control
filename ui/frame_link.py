@@ -480,6 +480,123 @@ def probe_raw(host, port, result):
             }.get(result["state"], f"ssh: connect to host {host} port {port}: Operation timed out")
 
 
+_SAFE_SSH_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9:][A-Za-z0-9.:-]{0,252}(?:%%[A-Za-z0-9._-]{1,32})?$")
+_SAFE_KEY_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BAD_PATH_CHARS = frozenset('%"\'`;|&$<>')
+_FORBIDDEN_KNOWN_HOSTS = {"none", "/dev/null", "nul", "nul:", "//./nul"}
+
+
+def safe_ssh_route(alias, host_opts):
+    """Filter and strictly validate active SSH route options for external helpers (e.g. OBS).
+
+    Drops ControlPath (helpers own their own SSH transport) and rejects any non-allowlisted
+    option or invalid value so arbitrary SSH directives can never be injected.
+    """
+    if not isinstance(alias, str) or not frame_devices.NAME_RE.fullmatch(alias):
+        raise ValueError(f"Invalid SSH alias: {alias!r}")
+    opts = list(host_opts or ())
+    if len(opts) % 2 != 0:
+        raise ValueError("Incomplete SSH route options")
+    ssh_options = []
+    route = {}
+    seen = set()
+    port = None
+    for i in range(0, len(opts), 2):
+        flag, raw = opts[i], opts[i + 1]
+        if not isinstance(flag, str) or not isinstance(raw, str):
+            raise ValueError("SSH route options must be strings")
+        if flag == "-p":
+            if "Port" in seen:
+                raise ValueError("Duplicate SSH route option: Port")
+            if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= 65535:
+                raise ValueError(f"Invalid SSH Port: {raw!r}")
+            port = int(raw)
+            seen.add("Port")
+            continue
+        if flag != "-o" or "=" not in raw:
+            raise ValueError(f"Unsupported SSH route flag: {flag!r}")
+        key, _, val = raw.partition("=")
+        if not key or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key):
+            raise ValueError(f"Invalid SSH route option name: {key!r}")
+        low = key.lower()
+        if low == "controlpath":
+            continue
+        if low == "hostname":
+            canonical = "HostName"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: HostName")
+            if val.lower().endswith(".invalid"):
+                raise ValueError("No headset address to use: add one on the Devices tab")
+            if not _SAFE_SSH_HOSTNAME_RE.fullmatch(val) or ".." in val:
+                raise ValueError(f"Invalid SSH HostName: {val!r}")
+            base, sep, _zone = val.partition("%%")
+            if sep and ":" not in base:
+                raise ValueError(f"Invalid SSH HostName zone: {val!r}")
+            if ":" in base:
+                ipaddress.ip_address(base)
+            ssh_options.extend(["-o", f"HostName={val}"])
+            route["hostName"] = val
+        elif low == "userknownhostsfile":
+            canonical = "UserKnownHostsFile"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: UserKnownHostsFile")
+            if (not 1 <= len(val) <= 512 or val.startswith("-")
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in _BAD_PATH_CHARS for c in val)
+                    or ".." in re.split(r"[/\\]", val)):
+                raise ValueError(f"Invalid SSH UserKnownHostsFile: {val!r}")
+            norm = val.replace("\\", "/").lower()
+            if norm in _FORBIDDEN_KNOWN_HOSTS or norm.endswith("/dev/null"):
+                raise ValueError(f"Unsafe SSH UserKnownHostsFile: {val!r}")
+            ssh_options.extend(["-o", f"UserKnownHostsFile={val}"])
+            route["userKnownHostsFile"] = val
+        elif low == "hostkeyalias":
+            canonical = "HostKeyAlias"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: HostKeyAlias")
+            if not _SAFE_KEY_ALIAS_RE.fullmatch(val):
+                raise ValueError(f"Invalid SSH HostKeyAlias: {val!r}")
+            ssh_options.extend(["-o", f"HostKeyAlias={val}"])
+            route["hostKeyAlias"] = val
+        elif low == "user":
+            canonical = "User"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: User")
+            if not frame_devices.NAME_RE.fullmatch(val):
+                raise ValueError(f"Invalid SSH User: {val!r}")
+            ssh_options.extend(["-o", f"User={val}"])
+            route["user"] = val
+        elif low == "stricthostkeychecking":
+            canonical = "StrictHostKeyChecking"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: StrictHostKeyChecking")
+            if val not in ("yes", "accept-new"):
+                raise ValueError(f"Unsupported StrictHostKeyChecking value: {val!r}")
+            ssh_options.extend(["-o", f"StrictHostKeyChecking={val}"])
+            route["strictHostKeyChecking"] = val
+        elif low == "hashknownhosts":
+            canonical = "HashKnownHosts"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: HashKnownHosts")
+            if val not in ("no", "yes"):
+                raise ValueError(f"Unsupported HashKnownHosts value: {val!r}")
+            ssh_options.extend(["-o", f"HashKnownHosts={val}"])
+            route["hashKnownHosts"] = val
+        elif low == "port":
+            canonical = "Port"
+            if canonical in seen:
+                raise ValueError("Duplicate SSH route option: Port")
+            if not (val.isascii() and val.isdigit()) or not 1 <= int(val) <= 65535:
+                raise ValueError(f"Invalid SSH Port: {val!r}")
+            port = int(val)
+        else:
+            raise ValueError(f"Unsupported SSH route option: {key!r}")
+        seen.add(canonical)
+    if port is not None:
+        ssh_options.extend(["-p", str(port)])
+        route["port"] = port
+    return {"alias": alias, "sshOptions": ssh_options, "route": route}
+
+
 class Link:
     def __init__(self, registry, *, env_alias, mux_base, control, apply, explain):
         self.reg = registry
@@ -656,6 +773,16 @@ class Link:
         via = self.state.get("via") if self.state.get("phase") == "connected" else None
         host = via["host"] if via else (device["addresses"][0]["host"] if device.get("addresses") else None)
         return device["alias"], self.host_opts(device, host)
+
+    def ssh_route(self):
+        """(alias, options) for an external SSH helper (such as the OBS relay): the active
+        headset's currently routed address and pinned identity."""
+        with self.route_lock:
+            alias, opts = self.applied
+        if not alias:
+            device = self.active_device()
+            alias, opts = device["alias"], self.first_route(device)
+        return alias, list(opts)
 
     def first_route(self, device):
         """Where commands go before any address has answered: the first one, with the

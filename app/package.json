@@ -1,7 +1,7 @@
 {
   "name": "frame-control",
   "productName": "Frame Control",
-  "version": "0.4.64",
+  "version": "0.4.65",
   "description": "Desktop app for managing a Valve Steam Frame over SSH",
   "private": true,
   "main": "main.js",
@@ -42,6 +42,7 @@
       "install-link.js",
       "updater.js",
       "preferences.js",
+      "shell-path.js",
       "login-item.js",
       "meta-signin.js",
       "package.json",
@@ -275,7 +276,7 @@
       ]
     }
   },
-  "homepage": "https://github.com/saphid/steam-frame",
+  "homepage": "https://github.com/saphid/frame-control",
   "author": {
     "name": "saphid",
     "email": "4596216+saphid@users.noreply.github.com"

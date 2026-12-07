@@ -202,6 +202,7 @@
   .sub { color: var(--muted); font-size: 12.5px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .hint { color: var(--muted); font-size: 12.5px; margin-top: 11px; line-height: 1.5; }
+  .hint.err { color: var(--bad); }
 
   /* ---- buttons ---- */
   button { appearance: none; border: 0; border-radius: 3px; padding: 0 14px; height: 34px; font: inherit; font-size: 14px;
@@ -1147,6 +1148,35 @@
   #storage .card { padding:16px; border:1px solid rgba(255,255,255,.1); border-radius:8px; margin-top:16px; }
   #storage .grow, #storage .sub { overflow-wrap:anywhere; }
   #storage .item > span { flex-shrink:0; }
+
+  /* ---- First-day essentials onboarding card ---- */
+  .essentials-card { margin-bottom:20px; border:1px solid rgba(102,192,244,.2); border-radius:8px;
+                     background:linear-gradient(180deg, rgba(36,61,84,.48) 0%, rgba(25,34,46,.82) 100%); box-shadow:none; }
+  .essentials-head { align-items:flex-start; margin-bottom:12px; }
+  .essentials-sub { margin:2px 0 0; }
+  .essentials-progress { background:rgba(89,191,64,.16); color:#c3efb2; }
+  .essentials-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap:10px; }
+  .essentials-item { display:flex; align-items:center; gap:10px; padding:10px 12px; border-radius:6px;
+                     background:rgba(14,20,27,.45); border:1px solid rgba(255,255,255,.07); min-width:0; }
+  .essentials-item.done { border-color:rgba(89,191,64,.25); background:rgba(89,191,64,.06); }
+  .essentials-item .grow { flex:1; min-width:0; }
+  .essentials-item .t { color:var(--bright); font-size:13.5px; font-weight:600; }
+  .essentials-item .s { color:var(--muted); font-size:12px; margin-top:2px; line-height:1.35; }
+  .essentials-act { display:flex; align-items:center; gap:6px; flex:none; }
+  .essentials-badge { font-size:11.5px; font-weight:600; color:var(--muted); white-space:nowrap; }
+  .essentials-badge.done { color:var(--green-hi); }
+  .essentials-foot { display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:12px; padding-top:10px;
+                     border-top:1px solid rgba(255,255,255,.06); font-size:12.5px; }
+  .essentials-foot a { color:var(--link); text-decoration:none; }
+  .essentials-foot a:hover { color:#fff; }
+
+  /* ---- Web-link install Frame readiness / recovery notice ---- */
+  .wi-frame { margin:14px 0 0; padding:11px 13px; border-radius:4px; background:rgba(217,162,58,.12);
+              border-left:3px solid var(--warn); font-size:13px; line-height:1.45; }
+  .wi-frame.connecting { background:rgba(26,159,255,.12); border-left-color:var(--blue); }
+  .wi-frame-body strong { display:block; color:var(--bright); font-size:13.5px; margin-bottom:2px; }
+  .wi-frame-body p { margin:0; color:var(--text); font-size:12.5px; }
+  .wi-frame-actions { margin-top:10px; gap:8px; }
 </style>
 <link rel="stylesheet" href="/control-center.css">
 </head>
@@ -1504,7 +1534,25 @@
         <div class="hint">Games from the store, your Quest and your Meta library install one after another.
           Remove takes a game out before it starts.</div>
       </section>
-    <div id="appsInstalled"></div><div id="appsLinux" hidden></div>
+    <div id="appsInstalled">
+      <section class="panel essentials-card" id="firstDayCard" aria-labelledby="firstDayTitle" hidden>
+        <div class="shelf-head essentials-head">
+          <div>
+            <h2 id="firstDayTitle">First-day essentials</h2>
+            <p class="sub essentials-sub" id="firstDaySub">Quick installs and tools for your connected Frame.</p>
+          </div>
+          <span class="spacer"></span>
+          <span class="tag essentials-progress" id="firstDayProgress" hidden></span>
+          <button type="button" class="small" id="firstDayDismiss" aria-label="Dismiss First-day essentials">Dismiss</button>
+        </div>
+        <div class="essentials-grid" id="firstDayList"></div>
+        <div class="essentials-foot">
+          <a href="#vrTools">VR HUD &amp; performance tools →</a>
+          <a href="#headsetPanel">Frame Control in VR →</a>
+          <a href="#linuxApps">All Linux apps →</a>
+        </div>
+      </section>
+    </div><div id="appsLinux" hidden></div>
     <div class="app-browse-heading" id="appBrowseHeading" hidden><p>Find something for your headset, then install from its app page.</p></div><button class="small" id="repNew" hidden>Report an APK</button><span id="andCount" hidden></span>
     <section id="appStore" aria-label="Android store">
       <div class="store-layout">
@@ -1885,13 +1933,14 @@
     </section>
 
     <section class="panel" id="apps">
-      <div class="shelf-head"><h2>Linux apps</h2><span class="count">Flatpak</span><span class="spacer"></span><a href="https://flathub.org" target="_blank" rel="noopener">Browse Flathub ↗</a></div>
+      <div class="shelf-head"><h2>Linux apps</h2><span class="count">Flatpak · ARM64</span><span class="spacer"></span><a href="https://flathub.org" target="_blank" rel="noopener">Browse Flathub ↗</a></div>
       <div class="list" id="flatpaks"><div class="sub">Loading…</div></div>
       <div class="row" style="margin-top:14px; flex-wrap:nowrap">
         <input type="text" id="fpId" placeholder="Flathub ID, e.g. org.mozilla.firefox">
         <button class="action" id="fpInstall">Install</button>
       </div>
       <div class="row" style="margin-top:8px" id="fpQuick"></div>
+      <div class="hint" id="fpMsg" role="status" aria-live="polite">Quick picks are verified ARM64 builds for the Steam Frame. Some Flathub apps are x86_64-only.</div>
     </section>
 
 
@@ -2271,6 +2320,13 @@
 <dialog id="wiDlg" aria-labelledby="wiTitle">
   <h2 id="wiTitle">Install from a website</h2>
   <dl id="wiFacts"></dl>
+  <div class="wi-frame" id="wiFrame" role="status" aria-live="polite" hidden>
+    <div class="wi-frame-body">
+      <strong id="wiFrameTitle"></strong>
+      <p id="wiFrameDetail"></p>
+    </div>
+    <div class="row wi-frame-actions" id="wiFrameActions"></div>
+  </div>
   <p id="wiWarn">Nothing is downloaded from this link until you click Install.
     Only install software from sites you trust.</p>
   <div class="progress" id="wiProg" hidden><i></i></div>
@@ -2690,7 +2746,10 @@ window.addEventListener('message', event => {
 // iPhone app's server, on the Frame, takes a fresh key it puts in the page URL.
 const UI_KEY = new URLSearchParams(location.search).get("key") || "1";
 const QUICK = [["Remmina", "org.remmina.Remmina"], ["Moonlight", "com.moonlight_stream.Moonlight"],
-               ["Firefox", "org.mozilla.firefox"], ["VLC", "org.videolan.VLC"]];
+               ["Firefox", "org.mozilla.firefox"], ["Chromium", "org.chromium.Chromium"],
+               ["VLC", "org.videolan.VLC"], ["Vesktop", "dev.vencord.Vesktop"],
+               ["Jellyfin", "org.jellyfin.JellyfinDesktop"], ["RetroArch", "org.libretro.RetroArch"],
+               ["Flatseal", "com.github.tchx84.Flatseal"]];
 const CDN = "https://cdn.cloudflare.steamstatic.com/steam/apps";
 const HINTS = {
   headset: "What the lenses show, composited by SteamVR: the room, floating panels, dashboard and controllers. Live streams it as video (one eye, about 30 fps); Capture takes a still of both eyes. Captures show everything on screen, including anything private.",
@@ -2825,6 +2884,8 @@ async function api(path, body, device = window.connDevice) {
     err.status = r.status;
     err.apk = data.apk;
     err.offline = !!data.offline;
+    err.frame = data.frame || null;
+    err.retryable = !!data.retryable;
     if (err.offline) setOnline(false, err.message);
     throw err;
   }
@@ -2862,6 +2923,8 @@ function setOnline(ok, why) {
   online = ok;
   window.frameControlCenter?.connection(ok);
   renderHome();
+  if (typeof renderFirstDay === "function") renderFirstDay();
+  if (typeof wiConnectionUpdated === "function") wiConnectionUpdated();
   if (HOST.mobile) $('mobileConnectionStatus').textContent = ok ? 'Connected to the Frame serving this session.' : 'The Frame is disconnected. Retry or check its address in connection setup.';
   $('offline').hidden = ok;
   if (!ok) {
@@ -3269,6 +3332,7 @@ function render(s) {
   $("fpQuick").innerHTML = QUICK.filter(([, id]) => !have.has(id))
     .map(([n, id]) => installing.has(id) ? `<button class="small" disabled>Installing ${esc(n)}…</button>`
                                          : `<button class="small" data-quick="${esc(id)}">+ ${esc(n)}</button>`).join("");
+  if (typeof renderFirstDay === "function") renderFirstDay(s);
 }
 
 // ---- view ----
@@ -4151,13 +4215,107 @@ $("changeHeadset").onclick = () => window.frameApp?.setUpConnection && window.fr
 
 function installFlatpak(id) {
   if (installing.has(id)) return;
+  const msg = $("fpMsg");
+  if (msg) { msg.textContent = `Checking and installing ${id}…`; msg.className = "hint"; }
   toast(`Installing ${id}. This can take a few minutes…`);
-  const done = runJob(`Install ${id}`, id, () => api("/api/flatpak", { action: "install", id })).then(refresh);
+  const done = runJob(
+    `Install ${id}`,
+    id,
+    () => api("/api/flatpak", { action: "install", id }),
+    () => {},
+    e => { if (msg) { msg.textContent = e.message; msg.className = "hint err"; } }
+  ).then(res => {
+    if (res && msg) { msg.textContent = res.message || `Installed ${id}`; msg.className = "hint"; }
+    return refresh();
+  });
   if (state) render(state);  // show it as installing
   return done;
 }
 $("fpInstall").onclick = () => { const id = $("fpId").value.trim(); if (id) { installFlatpak(id); $("fpId").value = ""; } };
 $("fpId").addEventListener("keydown", e => { if (e.key === "Enter") $("fpInstall").click(); });
+
+// ---- First-day essentials onboarding card ----
+const FIRST_DAY_STORAGE_KEY = "frameControl.firstDayDismissed";
+const FIRST_DAY_ITEMS = [
+  { id: "moonlight", kind: "flatpak", flatpak: "com.moonlight_stream.Moonlight", name: "Moonlight", desc: "Stream PC games to a floating panel" },
+  { id: "vlc", kind: "flatpak", flatpak: "org.videolan.VLC", name: "VLC", desc: "Play local videos and network media" },
+  { id: "firefox", kind: "flatpak", flatpak: "org.mozilla.firefox", name: "Firefox", desc: "Desktop web browser on the Frame" },
+  { id: "chromium", kind: "flatpak", flatpak: "org.chromium.Chromium", name: "Chromium", desc: "Web apps and WebXR in the headset" },
+  { id: "android-browse", kind: "nav", target: "browse", name: "Android & F-Droid store", desc: "Browse VR, emulator and panel APKs", cta: "Browse" },
+  { id: "sideload", kind: "action", action: "install", name: "Sideload an APK or game", desc: "Install a file, SideQuest backup or catalog", cta: "Add & install" },
+];
+let firstDayHidden = false;
+function firstDayDismissed() {
+  if (firstDayHidden) return true;
+  try { return localStorage.getItem(FIRST_DAY_STORAGE_KEY) === "1"; } catch { return false; }
+}
+function dismissFirstDay() {
+  firstDayHidden = true;
+  try { localStorage.setItem(FIRST_DAY_STORAGE_KEY, "1"); } catch {}
+  renderFirstDay();
+}
+function renderFirstDay(sample = state) {
+  const card = $("firstDayCard");
+  if (!card) return;
+  const connected = online !== false && !!(sample && stateRead.valid);
+  if (!connected || firstDayDismissed()) { card.hidden = true; return; }
+  const have = new Set((sample.flatpaks || []).map(f => f.id));
+  const flatpakItems = FIRST_DAY_ITEMS.filter(item => item.kind === "flatpak");
+  const installedCount = flatpakItems.filter(item => have.has(item.flatpak)).length;
+  const androidCount = typeof androidApps !== "undefined" && Array.isArray(androidApps) ? androidApps.length : 0;
+  const prog = $("firstDayProgress");
+  if (prog) {
+    prog.hidden = installedCount === 0;
+    prog.textContent = `${installedCount} of ${flatpakItems.length} installed`;
+  }
+  const sub = $("firstDaySub");
+  if (sub) {
+    sub.textContent = installedCount === flatpakItems.length
+      ? "All starter Linux apps are installed. Browse Android apps or sideload anytime."
+      : `Quick installs and tools for ${sample.hostname || "your connected Frame"}.`;
+  }
+  $("firstDayList").innerHTML = FIRST_DAY_ITEMS.map(item => {
+    if (item.kind === "flatpak") {
+      const done = have.has(item.flatpak);
+      const busy = typeof installing !== "undefined" && installing.has(item.flatpak);
+      const control = done
+        ? `<span class="essentials-badge done" aria-label="${esc(item.name)} installed">Installed ✓</span>`
+        : busy
+          ? `<button type="button" class="small" disabled>Installing…</button>`
+          : `<button type="button" class="small action" data-quick="${esc(item.flatpak)}">Install</button>`;
+      return `<div class="essentials-item${done ? " done" : ""}" data-firstday-item="${esc(item.id)}">
+        <div class="grow"><div class="t">${esc(item.name)}</div><div class="s">${esc(item.desc)}</div></div>
+        <div class="essentials-act">${control}</div>
+      </div>`;
+    }
+    if (item.kind === "nav") {
+      const hasAndroid = androidCount > 0;
+      const badge = hasAndroid ? `<span class="essentials-badge done">${androidCount} on Frame</span>` : "";
+      return `<div class="essentials-item${hasAndroid ? " done" : ""}" data-firstday-item="${esc(item.id)}">
+        <div class="grow"><div class="t">${esc(item.name)}</div><div class="s">${esc(item.desc)}</div></div>
+        <div class="essentials-act">${badge}<button type="button" class="small" data-firstday-nav="${esc(item.target)}">${esc(item.cta)}</button></div>
+      </div>`;
+    }
+    return `<div class="essentials-item" data-firstday-item="${esc(item.id)}">
+      <div class="grow"><div class="t">${esc(item.name)}</div><div class="s">${esc(item.desc)}</div></div>
+      <div class="essentials-act"><button type="button" class="small" data-firstday-action="${esc(item.action)}">${esc(item.cta)}</button></div>
+    </div>`;
+  }).join("");
+  card.hidden = false;
+}
+if ($("firstDayDismiss")) $("firstDayDismiss").onclick = dismissFirstDay;
+if ($("firstDayList")) $("firstDayList").onclick = e => {
+  const nav = e.target.closest("[data-firstday-nav]");
+  if (nav) {
+    if (nav.dataset.firstdayNav === "browse") {
+      if (typeof selectDiscover === "function") selectDiscover("android");
+      else { location.hash = "appStore"; selectApps("browse"); }
+    }
+    return;
+  }
+  const actBtn = e.target.closest("[data-firstday-action]");
+  if (actBtn && actBtn.dataset.firstdayAction === "install") openInstallChooser();
+};
 
 function setVolume(pct, muted) {
   $("vol").value = pct;
@@ -5545,6 +5703,7 @@ async function loadAndroid() {
     $('androidLoadError').hidden = true;
     renderLibrary();
     renderHome();
+    if (typeof renderFirstDay === "function") renderFirstDay();
     if ($('appDetail').open) updateInstall();
     if ($('installedDetail').open) {
       if (androidApps.some(a => a.package === installedPackage)) openInstalledApp(installedPackage);
@@ -7754,36 +7913,124 @@ if (window.frameApp && window.frameApp.update) {
 // ---- install links from websites (frame-control://install, docs/web-install.md) ----
 // The app passes each link here. The server checks it and reads the manifest;
 // nothing downloads until the user clicks Install in this dialog.
-const wi = { queue: [], open: false, gen: 0, plan: null, job: null, starting: false };
+const wi = { queue: [], open: false, gen: 0, plan: null, lastPlan: null, job: null, starting: false, waitConnect: false, frame: null };
 function wiSize(n) {
   if (n == null) return "Not given";
   return n >= 1e9 ? gb(n) : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB";
 }
 function wiFacts(rows) { $("wiFacts").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join(""); }
-function wiButtons(cancel, go) {
+function wiButtons(cancel, go, goLabel) {
   $("wiCancel").textContent = cancel[0]; $("wiCancel").disabled = !cancel[1];
   $("wiGo").hidden = !go; $("wiGo").disabled = go !== "on";
+  if (goLabel !== undefined) $("wiGo").textContent = goLabel;
+}
+function wiLiveFrameState(fallback = wi.frame) {
+  const s = typeof link !== "undefined" && link && link.live ? link.s : null;
+  if (s) {
+    const dev = s.device || {}, name = dev.name || "the Frame";
+    if (s.phase === "connected") return { ready: true, state: "connected", device: name, message: "", action: null };
+    if (s.phase === "connecting") return {
+      ready: false, state: "connecting", device: name,
+      message: `Connecting to ${name}… Wait a moment, or choose Install when connected.`, action: "wait",
+    };
+    const err = s.error || {}, msg = err.message || "";
+    if (err.hostkey) return {
+      ready: false, state: "hostkey", device: name, deviceId: dev.id,
+      message: msg || `${name}'s SSH identity needs to be checked before installing.`, action: "trust",
+    };
+    if (err.auth === "denied") return {
+      ready: false, state: "auth", device: name,
+      message: msg || `${name} didn't accept this computer's SSH key. Run Set Up Connection to pair again.`, action: "setup",
+    };
+    if (dev.id === "none" || /no headset is set up|has no addresses/i.test(msg)) return {
+      ready: false, state: "not_set_up", device: name,
+      message: msg || "No Steam Frame is set up on this computer yet. Run Set Up Connection first.", action: "setup",
+    };
+    return {
+      ready: false, state: "unreachable", device: name,
+      message: msg || `Can't reach ${name}. It may be asleep or switched off — wake the headset, then retry.`, action: "wake",
+    };
+  }
+  if (fallback && typeof fallback.ready === "boolean") return fallback;
+  if (typeof online !== "undefined" && online === false) return {
+    ready: false, state: "unreachable", device: "the Frame",
+    message: "Can't reach the Frame. Wake the headset, then retry.", action: "wake",
+  };
+  return { ready: true, state: "connected", device: "the Frame", message: "", action: null };
+}
+function wiRenderFrame(fs = wiLiveFrameState()) {
+  wi.frame = fs;
+  const box = $("wiFrame");
+  if (!box) return fs;
+  if (!fs || fs.ready) {
+    box.hidden = true;
+    box.classList.remove("connecting");
+    if ($("wiFrameActions")) $("wiFrameActions").innerHTML = "";
+    return fs;
+  }
+  const titles = {
+    not_set_up: "Set up your Steam Frame first",
+    auth: "Pair this computer with your Frame",
+    hostkey: "Check the Frame's new SSH key",
+    connecting: "Connecting to your Frame…",
+    unreachable: "Steam Frame is asleep or unreachable",
+  };
+  box.hidden = false;
+  box.classList.toggle("connecting", fs.state === "connecting" || wi.waitConnect);
+  $("wiFrameTitle").textContent = wi.waitConnect
+    ? "Queued — waiting for your Frame to connect"
+    : (titles[fs.state] || "Frame isn't connected");
+  $("wiFrameDetail").textContent = wi.waitConnect
+    ? (fs.state === "not_set_up" || fs.state === "auth"
+        ? `${fs.message} This install will start automatically as soon as your Frame connects.`
+        : "Wake your Steam Frame (or put it on) and keep this window open — the download and install will start automatically once it connects.")
+    : fs.message;
+  const acts = [];
+  if (fs.action === "setup") acts.push(`<button type="button" class="small action" data-wi-act="setup">Set Up Connection</button>`);
+  else if (fs.action === "trust") acts.push(`<button type="button" class="small action" data-wi-act="trust"${fs.deviceId ? ` data-wi-dev="${esc(fs.deviceId)}"` : ""}>Check the new key</button>`);
+  if (fs.state !== "connecting") acts.push(`<button type="button" class="small" data-wi-act="retry">Retry connection</button>`);
+  if (typeof link !== "undefined" && link && link.live) acts.push(`<button type="button" class="small" data-wi-act="conn">Connection details</button>`);
+  $("wiFrameActions").innerHTML = acts.join("");
+  return fs;
+}
+function wiSyncReadyControls(fs = wiLiveFrameState()) {
+  wiRenderFrame(fs);
+  if (!wi.plan || wi.job || wi.starting) return;
+  if (wi.waitConnect) {
+    $("wiMsg").textContent = "Waiting for the Frame to connect…";
+    wiButtons(["Cancel", true], "off", "Waiting for Frame…");
+    return;
+  }
+  if (fs.ready) {
+    $("wiMsg").textContent = "";
+    wiButtons(["Cancel", true], "on", "Install");
+  } else {
+    $("wiMsg").textContent = fs.state === "not_set_up" || fs.state === "auth"
+      ? "Set up your Frame, or queue this install to start once connected."
+      : "Wake the Frame, or queue this install to start once connected.";
+    wiButtons(["Cancel", true], "on", "Install when connected");
+  }
 }
 async function wiNext() {
   if (wi.open || !wi.queue.length) return;
   const req = wi.queue.shift(), gen = ++wi.gen;
-  wi.open = true; wi.plan = null; wi.job = null;
+  wi.open = true; wi.plan = null; wi.lastPlan = null; wi.job = null; wi.waitConnect = false; wi.frame = null;
   let host = "";
   try { host = new URL(req.target).hostname; } catch {}
   wiFacts([["From", host], [req.kind === "manifest" ? "Manifest" : "File", req.target]]);
+  wiRenderFrame({ ready: true, state: "connected", message: "", action: null });
   $("wiProg").hidden = true; $("wiMsg").textContent = "Checking the link…";
-  wiButtons(["Cancel", true], "off");
+  wiButtons(["Cancel", true], "off", "Install");
   $("wiDlg").showModal();
   log(`Install link from ${host}`);
   try {
     const p = await api("/api/webinstall/check", { [req.kind]: req.target });
     if (gen !== wi.gen) return;
-    wi.plan = p;
+    wi.plan = p; wi.lastPlan = p;
     const from = p.host === p.linkHost ? p.host : `${p.linkHost} (file on ${p.host})`;
     wiFacts([["Title", p.name], ["From", from], ["File", p.file], ["Type", p.kindLabel], ["Size", wiSize(p.size)],
              ["SHA-256", p.sha256 ? "Given; checked after downloading" : "Not given; the download can't be checked"]]);
-    $("wiMsg").textContent = "";
-    wiButtons(["Cancel", true], "on");
+    wiSyncReadyControls(wiLiveFrameState(p.frame || null));
     $("wiGo").focus();
   } catch (e) {
     if (gen !== wi.gen) return;
@@ -7820,19 +8067,42 @@ async function wiPoll(gen) {
       $("wiDlg").close();
       loadAndroid(); loadTitles(); refresh();
     } else {
-      $("wiMsg").textContent = j.error;
       log(`Install from link failed: ${j.error}`, "e"); toast(`Install failed: ${j.error}`, true);
-      wiButtons(["Close", true], null);
+      if (j.recovery && j.recovery.retryable && wi.lastPlan) {
+        wi.plan = wi.lastPlan;
+        wi.waitConnect = false;
+        const recFs = { ready: false, state: j.recovery.state || "unreachable", action: j.recovery.action || "wake",
+                        message: j.recovery.message || j.error, deviceId: j.recovery.deviceId };
+        const liveFs = wiLiveFrameState(recFs);
+        wiRenderFrame(liveFs.ready ? recFs : liveFs);
+        $("wiMsg").textContent = j.error;
+        wiButtons(["Cancel", true], "on", liveFs.ready ? "Retry install" : "Install when connected");
+      } else {
+        $("wiMsg").textContent = j.error;
+        wiButtons(["Close", true], null);
+      }
     }
     return;
   }
   setTimeout(() => wiPoll(gen), 500);
 }
-$("wiGo").onclick = async () => {
+async function wiStartInstall() {
   const p = wi.plan, gen = wi.gen;
-  if (!p) return;
+  if (!p || wi.starting) return;
+  const fs = wiLiveFrameState();
+  if (!fs.ready) {
+    wi.waitConnect = true;
+    wiSyncReadyControls(fs);
+    if (fs.state === "unreachable") {
+      if (typeof link !== "undefined" && link && link.live && typeof retryNow === "function") retryNow();
+      else if (typeof refresh === "function") refresh();
+    }
+    return;
+  }
   wi.plan = null;  // one click, one install
-  wiButtons(["Cancel", false], "off");
+  wi.waitConnect = false;
+  wiRenderFrame(fs);
+  wiButtons(["Cancel", false], "off", "Installing…");
   $("wiMsg").textContent = "Starting…";
   wi.starting = true;  // the dialog stays open until the job is known
   try {
@@ -7840,9 +8110,49 @@ $("wiGo").onclick = async () => {
     log(`Installing ${p.name} from ${p.host}…`);
     wiPoll(gen);
   } catch (e) {
-    $("wiMsg").textContent = e.message;
-    wiButtons(["Close", true], null);
+    if (gen !== wi.gen) return;
+    if (e.retryable || (e.frame && !e.frame.ready)) {
+      wi.plan = p;
+      wi.waitConnect = false;
+      const errFs = e.frame || wiLiveFrameState({ ready: false, state: "unreachable", action: "wake", message: e.message });
+      wiRenderFrame(errFs);
+      $("wiMsg").textContent = e.message;
+      wiButtons(["Cancel", true], "on", errFs.ready ? "Retry install" : "Install when connected");
+    } else {
+      $("wiMsg").textContent = e.message;
+      wiButtons(["Close", true], null);
+    }
   } finally { wi.starting = false; }
+}
+function wiConnectionUpdated() {
+  if (!wi.open || wi.job || wi.starting || !wi.plan) return;
+  const fs = wiLiveFrameState();
+  if (fs.ready && wi.waitConnect) {
+    wi.waitConnect = false;
+    wiRenderFrame(fs);
+    wiStartInstall();
+    return;
+  }
+  wiSyncReadyControls(fs);
+}
+$("wiGo").onclick = wiStartInstall;
+if ($("wiFrameActions")) $("wiFrameActions").onclick = e => {
+  const b = e.target.closest("[data-wi-act]");
+  if (!b) return;
+  const actName = b.dataset.wiAct;
+  if (actName === "setup") {
+    if (typeof setUpActive === "function") setUpActive();
+    else if (window.frameApp?.setUpConnection) window.frameApp.setUpConnection();
+  } else if (actName === "trust") {
+    const devId = b.dataset.wiDev || (typeof link !== "undefined" && link?.s?.device?.id);
+    if (devId && typeof openTrust === "function") openTrust(devId);
+    else if ($("conn")?.click) $("conn").click();
+  } else if (actName === "retry") {
+    if (typeof link !== "undefined" && link && link.live && typeof retryNow === "function") retryNow();
+    else if (typeof refresh === "function") refresh();
+  } else if (actName === "conn") {
+    $("conn")?.click();
+  }
 };
 $("wiCancel").onclick = async () => {
   if (!wi.job) return $("wiDlg").close();
@@ -7850,7 +8160,7 @@ $("wiCancel").onclick = async () => {
 };
 // Escape doesn't close the dialog while an install runs; it keeps showing progress.
 $("wiDlg").addEventListener("cancel", e => { if (wi.job || wi.starting) e.preventDefault(); });
-$("wiDlg").addEventListener("close", () => { wi.gen++; wi.open = false; wi.plan = null; wi.job = null; setTimeout(wiNext); });
+$("wiDlg").addEventListener("close", () => { wi.gen++; wi.open = false; wi.plan = null; wi.lastPlan = null; wi.job = null; wi.waitConnect = false; wi.frame = null; setTimeout(wiNext); });
 if (window.frameApp && window.frameApp.onInstallLink) {
   window.frameApp.onInstallLink(req => { if (wi.queue.length < 5) wi.queue.push(req); wiNext(); });
 }
@@ -8161,7 +8471,8 @@ function onConnection(s) {
     if (cat.apps) filterCatalog();  // "Installed" tags were the other headset's
     // Confirmations still open were checked against the other headset.
     ["titleDlg", "apkAltDlg", "pwDlg", "repDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
-    if ($("wiDlg").open && !wi.job && !wi.starting) $("wiDlg").close();
+    const preserveQueuedWi = wi.open && wi.waitConnect && (!prev?.device || prev.device.id === "none" || !!prev.device.transient);
+    if ($("wiDlg").open && !wi.job && !wi.starting && !preserveQueuedWi) $("wiDlg").close();
     $("dispSel").innerHTML = "<option>Loading…</option>"; $("dispSel").disabled = true; $("dispCtl").hidden = true;
     link.reload = true;     // everything on the page was the other headset's
     $("battChip").hidden = true; closeDevPop();
@@ -8182,6 +8493,8 @@ function onConnection(s) {
     }
   }
   renderBanner();
+  if (typeof renderFirstDay === "function") renderFirstDay();
+  if (typeof wiConnectionUpdated === "function") wiConnectionUpdated();
   const netId = s.network ? s.network.id || s.network.gateway || "" : null;
   if (s.devices_rev !== link.rev || devId !== link.device || (netId !== null && netId !== link.net)) {
     link.rev = s.devices_rev; link.net = netId;  // also when only the network changed: the Devices tab shows it

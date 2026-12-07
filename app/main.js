@@ -1,7 +1,7 @@
 // Frame Control as a desktop app (macOS, Windows, Linux): starts ui/server.py on
 // a free loopback port and shows it in a native window. The server does all the
 // work over the `frame` SSH alias; this file only hosts it.
-const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, session, shell } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, screen, session, shell } = require("electron");
 const { execFile, spawn } = require("child_process");
 const { promisify } = require("util");
 const fs = require("fs");
@@ -11,7 +11,8 @@ const os = require("os");
 const path = require("path");
 const { SCHEME, parseInstallLink, linkFromArgv } = require("./install-link");
 const updater = require("./updater");
-const { preferenceStore } = require("./preferences");
+const { preferenceStore, clampWindowBounds, MIN_WINDOW_BOUNDS } = require("./preferences");
+const { createPathResolver } = require("./shell-path");
 const { createLoginItem } = require("./login-item");
 const { createMetaSignIn } = require("./meta-signin");
 
@@ -42,25 +43,13 @@ let python = null;
 
 // Apps launched from Finder get PATH=/usr/bin:/bin:/usr/sbin:/sbin, which misses
 // Homebrew's python3, rsync and adb (desktop launchers on Linux can be as bare).
-// Take PATH from the login shell instead. Windows has no login shell to ask.
-// Runs asynchronously so a slow shell profile can't freeze the window.
-let cachedPath = null;
-async function loginPath() {
-  if (IS_WIN) return process.env.PATH || "";
-  if (cachedPath) return cachedPath;
-  const shellPath = os.userInfo().shell || process.env.SHELL || (IS_MAC ? "/bin/zsh" : "/bin/sh");
-  const extra = IS_MAC ? ["/opt/homebrew/bin", "/usr/local/bin", path.join(os.homedir(), ".homebrew", "bin")] : [];
-  let fromShell = "";
-  try {
-    const { stdout } = await run(shellPath, ["-ilc", 'printf "\\n__PATH__%s__PATH__" "$PATH"'],
-                                 { encoding: "utf8", timeout: 5000 });
-    fromShell = (stdout.match(/__PATH__(.*)__PATH__/) || [])[1] || "";
-  } catch {}
-  const parts = [...fromShell.split(":"), ...(process.env.PATH || "").split(":"), ...extra];
-  const joined = [...new Set(parts.filter(Boolean))].join(":");
-  if (fromShell) cachedPath = joined;  // retry next time if the shell didn't answer
-  return joined;
-}
+// Packaged macOS/Linux builds skip login-shell probing when bundled Python and
+// /usr/bin/ssh are already present; otherwise probe with non-interactive -lc (2 s).
+const BUNDLED_PYTHON = path.join(ROOT, "python", ...(IS_WIN ? ["python.exe"] : ["bin", "python3"]));
+const FAST_RUNTIME = { isPackaged: app.isPackaged, bundledPython: BUNDLED_PYTHON };
+const pathResolver = createPathResolver({ run });
+const resolvePath = () => pathResolver.startupPath(FAST_RUNTIME);
+const loginPath = () => pathResolver.loginPath();
 
 // The Windows build bundles Python; elsewhere use the system's python3 (3.8+).
 // -I ignores PYTHON* variables and user site-packages, so a PYTHONHOME or
@@ -72,7 +61,7 @@ const PY_FLAGS = ["-I", "-u", "-B", "-X", "utf8"];
 async function findPython(env) {
   const names = IS_WIN ? ["python.exe", "python3.exe"] : ["python3"];
   // The packaged app bundles Python (app/build/fetch-deps.js); a checkout uses PATH.
-  const candidates = [path.join(ROOT, "python", ...(IS_WIN ? ["python.exe"] : ["bin", "python3"]))];
+  const candidates = [BUNDLED_PYTHON];
   for (const dir of env.PATH.split(path.delimiter)) {
     // The WindowsApps "python.exe" is a stub that opens the Microsoft Store.
     if (!dir || (IS_WIN && /\\WindowsApps\\?$/i.test(dir))) continue;
@@ -123,14 +112,23 @@ function ping(target) {
 async function startServer() {
   // The version, the time zone and whether this is a built app go to ui/frame_telemetry.py,
   // which sends nothing from a source checkout.
-  const env = { ...process.env, PATH: await loginPath(), FRAME_CONTROL_APP: "1",
-                FRAME_CONTROL_VERSION: app.getVersion(), FRAME_CONTROL_LOG: LOG,
-                FRAME_CONTROL_TIMEZONE: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
-                ...(app.isPackaged ? { FRAME_CONTROL_PACKAGED: "1" } : {}),
-                ...(fs.existsSync(TOOLS) ? { FRAME_CONTROL_TOOLS: TOOLS } : {}) };
+  const buildEnv = (PATH) => ({
+    ...process.env, PATH, FRAME_CONTROL_APP: "1",
+    FRAME_CONTROL_VERSION: app.getVersion(), FRAME_CONTROL_LOG: LOG,
+    FRAME_CONTROL_TIMEZONE: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+    ...(app.isPackaged ? { FRAME_CONTROL_PACKAGED: "1" } : {}),
+    ...(fs.existsSync(TOOLS) ? { FRAME_CONTROL_TOOLS: TOOLS } : {}),
+  });
+  let env = buildEnv(await resolvePath());
   python = await findPython(env);
+  let sshOk = python ? await hasSsh(env) : false;
+  if ((!python || !sshOk) && !IS_WIN && pathResolver.hasFastRuntime(FAST_RUNTIME)) {
+    env = buildEnv(await loginPath());
+    if (!python) python = await findPython(env);
+    if (python && !sshOk) sshOk = await hasSsh(env);
+  }
   if (!python) throw new Error(`Frame Control needs Python 3.8 or later. ${PYTHON_HELP}`);
-  if (!await hasSsh(env)) throw new Error(`Frame Control needs the ssh command. ${SSH_HELP}`);
+  if (!sshOk) throw new Error(`Frame Control needs the ssh command. ${SSH_HELP}`);
   const port = await freePort();
   fs.mkdirSync(LOG_DIR, { recursive: true });
   const log = fs.openSync(LOG, "a");
@@ -247,7 +245,7 @@ async function load() {
 }
 
 // `ssh -G` prints the effective config. An alias nobody configured keeps its
-// own name as HostName; connect.sh always writes a HostName.
+// own name as HostName; setup always writes a HostName.
 async function aliasConfigured(env) {
   try {
     const { stdout } = await run("ssh", ["-G", FRAME], { encoding: "utf8", timeout: 5000, env });
@@ -276,7 +274,7 @@ function openSetupWizard(opts = {}) {
 let setupOffered = false;
 async function firstRunCheck() {
   if (setupOffered || !url) return;  // not on the error page, and once per launch
-  if (await aliasConfigured({ ...process.env, PATH: await loginPath() })) return;
+  if (await aliasConfigured({ ...process.env, PATH: await resolvePath() })) return;
   if (!win || setupOffered) return;
   setupOffered = true;
   openSetupWizard({ reason: "first-run", alias: activeAlias() });
@@ -325,15 +323,19 @@ const OBS_SCRIPT = path.join(SCRIPTS, "obs-headset-source.py");
 const { createObsSource } = require("./obs-source");
 const obsSource = createObsSource({
   spawn,
-  // Keep the button hidden until native Windows/Frame streaming is verified.
-  supported: !IS_WIN,
+  supported: true,
   prepare: async alias => {
     if (!fs.existsSync(OBS_SCRIPT)) throw new Error("The OBS helper is missing; reinstall Frame Control.");
-    const env = { ...process.env, PATH: await loginPath() };
+    const env = { ...process.env, PATH: await resolvePath() };
     const executable = python || await findPython(env);
     if (!executable) throw new Error(PYTHON_HELP);
-    if (quitting || alias !== activeAlias()) throw new Error("The selected headset changed; try again.");
-    return { executable, args: [...PY_FLAGS, OBS_SCRIPT], env };
+    const { status, data } = await getApi("/api/connection/route");
+    if (status !== 200) throw new Error(data.error || "Could not determine the headset's SSH route.");
+    if (quitting || alias !== activeAlias() || data.alias !== alias) {
+      throw new Error("The selected headset changed; try again.");
+    }
+    const sshOptions = Array.isArray(data.sshOptions) ? data.sshOptions : [];
+    return { executable, args: [...PY_FLAGS, OBS_SCRIPT], env, sshOptions };
   },
   onState: state => {
     if (win && !win.isDestroyed()) win.webContents.send("obs:state", state);
@@ -382,9 +384,10 @@ function openSsh() {
   req.on("timeout", () => req.destroy(new Error("the server didn't answer")));
   req.end(body);
 }
-function showDevices() {
-  if (win && url) win.webContents.executeJavaScript('location.hash = "devices"').catch(() => {});
+function showPage(hash) {
+  if (win && url) win.webContents.executeJavaScript(`location.hash = ${JSON.stringify(hash)}`).catch(() => {});
 }
+function showDevices() { showPage("devices"); }
 
 ipcMain.handle("comfort:notify", (e, message) => {
   if (!fromUi(e) || typeof message !== "string" || message.length > 500) throw new Error("Invalid notification");
@@ -404,6 +407,28 @@ ipcMain.handle("comfort:notify", (e, message) => {
 // ---- Sign in with Meta (app/meta-signin.js, docs/meta-library.md) ----
 // The token goes from the sign-in window's own session straight to the server's
 // connect path; the page asks for it and only hears the server's answer.
+function getApi(apiPath, timeout = 15000) {
+  return new Promise((resolve, reject) => {
+    if (!url) return reject(new Error("Frame Control's server isn't running."));
+    const req = http.request(new URL(apiPath, url), {
+      method: "GET", timeout,
+      headers: { "X-Frame-UI": process.env.FRAME_UI_KEY || "1" },
+    }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => { text += c; });
+      res.on("end", () => {
+        let parsed = {};
+        try { parsed = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, data: parsed });
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("the server didn't answer")));
+    req.end();
+  });
+}
+
 function postApi(apiPath, body) {
   return new Promise((resolve, reject) => {
     if (!url) return reject(new Error("Frame Control's server isn't running."));
@@ -612,16 +637,42 @@ function toggleLoginItem() {
 }
 
 function createWindow(showOnReady = !process.argv.includes("--hidden") || !tray) {
+  const initialBounds = clampWindowBounds(
+    preferences.readWindowBounds(),
+    screen.getAllDisplays(),
+    screen.getPrimaryDisplay(),
+  );
   win = new BrowserWindow({
-    width: 1400, height: 950, minWidth: 760, minHeight: 560,
+    ...initialBounds, minWidth: MIN_WINDOW_BOUNDS.width, minHeight: MIN_WINDOW_BOUNDS.height,
     title: "Frame Control", backgroundColor: BG, show: false,
     ...(IS_MAC ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 18, y: 26 } }
                : { icon: path.join(__dirname, "build", "icon.png") }),
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false,
                       preload: path.join(__dirname, "preload.js") },
   });
+  let boundsTimer = null;
+  let lastNormalBounds = null;
+  const captureBounds = () => {
+    if (!win || win.isDestroyed() || win.isMinimized()) return;
+    if (!win.isMaximized() && !win.isFullScreen()) lastNormalBounds = win.getBounds();
+    else if (!lastNormalBounds && typeof win.getNormalBounds === "function") lastNormalBounds = win.getNormalBounds();
+  };
+  const saveBounds = () => {
+    if (boundsTimer) { clearTimeout(boundsTimer); boundsTimer = null; }
+    captureBounds();
+    if (!lastNormalBounds) return;
+    try { preferences.writeWindowBounds(lastNormalBounds); } catch {}
+  };
+  const scheduleSaveBounds = () => {
+    captureBounds();
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(saveBounds, 250);
+  };
+  win.on("resize", scheduleSaveBounds);
+  win.on("move", scheduleSaveBounds);
   win.once("ready-to-show", () => { if (showOnReady) win.show(); });
   win.on("close", (event) => {
+    saveBounds();
     if (!quitting && tray && loginItem.enabled()) { event.preventDefault(); win.hide(); }
   });
   if (CHROME_CSS) win.webContents.on("did-finish-load", () => win.webContents.insertCSS(CHROME_CSS));
@@ -639,7 +690,10 @@ function createWindow(showOnReady = !process.argv.includes("--hidden") || !tray)
   });
   // A reload or a new page must ask for links again before it gets any.
   win.webContents.on("did-start-loading", () => { linkPage = null; });
-  win.on("closed", () => { win = null; linkPage = null; });
+  win.on("closed", () => {
+    if (boundsTimer) { clearTimeout(boundsTimer); boundsTimer = null; }
+    win = null; linkPage = null;
+  });
   load();
 }
 
@@ -648,7 +702,7 @@ function createWindow(showOnReady = !process.argv.includes("--hidden") || !tray)
 // Developer Mode password there.
 async function runInTerminal(argv) {
   try {
-    const env = { ...process.env, PATH: await loginPath() };
+    const env = { ...process.env, PATH: await resolvePath() };
     const py = python || await findPython(env);
     if (!py) throw new Error(`Python 3.8 or later is needed. ${PYTHON_HELP}`);
     await run(py, [...PY_FLAGS, path.join(ROOT, "ui", "frame_host.py"), "terminal", "--", ...argv],
@@ -661,11 +715,9 @@ async function runInTerminal(argv) {
 // Set Up Connection for the headset in use (or another alias, from the Devices tab).
 async function setUpConnection(name = activeAlias()) {
   if (!ALIAS_RE.test(name)) return;
-  const alias = `FRAME_ALIAS=${name}`;
-  if (IS_MAC) return runInTerminal(["env", alias, "zsh", path.join(SCRIPTS, "connect.sh")]);
-  const py = python || await findPython({ ...process.env, PATH: await loginPath() });
+  const py = python || await findPython({ ...process.env, PATH: await resolvePath() });
   // --alias, since a new console on Windows (and some Linux terminals) doesn't get our environment.
-  runInTerminal([py || "python3", ...PY_FLAGS, path.join(ROOT, "ui", "frame_connect.py"), "--alias", name]);
+  return runInTerminal([py || "python3", ...PY_FLAGS, path.join(ROOT, "ui", "frame_connect.py"), "--alias", name]);
 }
 
 function buildMenu() {
@@ -690,7 +742,7 @@ function buildMenu() {
           submenu: devices.map(d => ({ label: d.name, type: "radio", checked: d.active,
                                        click: () => { if (win) win.webContents.send("use-device", d.id); } })),
         }] : []),
-        { label: "Devices…", accelerator: "CmdOrCtrl+5", click: showDevices },
+        { label: "Devices…", accelerator: "CmdOrCtrl+Shift+D", click: showDevices },
         { type: "separator" },
         { label: "Open in Browser", click: () => url && shell.openExternal(url) },
         { label: "Restart Server", click: () => win ? restartServer() : createWindow() },
@@ -701,6 +753,11 @@ function buildMenu() {
     {
       label: "View",
       submenu: [
+        { label: "Apps", accelerator: "CmdOrCtrl+1", click: () => showPage("apps") },
+        { label: "Games", accelerator: "CmdOrCtrl+2", click: () => showPage("games") },
+        { label: "Tools", accelerator: "CmdOrCtrl+3", click: () => showPage("tools") },
+        { label: "Settings", accelerator: "CmdOrCtrl+4", click: () => showPage("settings") },
+        { type: "separator" },
         { role: "reload" }, { role: "forceReload" }, { role: "toggleDevTools" },
         { type: "separator" },
         { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" },
@@ -714,10 +771,10 @@ function buildMenu() {
         ...(IS_MAC ? [] : [{ label: "Check for Updates…", click: () => checkForUpdate({ manual: true }) }]),
         { label: "Report a Problem…", click: () => {
           if (win && url && linkPage === win.webContents) win.webContents.send("report:open");
-          else shell.openExternal("https://frame-control.pages.dev/feedback/");  // the page isn't up
+          else shell.openExternal("https://framecontrol.fun/feedback/");  // the page isn't up
         } },
         { label: "Release Notes", click: () => shell.openExternal(updater.RELEASES) },
-        { label: "Project on GitHub", click: () => shell.openExternal("https://github.com/saphid/steam-frame") },
+        { label: "Project on GitHub", click: () => shell.openExternal("https://github.com/saphid/frame-control") },
       ],
     },
   ];

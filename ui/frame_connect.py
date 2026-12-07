@@ -2,9 +2,9 @@
 alias to ~/.ssh/config and get a key onto the headset. It first asks Valve's
 SteamOS devkit service (port 32000) to pair, which needs only a tap on the
 headset; if that service isn't there or says no, it copies the key over SSH,
-asking for the Developer Mode password once. The Linux and Windows twin of
-scripts/connect.sh (which the Mac app uses); same config block, so either can
-re-run over the other. Idempotent.
+asking for the Developer Mode password once. Cross-platform setup used on
+macOS, Linux, and Windows (same config block as scripts/connect.sh, so either
+can re-run over the other). Idempotent.
 
 Usage: python3 ui/frame_connect.py [--alias NAME] [HOST_OR_IP[:PORT]]
 Env:   FRAME_USER (default steamos), FRAME_ALIAS (default frame; --alias wins, for
@@ -258,15 +258,17 @@ def parse_avahi(text):
 
 
 def discover_devkit():
-    if shutil.which("dns-sd"):
+    dns_sd = shutil.which("dns-sd") or ("/usr/bin/dns-sd" if frame_host.MAC and os.access("/usr/bin/dns-sd", os.X_OK) else None)
+    if dns_sd:
         hosts = []
-        for name in parse_dns_sd_browse(run_for(["dns-sd", "-B", DEVKIT_SERVICE, "local."], 3))[:4]:
-            host = parse_dns_sd_resolve(run_for(["dns-sd", "-L", name, DEVKIT_SERVICE, "local."], 2))
+        for name in parse_dns_sd_browse(run_for([dns_sd, "-B", DEVKIT_SERVICE, "local."], 3))[:4]:
+            host = parse_dns_sd_resolve(run_for([dns_sd, "-L", name, DEVKIT_SERVICE, "local."], 2))
             if host and host not in hosts:
                 hosts.append(host)
         return hosts
-    if shutil.which("avahi-browse"):
-        return parse_avahi(run_for(["avahi-browse", "-rpt", DEVKIT_SERVICE], 5))
+    avahi = shutil.which("avahi-browse")
+    if avahi:
+        return parse_avahi(run_for([avahi, "-rpt", DEVKIT_SERVICE], 5))
     return []
 
 
@@ -349,7 +351,17 @@ class config_lock:
             raise
 
     def __exit__(self, *exc):
-        self.fh.close()  # closing releases the lock
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(self.fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        self.fh.close()
         return False
 
 
@@ -502,9 +514,11 @@ def main(argv):
         say("Could not reach the Frame over SSH.")
         say("SteamOS 0.5.6 stopped publishing .local names; use the IP shown in Quick Settings.")
         say("Check: Developer Mode on and a user password set; same network; no client isolation.")
+        if frame_host.MAC:
+            say("On macOS, also check System Settings > Privacy & Security > Local Network.")
         try:
             typed = input("Type the Frame's IP address (Quick Settings shows it), or press Enter to quit: ").strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             typed = ""
         if not typed:
             return 1
