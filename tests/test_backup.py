@@ -524,7 +524,7 @@ def fake_ssh(home, os_release):
     """Runs the headset-side command locally, as the Frame's python3 would."""
     def run(command, src=None, dst=None, timeout=None):
         argv = shlex.split(command)
-        assert argv[:2] == ['python3', '-c'], argv
+        assert argv[:2] in (['python3', '-c'], ['python3', '-']), argv
         data = src if isinstance(src, bytes) else src.read() if src is not None else b''
         env = dict(os.environ, FRAME_BACKUP_HOME=str(home), FRAME_BACKUP_OS_RELEASE=str(os_release))
         r = subprocess.run([sys.executable, *argv[1:]], input=data, capture_output=True, env=env)
@@ -1042,6 +1042,38 @@ class Hardening(unittest.TestCase):
         with patch.object(remote.subprocess, 'call', side_effect=subprocess.TimeoutExpired(['pgrep'], 5)) as call:
             self.assertFalse(remote._running('gamescope'))
         self.assertEqual(call.call_args.kwargs.get('timeout'), 5)
+
+    def test_remote_transport_uses_stdin_when_free_and_compressed_bootstrap_with_payload(self):
+        calls = []
+
+        def fake(command, src=None, dst=None, timeout=1800):
+            calls.append((command, src))
+            return b'{"ok": true}'
+
+        with patch.object(backup, '_ssh', side_effect=fake):
+            self.assertEqual(backup.remote_json('plan'), {'ok': True})
+            self.assertEqual(backup.remote_json('session'), {'ok': True})
+            self.assertEqual(backup.remote_json('check', src=b'{"parts": []}'), {'ok': True})
+            self.assertEqual(backup.remote_json('restore', 'saves:1234', '20261207-120000', src=io.BytesIO(b'tar')),
+                             {'ok': True})
+
+        self.assertEqual(shlex.split(calls[0][0]), ['python3', '-', 'plan'])
+        self.assertIn(b'def plan():', calls[0][1])
+        self.assertEqual(shlex.split(calls[1][0]), ['python3', '-', 'session'])
+        self.assertIn(b'def session():', calls[1][1])
+
+        check_argv = shlex.split(calls[2][0])
+        self.assertEqual(check_argv[:2], ['python3', '-c'])
+        self.assertEqual(check_argv[3:], ['check'])
+        self.assertIn('zlib.decompress', check_argv[2])
+        self.assertEqual(calls[2][1], b'{"parts": []}')
+        self.assertLess(len(calls[2][0]), 16384)
+
+        restore_argv = shlex.split(calls[3][0])
+        self.assertEqual(restore_argv[:2], ['python3', '-c'])
+        self.assertEqual(restore_argv[3:], ['restore', 'saves:1234', '20261207-120000'])
+        self.assertIn('zlib.decompress', restore_argv[2])
+        self.assertLess(len(calls[3][0]), 16384)
 
 
 if __name__ == '__main__':

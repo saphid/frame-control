@@ -163,7 +163,7 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 # install's clean-up) to the other headset.
 _work_lock = threading.Lock()
 _work = [0]
-NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue"}
+NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue", "/api/job/cancel"}
 
 
 @contextlib.contextmanager
@@ -365,30 +365,105 @@ def _new_job_locked(label, job_id=None, **fields):
     return job
 
 
-def _run_job(job, label, work, progress):
-    def report(stage, percent=None):
+class JobCancelled(Exception):
+    """Raised by a cancellable background job after stopping its work and cleaning up."""
+
+
+class _CancelHandle:
+    """Thread-safe cancellation signal and cleanup hooks for a background job."""
+
+    def __init__(self, event, lock):
+        self._event = event
+        self._lock = lock
+        self._hooks = []
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def check(self):
+        if self._event.is_set():
+            raise JobCancelled()
+
+    def on_cancel(self, fn):
+        """Register fn() to run when cancelled, or right away if already cancelled."""
+        run_now = False
+        with self._lock:
+            if self._event.is_set():
+                run_now = True
+            else:
+                self._hooks.append(fn)
+        if run_now:
+            try:
+                fn()
+            except Exception:
+                pass
+        return fn
+
+    def clear_hook(self, fn):
+        with self._lock:
+            try:
+                self._hooks.remove(fn)
+            except ValueError:
+                pass
+
+    def trigger(self):
+        with self._lock:
+            self._event.set()
+            hooks = list(self._hooks)
+            self._hooks.clear()
+        for fn in hooks:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _run_job(job, label, work, progress, cancel=None):
+    def report(stage, percent=None, **extra):
         with _jobs_lock:
-            _jobs[job].update(stage=stage, percent=percent)
+            entry = _jobs.get(job)
+            if not entry or entry.get("done"):
+                return
+            entry.update(stage=stage, percent=percent, **extra)
 
     fields = {}
     try:
-        result = work(report) if progress else work()
-        fields = {"message": result.get("message") or f"{label}: done", "result": result}
+        if progress and cancel is not None:
+            result = work(report, cancel)
+        elif progress:
+            result = work(report)
+        elif cancel is not None:
+            result = work(cancel)
+        else:
+            result = work()
+        if cancel is not None and cancel.is_set():
+            fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
+        else:
+            fields = {"message": result.get("message") or f"{label}: done", "result": result}
+    except JobCancelled:
+        fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
     except (Failure, frame_android.FrameError) as e:
-        fields = {"error": unreachable(str(e)) or str(e)}
-        frame_telemetry.diagnostic(f"job {label.split()[0]}", e)
+        if cancel is not None and cancel.is_set():
+            fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
+        else:
+            fields = {"error": unreachable(str(e)) or str(e)}
+            frame_telemetry.diagnostic(f"job {label.split()[0]}", e)
     except SourceError as e:  # already user-readable, and about a store, not the Frame
         fields = {"error": str(e)}
     except Exception as e:
-        fields = {"error": f"{type(e).__name__}: {e}"}
-        frame_telemetry.diagnostic(f"job {label.split()[0]}", e)
+        if cancel is not None and cancel.is_set():
+            fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
+        else:
+            fields = {"error": f"{type(e).__name__}: {e}"}
+            frame_telemetry.diagnostic(f"job {label.split()[0]}", e)
     finally:
         with _jobs_lock:
-            _jobs[job].update(fields, done=True, time=time.time())
+            _jobs[job].update(fields, done=True, cancelling=False, time=time.time())
 
 
-def start_job(label, work, progress=False, *, request_id=None, request=None):
+def start_job(label, work, progress=False, *, cancellable=False, request_id=None, request=None):
     """Run work() in the background. It returns a dict with a "message"."""
+    cancel = _CancelHandle(threading.Event(), _jobs_lock) if cancellable else None
     with _jobs_lock:
         if request_id is not None:
             _prune_jobs_locked()
@@ -397,10 +472,15 @@ def start_job(label, work, progress=False, *, request_id=None, request=None):
                 if existing.get('_request') != request:
                     raise Failure('This plugin request ID was already used for a different change', 409)
                 return {"message": f"{label}…", "job": request_id}
-        job = _new_job_locked(label, job_id=request_id,
-                              **({'_request': request} if request_id is not None else {}))
+        extra = {}
+        if request_id is not None:
+            extra['_request'] = request
+        if cancellable:
+            extra['cancellable'] = True
+            extra['_cancel'] = cancel
+        job = _new_job_locked(label, job_id=request_id, **extra)
     try:
-        busy_thread(_run_job, job, label, work, progress).start()
+        busy_thread(_run_job, job, label, work, progress, cancel).start()
     except Exception as error:
         # The panel reserves its request ID before POSTing. Retain a terminal
         # result for Check result instead of an unstarted job that runs forever.
@@ -408,7 +488,33 @@ def start_job(label, work, progress=False, *, request_id=None, request=None):
             _jobs[job].update(error=f'Could not start background job: {error}',
                               done=True, time=time.time())
         raise
-    return {"message": f"{label}…", "job": job}
+    reply = {"message": f"{label}…", "job": job}
+    if cancellable:
+        reply["cancellable"] = True
+    return reply
+
+
+def cancel_job(body):
+    """POST /api/job/cancel {"job": id}: stop a running cancellable background job."""
+    job_id = body.get("job")
+    if not isinstance(job_id, str) or not job_id:
+        raise Failure("missing job id", 400)
+    with _jobs_lock:
+        entry = _jobs.get(job_id)
+        if not entry:
+            raise Failure("no such job (the app may have restarted)", 404)
+        if not entry.get("cancellable"):
+            raise Failure("this job cannot be cancelled", 409)
+        if entry.get("done"):
+            if entry.get("cancelled"):
+                return {"message": entry.get("message") or f"Cancelled {entry['label']}", "cancelled": True}
+            raise Failure("this job has already finished", 409)
+        entry["cancelling"] = True
+        handle = entry.get("_cancel")
+        label = entry["label"]
+    if handle:
+        handle.trigger()
+    return {"message": f"Cancelling {label}…", "cancelled": True}
 
 
 # ---- The install queue: Android games and apps, one after another ----------
@@ -499,7 +605,7 @@ def queue_action(body):
 def job_status(query):
     with _jobs_lock:
         job = _jobs.get((parse_qs(query).get("id") or [""])[0])
-        snapshot = job and {k: v for k, v in job.items() if k not in ("time", "_request")}
+        snapshot = job and {k: v for k, v in job.items() if k != "time" and not k.startswith("_")}
     if not snapshot:
         raise Failure("no such job (the app may have restarted)", 404)
     return snapshot
@@ -3461,10 +3567,27 @@ def backup_action(body):
 _MEDIA_LOCK = threading.Lock()
 
 
+def _validate_media_name(name):
+    # Validate the format, but leave layout selection until playback (ffprobe
+    # can then read metadata on the Frame, where it is installed).
+    frame_media.plan(name, "mono")
+    if name.startswith(".") or "\\" in name:
+        raise Failure("Rename the file: media names can't start with a dot or contain a backslash", 400)
+
+
 def media(body):
     action = body.get("action")
+    if action == "copy-local":
+        path = _validate_local_file(body)
+        _validate_media_name(path.name)
+
+        def work(report, cancel):
+            ensure_master()
+            return push_media(path, report=report, cancel=cancel)
+
+        return start_job(f"Send {path.name}", work, progress=True, cancellable=True)
     if action not in ("list", "status", "play", "stop"):
-        raise Failure("Media action must be list, status, play or stop", 400)
+        raise Failure("Media action must be list, status, play, stop or copy-local", 400)
     if action == "play":
         identity = body.get("id")
         if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}/[^/\\\x00]+", identity):
@@ -3516,23 +3639,22 @@ for name, source in json.load(sys.stdin).items():
         return data
 
 
-def push_media(path):
-    # Validate the format, but leave layout selection until playback (ffprobe
-    # can then read metadata on the Frame, where it is installed).
+def push_media(path, *, report=None, cancel=None):
     name = Path(path).name
-    frame_media.plan(name, "mono")
-    if name.startswith(".") or "\\" in name:
-        raise Failure("Rename the file: media names can't start with a dot or contain a backslash", 400)
+    _validate_media_name(name)
     token = secrets.token_hex(16)
     dest = "Videos/FrameControl/" + token + "/"
     ssh("mkdir -p ~/" + dest)
     try:
-        push_file(path, dest)
-    except Exception:
+        if report is None and cancel is None:
+            push_file(path, dest)
+        else:
+            push_file(path, dest, report=report, cancel=cancel)
+    except BaseException:
         try:
-            ssh("rm -rf ~/" + dest)
+            ssh("rm -rf ~/" + dest, timeout=15)
         except Exception:
-            pass  # keep the copy error; an empty folder isn't listed as media
+            pass  # keep the copy/cancel error; an empty folder isn't listed as media
         raise
     return {"message": "Media sent. Choose its layout and press Play.",
             "id": token + "/" + name}
@@ -3786,13 +3908,14 @@ def power_action(body):
             raise Failure(str(exc), 409) from exc
 
 
-def transfer_local(body):
-    """Copy a desktop-selected file without a second, size-limited HTTP upload to /tmp."""
+def _validate_local_file(body):
+    """Validate a desktop-selected local file path before starting a direct SSH copy."""
     if os.environ.get("FRAME_CONTROL_APP") != "1":
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
-    if body.get("action") != "copy-local" or not isinstance(body.get("path"), str) or "\x00" in body["path"]:
+    raw = body.get("path")
+    if not isinstance(raw, str) or "\x00" in raw:
         raise Failure("Choose a file on this computer", 400)
-    path = Path(body["path"])
+    path = Path(raw)
     if not path.is_absolute() or not path.name or path.name.startswith("."):
         raise Failure("Choose a regular file with a visible name", 400)
     try:
@@ -3801,13 +3924,29 @@ def transfer_local(body):
         raise Failure("That file is no longer available on this computer", 400) from None
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
         raise Failure("Choose a nonempty regular file", 400)
-    return {"message": push_file(path)}
+    return path
+
+
+def transfer_local(body):
+    """Copy a desktop-selected file without a second, size-limited HTTP upload to /tmp."""
+    if os.environ.get("FRAME_CONTROL_APP") != "1":
+        raise Failure("Direct file copy needs the Frame Control desktop app", 403)
+    if body.get("action") != "copy-local":
+        raise Failure("Choose a file on this computer", 400)
+    path = _validate_local_file(body)
+
+    def work(report, cancel):
+        ensure_master()
+        return {"message": push_file(path, report=report, cancel=cancel)}
+
+    return start_job(f"Copy {path.name} to ~/Downloads", work, progress=True, cancellable=True)
 
 
 POST = {
     "/api/nxnative": nxnative_action,
     "/api/steam-pipewire": steam_pipewire_action,
     "/api/transfer": transfer_local,
+    "/api/job/cancel": cancel_job,
     "/api/power": power_action,
     "/api/android/backup": android_backup, "/api/backup": backup_action,
     "/api/decky": decky,
@@ -3921,29 +4060,344 @@ def _next_chunk(chunks, timeout):
         return b""
 
 
-def push_file(path, dest="Downloads/"):
-    """Copy a file to the Frame (as scripts/push.sh): rsync where both ends have it, else scp."""
-    name = Path(path).name
+_RSYNC_PROGRESS = re.compile(r"^\s*([0-9][0-9,._]*)\s+(\d{1,3})%(?:\s+(\S+))?")
+_rsync_progress2_cache = {}
+_PUSH_STREAM_CHUNK = 256 * 1024
+
+
+def _human_bytes(n):
+    value = float(max(0, n))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{int(n)} B"
+
+
+def _push_timeout(total_bytes):
     # A large file can legitimately take more than an hour over Wi-Fi. Keep a
     # finite deadline, but allow roughly one MiB/s plus startup time.
+    return max(3600, min(24 * 3600, int(total_bytes / (1 << 20)) + 600))
+
+
+def _rsync_supports_progress2(rsync_exe):
+    cached = _rsync_progress2_cache.get(rsync_exe)
+    if cached is not None:
+        return cached
     try:
-        timeout = max(3600, min(24 * 3600, int(Path(path).stat().st_size / (1 << 20)) + 600))
+        r = subprocess.run([rsync_exe, "--info=help"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=5)
+        supported = r.returncode == 0 and "PROGRESS" in (r.stdout or "").upper()
+    except (OSError, subprocess.TimeoutExpired):
+        supported = False
+    _rsync_progress2_cache[rsync_exe] = supported
+    return supported
+
+
+def _stop_proc(proc):
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _kill_proc(proc):
+    _stop_proc(proc)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+
+def _cleanup_remote_part(remote_part_q):
+    try:
+        ssh(f"rm -f -- {remote_part_q}", timeout=15)
+    except Exception:
+        pass
+
+
+def _progress_emitter(report, name, total_bytes):
+    last_time = [0.0]
+    last_pct = [-1.0]
+
+    def emit(sent, pct, *, force=False):
+        if report is None:
+            return
+        now = time.monotonic()
+        sent = max(0, min(int(sent), total_bytes)) if total_bytes > 0 else max(0, int(sent))
+        pct = max(0.0, min(100.0, float(pct)))
+        if not force and now - last_time[0] < 0.2 and abs(pct - last_pct[0]) < 0.5:
+            return
+        last_time[0] = now
+        last_pct[0] = pct
+        stage = (f"Copied {name}" if force and pct >= 100.0
+                 else f"Copying {name} ({_human_bytes(sent)} / {_human_bytes(total_bytes)})")
+        report(stage, round(pct, 1), bytes_sent=sent, bytes_total=total_bytes)
+
+    return emit
+
+
+def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel):
+    nonce = secrets.token_hex(6)
+    # Pure ASCII temp name avoids both NAME_MAX overflow on long filenames and
+    # rsync --secluded-args vs remote-shell quoting differences.
+    remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
+    dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
+    remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
+    remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
+    if cancel:
+        cancel.check()
+    ssh(f"mkdir -p -- {dest_dir_q}", timeout=30)
+    if cancel:
+        cancel.check()
+    argv = ["rsync", "-a", "--inplace", "--no-human-readable", "--info=progress2",
+            "-e", shlex.join(SSH), str(path), f"{FRAME}:{remote_part}"]
+    deadline = time.monotonic() + timeout
+    errors = tempfile.TemporaryFile()
+    proc = None
+    stop_hook = None
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
+        _live_tunnels.add(proc)
+        if cancel:
+            stop_hook = cancel.on_cancel(lambda p=proc: _stop_proc(p))
+        emit(0, 0, force=True)
+        chunks = _pipe_reader(proc.stdout)
+        buf = ""
+        while True:
+            if cancel and cancel.is_set():
+                _kill_proc(proc)
+                _cleanup_remote_part(remote_part_q)
+                raise JobCancelled()
+            if time.monotonic() > deadline:
+                _kill_proc(proc)
+                _cleanup_remote_part(remote_part_q)
+                raise Failure(f"Copying {name} timed out")
+            try:
+                chunk = chunks.get(timeout=0.25)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    try:
+                        chunk = chunks.get_nowait()
+                    except queue.Empty:
+                        break
+                else:
+                    continue
+            if not chunk:
+                break
+            buf += chunk.decode("utf-8", errors="replace")
+            parts = re.split(r"[\r\n]+", buf)
+            buf = parts.pop()
+            for segment in parts:
+                m = _RSYNC_PROGRESS.match(segment)
+                if m:
+                    sent = int(re.sub(r"[,._]", "", m.group(1)))
+                    pct = min(99.9, float(int(m.group(2))))
+                    emit(sent, pct)
+        if buf:
+            m = _RSYNC_PROGRESS.match(buf)
+            if m:
+                sent = int(re.sub(r"[,._]", "", m.group(1)))
+                pct = min(99.9, float(int(m.group(2))))
+                emit(sent, pct)
+        while proc.poll() is None:
+            if cancel and cancel.is_set():
+                _kill_proc(proc)
+                _cleanup_remote_part(remote_part_q)
+                raise JobCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_proc(proc)
+                _cleanup_remote_part(remote_part_q)
+                raise Failure(f"Copying {name} timed out")
+            try:
+                proc.wait(timeout=min(0.25, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+        errors.seek(0)
+        stderr_text = errors.read().decode("utf-8", errors="replace")
+        if cancel and cancel.is_set():
+            _cleanup_remote_part(remote_part_q)
+            raise JobCancelled()
+        if proc.returncode != 0:
+            _cleanup_remote_part(remote_part_q)
+            raise openssh_failure("rsync", subprocess.CompletedProcess(argv, proc.returncode, "", stderr_text))
+    finally:
+        if stop_hook is not None and cancel is not None:
+            cancel.clear_hook(stop_hook)
+        if proc is not None:
+            if proc.poll() is None:
+                _kill_proc(proc)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            _live_tunnels.discard(proc)
+        try:
+            errors.close()
+        except OSError:
+            pass
+    if cancel and cancel.is_set():
+        _cleanup_remote_part(remote_part_q)
+        raise JobCancelled()
+    try:
+        ssh(f"mv -f -- {remote_part_q} {remote_final_q}", timeout=60)
+    except BaseException:
+        _cleanup_remote_part(remote_part_q)
+        raise
+    emit(total_bytes, 100, force=True)
+    return f"Sent {name} to ~/{dest}"
+
+
+def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel):
+    dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
+    remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
+    for attempt in range(2):
+        if cancel:
+            cancel.check()
+        alias = FRAME
+        route_gen = LINK.gen if LINK else None
+        nonce = secrets.token_hex(6)
+        remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
+        remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
+        # Verify exact byte count before atomic rename so a dropped or cancelled stream
+        # never publishes a truncated file at the final path.
+        remote_cmd = (
+            f"set -eu; mkdir -p -- {dest_dir_q}; "
+            f"part={remote_part_q}; final={remote_final_q}; "
+            f"trap 'rm -f -- \"$part\"' EXIT; "
+            f"cat > \"$part\"; "
+            f"test \"$(wc -c < \"$part\")\" -eq {total_bytes}; "
+            f"mv -f -- \"$part\" \"$final\"; "
+            f"trap - EXIT"
+        )
+        argv = [*SSH, FRAME, remote_cmd]
+        deadline = time.monotonic() + timeout
+        try:
+            src = open(path, "rb")
+        except OSError:
+            raise Failure(f"{name} is no longer available on this computer", 400) from None
+        errors = tempfile.TemporaryFile()
+        proc = None
+        stop_hook = None
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
+            _live_tunnels.add(proc)
+            if cancel:
+                stop_hook = cancel.on_cancel(lambda p=proc: _stop_proc(p))
+            emit(0, 0, force=True)
+            sent = 0
+            while True:
+                if cancel and cancel.is_set():
+                    _kill_proc(proc)
+                    _cleanup_remote_part(remote_part_q)
+                    raise JobCancelled()
+                if time.monotonic() > deadline:
+                    _kill_proc(proc)
+                    _cleanup_remote_part(remote_part_q)
+                    raise Failure(f"Copying {name} timed out")
+                chunk = src.read(_PUSH_STREAM_CHUNK)
+                if not chunk:
+                    break
+                try:
+                    proc.stdin.write(chunk)
+                except (BrokenPipeError, OSError):
+                    break
+                sent += len(chunk)
+                pct = min(99.9, round(100.0 * sent / total_bytes, 1)) if total_bytes > 0 else 99.9
+                emit(sent, pct)
+            if cancel and cancel.is_set():
+                _kill_proc(proc)
+                _cleanup_remote_part(remote_part_q)
+                raise JobCancelled()
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+            while proc.poll() is None:
+                if cancel and cancel.is_set():
+                    _kill_proc(proc)
+                    _cleanup_remote_part(remote_part_q)
+                    raise JobCancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _kill_proc(proc)
+                    _cleanup_remote_part(remote_part_q)
+                    raise Failure(f"Copying {name} timed out")
+                try:
+                    proc.wait(timeout=min(0.25, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+            errors.seek(0)
+            stderr_text = errors.read().decode("utf-8", errors="replace")
+            if cancel and cancel.is_set():
+                _cleanup_remote_part(remote_part_q)
+                raise JobCancelled()
+            if proc.returncode == 0:
+                emit(total_bytes, 100, force=True)
+                return f"Sent {name} to ~/{dest}"
+            result = subprocess.CompletedProcess(argv, proc.returncode, "", stderr_text)
+            if attempt == 0 and _retryable_windows_ssh(result):
+                if LINK:
+                    LINK.lost(strip_ansi(stderr_text or "The connection dropped"), route_gen)
+                    ensure_master()
+                if FRAME == alias:
+                    continue
+            raise openssh_failure("ssh", result)
+        finally:
+            if stop_hook is not None and cancel is not None:
+                cancel.clear_hook(stop_hook)
+            try:
+                src.close()
+            except OSError:
+                pass
+            if proc is not None:
+                if proc.poll() is None:
+                    _kill_proc(proc)
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                _live_tunnels.discard(proc)
+            try:
+                errors.close()
+            except OSError:
+                pass
+
+
+def push_file(path, dest="Downloads/", *, report=None, cancel=None):
+    """Copy a file to the Frame with live progress, atomic .part rename, and cancellation."""
+    path = Path(path)
+    name = path.name
+    if cancel:
+        cancel.check()
+    try:
+        total_bytes = path.stat().st_size
     except OSError:
         raise Failure(f"{name} is no longer available on this computer", 400) from None
-    try:
-        # Not on Windows: a Windows rsync (cwRsync, MSYS2) wouldn't take our POSIX -e quoting.
-        if not frame_host.WINDOWS and shutil.which("rsync") and ssh("command -v rsync >/dev/null && echo yes || true").strip() == "yes":
-            tool, cmd = "rsync", lambda: ["rsync", "-a", "-e", shlex.join(SSH), str(path), f"{FRAME}:{shlex.quote(dest)}"]
-        else:
-            # Modern scp uses SFTP, so the remote path isn't parsed by a shell.
-            tool, cmd = "scp", lambda: ["scp", *SSH[1:], "-r", str(path), f"{FRAME}:{dest}"]
-        r = _run_retryable_ssh(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                               encoding="utf-8", errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Failure(f"Copying {name} timed out")
-    if r.returncode != 0:
-        raise openssh_failure(tool, r)
-    return f"Sent {name} to ~/{dest}"
+    timeout = _push_timeout(total_bytes)
+    dest_dir = dest.rstrip("/")
+    remote_final = f"{dest_dir}/{name}" if dest_dir else name
+    emit = _progress_emitter(report, name, total_bytes)
+    # Not on Windows: a Windows rsync (cwRsync, MSYS2) wouldn't take our POSIX -e quoting.
+    rsync_exe = None if frame_host.WINDOWS else shutil.which("rsync")
+    use_rsync = (bool(rsync_exe)
+                 and _rsync_supports_progress2(rsync_exe)
+                 and ssh("command -v rsync >/dev/null && echo yes || true").strip() == "yes")
+    if use_rsync:
+        return _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
+    return _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
 
 
 class ClientGone(Exception):

@@ -291,6 +291,12 @@ class ServerGuards(unittest.TestCase):
     def test_direct_local_transfer_is_desktop_only(self):
         status, payload = self.post("/api/transfer", {"action": "copy-local", "path": "/tmp/a.bin"})
         self.assertEqual(status, 403, payload)
+        status, payload = self.post("/api/media", {"action": "copy-local", "path": "/tmp/a_SBS.mp4"})
+        self.assertEqual(status, 403, payload)
+
+    def test_job_cancel_validation(self):
+        self.assertEqual(self.post("/api/job/cancel", {})[0], 400)
+        self.assertEqual(self.post("/api/job/cancel", {"job": "missing-id"})[0], 404)
 
     def test_oversized_browser_upload_rejected_without_reading_body(self):
         status, _, payload = self.request("POST", "/api/upload", b"",
@@ -1116,6 +1122,12 @@ class ServerHardeningTests(unittest.TestCase):
             with self.assertRaises(s.Failure) as te:
                 s.transfer_local({"action": "copy-local", "path": "/tmp/bad\x00file.bin"})
             self.assertEqual(te.exception.status, 400)
+
+        # 9. cancel_job rejects non-cancellable and already-finished jobs with 409
+        started = s.start_job("Non-cancellable", lambda: {"message": "ok"})
+        with self.assertRaises(s.Failure) as ce:
+            s.cancel_job({"job": started["job"]})
+        self.assertEqual(ce.exception.status, 409)
 
 
 if __name__ == "__main__":

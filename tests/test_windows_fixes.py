@@ -213,5 +213,64 @@ class LinkLocalZone(unittest.TestCase):
         self.assertEqual(self.probe(False), "fe80::1%wireless_32768")
 
 
+class WindowsArgvBudget(unittest.TestCase):
+    """Keep every SSH remote command well below Windows' 32,767-char CreateProcessW limit."""
+
+    BUDGET = 16384
+
+    def _windows_cmdline_len(self, ssh_opts, remote_cmd):
+        return len(subprocess.list2cmdline(["ssh", *ssh_opts, "frame", remote_cmd]))
+
+    def test_ssh_remote_commands_stay_within_windows_argv_budget(self):
+        import frame_android as android
+        import frame_android_data as android_data
+        import frame_backup as backup
+        import server
+
+        ssh_opts = list(server.SSH[1:])
+        backup_opts = list(android.SSH_OPTS)
+
+        commands = [
+            ("frame_backup plan (stdin)", backup_opts, backup.remote_command("plan", via_stdin=True)),
+            ("frame_backup pack (stdin)", backup_opts, backup.remote_command("pack", "saves:1234", via_stdin=True)),
+            ("frame_backup session (stdin)", backup_opts, backup.remote_command("session", via_stdin=True)),
+            ("frame_backup check (bootstrap)", backup_opts, backup.remote_command("check")),
+            ("frame_backup restore (bootstrap)", backup_opts,
+             backup.remote_command("restore", "saves:1234", "20261207-120000")),
+            ("InputAgent.command()", ssh_opts,
+             server.InputAgent().command("/home/deck/.local/share/frame-control/kdeconnect/incoming/0123456789abcdef")),
+            ("TouchAgent.command()", ssh_opts, server.TouchAgent().command()),
+            ("frame_android_data backup", backup_opts,
+             android_data._data_command("backup", {"package": "com.example.game", "instance": 1})),
+            ("frame_android_data restore", backup_opts,
+             android_data._data_command("restore", {"package": "com.example.game", "instance": 1})),
+        ]
+        for label, opts, remote_cmd in commands:
+            with self.subTest(command=label):
+                size = self._windows_cmdline_len(opts, remote_cmd)
+                self.assertLess(size, self.BUDGET, f"{label} is {size} chars (budget {self.BUDGET})")
+
+    def test_every_inline_python_dash_c_ssh_site_is_audited(self):
+        """Fail if a new ui/*.py introduces an un-audited inline `python3 -c` SSH command."""
+        import re
+
+        pattern = re.compile(r"python3(?:\s+-[A-Za-z]+)*\s+-c\b|'python3'\s*,\s*(?:'-[A-Za-z]+'\s*,\s*)*'-c'|\"python3\"\s*,\s*(?:\"-[A-Za-z]+\"\s*,\s*)*\"-c\"")
+        audited = {
+            "frame_android_data.py",
+            "frame_backup.py",
+            "frame_backup_remote.py",  # comment/docstring only
+            "server.py",
+        }
+        found = {}
+        for path in sorted((ROOT / "ui").glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            matches = [i + 1 for i, line in enumerate(text.splitlines()) if pattern.search(line)]
+            if matches:
+                found[path.name] = matches
+        unexpected = set(found) - audited
+        self.assertEqual(unexpected, set(),
+                         f"New inline python3 -c site(s) in {unexpected}: add them to WindowsArgvBudget!")
+
+
 if __name__ == "__main__":
     unittest.main()
