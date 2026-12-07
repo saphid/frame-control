@@ -28,7 +28,7 @@ if _HERE_DIR not in sys.path:
 import frame_host  # noqa: E402
 import frame_touch  # noqa: E402
 import server_ssh  # noqa: E402
-from server_ssh import Failure, HERE, _Binding  # noqa: E402
+from server_ssh import Failure, _Binding  # noqa: E402
 
 _binding = _Binding(globals(), fallback=server_ssh)
 _get = _binding.get
@@ -38,6 +38,12 @@ _set = _binding.set
 def bind(module):
     """Bind this module's dynamic hook lookups to the `server` facade module."""
     _binding.bind(module)
+
+
+def __getattr__(name):
+    if name == "HERE":
+        return server_ssh.HERE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ---- Headset desktop clipboard (Klipper over D-Bus) ------------------------
@@ -233,7 +239,7 @@ def input_client():
 
 
 # KDE Connect for the Frame, as Frame Control ships it (frame/kdeconnect/NOTICE.md).
-KDECONNECT = HERE.parent / "frame" / "kdeconnect"
+KDECONNECT = server_ssh.HERE.parent / "frame" / "kdeconnect"
 KDECONNECT_HOME = ".local/share/frame-control/kdeconnect"
 
 
@@ -933,3 +939,10 @@ def remote_touch(body):
         raise Failure(f"events must be a list of at most {batch_limit}", 400)
     validate = _get("touch_event")
     return _get("_touch").send([validate(e) for e in events])
+
+
+def _on_route_change():
+    _get("reset_pad_route")()
+
+
+server_ssh.register_route_hook(_on_route_change)

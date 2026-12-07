@@ -23,7 +23,7 @@ if _HERE_DIR not in sys.path:
 import frame_android  # noqa: E402
 import frame_host  # noqa: E402
 import server_ssh  # noqa: E402
-from server_ssh import Failure, _Binding, _live_tunnels  # noqa: E402
+from server_ssh import Failure, _Binding  # noqa: E402
 
 _binding = _Binding(globals(), fallback=server_ssh)
 _get = _binding.get
@@ -32,6 +32,12 @@ _get = _binding.get
 def bind(module):
     """Bind this module's dynamic hook lookups to the `server` facade module."""
     _binding.bind(module)
+
+
+def __getattr__(name):
+    if name == "_live_tunnels":
+        return server_ssh._live_tunnels
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 ADB_PORTS = range(5555, 5600)

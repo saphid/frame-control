@@ -5,6 +5,7 @@ monkeypatches on `server.<attr>` continue to apply seamlessly, while also
 supporting direct standalone imports.
 """
 import contextlib
+import math
 import os
 import queue
 import re
@@ -35,6 +36,21 @@ import frame_link  # noqa: E402
 import frame_telemetry  # noqa: E402
 
 _MISSING = object()
+_VALUE_TYPES = (int, float, str, bool)
+
+
+def _same_value(a, b):
+    """Compare binding values safely: identity for objects, value equality for exact primitives."""
+    if a is b:
+        return True
+    ta = type(a)
+    if ta is type(b) and ta in _VALUE_TYPES:
+        if ta is float:
+            if math.isnan(a) and math.isnan(b):
+                return True
+            return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+        return a == b
+    return False
 
 
 class _Binding:
@@ -75,10 +91,10 @@ class _Binding:
             if lval is _MISSING:
                 raise AttributeError(name)
             return lval
-        if lval is _MISSING or sval is lval:
+        if lval is _MISSING or _same_value(sval, lval):
             return sval
         last = self._synced.get(name, _MISSING)
-        if sval is not last:
+        if not _same_value(sval, last):
             return sval
         return lval
 
@@ -89,16 +105,24 @@ class _Binding:
             return default
 
     def set(self, name, value):
-        if name in self._ns:
-            self._ns[name] = value
-            self._synced[name] = value
-        elif self._fallback is not None and hasattr(self._fallback, name):
+        if name not in self._ns and self._fallback is not None and hasattr(self._fallback, name):
             self._fallback._binding.set(name, value)
             return
-        else:
-            self._synced[name] = value
-        if self._bound is not None:
-            setattr(self._bound, name, value)
+        bound = self._bound
+        if bound is not None:
+            sval = getattr(bound, name, _MISSING)
+            last = self._synced.get(name, _MISSING)
+            if sval is not _MISSING and last is not _MISSING and not _same_value(sval, last):
+                # `bound` is monkeypatched away from the synced baseline: keep the
+                # write isolated to `bound` so exiting the patch restores both cleanly.
+                setattr(bound, name, value)
+                return
+            # Update `bound` before `_ns` and `_synced` so concurrent lock-free
+            # readers observe monotonic old -> new -> new -> new without flicker.
+            setattr(bound, name, value)
+        if name in self._ns:
+            self._ns[name] = value
+        self._synced[name] = value
 
 
 _binding = _Binding(globals())
@@ -156,6 +180,15 @@ _route_lock = threading.RLock()
 # to terminate if the server stops mid-request.
 _live_tunnels = set()
 
+# Callbacks notified under `_route_lock` when `route()` switches to a different headset.
+_route_hooks = []
+
+
+def register_route_hook(fn):
+    """Register a callback invoked when `route()` switches to a different headset."""
+    if fn not in _route_hooks:
+        _route_hooks.append(fn)
+
 
 def route(alias, host_opts):
     """Point every ssh, scp and rsync at `alias` with `host_opts` (frame_link calls this
@@ -167,9 +200,8 @@ def route(alias, host_opts):
             power = _get_optional("_power")
             if power:
                 power.stop('Headset switched; received samples retained for the previous headset')
-            reset_pad = _get_optional("reset_pad_route")
-            if reset_pad:
-                reset_pad()  # cancel queued input and both agents before publishing the new route
+            for hook in list(_get("_route_hooks")):
+                hook()  # e.g. cancel queued input and both agents before publishing the new route
             _get("frame_catalog")._env.clear()  # the SteamOS and Lepton builds reports record are per headset
         _set("FRAME", alias)
         fa = _get("frame_android")
@@ -470,7 +502,7 @@ def start_job(label, work, progress=False, *, cancellable=False, request_id=None
             extra['_cancel'] = cancel
         job = _new_job_locked(label, job_id=request_id, **extra)
     try:
-        _get("busy_thread")(_run_job, job, label, work, progress, cancel).start()
+        _get("busy_thread")(_get("_run_job"), job, label, work, progress, cancel).start()
     except Exception as error:
         # The panel reserves its request ID before POSTing. Retain a terminal
         # result for Check result instead of an unstarted job that runs forever.
@@ -548,7 +580,7 @@ def queue_job(label, work, progress=False):
         start, qs["worker"] = not qs["worker"], True
     if start:
         try:
-            _get("threading").Thread(target=_drain_queue, daemon=True).start()
+            _get("threading").Thread(target=_get("_drain_queue"), daemon=True).start()
         except Exception as error:
             with jobs_lock:
                 q[:] = [item for item in q if item[0] != job]
@@ -579,7 +611,7 @@ def _drain_queue():
         def guarded(*report, work=work, device=device):
             with _get("working")(device):  # refused if the app switched headsets since it was queued
                 return work(*report)
-        _run_job(job, label, guarded, progress)
+        _get("_run_job")(job, label, guarded, progress)
 
 
 def install_queue():
@@ -636,12 +668,13 @@ def openssh_failure(tool, result, text=True):
         return (value or "") if text else (value or b"").decode(errors="replace")
 
     fh = _get("frame_host")
+    strip = _get("strip_ansi")
     stderr, stdout = output(result.stderr), output(result.stdout)
     fallback = (fh.ssh_exit_message(result.returncode) if tool == "ssh"
                 else f"{tool} exited {result.returncode}")
-    failure = Failure(strip_ansi(stderr or stdout).strip() or fallback)
+    failure = Failure(strip(stderr or stdout).strip() or fallback)
     failure.stdout = stdout
-    if fh.ssh_link_failed(result.returncode, strip_ansi(stderr), stdout):
+    if fh.ssh_link_failed(result.returncode, strip(stderr), stdout):
         fh.link_failure(failure)
     return failure
 
@@ -657,7 +690,7 @@ def _retryable_windows_ssh(result):
     text = result.stderr or result.stdout or ""
     if isinstance(text, bytes):
         text = text.decode(errors="replace")
-    return bool(_WINDOWS_SSH_DROPPED.search(strip_ansi(text)))
+    return bool(_WINDOWS_SSH_DROPPED.search(_get("strip_ansi")(text)))
 
 
 def _run_retryable_ssh(command, **kwargs):
@@ -669,13 +702,13 @@ def _run_retryable_ssh(command, **kwargs):
     route_gen = link.gen if link else None
     alias = _get("FRAME")
     result = fh.run_ssh(command(), **kwargs)
-    if not _retryable_windows_ssh(result):
+    if not _get("_retryable_windows_ssh")(result):
         return result
     if link:
         error = result.stderr or result.stdout or "The connection dropped"
         if isinstance(error, bytes):
             error = error.decode(errors="replace")
-        link.lost(strip_ansi(error), route_gen)
+        link.lost(_get("strip_ansi")(error), route_gen)
         _get("ensure_master")()
     if _get("FRAME") != alias:
         return result  # switched headsets meanwhile: the first failure stands
@@ -711,7 +744,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False):
         stderr = (r.stderr if text else (r.stderr or b"").decode(errors="replace")) or ""
         stdout = (r.stdout if text else (r.stdout or b"").decode(errors="replace")) or ""
         if r.returncode == 255 and link and route is None and (
-                _get("unreachable")(err) or fh.ssh_link_failed(r.returncode, strip_ansi(stderr), stdout)):
+                _get("unreachable")(err) or fh.ssh_link_failed(r.returncode, _get("strip_ansi")(stderr), stdout)):
             link.lost(err, route_gen)  # ssh itself failed: the connector reconnects
         raise _get("openssh_failure")("ssh", r, text)
     return r.stdout
@@ -1002,12 +1035,12 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
         buf = ""
         while True:
             if cancel and cancel.is_set():
-                _kill_proc(proc)
-                _cleanup_remote_part(remote_part_q)
+                _get("_kill_proc")(proc)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise JobCancelled()
             if tm.monotonic() > deadline:
-                _kill_proc(proc)
-                _cleanup_remote_part(remote_part_q)
+                _get("_kill_proc")(proc)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise Failure(f"Copying {name} timed out")
             try:
                 chunk = chunks.get(timeout=0.25)
@@ -1038,13 +1071,13 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
                 emit(sent, pct)
         while proc.poll() is None:
             if cancel and cancel.is_set():
-                _kill_proc(proc)
-                _cleanup_remote_part(remote_part_q)
+                _get("_kill_proc")(proc)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise JobCancelled()
             remaining = deadline - tm.monotonic()
             if remaining <= 0:
-                _kill_proc(proc)
-                _cleanup_remote_part(remote_part_q)
+                _get("_kill_proc")(proc)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise Failure(f"Copying {name} timed out")
             try:
                 proc.wait(timeout=min(0.25, remaining))
@@ -1053,17 +1086,17 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
         errors.seek(0)
         stderr_text = errors.read().decode("utf-8", errors="replace")
         if cancel and cancel.is_set():
-            _cleanup_remote_part(remote_part_q)
+            _get("_cleanup_remote_part")(remote_part_q)
             raise JobCancelled()
         if proc.returncode != 0:
-            _cleanup_remote_part(remote_part_q)
+            _get("_cleanup_remote_part")(remote_part_q)
             raise _get("openssh_failure")("rsync", sub.CompletedProcess(argv, proc.returncode, "", stderr_text))
     finally:
         if stop_hook is not None and cancel is not None:
             cancel.clear_hook(stop_hook)
         if proc is not None:
             if proc.poll() is None:
-                _kill_proc(proc)
+                _get("_kill_proc")(proc)
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
@@ -1075,7 +1108,7 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
         except OSError:
             pass
     if cancel and cancel.is_set():
-        _cleanup_remote_part(remote_part_q)
+        _get("_cleanup_remote_part")(remote_part_q)
         raise JobCancelled()
     try:
         _get("ssh")(
@@ -1086,7 +1119,7 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
             timeout=60,
         )
     except BaseException:
-        _cleanup_remote_part(remote_part_q)
+        _get("_cleanup_remote_part")(remote_part_q)
         raise
     emit(total_bytes, 100, force=True)
     return f"Sent {name} to ~/{dest}"
@@ -1140,7 +1173,7 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
 
             def _on_timeout(p=proc, flag=timed_out):
                 flag.set()
-                _kill_proc(p)
+                _get("_kill_proc")(p)
 
             deadline_timer = th.Timer(timeout, _on_timeout)
             deadline_timer.daemon = True
@@ -1150,12 +1183,12 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
             chunk_size = _get("_PUSH_STREAM_CHUNK")
             while True:
                 if cancel and cancel.is_set():
-                    _kill_proc(proc)
-                    _cleanup_remote_part(remote_part_q)
+                    _get("_kill_proc")(proc)
+                    _get("_cleanup_remote_part")(remote_part_q)
                     raise JobCancelled()
                 if timed_out.is_set() or tm.monotonic() > deadline:
-                    _kill_proc(proc)
-                    _cleanup_remote_part(remote_part_q)
+                    _get("_kill_proc")(proc)
+                    _get("_cleanup_remote_part")(remote_part_q)
                     raise Failure(f"Copying {name} timed out")
                 chunk = src.read(chunk_size)
                 if not chunk:
@@ -1168,12 +1201,12 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                 pct = min(99.9, round(100.0 * sent / total_bytes, 1)) if total_bytes > 0 else 99.9
                 emit(sent, pct)
             if cancel and cancel.is_set():
-                _kill_proc(proc)
-                _cleanup_remote_part(remote_part_q)
+                _get("_kill_proc")(proc)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise JobCancelled()
             if timed_out.is_set() or tm.monotonic() > deadline:
-                _kill_proc(proc)
-                _cleanup_remote_part(remote_part_q)
+                _get("_kill_proc")(proc)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise Failure(f"Copying {name} timed out")
             try:
                 proc.stdin.close()
@@ -1181,17 +1214,17 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                 pass
             while proc.poll() is None:
                 if cancel and cancel.is_set():
-                    _kill_proc(proc)
+                    _get("_kill_proc")(proc)
                     if proc.returncode == 0:
                         break
-                    _cleanup_remote_part(remote_part_q)
+                    _get("_cleanup_remote_part")(remote_part_q)
                     raise JobCancelled()
                 remaining = deadline - tm.monotonic()
                 if timed_out.is_set() or remaining <= 0:
-                    _kill_proc(proc)
+                    _get("_kill_proc")(proc)
                     if proc.returncode == 0:
                         break
-                    _cleanup_remote_part(remote_part_q)
+                    _get("_cleanup_remote_part")(remote_part_q)
                     raise Failure(f"Copying {name} timed out")
                 try:
                     proc.wait(timeout=min(0.25, remaining))
@@ -1203,22 +1236,22 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                 emit(total_bytes, 100, force=True)
                 return f"Sent {name} to ~/{dest}"
             if cancel and cancel.is_set():
-                _cleanup_remote_part(remote_part_q)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise JobCancelled()
             if timed_out.is_set():
-                _cleanup_remote_part(remote_part_q)
+                _get("_cleanup_remote_part")(remote_part_q)
                 raise Failure(f"Copying {name} timed out")
             result = sub.CompletedProcess(argv, proc.returncode, "", stderr_text)
-            if attempt == 0 and _retryable_windows_ssh(result):
+            if attempt == 0 and _get("_retryable_windows_ssh")(result):
                 if link:
-                    link.lost(strip_ansi(stderr_text or "The connection dropped"), route_gen)
+                    link.lost(_get("strip_ansi")(stderr_text or "The connection dropped"), route_gen)
                     _get("ensure_master")()
                 if _get("FRAME") == alias:
-                    _cleanup_remote_part(remote_part_q)
+                    _get("_cleanup_remote_part")(remote_part_q)
                     continue
             failure = _get("openssh_failure")("ssh", result)
-            if not getattr(failure, "frame_link_failed", False) and not _retryable_windows_ssh(result):
-                _cleanup_remote_part(remote_part_q)
+            if not getattr(failure, "frame_link_failed", False) and not _get("_retryable_windows_ssh")(result):
+                _get("_cleanup_remote_part")(remote_part_q)
             raise failure
         finally:
             if deadline_timer is not None:
@@ -1231,7 +1264,7 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                 pass
             if proc is not None:
                 if proc.poll() is None:
-                    _kill_proc(proc)
+                    _get("_kill_proc")(proc)
                 if proc.stdin is not None:
                     try:
                         proc.stdin.close()
@@ -1264,8 +1297,8 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
                  and _get("_rsync_supports_progress2")(rsync_exe)
                  and _get("ssh")("command -v rsync >/dev/null && echo yes || true").strip() == "yes")
     if use_rsync:
-        return _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
-    return _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
+        return _get("_push_file_rsync")(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
+    return _get("_push_file_ssh_stream")(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
 
 
 def _validate_local_file(body):

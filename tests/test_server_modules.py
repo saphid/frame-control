@@ -1,5 +1,6 @@
 """Verify modular server backend direct imports, server.* re-exports, and monkeypatch compatibility."""
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import importlib.util
 import json
 import os
 import subprocess
@@ -177,11 +178,209 @@ class MonkeypatchCompatibility(unittest.TestCase):
             self.assertIn(rel, required)
 
         # ios/scripts/make_frame_bundle.py glob
-        sys.path.insert(0, str(ROOT / "ios" / "scripts"))
-        import make_frame_bundle
-        bundled = {str(p.relative_to(ROOT)) for p in make_frame_bundle.files()}
+        spec = importlib.util.spec_from_file_location(
+            "make_frame_bundle", ROOT / "ios" / "scripts" / "make_frame_bundle.py"
+        )
+        make_frame_bundle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(make_frame_bundle)
+        bundled = {p.relative_to(ROOT).as_posix() for p in make_frame_bundle.files()}
         for rel in ("ui/server.py", "ui/server_ssh.py", "ui/server_input.py", "ui/server_android_adb.py"):
             self.assertIn(rel, bundled)
+
+    def test_binding_set_inside_bound_patch_does_not_leak(self):
+        old_frame = server.FRAME
+        old_opts = list(server.HOST_OPTS)
+        try:
+            with mock.patch.object(server._input, "stop"), \
+                 mock.patch.object(server._touch, "stop"), \
+                 mock.patch.object(server.macview, "retarget"):
+                with mock.patch.object(server, "FRAME", "frame-a"):
+                    server.route("frame-b", [])
+                    self.assertEqual(server.FRAME, "frame-b")
+                    self.assertEqual(server_ssh._get("FRAME"), "frame-b")
+                    self.assertEqual(server_ssh.FRAME, old_frame)
+                    self.assertEqual(server_ssh._binding._synced["FRAME"], old_frame)
+                self.assertEqual(server.FRAME, old_frame)
+                self.assertEqual(server_ssh.FRAME, old_frame)
+                self.assertEqual(server_ssh._get("FRAME"), old_frame)
+                with mock.patch.object(server_ssh, "FRAME", "frame-c"):
+                    self.assertEqual(server_ssh._get("FRAME"), "frame-c")
+                self.assertEqual(server_ssh._get("FRAME"), old_frame)
+        finally:
+            with mock.patch.object(server._input, "stop"), \
+                 mock.patch.object(server._touch, "stop"), \
+                 mock.patch.object(server.macview, "retarget"):
+                server.route(old_frame, old_opts)
+
+    def test_binding_set_update_order_is_monotonic(self):
+        observations = []
+
+        class TrackedDict(dict):
+            def __init__(self, label, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._label = label
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                if key == "FRAME" and recording[0]:
+                    observations.append((self._label, binding.get("FRAME")))
+
+        class TrackedModule:
+            def __init__(self, **attrs):
+                self.__dict__.update(attrs)
+
+            def __setattr__(self, key, value):
+                super().__setattr__(key, value)
+                if key == "FRAME" and recording[0]:
+                    observations.append(("bound", binding.get("FRAME")))
+
+        recording = [False]
+        ns = TrackedDict("ns", FRAME="old")
+        bound = TrackedModule(FRAME="old")
+        binding = server_ssh._Binding(ns)
+        binding.bind(bound)
+        binding._synced = TrackedDict("synced", binding._synced)
+
+        before = binding.get("FRAME")
+        recording[0] = True
+        binding.set("FRAME", "new")
+        recording[0] = False
+
+        self.assertEqual(before, "old")
+        self.assertEqual([step for step, _ in observations], ["bound", "ns", "synced"])
+        self.assertEqual([val for _, val in observations], ["new", "new", "new"])
+
+    def test_fallback_owned_attrs_not_shadowed_and_respect_server_ssh_patches(self):
+        self.assertNotIn("HERE", server_input.__dict__)
+        self.assertIs(server_input.HERE, server_ssh.HERE)
+        self.assertNotIn("_live_tunnels", server_android_adb.__dict__)
+        self.assertIs(server_android_adb._live_tunnels, server_ssh._live_tunnels)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_here = Path(td)
+            with mock.patch.object(server_ssh, "HERE", fake_here):
+                self.assertEqual(server_input.HERE, fake_here)
+                self.assertEqual(server_input._get("HERE"), fake_here)
+                self.assertEqual(server_input.InputAgent(packages=[]).source, fake_here / "frame_input_agent.py")
+                self.assertEqual(server_input.TouchAgent().source, fake_here / "frame_touch.py")
+
+        fake_tunnels = set()
+        dummy_proc = mock.MagicMock()
+        dummy_proc.poll.return_value = 0
+        dummy_proc.stderr = None
+        fake_tunnels.add(dummy_proc)
+        with mock.patch.object(server_ssh, "_live_tunnels", fake_tunnels):
+            self.assertIs(server_android_adb._live_tunnels, fake_tunnels)
+            self.assertIs(server_android_adb._get("_live_tunnels"), fake_tunnels)
+            with mock.patch.object(server_android_adb, "adb_path", return_value="/usr/bin/adb"):
+                tunnel = server_android_adb.AdbTunnel([5555])
+            tunnel.proc = dummy_proc
+            tunnel._stop_ssh()
+            self.assertNotIn(dummy_proc, fake_tunnels)
+
+        direct_tunnels = set()
+        with mock.patch.object(server_android_adb, "_live_tunnels", direct_tunnels):
+            self.assertIs(server_android_adb._get("_live_tunnels"), direct_tunnels)
+        self.assertNotIn("_live_tunnels", server_android_adb.__dict__)
+        self.assertIs(server_android_adb._live_tunnels, server_ssh._live_tunnels)
+
+    def test_same_value_primitive_equality_preserves_submodule_patches(self):
+        self.assertTrue(server_ssh._same_value(3600, int("3600")))
+        self.assertTrue(server_ssh._same_value(0.0, float("0.0")))
+        self.assertFalse(server_ssh._same_value(-0.0, 0.0))
+        self.assertTrue(server_ssh._same_value(float("nan"), float("nan")))
+        self.assertTrue(server_ssh._same_value("frame", "".join(["fr", "ame"])))
+        self.assertFalse(server_ssh._same_value(True, 1))
+        self.assertFalse(server_ssh._same_value(0, 0.0))
+        self.assertFalse(server_ssh._same_value([], []))
+
+        old_ttl = server.JOB_TTL
+        old_kde_until = server._kde_until
+        try:
+            server.JOB_TTL = int(str(old_ttl))
+            with mock.patch.object(server_ssh, "JOB_TTL", 42):
+                self.assertEqual(server_ssh._get("JOB_TTL"), 42)
+
+            server._kde_until = float("0.0")
+            with mock.patch.object(server_input, "_kde_until", 1234.5):
+                self.assertEqual(server_input._get("_kde_until"), 1234.5)
+        finally:
+            server.JOB_TTL = old_ttl
+            server._kde_until = old_kde_until
+
+    def test_server_ssh_internal_helpers_respect_server_patches(self):
+        res = subprocess.CompletedProcess(["ssh"], 1, "", "\x1b[31mboom\x1b[0m")
+        with mock.patch.object(server, "strip_ansi", return_value="stripped-via-server") as patched_strip:
+            err = server_ssh.openssh_failure("ssh", res)
+        self.assertEqual(str(err), "stripped-via-server")
+        self.assertGreaterEqual(patched_strip.call_count, 1)
+
+        with mock.patch.object(server.frame_host, "run_ssh", return_value=res), \
+             mock.patch.object(server, "_retryable_windows_ssh", return_value=False) as patched_retry:
+            out = server_ssh._run_retryable_ssh(lambda: ["ssh", "frame", "true"])
+        self.assertIs(out, res)
+        patched_retry.assert_called_once_with(res)
+
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"payload")
+            tmp_path = Path(tf.name)
+        try:
+            with mock.patch.object(server.shutil, "which", return_value=None), \
+                 mock.patch.object(server, "_push_file_ssh_stream", return_value="streamed") as patched_stream:
+                msg = server_ssh.push_file(tmp_path)
+            self.assertEqual(msg, "streamed")
+            patched_stream.assert_called_once()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def test_route_change_hook_fires_standalone_and_bound(self):
+        # Standalone: server_ssh.route() resets server_input even without `server` imported.
+        code = """
+import sys
+sys.path.insert(0, %r)
+import server_ssh
+import server_input
+
+assert 'server' not in sys.modules
+server_input._kde_queue.append({'key': 'x'})
+server_input._kde_error = 'stale error'
+server_input._kde_until = 999.0
+server_ssh.route('frame-standalone-next', [])
+assert server_input._kde_queue == [], server_input._kde_queue
+assert server_input._kde_error is None, server_input._kde_error
+assert server_input._kde_until == 0.0, server_input._kde_until
+""" % (str(UI),)
+        r = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Bound: route() fires custom hooks and calls reset_pad_route once only when alias changes.
+        old_frame = server.FRAME
+        old_opts = list(server.HOST_OPTS)
+        hook_calls = []
+
+        def custom_hook():
+            hook_calls.append(True)
+
+        server_ssh.register_route_hook(custom_hook)
+        try:
+            with mock.patch.object(server, "reset_pad_route") as patched_reset, \
+                 mock.patch.object(server.macview, "retarget"):
+                server_ssh.route("frame-hook-test", [])
+                self.assertEqual(patched_reset.call_count, 1)
+                self.assertEqual(len(hook_calls), 1)
+                # Same alias: route hooks must not re-fire.
+                server_ssh.route("frame-hook-test", ["-o", "HostName=127.0.0.1"])
+                self.assertEqual(patched_reset.call_count, 1)
+                self.assertEqual(len(hook_calls), 1)
+        finally:
+            server_ssh._route_hooks.remove(custom_hook)
+            with mock.patch.object(server._input, "stop"), \
+                 mock.patch.object(server._touch, "stop"), \
+                 mock.patch.object(server.macview, "retarget"):
+                server.route(old_frame, old_opts)
 
 
 if __name__ == "__main__":
