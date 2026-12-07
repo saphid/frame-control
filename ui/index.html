@@ -1901,6 +1901,10 @@
         <option value="vr">VR app</option>
       </select>
       <div class="progress" id="prog"><i></i></div>
+      <div class="row" id="transferProgressRow" hidden style="margin-top:8px">
+        <span class="sub grow" id="transferProgressText" role="status" aria-live="polite"></span>
+        <button class="small" id="transferCancel" type="button">Cancel</button>
+      </div>
       <div class="hint">The desktop app copies files from this computer directly, including files larger than 8 GiB. Browser uploads are limited to 8 GiB.</div>
       <div class="hint">Clipboard text, both ways, is in <a href="#pad">Type on the headset</a>.</div>
     </section>
@@ -1911,6 +1915,11 @@
       <div class="row"><button class="small" id="mediaChoose">Send media…</button>
         <button class="small" id="mediaRefresh">Refresh</button></div>
       <input type="file" id="mediaInput" accept=".mp4,.mkv,.mov,.m4v,.webm,.png,.jpg,.jpeg,.splat" hidden>
+      <div class="progress" id="mediaProg"><i></i></div>
+      <div class="row" id="mediaProgressRow" hidden style="margin-top:8px">
+        <span class="sub grow" id="mediaProgressText" role="status" aria-live="polite"></span>
+        <button class="small" id="mediaCancel" type="button">Cancel</button>
+      </div>
       <div class="row" style="margin-top:12px"><label for="mediaFile">On the Frame</label>
         <select id="mediaFile"><option value="">Refresh to load your media</option></select></div>
       <div class="row" style="margin-top:8px"><label for="mediaLayout">Layout</label>
@@ -4227,11 +4236,12 @@ function showJobs() {
                                waiting ? `${waiting} queued` : ""].filter(Boolean).join(", ");
   renderHome();
 }
-async function runJob(label, key, start, onProgress = () => {}, onError = () => {}) {
+async function runJob(label, key, start, onProgress = () => {}, onError = () => {}, onStart = () => {}) {
   installing.add(key); jobsRunning++; showJobs();
   try {
     const started = await start();
     const { job } = started;
+    onStart(started);
     log(started.queued ? started.message : label + "…");
     if (started.queued) { queued.add(key); showJobs(); }
     if (started.queued != null) loadQueue();
@@ -4243,7 +4253,14 @@ async function runJob(label, key, start, onProgress = () => {}, onError = () => 
       if (j.queued !== queued.has(key)) { j.queued ? queued.add(key) : queued.delete(key); showJobs(); }
       onProgress(j);
       if (!j.done) continue;
-      if (j.cancelled) { log(`${label}: removed from the install queue`); return null; }
+      if (j.cancelled) {
+        const msg = j.error === "Removed from the install queue"
+          ? `${label}: removed from the install queue`
+          : (j.message || `${label}: cancelled`);
+        log(msg);
+        if (j.error !== "Removed from the install queue") toast(msg);
+        return null;
+      }
       if (j.error) throw new Error(j.error);
       log(j.message, "ok"); toast(j.message);
       return j.result || {};
@@ -4252,6 +4269,48 @@ async function runJob(label, key, start, onProgress = () => {}, onError = () => 
     onError(e);
     log(`${label} failed: ${e.message}`, "e"); toast(`${label} failed: ${e.message}`, true);
   } finally { installing.delete(key); queued.delete(key); jobsRunning--; showJobs(); }
+}
+async function runTransferJob(label, key, start, ui) {
+  const prog = $(ui.prog), bar = prog.firstElementChild;
+  const row = $(ui.row), text = $(ui.text), cancelBtn = $(ui.cancel);
+  prog.style.display = "block";
+  bar.style.width = "0";
+  row.hidden = false;
+  text.textContent = `${label}…`;
+  cancelBtn.disabled = true;
+  cancelBtn.onclick = null;
+  try {
+    return await runJob(label, key, start, j => {
+      if (j.percent != null) bar.style.width = `${Math.min(100, Math.max(0, j.percent))}%`;
+      text.textContent = j.cancelling
+        ? `Cancelling ${label}…`
+        : `${j.stage || label}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`;
+    }, () => {}, started => {
+      if (started.cancellable && started.job) {
+        cancelBtn.disabled = false;
+        cancelBtn.onclick = async () => {
+          const prevText = text.textContent;
+          cancelBtn.disabled = true;
+          text.textContent = `Cancelling ${label}…`;
+          try { await api("/api/job/cancel", { job: started.job }); }
+          catch (e) {
+            if (!row.hidden) {
+              cancelBtn.disabled = false;
+              text.textContent = prevText;
+            }
+            toast(e.message, true);
+          }
+        };
+      }
+    });
+  } finally {
+    prog.style.display = "none";
+    bar.style.width = "0";
+    row.hidden = true;
+    text.textContent = "";
+    cancelBtn.disabled = false;
+    cancelBtn.onclick = null;
+  }
 }
 // The install queue as the server has it: also what an earlier visit to this page queued.
 let queueTimer;
@@ -4496,13 +4555,21 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
     xhr.setRequestHeader("X-Mode", mode);
     if (backupToken) xhr.setRequestHeader("X-Android-Backup", backupToken);
     if (mode === "apk") xhr.setRequestHeader("X-APK-Display", $("apkDisplay").value);
-    const bar = $("prog").firstElementChild;
-    $("prog").style.display = "block"; bar.style.width = "0";
-    xhr.upload.onprogress = e => { if (e.lengthComputable) { bar.style.width = (100 * e.loaded / e.total) + "%"; progress(100 * e.loaded / e.total); } };
+    const useMainProg = mode !== "media" && mode !== "android-backup";
+    const bar = useMainProg ? $("prog").firstElementChild : null;
+    if (useMainProg) { $("prog").style.display = "block"; bar.style.width = "0"; }
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const pct = 100 * e.loaded / e.total;
+        if (bar) bar.style.width = pct + "%";
+        progress(pct);
+      }
+    };
+    const hideProg = () => { if (useMainProg) $("prog").style.display = "none"; };
     const gen = devGen;
     xhr.onload = () => {
       cleanup();
-      $("prog").style.display = "none";
+      hideProg();
       let data; try { data = JSON.parse(xhr.responseText); } catch { data = { error: `HTTP ${xhr.status}` }; }
       if (gen !== devGen) {  // the app switched headsets meanwhile: nothing to offer about this one here
         const err = new Error(data.error || "Switched headsets");
@@ -4512,14 +4579,36 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
       if (data.apk?.blocker && xhr.status >= 300) checkApkAlternatives(data.apk, dev);
       xhr.status < 300 ? resolve(data) : reject(new Error(data.error));
     };
-    xhr.onerror = () => { cleanup(); $("prog").style.display = "none"; reject(new Error("network error")); };
-    xhr.onabort = () => { cleanup(); $("prog").style.display = "none"; reject(new Error("Import cancelled")); };
+    xhr.onerror = () => { cleanup(); hideProg(); reject(new Error("network error")); };
+    xhr.onabort = () => { cleanup(); hideProg(); reject(new Error("Import cancelled")); };
     signal?.addEventListener("abort", abort, {once:true});
     xhr.send(file);
   });
 }
 function copyToDownloads(file, path, dev) {
-  return path ? api("/api/transfer", { action: "copy-local", path }, dev) : upload(file, "push", dev);
+  const label = `Copy ${file.name} to ~/Downloads`;
+  return path
+    ? runTransferJob(label, `transfer:${file.name}`, () => api("/api/transfer", { action: "copy-local", path }, dev),
+                     { prog: "prog", row: "transferProgressRow", text: "transferProgressText", cancel: "transferCancel" })
+    : act(label, () => upload(file, "push", dev));
+}
+function sendMedia(file, path, dev = window.connDevice) {
+  const label = `Send ${file.name}`;
+  if (path) {
+    return runTransferJob(label, `media:${file.name}`, () => api("/api/media", { action: "copy-local", path }, dev),
+                          { prog: "mediaProg", row: "mediaProgressRow", text: "mediaProgressText", cancel: "mediaCancel" });
+  }
+  return act("Send media", async () => {
+    const prog = $("mediaProg"), bar = prog.firstElementChild;
+    prog.style.display = "block";
+    bar.style.width = "0";
+    try {
+      return await upload(file, "media", dev, null, pct => { bar.style.width = `${Math.min(100, Math.max(0, pct))}%`; });
+    } finally {
+      prog.style.display = "none";
+      bar.style.width = "0";
+    }
+  });
 }
 let mediaRefreshSeq = 0;
 async function refreshMedia(selectId) {
@@ -4541,14 +4630,27 @@ async function refreshMedia(selectId) {
   return data;
 }
 $("mediaChoose").onclick = () => $("mediaInput").click();
-$("mediaInput").onchange = () => act("Send media", async () => {
+$("mediaInput").onchange = async () => {
   const file = $("mediaInput").files[0];
-  if (!file) return;
-  const result = await upload(file, "media");
-  await refreshMedia(result.id);
   $("mediaInput").value = "";
-  return result;
-}, $("mediaChoose"));
+  if (!file) return;
+  const dev = window.connDevice;
+  const path = window.frameApp?.pathForFile ? window.frameApp.pathForFile(file) : "";
+  $("mediaChoose").disabled = true;
+  try {
+    const result = await sendMedia(file, path, dev);
+    if (result && result.id) {
+      try { await refreshMedia(result.id); }
+      catch (e) {
+        const msg = `Refresh media failed: ${e.message}`;
+        log(msg, "e");
+        toast(msg, true);
+      }
+    }
+  } finally {
+    $("mediaChoose").disabled = false;
+  }
+};
 $("mediaRefresh").onclick = () => act("Refresh media", () => refreshMedia(), $("mediaRefresh"));
 $("mediaPlay").onclick = () => act("Play media", async () => {
   const id = $("mediaFile").value;
@@ -4655,7 +4757,7 @@ async function sendFilesOne(files, dirs, dev) {
     if (TITLE_EXT.test(f.name)) { await sideload(f, path); continue; }
     const apk = f.name.toLowerCase().endsWith(".apk");
     if (apk) await importAndroidFiles([f], dev);
-    else await act(`Copy ${f.name} to ~/Downloads`, () => copyToDownloads(f, path, dev));
+    else await copyToDownloads(f, path, dev);
   }
   $("fileInput").value = "";
   refresh();
@@ -4791,7 +4893,7 @@ async function sideloadOne(file, path, isDir = false, dev = window.connDevice) {
   catch (e) {
     log(`${file.name}: ${e.message}`, "e");
     if (canPush && confirm(`${file.name}: ${e.message}\n\nCopy it to ~/Downloads instead?`))
-      await act(`Copy ${file.name} to ~/Downloads`, () => copyToDownloads(file, path, dev));
+      await copyToDownloads(file, path, dev);
     return;
   }
   // Its own fresh list, so the dialog can say whether this replaces an installed title.
@@ -4800,7 +4902,7 @@ async function sideloadOne(file, path, isDir = false, dev = window.connDevice) {
   const choice = await confirmTitle(r.plan, canPush, installed);
   if (choice === "push") {
     api("/api/titles", { action: "discard", token: r.token }).catch(() => {});
-    await act(`Copy ${file.name} to ~/Downloads`, () => copyToDownloads(file, path, dev));
+    await copyToDownloads(file, path, dev);
     return;
   }
   if (!choice) { api("/api/titles", { action: "discard", token: r.token }).catch(() => {}); return; }
