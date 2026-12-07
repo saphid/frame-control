@@ -696,6 +696,31 @@ assert.throws(()=>eval(EXPRESSION),/library is unavailable/);
             with self.subTest(script=label):
                 self.assertNotIn('import pathlib', script)
                 self.assertNotIn('json, pathlib', script)
+        self.assertNotIn("sys.modules.get('pathlib')", framey_panel.frame_decky.PANEL_STATUS_PROBE)
+
+    def test_lazy_module_imports_respect_module_level_patches(self):
+        import types
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append((req.full_url, timeout))
+            raise OSError('patched urllib')
+
+        fake_urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(
+                Request=lambda url, headers=None: types.SimpleNamespace(full_url=url, headers=headers),
+                urlopen=fake_urlopen,
+            ))
+        with patch.object(framey_panel.frame_decky, 'urllib', fake_urllib):
+            with self.assertRaisesRegex(OSError, 'patched urllib'):
+                framey_panel.frame_decky.release_binary()
+        with patch.object(framey_panel.frame_decky_store, 'urllib', fake_urllib):
+            with self.assertRaisesRegex(OSError, 'patched urllib'):
+                framey_panel.frame_decky_store.catalog()
+        self.assertEqual(calls, [
+            (framey_panel.frame_decky.API, 20),
+            (framey_panel.frame_decky_store.STORE_URL, 15),
+        ])
 
     def test_framey_host_base64_decoder_matches_buffer_without_per_char_closure(self):
         host_source = (Path(__file__).resolve().parents[1]/'ui/framey-host.js').read_text(encoding='utf-8')

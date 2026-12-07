@@ -15,6 +15,10 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _lazy(name):
+    return globals()[name] if name in globals() else __getattr__(name)
+
+
 REPO = "SteamDeckHomebrew/decky-loader"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 MAX_BINARY = 80 * 1024 * 1024
@@ -84,9 +88,8 @@ print(json.dumps({'plugins':plugins(os.path.join(_home, '.local/share/frame-cont
 
 # The installed-panel view needs service state and receipts, not CEF/OS
 # diagnostics. Keep it independent of those cold imports and network probes.
-PANEL_STATUS_PROBE = 'import json, os, subprocess, sys\n' + PLUGIN_SCAN + r'''
-_p = sys.modules.get('pathlib')
-home = os.fspath(_p.Path.home()) if _p is not None else os.path.expanduser('~')
+PANEL_STATUS_PROBE = 'import json, os, subprocess\n' + PLUGIN_SCAN + r'''
+home = os.path.expanduser('~')
 managed = os.path.join(home, '.local/share/frame-control/decky')
 service = os.path.join(home, '.config/systemd/user/frame-control-decky.service')
 release = os.path.join(managed, '.frame-control/receipt.json')
@@ -286,9 +289,9 @@ def _with_compatibility(result):
 
 
 def release_binary():
-    import urllib.request
-    request = urllib.request.Request(API, headers={'User-Agent': 'Frame-Control'})
-    with urllib.request.urlopen(request, timeout=20) as response:
+    urllib_request = _lazy('urllib').request
+    request = urllib_request.Request(API, headers={'User-Agent': 'Frame-Control'})
+    with urllib_request.urlopen(request, timeout=20) as response:
         if hasattr(response, 'geturl') and not str(response.geturl()).startswith('https://'):
             raise ValueError('Decky release metadata must use HTTPS')
         raw = response.read(2 * 1024 * 1024 + 1)
@@ -312,7 +315,7 @@ def release_binary():
     if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
         raise ValueError('Decky release has no published SHA-256 digest')
     expected_digest = digest[7:].lower()
-    with urllib.request.urlopen(urllib.request.Request(expected_url, headers={'User-Agent': 'Frame-Control'}), timeout=45) as response:
+    with urllib_request.urlopen(urllib_request.Request(expected_url, headers={'User-Agent': 'Frame-Control'}), timeout=45) as response:
         if hasattr(response, 'geturl') and not str(response.geturl()).startswith('https://'):
             raise ValueError('Decky download redirect must use HTTPS')
         data = response.read(MAX_BINARY + 1)

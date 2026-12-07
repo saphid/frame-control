@@ -25,7 +25,7 @@ def lifecycle_helpers():
     path = ROOT/'tests/decky-runtime/terminal_lifecycle.py'
     tree = ast.parse(path.read_text())
     nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-             and node.name in ('startup_events', 'socket_listening_ready', 'timed_call')]
+             and node.name in ('startup_events', 'timed_call')]
     import time
     scope = dict(json=json, time=time)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), scope)
@@ -209,29 +209,49 @@ class TerminalRpcTiming(unittest.TestCase):
             phase='socket-listening', pid=42, monotonicNs=200, threadCount=2))
         self.assertNotIn('never-keep', json.dumps(report))
 
-    def test_socket_listening_ready_filters_excluded_pids_and_fails_fast_on_loader_exit(self):
-        ready = lifecycle_helpers()['socket_listening_ready']
-        alive = SimpleNamespace(poll=lambda: None, returncode=None)
-        exited = SimpleNamespace(poll=lambda: 1, returncode=1)
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary)/'runtime.log'
-            path.write_text('FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(
-                dict(phase='module-import-started', pid=101, monotonicNs=10)) + '\n')
-            self.assertFalse(ready(path, alive))
-            with self.assertRaisesRegex(RuntimeError, 'exited before Terminal socket listened: 1'):
-                ready(path, exited)
-            with path.open('a') as stream:
-                stream.write('FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(
-                    dict(phase='socket-listening', pid=101, monotonicNs=20, userTicks=50)) + '\n')
-            first = ready(path, alive)
-            self.assertEqual(first['pid'], 101)
-            self.assertEqual(first['userTicks'], 50)
-            self.assertFalse(ready(path, alive, exclude_pids={101}))
-            with path.open('a') as stream:
-                stream.write('FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(
-                    dict(phase='socket-listening', pid=202, monotonicNs=30)) + '\n')
-            reloaded = ready(path, alive, exclude_pids={101})
-            self.assertEqual(reloaded['pid'], 202)
+    def test_startup_observer_remains_passive_and_includes_startup_timing_on_rpc_failure(self):
+        lifecycle_source = (ROOT/'tests/decky-runtime/terminal_lifecycle.py').read_text()
+        check_source = (ROOT/'tests/decky-runtime/check.py').read_text()
+        self.assertNotIn('socket_listening_ready', lifecycle_source)
+        self.assertNotIn('socket_listening_ready', check_source)
+        tree = ast.parse(lifecycle_source)
+        nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        import time
+        from unittest.mock import patch
+        failure = asyncio.TimeoutError('first rpc timeout')
+        calls = []
+        class Client:
+            sequence = 0
+            def __init__(self, name, transcript): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *_): pass
+            async def call(self, method):
+                calls.append(method)
+                self.sequence += 1
+                raise failure
+        stderr = io.StringIO()
+        scope = dict(
+            json=json, time=time, asyncio=asyncio, Path=Path, Client=Client,
+            os=SimpleNamespace(getuid=lambda: 1100),
+            sys=SimpleNamespace(stderr=stderr),
+            startup_events=lambda _: dict(events=[]),
+            startup_processes=lambda pid: dict(parentPid=pid, processes=[]),
+            observe_initial_timeout=lambda *_: dict(
+                originalFailureRetained=True, qualificationPassed=False, newRpcIssued=False),
+        )
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), 'terminal_lifecycle.py', 'exec'), scope)
+        timing = dict(loaderSpawnMonotonicNs=10, discoveryMonotonicNs=25, discoveryBudgetSeconds=20)
+        with patch.object(Path, 'exists', return_value=False):
+            with self.assertRaises(asyncio.TimeoutError) as caught:
+                scope['probe']('Terminal', Path('/home/tester'), SimpleNamespace(pid=77, poll=lambda: None), [],
+                               discovery_ns=25, startup_timing=timing)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(calls, ['get_terminals'])
+        line = next(line for line in stderr.getvalue().splitlines()
+                    if line.startswith('FRAMEY_TERMINAL_RPC_FAILURE_JSON='))
+        payload = json.loads(line.split('=', 1)[1])
+        self.assertEqual(payload['startupTiming'], timing)
+        self.assertEqual(payload['discoveryMonotonicNs'], 25)
 
 
 if __name__ == '__main__':

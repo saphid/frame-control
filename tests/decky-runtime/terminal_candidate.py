@@ -35,7 +35,7 @@ def _self_proc_stats():
             raw = stream.read(4097)
         if len(raw) > 4096:
             return None
-        fields = raw.decode('ascii').rsplit(')', 1)[1].split()
+        fields = raw.rsplit(b')', 1)[1].decode('ascii').split()
         stats = dict(ppid=int(fields[1]), userTicks=int(fields[11]),
                      systemTicks=int(fields[12]), threadCount=int(fields[17]),
                      startTicks=int(fields[19]))

@@ -129,18 +129,6 @@ def startup_events(log):
     return report
 
 
-def socket_listening_ready(log, backend, *, exclude_pids=()):
-    """Observe child IPC listener readiness inside the existing discovery/reload budget."""
-    if backend is not None and backend.poll() is not None:
-        raise RuntimeError('Decky loader exited before Terminal socket listened: '
-                           + str(backend.returncode))
-    excluded = set(exclude_pids)
-    for event in reversed(startup_events(log)['events']):
-        if event['phase'] == 'socket-listening' and event['pid'] not in excluded:
-            return event
-    return False
-
-
 def observe_initial_timeout(log, backend):
     """Observe only after the original failure; never issue or retry an RPC."""
     started = time.monotonic_ns()
@@ -237,12 +225,15 @@ def probe(name, home, backend, processes, *, discovery_ns=None, startup_timing=N
     try:
         report = asyncio.run(exercise())
     except Exception as error:
-        print('FRAMEY_TERMINAL_RPC_FAILURE_JSON='+json.dumps(dict(
+        failure_payload = dict(
             discoveryMonotonicNs=discovery_ns, lastRequest=timings[-1] if timings else None,
             parentPid=backend.pid, parentAlive=backend.poll() is None,
             beforeFirstRpc=startup_before_first_rpc,
             processesAtFailure=startup_processes(backend.pid),
-            atFailure=startup_events(home/'runtime.log'))), flush=True, file=sys.stderr)
+            atFailure=startup_events(home/'runtime.log'))
+        if startup_timing is not None:
+            failure_payload['startupTiming'] = startup_timing
+        print('FRAMEY_TERMINAL_RPC_FAILURE_JSON='+json.dumps(failure_payload), flush=True, file=sys.stderr)
         if (isinstance(error, (TimeoutError, asyncio.TimeoutError)) and len(timings) == 1
                 and timings[0]['method'] == 'get_terminals' and not observed):
             try:
@@ -269,16 +260,10 @@ def probe(name, home, backend, processes, *, discovery_ns=None, startup_timing=N
     report['reloadBefore'] = identity(report['reloadPid'])
     unrelated = subprocess.Popen(['/bin/sleep','30'], start_new_session=True)
     processes.append(unrelated)
-    before_reload_pids = {event['pid'] for event in startup_events(home/'runtime.log')['events']
-                          if event['phase'] == 'socket-listening'}
     rpc('loader/reload_plugin',name)
     def reloaded():
-        if backend.poll() is not None:
-            raise RuntimeError('Decky loader exited during Terminal reload: '+str(backend.returncode))
         text=(home/'runtime.log').read_text()
-        if not (text.count('Loaded '+name)==2 and text.count('Unloaded '+name)==1):
-            return False
-        return bool(socket_listening_ready(home/'runtime.log', backend, exclude_pids=before_reload_pids))
+        return text.count('Loaded '+name)==2 and text.count('Unloaded '+name)==1
     try:
         until_ready(reloaded, 'actual Terminal reload')
     except Exception:

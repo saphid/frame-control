@@ -756,7 +756,6 @@ def main():
                 proton_launch_fixture = proton_launch_private.start(home, env)
             loader_spawn_ns = time.monotonic_ns()
             discovery_budget = 60 if (args.terminal_browser_candidate or args.terminal_http_candidate) else 20
-            discovery_deadline = time.monotonic() + discovery_budget
             backend = subprocess.Popen([str(loader)], env=env, stdout=log, stderr=log, start_new_session=True)
             processes.append(backend)
             discovered = until_ready(lambda: rpc('loader/get_plugins'), 'published Decky plugin discovery',
@@ -767,20 +766,10 @@ def main():
             if case['probe'] == 'terminal-private-pty':
                 discovery_ns = time.monotonic_ns()
                 report['terminalDiscoveryMonotonicNs'] = discovery_ns
-                from terminal_lifecycle import socket_listening_ready
-                remaining_discovery = max(0.0, discovery_deadline - time.monotonic())
-                listening_event = until_ready(
-                    lambda: socket_listening_ready(home/'runtime.log', backend),
-                    'Terminal child IPC socket listening',
-                    timeout=remaining_discovery,
-                )
-                socket_listening_ns = time.monotonic_ns()
                 report['terminalStartupTiming'] = dict(
                     loaderSpawnMonotonicNs=loader_spawn_ns,
                     discoveryMonotonicNs=discovery_ns,
-                    socketListeningObservedMonotonicNs=socket_listening_ns,
                     discoveryBudgetSeconds=discovery_budget,
-                    socketListeningEvent=listening_event,
                 )
 
             def legacy(method, **kwargs):

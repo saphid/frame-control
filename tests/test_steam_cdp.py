@@ -134,13 +134,48 @@ class SteamCdp(unittest.TestCase):
                 'page = frame_steam.Page(); '
                 'val = page.eval("({owned:true})"); '
                 'page.close(); '
-                'print(json.dumps({"val": val, "httpLoaded": "http.client" in sys.modules, '
-                '"sslLoaded": "ssl" in sys.modules, "subprocLoaded": "subprocess" in sys.modules}))'],
+                'print(json.dumps({"val": val, "urllibRequestLoaded": "urllib.request" in sys.modules, '
+                '"subprocLoaded": "subprocess" in sys.modules}))'],
                 cwd=ROOT/'ui', capture_output=True, text=True, check=True, timeout=20)
             self.assertTrue(closed.wait(2))
         data = json.loads(result.stdout)
-        self.assertEqual(data, {'val': {'owned': True}, 'httpLoaded': False,
-                                'sslLoaded': False, 'subprocLoaded': False})
+        self.assertEqual(data, {'val': {'owned': True}, 'urllibRequestLoaded': False,
+                                'subprocLoaded': False})
         self.assertTrue(hasattr(frame_steam.http.client, 'HTTPConnection'))
         self.assertTrue(callable(frame_steam.subprocess.Popen))
         self.assertTrue(callable(frame_steam.urlsplit))
+
+    def test_lazy_imports_respect_module_and_stdlib_patches(self):
+        import types
+        seen = []
+
+        class FakeConnection:
+            def __init__(self, host, port, timeout=None):
+                seen.append(('connect', host, port, timeout))
+            def request(self, method, path):
+                seen.append(('request', method, path))
+            def getresponse(self):
+                raise OSError('patched transport')
+            def close(self):
+                seen.append(('close',))
+
+        fake_http = types.SimpleNamespace(
+            client=types.SimpleNamespace(HTTPConnection=FakeConnection, HTTPSConnection=FakeConnection,
+                                         HTTPException=Exception))
+        with patch.object(frame_steam, 'http', fake_http):
+            with self.assertRaisesRegex(frame_steam.Fail, 'patched transport'):
+                frame_steam.Page()
+        self.assertEqual(seen, [('connect', '127.0.0.1', 8080, 5), ('request', 'GET', '/json'), ('close',)])
+
+        seen.clear()
+        with patch('http.client.HTTPConnection', FakeConnection):
+            with self.assertRaisesRegex(frame_steam.Fail, 'patched transport'):
+                frame_steam.Page()
+        self.assertEqual(seen, [('connect', '127.0.0.1', 8080, 5), ('request', 'GET', '/json'), ('close',)])
+
+        popen_calls = []
+        fake_sub = types.SimpleNamespace(DEVNULL=-3, Popen=lambda *a, **k: popen_calls.append((a, k)))
+        with patch.object(frame_steam, 'subprocess', fake_sub):
+            frame_steam.steam_url('steam://store/400')
+        self.assertEqual(len(popen_calls), 1)
+        self.assertEqual(popen_calls[0][0], (['steam', 'steam://store/400'],))
