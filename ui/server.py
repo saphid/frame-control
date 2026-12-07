@@ -248,10 +248,11 @@ exit 1
 
 
 class Failure(Exception):
-    def __init__(self, message, status=502, apk=None):
+    def __init__(self, message, status=502, apk=None, extra=None):
         super().__init__(message)
         self.status = status
         self.apk = apk
+        self.extra = extra
 
 
 # What ssh prints when it never reached the Frame, and what to tell the user
@@ -3156,6 +3157,97 @@ MAX_WEB_PLANS = 8
 WEB_TMP_PREFIX = "frame-webinstall-"  # then the server's PID, for sweep_tmp
 
 
+def _webinstall_frame_status():
+    """Current headset readiness for web-link installs, without blocking."""
+    if LOCAL or LINK is None:
+        return {"ready": True, "state": "connected", "message": "", "action": None}
+    snap = LINK.snapshot()
+    phase = snap.get("phase")
+    dev = snap.get("device") or {}
+    name = dev.get("name") or "the Frame"
+    if phase == "connected":
+        return {"ready": True, "state": "connected", "device": name, "message": "", "action": None}
+    if phase == "connecting":
+        return {
+            "ready": False,
+            "state": "connecting",
+            "device": name,
+            "message": f"Connecting to {name}… Wait a moment, or choose Install when connected.",
+            "action": "wait",
+        }
+    err = snap.get("error") or {}
+    raw_msg = err.get("message") or ""
+    raw = err.get("raw") or ""
+    cat = frame_link.failure_category(raw_msg, raw)
+    if err.get("hostkey"):
+        return {
+            "ready": False,
+            "state": "hostkey",
+            "device": name,
+            "deviceId": dev.get("id"),
+            "message": raw_msg or f"{name}'s SSH identity needs to be checked before installing.",
+            "action": "trust",
+        }
+    if err.get("auth") == "denied" or cat == "frame_auth":
+        return {
+            "ready": False,
+            "state": "auth",
+            "device": name,
+            "message": raw_msg or f"{name} didn't accept this computer's SSH key. Run Set Up Connection to pair again.",
+            "action": "setup",
+        }
+    if (dev.get("id") == "none" or cat == "frame_not_set_up"
+            or "no headset is set up" in raw_msg.lower()
+            or "has no addresses" in raw_msg.lower()):
+        return {
+            "ready": False,
+            "state": "not_set_up",
+            "device": name,
+            "message": raw_msg or "No Steam Frame is set up on this computer yet. Run Set Up Connection first.",
+            "action": "setup",
+        }
+    return {
+        "ready": False,
+        "state": "unreachable",
+        "device": name,
+        "message": raw_msg or f"Can't reach {name}. It may be asleep or switched off — wake the headset, then retry.",
+        "action": "wake",
+    }
+
+
+def _webinstall_error_recovery(err):
+    """Structured recovery guidance when a web-link install fails because the Frame can't be reached."""
+    text = str(err)
+    friendly = unreachable(text)
+    cat = frame_telemetry.categorize(err)[0]
+    fs = _webinstall_frame_status()
+    if not fs["ready"]:
+        return {
+            "state": fs["state"],
+            "action": fs["action"],
+            "message": friendly or fs["message"],
+            "retryable": True,
+            **({"deviceId": fs["deviceId"]} if fs.get("deviceId") else {}),
+        }
+    if friendly or cat in frame_telemetry.EXPECTED_CATEGORIES:
+        if cat == "frame_not_set_up":
+            state, action = "not_set_up", "setup"
+        elif cat == "frame_auth":
+            if re.search(r"host key|REMOTE HOST IDENTIFICATION", text, re.I):
+                state, action = "hostkey", "trust"
+            else:
+                state, action = "auth", "setup"
+        else:
+            state, action = "unreachable", "wake"
+        return {
+            "state": state,
+            "action": action,
+            "message": friendly or text,
+            "retryable": True,
+        }
+    return None
+
+
 def webinstall_check(body):
     manifest, url = body.get("manifest"), body.get("url")
     for v in (manifest, url):
@@ -3171,7 +3263,8 @@ def webinstall_check(body):
             _web_plans.pop(next(iter(_web_plans)))
         _web_plans[pid] = plan
     shown = ("name", "file", "kind", "kindLabel", "host", "linkHost", "size", "source")
-    return {"id": pid, **{k: plan[k] for k in shown}, "sha256": bool(plan["sha256"])}
+    return {"id": pid, **{k: plan[k] for k in shown}, "sha256": bool(plan["sha256"]),
+            "frame": _webinstall_frame_status()}
 
 
 def webinstall_start(body):
@@ -3179,18 +3272,24 @@ def webinstall_start(body):
     with _web_lock:
         if any(j["phase"] in ("download", "install") for j in _web_jobs.values()):
             raise Failure("another install from a link is still running", 409)
-        # One use per check: the page can only install what it showed.
-        plan = _web_plans.pop(pid, None) if isinstance(pid, str) else None
-        if not plan:
+        if not isinstance(pid, str) or pid not in _web_plans:
             raise Failure("unknown or already used install id; open the link again", 400)
-        job = {"phase": "download", "done": 0, "total": plan["size"], "detail": "", "message": None,
-               "error": None, "cancel": False}
         if _web_closing:
+            _web_plans.pop(pid, None)
             raise Failure("Frame Control is quitting", 503)
+        frame_status = _webinstall_frame_status()
+        if not frame_status["ready"]:
+            # Keep the checked plan intact so the user can retry once the Frame is awake or paired.
+            raise Failure(frame_status["message"], 409,
+                          extra={"offline": True, "retryable": True, "frame": frame_status})
+        # One use per check: the page can only install what it showed.
+        plan = _web_plans.pop(pid)
+        job = {"phase": "download", "done": 0, "total": plan["size"], "detail": "", "message": None,
+               "error": None, "recovery": None, "cancel": False}
         _web_jobs.clear()
         _web_jobs[pid] = job
         # Started under the lock, so shutdown never sees a thread it can't join.
-        worker = busy_thread(_webinstall_run, plan, job)
+        worker = busy_thread(_webinstall_run, plan, job, pid)
         _web_workers.add(worker)
         try:
             worker.start()
@@ -3201,7 +3300,7 @@ def webinstall_start(body):
     return {"job": pid}
 
 
-def _webinstall_run(plan, job):
+def _webinstall_run(plan, job, pid=None):
     tmp = None
     try:
         tmp = tempfile.mkdtemp(prefix=f"{WEB_TMP_PREFIX}{os.getpid()}-")
@@ -3230,6 +3329,10 @@ def _webinstall_run(plan, job):
             job["phase"] = "install"
             job.pop("_conn", None)
         ensure_master()
+        if not LOCAL and LINK is not None:
+            fs = _webinstall_frame_status()
+            if not fs["ready"]:
+                raise frame_host.link_failure(Failure(fs["message"], 503))
         res = frame_webinstall.dispatch(path, name=plan["name"], exe=plan["exe"], progress=detail, source=plan["url"])
         job["message"], job["phase"] = res["message"], "done"
         if res.get("kind") != "apk":  # APKs are counted by apk_installed
@@ -3237,7 +3340,18 @@ def _webinstall_run(plan, job):
     except Exception as e:
         stage = job.get("phase")  # download or install, before it becomes "error"
         known = (frame_webinstall.WebInstallError, Failure, frame_android.FrameError)
-        job["error"] = str(e) if isinstance(e, known) else f"{type(e).__name__}: {e}"
+        recovery = _webinstall_error_recovery(e) if stage == "install" and not isinstance(e, frame_webinstall.WebInstallError) else None
+        if recovery:
+            job["error"] = recovery["message"]
+            job["recovery"] = recovery
+            if pid is not None:
+                with _web_lock:
+                    if not _web_closing:
+                        while len(_web_plans) >= MAX_WEB_PLANS:
+                            _web_plans.pop(next(iter(_web_plans)))
+                        _web_plans[pid] = plan
+        else:
+            job["error"] = str(e) if isinstance(e, known) else f"{type(e).__name__}: {e}"
         job["phase"] = "error"
         # An APK that failed to install was counted by apk_installed.
         apk_install = stage == "install" and plan.get("kind") == "apk"
@@ -3998,10 +4112,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, obj, status=200):
         self.send_bytes(json.dumps(obj).encode(), "application/json", status)
 
-    def send_error_json(self, message, status, apk=None):
+    def send_error_json(self, message, status, apk=None, extra=None):
         body, offline_status = error_body(message)
         if apk is not None:
             body["apk"] = apk
+        if extra:
+            body.update(extra)
         self.send_json(body, offline_status or status)
 
     def do_GET(self):
@@ -4272,7 +4388,7 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:
             raise
         except Failure as e:
-            self.send_error_json(str(e), e.status, e.apk)
+            self.send_error_json(str(e), e.status, e.apk, e.extra)
         except ValueError as e:
             self.send_json({"error": str(e)}, 400)
         except frame_android.FrameError as e:
@@ -4319,7 +4435,7 @@ class Handler(BaseHTTPRequestHandler):
             polled = (path, action_of(body)) in POLLS and frame_telemetry.link_failed(e)
             if e.status >= 500 and not polled:
                 frame_telemetry.diagnostic(f"POST {path} {action_of(body)}", e)
-            self.send_error_json(str(e), e.status, e.apk)
+            self.send_error_json(str(e), e.status, e.apk, e.extra)
         except (ValueError, TypeError) as e:
             self.send_json({"error": f"bad request: {e}"}, 400)
         except frame_android.FrameError as e:
