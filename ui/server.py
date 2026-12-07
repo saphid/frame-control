@@ -3405,7 +3405,7 @@ def main():
                     help="stop cleanly when stdin closes (the app closes it on quit; "
                          "Windows has no SIGTERM to catch)")
     args = ap.parse_args()
-    global LINK, _ONE_SERVER
+    global _ONE_SERVER
     if not LOCAL and not PRIVATE:
         # Refuse before starting daemon workers: the losing process exits through
         # Python teardown, which can race TLS work and crash instead of exit 1.
@@ -3419,9 +3419,11 @@ def main():
     frame_telemetry.start()
     frame_contact.start()
     if not LOCAL:
-        LINK = frame_link.Link(frame_devices.Registry(), env_alias=FRAME if FRAME_FROM_ENV else None,
-                               mux_base=MUX_BASE, control=CONTROL, apply=route, explain=unreachable)
-        server_ssh._set("LINK", LINK)
+        server_ssh._set(
+            "LINK",
+            frame_link.Link(frame_devices.Registry(), env_alias=FRAME if FRAME_FROM_ENV else None,
+                            mux_base=MUX_BASE, control=CONTROL, apply=route, explain=unreachable),
+        )
         LINK.work_lock, LINK.work = _work_lock, lambda: _work[0]
         frame_report.link = LINK  # its connection summary goes in every report's diagnostics
         frame_report.start_ssh_check()  # ...with which ssh this is, found once in the background

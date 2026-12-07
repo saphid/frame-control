@@ -78,6 +78,10 @@ class _Binding:
                 self._synced[name] = val
 
     def get(self, name):
+        # Read `_synced` before `_ns` and `bound` (reverse of `set()`'s commit
+        # order: `bound` -> `_ns` -> `_synced`) so concurrent lock-free reads
+        # observe monotonic old -> new transitions without flickering back.
+        last = self._synced.get(name, _MISSING)
         lval = self._ns.get(name, _MISSING)
         if lval is _MISSING and self._fallback is not None and hasattr(self._fallback, name):
             return self._fallback._binding.get(name)
@@ -93,7 +97,6 @@ class _Binding:
             return lval
         if lval is _MISSING or _same_value(sval, lval):
             return sval
-        last = self._synced.get(name, _MISSING)
         if not _same_value(sval, last):
             return sval
         return lval
@@ -116,6 +119,12 @@ class _Binding:
                 # `bound` is monkeypatched away from the synced baseline: keep the
                 # write isolated to `bound` so exiting the patch restores both cleanly.
                 setattr(bound, name, value)
+                return
+            lval = self._ns.get(name, _MISSING)
+            if lval is not _MISSING and last is not _MISSING and not _same_value(lval, last):
+                # `_ns` is monkeypatched away from the synced baseline: keep the
+                # write isolated to `_ns` so exiting the patch restores both cleanly.
+                self._ns[name] = value
                 return
             # Update `bound` before `_ns` and `_synced` so concurrent lock-free
             # readers observe monotonic old -> new -> new -> new without flicker.

@@ -1,6 +1,8 @@
 """Verify modular server backend direct imports, server.* re-exports, and monkeypatch compatibility."""
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -212,6 +214,98 @@ class MonkeypatchCompatibility(unittest.TestCase):
                  mock.patch.object(server.macview, "retarget"):
                 server.route(old_frame, old_opts)
 
+    def test_binding_set_inside_submodule_patch_does_not_leak(self):
+        old_frame = server.FRAME
+        old_opts = list(server.HOST_OPTS)
+        try:
+            with mock.patch.object(server._input, "stop"), \
+                 mock.patch.object(server._touch, "stop"), \
+                 mock.patch.object(server.macview, "retarget"):
+                with mock.patch.object(server_ssh, "FRAME", "frame-a"):
+                    server_ssh.route("frame-b", [])
+                    self.assertEqual(server_ssh.FRAME, "frame-b")
+                    self.assertEqual(server_ssh._get("FRAME"), "frame-b")
+                    self.assertEqual(server.FRAME, old_frame)
+                    self.assertEqual(server_ssh._binding._synced["FRAME"], old_frame)
+                self.assertEqual(server.FRAME, old_frame)
+                self.assertEqual(server_ssh.FRAME, old_frame)
+                self.assertEqual(server_ssh._binding._synced["FRAME"], old_frame)
+                self.assertEqual(server_ssh._get("FRAME"), old_frame)
+        finally:
+            with mock.patch.object(server._input, "stop"), \
+                 mock.patch.object(server._touch, "stop"), \
+                 mock.patch.object(server.macview, "retarget"):
+                server.route(old_frame, old_opts)
+
+    def test_set_link_updates_server_submodule_and_synced_together(self):
+        old_server_link = server.LINK
+        old_ssh_link = server_ssh.LINK
+        old_synced_link = server_ssh._binding._synced.get("LINK")
+        try:
+            server_ssh._binding._synced["LINK"] = server_ssh.LINK = server.LINK = None
+            fake_link = mock.MagicMock(name="fake_link")
+            server_ssh._set("LINK", fake_link)
+            self.assertIs(server.LINK, fake_link)
+            self.assertIs(server_ssh.LINK, fake_link)
+            self.assertIs(server_ssh._binding._synced["LINK"], fake_link)
+            self.assertIs(server_ssh._get("LINK"), fake_link)
+
+            alt_link = mock.MagicMock(name="alt_link")
+            with mock.patch.object(server_ssh, "LINK", alt_link):
+                self.assertIs(server_ssh._get("LINK"), alt_link)
+            self.assertIs(server_ssh._get("LINK"), fake_link)
+
+            # Also exercise server.main() startup wiring so LINK is never pre-assigned before _set().
+            server_ssh._set("LINK", None)
+            main_link = mock.MagicMock(name="main_link")
+            observed = {}
+
+            class FakeHttpd:
+                server_address = ("127.0.0.1", 0)
+
+                def serve_forever(self):
+                    observed["server"] = server.LINK
+                    observed["ssh"] = server_ssh.LINK
+                    observed["synced"] = server_ssh._binding._synced["LINK"]
+                    observed["get"] = server_ssh._get("LINK")
+
+            with mock.patch.object(sys, "argv", ["server.py", "--port", "0"]), \
+                 mock.patch.dict(os.environ, {"FRAME_COMPAT_SEARCH_REPORTS": "0"}), \
+                 mock.patch.multiple(
+                     server,
+                     LOCAL=False,
+                     PRIVATE=True,
+                     HEADSET_RUNTIME=False,
+                     LoopbackServer=mock.Mock(return_value=FakeHttpd()),
+                     sweep_tmp=mock.Mock(),
+                     frame_report=mock.MagicMock(),
+                     _stop_sync=mock.MagicMock(),
+                     _power=mock.MagicMock(),
+                     webinstall_shutdown=mock.Mock(),
+                     macview=mock.MagicMock(),
+                     _purge_titles=mock.Mock(),
+                 ), \
+                 mock.patch.object(server.threading, "Thread"), \
+                 mock.patch.object(server.frame_telemetry, "start"), \
+                 mock.patch.object(server.frame_contact, "start"), \
+                 mock.patch.object(server.frame_devices, "Registry"), \
+                 mock.patch.object(server.frame_link, "Link", return_value=main_link), \
+                 mock.patch.object(server.signal, "signal"), \
+                 mock.patch.object(server.os, "_exit"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                server.main()
+
+            self.assertIs(observed.get("server"), main_link)
+            self.assertIs(observed.get("ssh"), main_link)
+            self.assertIs(observed.get("synced"), main_link)
+            self.assertIs(observed.get("get"), main_link)
+            main_link.start.assert_called_once()
+            main_link.stop.assert_called_once()
+        finally:
+            server.LINK = old_server_link
+            server_ssh.LINK = old_ssh_link
+            server_ssh._binding._synced["LINK"] = old_synced_link
+
     def test_binding_set_update_order_is_monotonic(self):
         observations = []
 
@@ -249,6 +343,85 @@ class MonkeypatchCompatibility(unittest.TestCase):
         self.assertEqual(before, "old")
         self.assertEqual([step for step, _ in observations], ["bound", "ns", "synced"])
         self.assertEqual([val for _, val in observations], ["new", "new", "new"])
+
+    def test_binding_get_interleaved_with_set_is_monotonic(self):
+        # Exact interleaving:
+        # 1. Writer writes `bound.FRAME = "new"` and pauses before writing `_ns`.
+        # 2. Reader #1 calls `get("FRAME")` -> observes "new".
+        # 3. Reader #2 starts `get("FRAME")` before `_ns` write (capturing `_ns["FRAME"] == "old"`),
+        #    unblocks writer so `_ns` and `_synced` both become "new", then finishes `get("FRAME")`.
+        # Reader #2 MUST still return "new", never regressing back to "old".
+        bound_written = threading.Event()
+        reader2_read_ns = threading.Event()
+        synced_written = threading.Event()
+        reader2_ident = [None]
+        reader2_result = []
+        writer_errors = []
+        reader2_errors = []
+
+        class InterleavedNs(dict):
+            def get(self, key, default=None):
+                val = super().get(key, default)
+                if key == "FRAME" and threading.get_ident() == reader2_ident[0]:
+                    reader2_read_ns.set()
+                    if not synced_written.wait(5):
+                        raise TimeoutError("writer did not finish _synced write")
+                return val
+
+        class InterleavedSynced(dict):
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                if key == "FRAME" and armed[0]:
+                    synced_written.set()
+
+        class InterleavedBound:
+            def __init__(self, **attrs):
+                self.__dict__.update(attrs)
+
+            def __setattr__(self, key, value):
+                super().__setattr__(key, value)
+                if key == "FRAME" and armed[0]:
+                    bound_written.set()
+                    if not reader2_read_ns.wait(5):
+                        raise TimeoutError("reader #2 did not read _ns before timeout")
+
+        armed = [False]
+        ns = InterleavedNs(FRAME="old")
+        bound = InterleavedBound(FRAME="old")
+        binding = server_ssh._Binding(ns)
+        binding.bind(bound)
+        binding._synced = InterleavedSynced(binding._synced)
+
+        def writer():
+            try:
+                binding.set("FRAME", "new")
+            except Exception as exc:
+                writer_errors.append(exc)
+
+        def reader2():
+            reader2_ident[0] = threading.get_ident()
+            try:
+                reader2_result.append(binding.get("FRAME"))
+            except Exception as exc:
+                reader2_errors.append(exc)
+
+        armed[0] = True
+        wt = threading.Thread(target=writer, daemon=True)
+        wt.start()
+        self.assertTrue(bound_written.wait(5))
+
+        obs1 = binding.get("FRAME")
+        rt = threading.Thread(target=reader2, daemon=True)
+        rt.start()
+
+        wt.join(5)
+        rt.join(5)
+        self.assertFalse(wt.is_alive())
+        self.assertFalse(rt.is_alive())
+        self.assertEqual(writer_errors, [])
+        self.assertEqual(reader2_errors, [])
+        self.assertEqual(obs1, "new")
+        self.assertEqual(reader2_result, ["new"])
 
     def test_fallback_owned_attrs_not_shadowed_and_respect_server_ssh_patches(self):
         self.assertNotIn("HERE", server_input.__dict__)
@@ -294,10 +467,15 @@ class MonkeypatchCompatibility(unittest.TestCase):
         self.assertFalse(server_ssh._same_value(0, 0.0))
         self.assertFalse(server_ssh._same_value([], []))
 
-        old_ttl = server.JOB_TTL
-        old_kde_until = server._kde_until
+        old_ttl = (server.JOB_TTL, server_ssh.JOB_TTL, server_ssh._binding._synced.get("JOB_TTL"))
+        old_kde = (server._kde_until, server_input._kde_until, server_input._binding._synced.get("_kde_until"))
         try:
-            server.JOB_TTL = int(str(old_ttl))
+            # Start from a synchronized baseline so prior tests that mutate
+            # `server._kde_until` directly cannot leave `_synced` stale.
+            server_ssh._binding._synced["JOB_TTL"] = server_ssh.JOB_TTL = server.JOB_TTL = 3600
+            server_input._binding._synced["_kde_until"] = server_input._kde_until = server._kde_until = 0.0
+
+            server.JOB_TTL = int("3600")
             with mock.patch.object(server_ssh, "JOB_TTL", 42):
                 self.assertEqual(server_ssh._get("JOB_TTL"), 42)
 
@@ -305,8 +483,12 @@ class MonkeypatchCompatibility(unittest.TestCase):
             with mock.patch.object(server_input, "_kde_until", 1234.5):
                 self.assertEqual(server_input._get("_kde_until"), 1234.5)
         finally:
-            server.JOB_TTL = old_ttl
-            server._kde_until = old_kde_until
+            server.JOB_TTL, server_ssh.JOB_TTL, synced_ttl = old_ttl
+            if synced_ttl is not None:
+                server_ssh._binding._synced["JOB_TTL"] = synced_ttl
+            server._kde_until, server_input._kde_until, synced_kde = old_kde
+            if synced_kde is not None:
+                server_input._binding._synced["_kde_until"] = synced_kde
 
     def test_server_ssh_internal_helpers_respect_server_patches(self):
         res = subprocess.CompletedProcess(["ssh"], 1, "", "\x1b[31mboom\x1b[0m")
