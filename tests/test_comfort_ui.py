@@ -275,3 +275,103 @@ const setTimeout = () => { timers++; };
 '''
         result = subprocess.run(['node', '-e', js], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_idle_polling_stops_off_view_and_backs_off_when_hidden(self):
+        page = (ROOT / 'ui/index.html').read_text(encoding='utf-8')
+        start = page.index('async function pollComfort()')
+        code = page[start:page.index('$("comfortForm").onsubmit', start)]
+        js = r'''
+const assert = require('node:assert/strict');
+const el = {textContent: 'Checking session…'};
+const $ = () => el;
+let online = true, comfortBusy = false, comfortChanging = 0, comfortRevision = 0, devGen = 0;
+let comfortActive = false, comfortHydrated = false, comfortTimer = null;
+const location = {hash: '#apps'};
+const document = {hidden: false};
+let calls = 0, scheduled = [], cleared = [], nextId = 1, reply = {active: false};
+const api = async () => { calls++; return reply; };
+const renderComfort = s => { comfortHydrated = true; comfortActive = !!s.active; };
+const setTimeout = (fn, ms) => { const id = nextId++; scheduled.push({id, ms}); return id; };
+const clearTimeout = id => { cleared.push(id); };
+''' + code + r'''
+(async () => {
+  // Idle and off the comfort view: pollComfort() must NOT hit SSH or schedule timers.
+  await pollComfort();
+  assert.equal(calls, 0);
+  assert.equal(scheduled.length, 0);
+
+  // Status says comfortActive: false while off-view -> still zero SSH calls, shows idle text.
+  syncComfortPolling({comfortActive: false});
+  assert.equal(calls, 0);
+  assert.equal(el.textContent, 'No session running.');
+
+  // Status says comfortActive: true -> kicks off comfort poll and schedules 5 s timer.
+  reply = {active: true};
+  syncComfortPolling({comfortActive: true});
+  await new Promise(setImmediate);
+  assert.equal(calls, 1);
+  assert.equal(comfortActive, true);
+  assert.equal(scheduled.at(-1).ms, 5000);
+
+  // Window hides while comfort session is active -> backs off to 30 s.
+  document.hidden = true;
+  handleComfortVisibility();
+  assert.equal(scheduled.at(-1).ms, 30000);
+
+  // Window returns while active -> polls immediately and restores 5 s cadence.
+  document.hidden = false;
+  handleComfortVisibility();
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+  assert.equal(scheduled.at(-1).ms, 5000);
+
+  // Active session finishes while off-view -> stops scheduling further timers.
+  const beforeFinish = scheduled.length;
+  reply = {active: false};
+  await pollComfort();
+  assert.equal(calls, 3);
+  assert.equal(comfortActive, false);
+  assert.equal(scheduled.length, beforeFinish);
+  assert.equal(comfortTimer, null);
+
+  // Navigating to #comfort while idle -> hydrates immediately and polls every 5 s.
+  location.hash = '#comfort';
+  syncComfortForPage('comfort');
+  await new Promise(setImmediate);
+  assert.equal(calls, 4);
+  assert.equal(scheduled.at(-1).ms, 5000);
+
+  // Hiding window while idle on #comfort -> pauses timer completely.
+  const activeTimer = comfortTimer;
+  document.hidden = true;
+  handleComfortVisibility();
+  assert.equal(comfortTimer, null);
+  assert.ok(cleared.includes(activeTimer));
+  await pollComfort();
+  assert.equal(calls, 4);
+
+  // Returning to visible on #comfort -> resumes immediately.
+  document.hidden = false;
+  handleComfortVisibility();
+  await new Promise(setImmediate);
+  assert.equal(calls, 5);
+  assert.equal(scheduled.at(-1).ms, 5000);
+
+  // Navigating away from #comfort while idle -> cancels timer.
+  const openTimer = comfortTimer;
+  location.hash = '#apps';
+  syncComfortForPage(null);
+  assert.equal(comfortTimer, null);
+  assert.ok(cleared.includes(openTimer));
+
+  // Headset switch resets state and clears any running timer.
+  comfortActive = true; comfortTimer = 99; comfortHydrated = true;
+  resetComfort();
+  assert.equal(comfortActive, false);
+  assert.equal(comfortHydrated, false);
+  assert.equal(comfortTimer, null);
+  assert.ok(cleared.includes(99));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', js], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)

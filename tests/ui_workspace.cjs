@@ -147,7 +147,9 @@ test('installed load succeeds while optional catalog is unresolved, and errors k
   fail=true;await f.run('loadAndroid()');assert.equal(f.el('andApps').innerHTML,'installed');assert.equal(f.el('androidLoadError').hidden,false);
   assert.match(f.el('androidLoadMessage').textContent,/Temporary network failure/);
   fail=false;await f.run('loadAndroid()');assert.equal(f.el('androidLoadError').hidden,true);
-  assert.ok(html.includes('loadAndroid();\n\n// ---- Android display'),'startup must not wait for catalog completion');
+  assert.ok(!html.includes('\nloadAndroid();\n\n// ---- Android display'),'startup must lazy-load Android via showPage rather than eagerly on script load');
+  const navFixture=workspaceFixture();navFixture.navigate('');
+  assert.equal(navFixture.calls.filter(c=>c[0]==='android').length,1,'Apps landing page still loads installed Android apps without waiting for catalog');
 });
 test('older installed responses cannot replace a newer read',async()=>{
   const f=workspaceFixture(),old=deferred(),next=deferred();let calls=0;
@@ -164,7 +166,7 @@ test('Android Open dispatch is deduplicated while pending and returns to an enab
     api:(path,body)=>{writes.push({path,body});return request.promise;},loadAndroid:async()=>{},renderLibrary(){},cat:{apps:null},loadReports(){}});
   f.run('const androidPending=new Set();let installedPackage=null;');
   const start=html.indexOf('document.body.addEventListener("click", async e => {',html.indexOf('$("catChips").onclick'));
-  const end=html.indexOf('loadAndroid();\n\n// ---- Android display',start);
+  const end=html.indexOf('// ---- Android display',start);
   f.run(html.slice(start,end));
   const button={dataset:{and:'launch',pkg:'org.example.player',name:'Player'},disabled:false,textContent:'Open'};
   const event={target:{closest:()=>button}};
@@ -192,7 +194,7 @@ test('actions from detail synchronize existing rows and stay pending through the
     f.run('const androidPending=new Set();let installedPackage=null;');
     f.run(html.slice(html.indexOf('async function act('),html.indexOf('\nfunction setConn(')));
     const start=html.indexOf('document.body.addEventListener("click", async e => {',html.indexOf('$("catChips").onclick'));
-    f.run(html.slice(start,html.indexOf('loadAndroid();\n\n// ---- Android display',start)));
+    f.run(html.slice(start,html.indexOf('// ---- Android display',start)));
     f.el('installedDetail').showModal();const pending=f.listeners['body-click']({target:{closest:()=>detail}});f.el('installedDetail').close();
     for(const button of [row,detail]){assert.equal(button.disabled,true);assert.equal(button.textContent,'Wait…');assert.equal(button.ariaBusy,'true');}
     assert.equal(other.disabled,false);await f.listeners['body-click']({target:{closest:()=>row}});assert.equal(writes,1);
@@ -332,4 +334,90 @@ test('Cast keeps the Capture scroll and shows Capture once, with frames deferred
   f.run(html.slice(start,end).replace(/showPage\(\)/g,'(globalThis.__shows=(globalThis.__shows||0)+1,showPage())'));
   f.el('castBtn').onclick();flush();
   assert.equal(f.context.window.scrollY,320);assert.equal(f.run('globalThis.__shows'),1);assert.equal(hash,'#capture');
+});
+test('startup and inactive tabs lazy-load on first visit; reloadAll refreshes only the active view',()=>{
+  for (const eager of ['\nloadTitles();\n', '\nloadOwned();\n', '\nloadDisplays();\n', '\nloadAndroid();\n']) {
+    assert.ok(!html.includes(eager), `must not eagerly call ${eager.trim()} at script startup`);
+  }
+  assert.ok(!html.includes('refresh().then(() => { loadShots(); loadClips(); pollRec(); pollComfort(); })'),
+    'startup refresh must not eagerly load shots, clips, or idle comfort');
+  const f=workspaceFixture();
+  f.navigate('#apps');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['android']]);
+  f.calls.length=0;
+  f.context.location.hash='#games';
+  f.run('showPage({type:"hashchange"})');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['titles']]);
+  f.calls.length=0;
+  f.navigate('#getgames');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['owned']]);
+  f.calls.length=0;
+  f.navigate('#capture');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['shots'],['clips']]);
+  // Revisiting Capture when not dirty does not re-fetch shots/clips immediately.
+  f.calls.length=0;
+  f.navigate('#tools');f.navigate('#capture');
+  assert.deepEqual(f.calls.filter(c=>['shots','clips'].includes(c[0])),[]);
+  // reloadAll() refreshes only Capture and marks other tabs dirty for their next visit.
+  f.calls.length=0;
+  f.run('markTabsDirty(); loadActiveTab();');
+  assert.deepEqual(f.calls.filter(c=>['android','titles','owned','shots','clips','displays'].includes(c[0])),[['shots'],['clips']]);
+  f.calls.length=0;
+  f.navigate('#games');
+  assert.deepEqual(f.calls.filter(c=>['titles','owned'].includes(c[0])),[['owned']]);
+  f.run("selectLibrary('all','installed')");
+  assert.deepEqual(f.calls.filter(c=>['titles','owned'].includes(c[0])),[['owned'],['titles']]);
+  f.calls.length=0;
+  f.navigate('#display');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='displays'),[['displays']]);
+  f.calls.length=0;
+  f.navigate('#comfort');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='comfort-page'),[['comfort-page','comfort']]);
+  f.calls.length=0;
+  f.navigate('#apps');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='comfort-page'),[['comfort-page',null]]);
+});
+test('screenshots background polling runs only on Capture or with screenshot auto-sync and pauses when hidden',()=>{
+  const f=workspaceFixture();
+  f.context.document.hidden=false;
+  f.context.online=true;
+  f.context.autoSync={s:{screenshots:false,clips:false}};
+  const start=html.indexOf('function shouldPollShots()'),end=html.indexOf('setInterval(() => { if (shouldPollShots())',start);
+  f.run(html.slice(start,end));
+  f.navigate('#apps');
+  assert.equal(f.run('shouldPollShots()'),false,'idle on Apps with auto-sync off');
+  f.navigate('#capture');
+  assert.equal(f.run('shouldPollShots()'),true,'active on Capture');
+  f.context.document.hidden=true;
+  assert.equal(f.run('shouldPollShots()'),false,'paused when window is hidden');
+  f.context.document.hidden=false;
+  f.context.online=false;
+  assert.equal(f.run('shouldPollShots()'),false,'paused when offline');
+  f.context.online=true;
+  f.navigate('#games');
+  assert.equal(f.run('shouldPollShots()'),false,'paused off Capture');
+  f.context.autoSync.s.screenshots=true;
+  assert.equal(f.run('shouldPollShots()'),true,'allowed when screenshot auto-sync is explicitly enabled');
+  f.context.document.hidden=true;
+  assert.equal(f.run('shouldPollShots()'),false,'auto-sync still pauses when window is hidden');
+});
+test('showPage emits deduplicated tab_viewed telemetry for all destinations once telemetry is ready',()=>{
+  const f=workspaceFixture();
+  // Initial startup navigation queues tab_viewed until telemetry loads.
+  f.navigate('#apps');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='telemetry'),[]);
+  f.run('telemetryReady = true; flushPendingTabs();');
+  const sent=()=>f.calls.filter(c=>c[0]==='telemetry').map(c=>[c[1],c[2].tab]);
+  assert.deepEqual(sent(),[['tab_viewed','apps']]);
+  // Section hashes and secondary destinations resolve to their destination tab and deduplicate per session.
+  for (const [hash,expected] of [['#games','games'],['#library','games'],['#tools','tools'],['#pad','tools'],
+      ['#settings','settings'],['#display','settings'],['#home','home'],['#capture','capture'],['#shots','capture'],
+      ['#devices','devices'],['#control','control'],['#nowhere','apps'],['#apps','apps']]) {
+    f.navigate(hash);
+    assert.ok(sent().some(([,tab])=>tab===expected),hash);
+  }
+  assert.deepEqual(sent(),[
+    ['tab_viewed','apps'],['tab_viewed','games'],['tab_viewed','tools'],['tab_viewed','settings'],
+    ['tab_viewed','home'],['tab_viewed','capture'],['tab_viewed','devices'],['tab_viewed','control'],
+  ]);
 });
