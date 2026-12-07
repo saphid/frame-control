@@ -285,9 +285,12 @@ def _resolve_ip(host, port):
     return ip
 
 
-def probe_candidate(host, port=22, devkit_port=DEVKIT_PORT, timeout=DISCOVER_TIMEOUT, source="manual", advertised=False):
+def probe_candidate(host, port=22, devkit_port=DEVKIT_PORT, timeout=DISCOVER_TIMEOUT, source="manual", advertised=False,
+                    deadline=None):
     """Resolve `host` and check TCP reachability on SSH `port` and Devkit `devkit_port`."""
     timeout = _validate_duration(timeout, "timeout", allow_zero=False, maximum=30.0)
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     ip = _resolve_ip(host, port)
     if not ip:
         return {
@@ -303,15 +306,27 @@ def probe_candidate(host, port=22, devkit_port=DEVKIT_PORT, timeout=DISCOVER_TIM
             "rtt_ms": None,
         }
 
-    ssh_ok, ssh_rtt = _tcp_probe(ip, port, timeout)
-    devkit_ok, devkit_rtt = _tcp_probe(ip, devkit_port, timeout)
+    per_probe = timeout / 2.0
+
+    def remaining_budget(cap):
+        remaining = deadline - time.monotonic()
+        return min(cap, remaining) if remaining > 0 else 0.0
+
+    ssh_timeout = remaining_budget(per_probe)
+    ssh_ok, ssh_rtt = _tcp_probe(ip, port, ssh_timeout) if ssh_timeout > 0 else (False, None)
+
+    devkit_timeout = remaining_budget(per_probe)
+    devkit_ok, devkit_rtt = _tcp_probe(ip, devkit_port, devkit_timeout) if devkit_timeout > 0 else (False, None)
+
     login = None
     if devkit_ok:
-        try:
-            raw_login = frame_connect.fetch_login(ip, port=devkit_port, timeout=min(timeout, 2.0))
-            login = validate_user(raw_login) if raw_login else None
-        except (OSError, http.client.HTTPException, ValueError):
-            login = None
+        login_timeout = remaining_budget(min(timeout, 2.0))
+        if login_timeout > 0:
+            try:
+                raw_login = frame_connect.fetch_login(ip, port=devkit_port, timeout=login_timeout)
+                login = validate_user(raw_login) if raw_login else None
+            except (OSError, http.client.HTTPException, ValueError):
+                login = None
 
     rtt_ms = ssh_rtt if ssh_rtt is not None else devkit_rtt
     return {
@@ -396,6 +411,7 @@ def discover_headsets(extra_hosts=(), port=22, devkit_port=DEVKIT_PORT, timeout=
     if items:
         rows = [None] * len(items)
         deadline = time.monotonic() + timeout + 1.5
+        probe_deadline = deadline - 0.25
 
         def run_probe(idx, host_val, port_val, meta):
             try:
@@ -406,6 +422,7 @@ def discover_headsets(extra_hosts=(), port=22, devkit_port=DEVKIT_PORT, timeout=
                     timeout=timeout,
                     source=meta["source"],
                     advertised=meta["advertised"],
+                    deadline=probe_deadline,
                 )
             except OSError:
                 rows[idx] = None
@@ -556,18 +573,18 @@ def write_managed_config(alias, host, port=22, user=DEFAULT_USER, config_path=No
     block = config_block_lines(alias, host, port, user)
 
     def change(lines):
-        has_begin = begin in lines
-        has_end = end in lines
-        if has_begin or has_end:
-            if not (has_begin and has_end):
+        begin_count = lines.count(begin)
+        end_count = lines.count(end)
+        if begin_count or end_count:
+            if begin_count > 1 or end_count > 1:
+                raise SetupError(f"~/.ssh/config has duplicate managed block markers for '{alias}'; repair it before saving")
+            if begin_count != 1 or end_count != 1:
                 raise SetupError(f"~/.ssh/config has an incomplete managed block for '{alias}'; repair it before saving")
             begin_idx = lines.index(begin)
             end_idx = lines.index(end)
             if end_idx <= begin_idx:
                 raise SetupError(f"~/.ssh/config has malformed managed block markers for '{alias}'; repair it before saving")
             kept = lines[:begin_idx] + lines[end_idx + 1:]
-            if begin in kept or end in kept:
-                raise SetupError(f"~/.ssh/config has duplicate managed block markers for '{alias}'; repair it before saving")
         else:
             kept = list(lines)
         new_lines = block + kept

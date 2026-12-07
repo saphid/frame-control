@@ -222,6 +222,11 @@ class SetupKeysAndConfigTests(unittest.TestCase):
                 "# >>> steam-frame (frame) >>>\nHost frame\n# <<< steam-frame (frame) <<<\n"
                 "Host work\n# >>> steam-frame (frame) >>>\n",
             ),
+            (
+                "nested_duplicate_begin",
+                "# >>> steam-frame (frame) >>>\nHost work\n  HostName 10.1.2.3\n"
+                "# >>> steam-frame (frame) >>>\nHost frame\n# <<< steam-frame (frame) <<<\n",
+            ),
         ]
         for label, original in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as d:
@@ -347,6 +352,38 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
                 self.assertTrue(any(c["host"] == "127.0.0.1" and c["devkit_reachable"] for c in res["candidates"]))
         finally:
             unblock.set()
+
+    def test_discover_headsets_returns_dropping_manual_ip_within_deadline(self):
+        probe_timeouts = []
+
+        def dropping_tcp_probe(ip, port, timeout):
+            probe_timeouts.append((ip, port, timeout))
+            time.sleep(timeout)
+            return False, None
+
+        with tempfile.TemporaryDirectory() as d:
+            ssh_dir = Path(d) / "ssh"
+            started = time.monotonic()
+            with mock.patch.object(fc, "discover_devkit", return_value=[]), \
+                 mock.patch.object(fs, "_resolve_ip", side_effect=lambda host, port: host if host == "192.0.2.55" else None), \
+                 mock.patch.object(fs, "_tcp_probe", side_effect=dropping_tcp_probe):
+                res = fs.discover_headsets(
+                    extra_hosts=["192.0.2.55"],
+                    port=self.ssh_port,
+                    devkit_port=self.devkit_port,
+                    timeout=0.4,
+                    ssh_dir=ssh_dir,
+                )
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.5, f"dropping manual IP exceeded discovery budget ({elapsed:.2f}s)")
+            self.assertEqual(len(probe_timeouts), 2)
+            for _, _, t in probe_timeouts:
+                self.assertLessEqual(t, 0.2 + 1e-6)
+            cand = next((c for c in res["candidates"] if c["host"] == "192.0.2.55"), None)
+            self.assertIsNotNone(cand, "silently dropping manual IP must still be returned as non-responding")
+            self.assertEqual(cand["source"], "manual")
+            self.assertFalse(cand["ssh_reachable"])
+            self.assertFalse(cand["devkit_reachable"])
 
     def test_devkit_blocks_redirects_and_oversized_responses(self):
         redirect_hits = []
