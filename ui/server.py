@@ -2620,13 +2620,17 @@ def android_backup(body):
         if not isinstance(paths, list) or len(paths) > 100 or any(
                 not isinstance(p, str) or '\x00' in p or not os.path.isabs(p) for p in paths):
             raise Failure('Choose local Android backup files.', 400)
-        # A dropped PC-game folder continues through the existing title importer.
-        if body.get('probe') and len(paths) == 1 and Path(paths[0]).is_dir():
-            try:
-                has_android = any(p.suffix.lower() in ('.apk', '.obb') for p in Path(paths[0]).iterdir())
-            except OSError as exc:
-                raise Failure(f'Could not read that folder: {exc}', 400) from exc
-            if not has_android:
+        # A dropped PC-game folder or PC .zip continues through the existing title importer.
+        if body.get('probe') and len(paths) == 1:
+            single = Path(paths[0])
+            if single.is_dir():
+                try:
+                    has_android = frame_android_import.folder_has_android(single)
+                except OSError as exc:
+                    raise Failure(f'Could not read that folder: {exc}', 400) from exc
+                if not has_android:
+                    return {'android': False}
+            elif single.suffix.lower() == '.zip' and not frame_android_import.is_android_zip(single):
                 return {'android': False}
         token = secrets.token_hex(12)
         entry = {'paths': paths, 'dirs': [], 'plan': None, 'time': time.time(),
@@ -2642,10 +2646,15 @@ def android_backup(body):
     if action == 'inspect':
         try:
             paths = entry['paths']
-            bundles = [p for p in paths if Path(p).suffix.lower() in frame_android_import.ARCHIVES]
+            bundles = [p for p in paths if Path(p).suffix.lower() in frame_android_import.BUNDLE_EXTENSIONS]
             if bundles:
                 if len(paths) != 1:
                     raise frame_android.FrameError('Choose one complete Android bundle, or loose APK/OBB files together.')
+                if Path(bundles[0]).suffix.lower() == '.zip' and not frame_android_import.is_android_zip(bundles[0]):
+                    raise frame_android.FrameError(
+                        f'{Path(bundles[0]).name} is not an Android APK/OBB bundle. '
+                        'Choose an Android .apk/.xapk/.apks/.apkm/.zip backup, or sideload PC .zip games as a title.'
+                    )
                 folder = tempfile.mkdtemp(prefix=f'{ANDROID_BACKUP_TMP}{os.getpid()}-')
                 entry['dirs'].append(folder)
                 paths = frame_android_import.unpack_bundle(bundles[0], folder)
@@ -4459,7 +4468,7 @@ class Handler(BaseHTTPRequestHandler):
         backup = None
         if mode == 'android-backup':
             backup = _android_backup(self.headers.get('X-Android-Backup'))
-            if (not name.lower().endswith(('.apk', '.obb', '.xapk', '.apks', '.apkm')) or '/' in name or '\\' in name
+            if (not name.lower().endswith(('.apk', '.obb', '.xapk', '.apks', '.apkm', '.zip')) or '/' in name or '\\' in name
                     or len(backup['paths']) >= 100 or any(Path(p).name == name for p in backup['paths'])):
                 raise Failure('Choose one APK and its game data, with no duplicate filenames.', 400)
         prefix = f'{ANDROID_BACKUP_TMP}{os.getpid()}-' if backup is not None else 'frame-ui-'
