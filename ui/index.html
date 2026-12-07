@@ -2796,7 +2796,7 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 // then are about the old one, so they're dropped rather than shown.
 let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
-const HEADSET_FREE = /^\/api\/(power|devices|connection|host|job|titles\/job|webinstall\/job|apk-versions|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
+const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
 async function api(path, body, device = window.connDevice) {
   const gen = devGen;
   const checkGeneration = () => {
@@ -8242,10 +8242,15 @@ $("offRetry").onclick = () => { if (link.live) retryNow(); else refresh(); };
 async function setUpHeadset(alias, host) {
   return act(`Set Up Connection for ${alias}`, () => api("/api/devices", { action: "setup", alias, ...(host ? { host } : {}) }));
 }
+function openSetupWizard(alias, opts = {}) {
+  if (HOST.mobile && window.frameApp && window.frameApp.setUpConnection) return window.frameApp.setUpConnection();
+  if ($("connDlg")?.open) $("connDlg").close();
+  if (window.frameSetupWizard) return window.frameSetupWizard.open({ alias: alias || "frame", ...opts });
+  return setUpHeadset(alias || "frame", opts.host);
+}
 function setUpActive() {
   const s = link.s;
-  if (HOST.mobile && window.frameApp && window.frameApp.setUpConnection) return window.frameApp.setUpConnection();
-  setUpHeadset(s && s.device ? s.device.alias : "frame");
+  return openSetupWizard(s && s.device ? s.device.alias : "frame");
 }
 $("connSetup").onclick = setUpActive;
 
@@ -8345,7 +8350,7 @@ function renderDetail() {
       <div class="sub">This is the <code>${esc(d.alias)}</code> SSH alias, which Set Up Connection hasn't configured, so
         ssh's own settings decide where it goes. Run Set Up Connection to manage its addresses here.</div>
       <div class="row" style="margin-top:14px"><button class="action small" id="dvSetup">Set Up Connection…</button></div>`;
-    $("dvSetup").onclick = () => setUpHeadset(d.alias);
+    $("dvSetup").onclick = () => openSetupWizard(d.alias);
     return;
   }
   const kinds = Object.entries(dv.data.kinds);
@@ -8436,7 +8441,7 @@ function renderDetail() {
   $("dvMdns").onclick = e => findOn("mdns", d, e.currentTarget);
   $("dvTrust").onclick = () => openTrust(d.id);
   if ($("dvTrustNow")) $("dvTrustNow").onclick = () => openTrust(d.id);
-  if ($("dvPair")) $("dvPair").onclick = () => setUpHeadset(d.alias);
+  if ($("dvPair")) $("dvPair").onclick = () => openSetupWizard(d.alias);
   $("dvRemove").onclick = () => askRemove(d);
   renderFound(d);
   renderTests();
@@ -8548,7 +8553,12 @@ function askRemove(d) {
   $("rmDevDlg").showModal();
 }
 $("devAdd").onclick = () => {
-  $("addAlias").value = (dv.data && dv.data.nextAlias) || "frame-2";
+  const alias = (dv.data && dv.data.nextAlias) || "frame-2";
+  if (window.frameSetupWizard) {
+    window.frameSetupWizard.open({ alias, host: "", isNew: true });
+    return;
+  }
+  $("addAlias").value = alias;
   $("addHost").value = ""; $("addMsg").textContent = "";
   $("addCancel").onclick = () => $("addDevDlg").close();
   $("addDevDlg").showModal();
@@ -8595,6 +8605,28 @@ window.frameControlCenter.host(HOST);
 if (state) window.frameControlCenter.status(state, stateReceivedAt, stateRead);
 else if (stateRead.error) window.frameControlCenter.unavailable(stateRead.error);
 if (online === false) window.frameControlCenter.connection(false);
+</script>
+<script src="/setup-wizard.js"></script>
+<script>
+window.frameSetupWizard = FrameSetupWizard.mount({
+  document,
+  api,
+  mobile: () => !!HOST.mobile,
+  onPaired: async (res) => {
+    log(res.message || "Paired Steam Frame", "ok");
+    toast(res.message || "Paired Steam Frame");
+    await loadDevices();
+    retryNow();
+  },
+  onTerminalFallback: ({ alias, host }) => setUpHeadset(alias, host),
+});
+if (window.frameApp && window.frameApp.onSetupOpen) {
+  window.frameApp.onSetupOpen(opts => {
+    if (opts && opts.reason === "first-run") window.frameSetupWizard.checkFirstRun();
+    else window.frameSetupWizard.open(opts || {});
+  });
+}
+window.frameSetupWizard.checkFirstRun();
 </script>
 </body>
 </html>

@@ -71,6 +71,7 @@ import frame_quest  # noqa: E402
 import frame_meta  # noqa: E402
 import frame_power  # noqa: E402
 import frame_report  # noqa: E402
+import frame_setup  # noqa: E402
 import frame_store  # noqa: E402
 import frame_telemetry  # noqa: E402
 import frame_titles  # noqa: E402
@@ -163,7 +164,8 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 # install's clean-up) to the other headset.
 _work_lock = threading.Lock()
 _work = [0]
-NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue"}
+NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue",
+                    "/api/setup/discover", "/api/setup/pair-devkit"}
 
 
 @contextlib.contextmanager
@@ -3833,7 +3835,9 @@ POST = {
         "/api/telemetry": frame_telemetry.update_settings, "/api/telemetry/event": frame_telemetry.page_event,
         "/api/contact": frame_contact.save, "/api/contact/prompt": frame_contact.prompt,
         "/api/report/preview": report_preview, "/api/report": report_send, "/api/macview": macview_action, "/api/panels": panels_action,
-        "/api/devices": lambda body: devices_post(body)}
+        "/api/devices": lambda body: devices_post(body),
+        "/api/setup/discover": lambda body: setup_discover(body),
+        "/api/setup/pair-devkit": lambda body: setup_pair_devkit(body)}
 
 
 
@@ -3881,6 +3885,57 @@ def connection_state():
     if not LINK:  # on the Frame itself there's nothing to find
         return {"local": True, "phase": "connected", "version": 0}
     return LINK.snapshot()
+
+
+def setup_status():
+    if LOCAL:
+        return {
+            "local": True, "needs_setup": False, "ssh_available": False, "ssh_keygen_available": False,
+            "keys": {"ed25519": False, "devkit_rsa": False}, "managed_aliases": [], "configured_devices": [],
+            "has_managed_config": False, "has_saved_headset": True, "default_alias_configured": False,
+            "emptied": False, "active_alias": FRAME, "next_alias": FRAME, "mdns_tool": False, "os": "SteamOS",
+        }
+    return frame_setup.setup_status(link=LINK, default_alias=FRAME)
+
+
+def setup_discover(body):
+    if LOCAL:
+        raise Failure("Connection setup runs on your computer, not on the headset", 400)
+    extra = body.get("hosts")
+    if extra is None and body.get("host"):
+        extra = [body.get("host")]
+    try:
+        return frame_setup.discover_headsets(
+            extra_hosts=extra or (),
+            port=body.get("port", 22),
+            devkit_port=body.get("devkit_port", frame_setup.DEVKIT_PORT),
+            link=LINK,
+        )
+    except frame_setup.SetupError as e:
+        raise Failure(str(e), 400) from None
+
+
+def setup_pair_devkit(body):
+    if LOCAL:
+        raise Failure("Connection setup runs on your computer, not on the headset", 400)
+    if PRIVATE:
+        raise Failure("Headsets are managed in the Frame Control app", 403)
+    wait_mode = body.get("wait_for_pairing_mode") is True
+    pairing_wait = body.get("pairing_wait", frame_setup.MAX_PAIRING_WAIT if wait_mode else 0)
+    try:
+        return frame_setup.pair_devkit(
+            host=body.get("host"),
+            alias=body.get("alias"),
+            port=body.get("port"),
+            user=body.get("user"),
+            devkit_port=body.get("devkit_port", frame_setup.DEVKIT_PORT),
+            wait_for_pairing_mode=wait_mode,
+            pairing_wait=pairing_wait,
+            link=LINK,
+            busy=lambda: _work[0],
+        )
+    except frame_setup.SetupError as e:
+        raise Failure(str(e), 400) from None
 
 
 # ---- HTTP ------------------------------------------------------------------
@@ -4088,6 +4143,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'control-center.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/nxnative.js":
                 self.send_bytes((HERE / 'nxnative.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/setup-wizard.js":
+                self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/control-center.css":
                 self.send_bytes((HERE / 'control-center.css').read_bytes(), 'text/css; charset=utf-8')
             elif path == "/assistant":
@@ -4130,6 +4187,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection_events()
             elif path in ("/api/devices", "/api/devices/tailscale", "/api/devices/mdns"):
                 self.send_json(devices_get(path, url.query))
+            elif path == "/api/setup/status":
+                self.send_json(setup_status())
             elif path.startswith("/source-image/"):
                 from apk_sources import _images
                 try:

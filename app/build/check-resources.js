@@ -44,6 +44,8 @@ const REQUIRED = [
   "ui/frame_android.py",
   "ui/frame_nxnative.py",
   "ui/nxnative.js",
+  "ui/frame_setup.py",
+  "ui/setup-wizard.js",
   "frame/nxnative/stage.py",
   "frame/nxnative/build.py",
   "frame/nxnative/extract_romfs.py",
