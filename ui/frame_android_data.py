@@ -30,7 +30,11 @@ def _stream(command, src=None, dst=None):
     if result.returncode:
         stderr = (result.stderr or b'').decode(errors='replace')
         stdout = '' if dst else (result.stdout or b'').decode(errors='replace')
-        err = android.FrameError(stderr.strip()[-600:] or 'app-data transfer failed')
+        msg = stderr.strip()[-600:] or 'app-data transfer failed'
+        if any(tok in msg.lower() for tok in ('no space left', 'enospc', 'install_failed_insufficient_storage')):
+            msg = ('Not enough free space on the Frame during app-data transfer '
+                   f'({msg}). Free up space on the Frame and try again.')
+        err = android.FrameError(msg)
         if frame_host.ssh_link_failed(result.returncode, stderr, stdout):
             frame_host.link_failure(err)
         raise err
@@ -73,6 +77,8 @@ def install_obb(package, paths):
         running = android.ssh('podman ps --format "{{.Names}}"').splitlines()
         if container not in running:
             raise android.FrameError('start this app instance before installing OBB data')
+        obb_bytes = sum(path.stat().st_size for path in paths)
+        android.check_headset_space(obb_bytes=obb_bytes, label=meta.get('label') or package, target=android.COMPAT)
         dest = '/sdcard/Android/obb/' + package
         results = []
         for path in paths:

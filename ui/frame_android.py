@@ -142,22 +142,168 @@ def layer_note(meta):
     return LAYER_MISSING_NOTE if LAYER_MISSING_NOTE in ((meta or {}).get('vr_issues') or []) else ''
 
 
+UNSUPPORTED_FEATURES = {
+    'android.hardware.type.watch': 'Wear OS smartwatch hardware',
+    'android.hardware.type.automotive': 'Android Automotive OS hardware',
+    'android.hardware.telephony': 'cellular telephony hardware',
+    'android.hardware.telephony.gsm': 'GSM cellular hardware',
+    'android.hardware.telephony.cdma': 'CDMA cellular hardware',
+    'android.hardware.nfc': 'NFC hardware',
+    'android.hardware.nfc.hce': 'NFC host card emulation hardware',
+    'android.hardware.fingerprint': 'fingerprint sensor hardware',
+    'android.hardware.biometrics.face': 'face-biometric hardware',
+    'android.hardware.camera.flash': 'camera flash hardware',
+}
+UNSUPPORTED_LIBRARIES = {
+    'com.google.android.maps': 'legacy Google Maps shared library',
+    'com.google.android.wearable': 'Wear OS shared library',
+    'com.google.android.things': 'Android Things shared library',
+    'com.amazon.device.messaging': 'Amazon Device Messaging shared library',
+    'com.sec.android.app.multiwindow': 'Samsung MultiWindow shared library',
+}
+SPACE_HEADROOM_MIN = 256 * 1024**2   # 256 MiB minimum reserve for Lepton boot, artwork and SteamOS safety
+SPACE_HEADROOM_RATIO = 0.15          # 15% overhead for APK/dex/native unpacking and temp files
+SPACE_HEADROOM_MAX = 2 * 1024**3     # cap extra headroom at 2 GiB for multi-GB games
+
+
+def format_bytes(num_bytes):
+    """Human-readable size for preflight storage diagnostics."""
+    n = max(0, int(num_bytes))
+    if n >= 1024**3:
+        gb = n / 1024**3
+        return f'{gb:.1f} GB' if gb >= 10 else f'{gb:.2f} GB'
+    if n >= 1024**2:
+        return f'{max(1, round(n / 1024**2))} MB'
+    if n >= 1024:
+        return f'{max(1, round(n / 1024))} KB'
+    return f'{n} B'
+
+
+def headset_space_headroom(payload_bytes):
+    """Recommended free-space headroom on the Frame for payload_bytes."""
+    payload = max(0, int(payload_bytes))
+    if payload <= 0:
+        return 0
+    return min(SPACE_HEADROOM_MAX, max(SPACE_HEADROOM_MIN, int(payload * SPACE_HEADROOM_RATIO)))
+
+
+def headset_space_required(apk_bytes=0, obb_bytes=0, headroom=None):
+    """Total free bytes required on the Frame for APK + OBB payload plus headroom."""
+    payload = max(0, int(apk_bytes)) + max(0, int(obb_bytes))
+    if payload <= 0:
+        return 0
+    reserve = headset_space_headroom(payload) if headroom is None else max(0, int(headroom))
+    return payload + reserve
+
+
+def _local_file_size(path):
+    try:
+        return os.path.getsize(path)
+    except (OSError, TypeError, ValueError):
+        return 0
+
+
+def headset_free_bytes(target=APPS_DIR):
+    """Available bytes on the Frame filesystem holding target (relative to $HOME, or absolute).
+
+    Walks up to the nearest existing directory (e.g. $HOME on a fresh Frame before
+    ~/Applications/Android exists). Returns None if the remote reply is not a readable
+    POSIX df block count.
+    """
+    if not target or target == '$HOME':
+        probe = 'd="$HOME"'
+    elif str(target).startswith('/'):
+        probe = f'd={shlex.quote(str(target))}'
+    else:
+        rel = str(target).lstrip('/')
+        probe = f'd="$HOME"/{shlex.quote(rel)}'
+    cmd = (f'{probe}; while [ ! -e "$d" ] && [ "$d" != "/" ]; do d=$(dirname "$d"); done; '
+           'df -Pk "$d" 2>/dev/null | awk \'NR==2 {print $4}\'')
+    out = ssh(cmd, timeout=30).strip()
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if not lines or not lines[-1].isascii() or not lines[-1].isdigit():
+        return None
+    return int(lines[-1]) * 1024
+
+
+def check_headset_space(apk_bytes=0, obb_bytes=0, label=None, target=APPS_DIR, headroom=None, free_bytes=None):
+    """Fail fast before copying large APK/OBB payloads if the Frame lacks free space."""
+    payload = max(0, int(apk_bytes)) + max(0, int(obb_bytes))
+    if payload <= 0:
+        return None
+    reserve = headset_space_headroom(payload) if headroom is None else max(0, int(headroom))
+    needed = payload + reserve
+    available = headset_free_bytes(target) if free_bytes is None else free_bytes
+    if available is None:
+        return {'payload': payload, 'headroom': reserve, 'required': needed,
+                'available': None, 'target': target}
+    if available < needed:
+        shortfall = needed - available
+        what = label or 'this Android app'
+        where = (f'~/{target}' if target and not str(target).startswith(('/', '~', '$'))
+                 else (target or '/home'))
+        raise FrameError(
+            f'Not enough free space on the Frame to install {what}: needs about {format_bytes(needed)} '
+            f'({format_bytes(payload)} files + {format_bytes(reserve)} headroom), '
+            f'but only {format_bytes(available)} is available at {where}. '
+            f'Free up at least {format_bytes(shortfall)} on the Frame (for example, remove unused games '
+            'in Storage) and try again.'
+        )
+    return {'payload': payload, 'headroom': reserve, 'required': needed,
+            'available': available, 'target': target}
+
+
 def newer_android_message(label, min_sdk):
     return (f'{label} needs Android API {min_sdk}; Lepton is Android {LEPTON_ANDROID} (API {LEPTON_API}). '
             "This version cannot run on the Frame, and this isn't a setting you can change.")
 
 
-def check_installable(info):
+def check_installable(info, has_splits=False):
+    label = info.get('label') or info.get('package') or 'This APK'
+    split = info.get('split')
+    if split:
+        if info.get('is_feature_split'):
+            raise FrameError(
+                f'{label} ({split}) is a feature split APK, not a standalone base APK. '
+                'Frame Control cannot install feature splits; download a standalone or universal arm64-v8a APK instead.'
+            )
+        raise FrameError(
+            f'{label} ({split}) is a split APK missing its base APK. '
+            'Include the base APK alongside its splits, or download a standalone/universal arm64-v8a APK instead.'
+        )
+    if info.get('split_required') and not has_splits:
+        types = info.get('required_split_types') or []
+        detail = f' ({", ".join(types)})' if types else ''
+        raise FrameError(
+            f'{label} requires split APKs{detail} and cannot run from the base APK alone. '
+            'Include the matching arm64-v8a/asset split APKs together (or download a standalone/universal arm64-v8a APK).'
+        )
     min_sdk = info.get('min_sdk')
     if isinstance(min_sdk, int) and not isinstance(min_sdk, bool) and min_sdk > LEPTON_API:
-        raise FrameError(newer_android_message(info['label'], min_sdk))
+        raise FrameError(newer_android_message(label, min_sdk))
     abis = info.get('abis') or []
     if abis and 'arm64-v8a' not in abis:
         # Sites that offer one APK per ABI (Grayjay: arm64-v8a, armeabi-v7a, x86, x86_64,
         # universal) leave the choice to the user; say which file to fetch instead.
-        raise FrameError(f"{info['label']} has no arm64-v8a build ({', '.join(abis)}); Lepton is 64-bit ARM only. "
+        raise FrameError(f"{label} has no arm64-v8a build ({', '.join(abis)}); Lepton is 64-bit ARM only. "
                          "This file is for other devices: download the APK marked arm64-v8a "
                          "(or arm64, or universal) and install that instead")
+    bad_features = [(f, UNSUPPORTED_FEATURES[f]) for f in (info.get('required_features') or [])
+                    if f in UNSUPPORTED_FEATURES]
+    if bad_features:
+        summary = ', '.join(f'{desc} ({feat})' for feat, desc in bad_features)
+        raise FrameError(
+            f'{label} requires unsupported hardware/platform features on the Frame: {summary}. '
+            'Lepton on Steam Frame does not provide these features; use a standard Android or VR arm64-v8a build instead.'
+        )
+    bad_libs = [(lib, UNSUPPORTED_LIBRARIES[lib]) for lib in (info.get('required_libraries') or [])
+                if lib in UNSUPPORTED_LIBRARIES]
+    if bad_libs:
+        summary = ', '.join(f'{desc} ({lib})' for lib, desc in bad_libs)
+        raise FrameError(
+            f'{label} requires shared Android libraries missing from Lepton: {summary}. '
+            'Android will reject it with INSTALL_FAILED_MISSING_SHARED_LIBRARY; use a build without these vendor dependencies instead.'
+        )
 
 
 # Installs are rare; one at a time avoids every race. Reentrant so a caller (a Quest import's
@@ -188,7 +334,11 @@ def _copy(src, dest, executable=False, timeout=600):
     except subprocess.TimeoutExpired:
         raise FrameError(f'copying {name} to the Frame timed out')
     except subprocess.CalledProcessError as e:
-        raise FrameError(f'copying {name} to the Frame failed: {(e.stderr or "").strip()[-300:]}')
+        stderr = (e.stderr or "").strip()[-300:]
+        if 'no space left' in stderr.lower() or 'enospc' in stderr.lower():
+            raise FrameError(f'Not enough free space on the Frame while copying {name} ({stderr}). '
+                             'Free up space on the Frame and try again.') from e
+        raise FrameError(f'copying {name} to the Frame failed: {stderr}')
     except OSError as e:
         raise FrameError(f'copying {name} to the Frame failed: {e}') from e
     if executable and not rsync:
@@ -293,14 +443,15 @@ def _split_manifest(path, name):
         elements = frame_apk.manifest_elements(frame_apk._read(z, 'AndroidManifest.xml', frame_apk.MAX_MANIFEST))
     attrs = next((a for tag, a in elements if tag == 'manifest'), {})
     split = (attrs.get('split') or (None, None, None))[2]
-    feature = attrs.get('isFeatureSplit')
-    if feature and feature[1]:
+    if frame_apk._manifest_bool(attrs.get('isFeatureSplit'), False):
         raise FrameError(f'{name} ({split or "split"}) is a feature split with its own code and manifest; '
-                         'Frame Control can only merge splits that add native libraries or assets')
+                         'Frame Control can only merge splits that add native libraries or assets. '
+                         'Download a standalone or universal arm64-v8a APK instead.')
     extra = sorted({tag for tag, _ in elements if tag not in SPLIT_TAGS})
     if extra:
         raise FrameError(f'{name} ({split or "split"}) declares <{">, <".join(extra)}> in its manifest; '
-                         'Frame Control can only merge splits that add native libraries or assets')
+                         'Frame Control can only merge splits that add native libraries or assets. '
+                         'Download a standalone or universal arm64-v8a APK instead.')
     return (attrs.get('package') or (None, None, None))[2], split
 
 
@@ -331,17 +482,21 @@ def split_entries(base, splits):
                         # A config split for native code may carry an empty table; any resource needs merging.
                         if not resources_empty(frame_apk._read(z, entry, frame_apk.MAX_ARSC)):
                             raise FrameError(f'{label} holds screen-density or language resources; Frame Control '
-                                             'can only merge splits that add native libraries or assets')
+                                             'can only merge splits that add native libraries or assets. '
+                                             'Download a standalone or universal arm64-v8a APK instead.')
                         continue
                     if entry.startswith('res/'):
                         raise FrameError(f'{label} holds screen-density or language resources ({entry}); Frame '
-                                         'Control can only merge splits that add native libraries or assets')
+                                         'Control can only merge splits that add native libraries or assets. '
+                                         'Download a standalone or universal arm64-v8a APK instead.')
                     if re.fullmatch(r'classes[0-9]*\.dex', entry):
                         raise FrameError(f'{label} contains code ({entry}); Frame Control can only merge splits '
-                                         'that add native libraries or assets')
+                                         'that add native libraries or assets. '
+                                         'Download a standalone or universal arm64-v8a APK instead.')
                     if not SPLIT_ADDS.fullmatch(entry):
                         raise FrameError(f'{label} contains {entry}; Frame Control can only merge splits that '
-                                         'add native libraries or assets')
+                                         'add native libraries or assets. '
+                                         'Download a standalone or universal arm64-v8a APK instead.')
                     if entry in taken:
                         raise FrameError(f'{name} and another part of the app both contain {entry}')
                     if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
@@ -569,12 +724,22 @@ def install(apk_path, flatscreen=None, name=None, source=None, icon_png=None, xr
     """splits: the rest of a split APK (base first, as apk_path); merged into one APK first."""
     if splits:
         start = time.time()
+        base_info = None
+        try:
+            base_info = apk_info(apk_path)
+            added = split_entries(apk_path, list(splits))
+            split_abis = sorted({n.split('/')[1] for n in added if n.startswith('lib/') and n.count('/') >= 2})
+            combined_abis = sorted(set(base_info.get('abis') or []) | set(split_abis))
+            check_installable(dict(base_info, abis=combined_abis), has_splits=True)
+        except Exception as e:  # reported like any other failed install
+            _after_install(base_info, None, e, start)
+            raise
         with tempfile.TemporaryDirectory(prefix=f'{TMP_PREFIX}{os.getpid()}-') as tmp:
             merged = os.path.join(tmp, 'merged.apk')
             try:
                 merge_splits(apk_path, list(splits), merged)
             except Exception as e:  # reported like any other failed install
-                _after_install(None, None, e, start)
+                _after_install(base_info, None, e, start)
                 raise
             meta = install(merged, flatscreen, name, source or os.path.basename(apk_path), icon_png, xr_compat, artwork)
             return meta
@@ -634,6 +799,9 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     # Outside this attempt's transaction/error handler: a refusal cannot replace
     # an earlier orphan ID, rollback uncertainty, snapshot or recovery record.
     _check_update_guard(ssh(_update_guard(d)), d)
+    apk_size = _local_file_size(apk_path)
+    if apk_size:
+        check_headset_space(apk_bytes=apk_size, label=name or info['label'], target=APPS_DIR)
     iid = instance_id(pkg)
     existing = read_meta(pkg)
     custom = _read_custom_art(d) if existing and existing.get('custom_artwork') else {}
