@@ -2548,13 +2548,13 @@ async function installTitle(token, choice) {
 }
 let titlesSeq = 0;  // a slower, older request mustn't overwrite a newer list
 async function loadTitles() {
-  if (typeof tabDirty !== "undefined") tabDirty.titles = false;
+  if (typeof connUI !== "undefined" && connUI?.tabDirty) connUI.tabDirty.titles = false;
   const seq = ++titlesSeq;
   let list, err;
   try { list = (await api("/api/titles")).titles; } catch (e) { err = e; }
   if (seq !== titlesSeq) return;
   if (err) {
-    if (typeof tabDirty !== "undefined") tabDirty.titles = true;
+    if (typeof connUI !== "undefined" && connUI?.tabDirty) connUI.tabDirty.titles = true;
     return failed($("titleList"), err);
   }
   $("titleCount").textContent = list.length ? `${list.length}` : "";
@@ -2694,7 +2694,7 @@ function dispCalc(i) {
   return { phys, size, physD, curD, factor, baseD, userScale: baseD ? curD / baseD : 1 };
 }
 async function loadDisplays() {
-  if (typeof tabDirty !== "undefined") tabDirty.displays = false;
+  if (typeof connUI !== "undefined" && connUI?.tabDirty) connUI.tabDirty.displays = false;
   $("dispReload").disabled = true;
   const seq = ++disp.seq;  // an older, slower request mustn't overwrite a newer answer
   let list = [], error = null;
@@ -2702,7 +2702,7 @@ async function loadDisplays() {
     list = (await api("/api/android/displays")).instances;
   } catch (e) {
     error = e;
-    if (typeof tabDirty !== "undefined" && seq === disp.seq) tabDirty.displays = true;
+    if (typeof connUI !== "undefined" && connUI?.tabDirty && seq === disp.seq) connUI.tabDirty.displays = true;
     if (!e.offline) log("Android display: " + e.message, "e");
   } finally { $("dispReload").disabled = false; }
   if (seq !== disp.seq) return;

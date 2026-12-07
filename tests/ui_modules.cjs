@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
 
 const ConnectionUI = require('../ui/connection-ui.js');
 const CaptureUI = require('../ui/capture-ui.js');
@@ -117,7 +119,7 @@ test('ConnectionUI exports pure helpers, idle polling backoff, comfort gating, a
   ui.schedule();
   assert.equal(scheduled.at(-1), 8000);
 
-  // PR #926 comfort idle polling backoff: stops off-view when idle, 15s when active, 60s when hidden.
+  // PR #926 comfort idle polling backoff: stops off-view when idle, 5s when active, 30s when hidden.
   shared.online = true;
   scheduled.length = 0;
   ui.comfortActive = false;
@@ -223,4 +225,195 @@ test('InputPad exports EVDEV/key helpers and mounts cleanly in Node', async () =
   assert.equal(sent[0].p, '/api/input');
   assert.deepEqual(sent[0].body.events, [{ specialKey: 12 }]);
   ui.destroy();
+});
+
+test('CaptureUI binds URLApi.revokeObjectURL receiver when revoking shot thumbnails', async () => {
+  const { doc, win, el } = mockDom();
+  const revoked = [];
+  const URLApi = {
+    tag: 'mock-url',
+    revokeObjectURL(url) {
+      assert.equal(this, URLApi, 'revokeObjectURL must preserve URLApi receiver');
+      revoked.push(url);
+    },
+  };
+  const ui = CaptureUI.mount({
+    document: doc,
+    window: win,
+    $: el,
+    URL: URLApi,
+    shared: { state: null, online: true },
+    startPolling: false,
+  });
+  ui.shots.thumbs.set('s1', Promise.resolve('blob:one'));
+  ui.shots.thumbs.set('s2', Promise.resolve('blob:two'));
+  ui.shots.list = [{ id: 's1', appid: 0, time: 1700000000, saved: false }];
+  ui.drawShots();
+  await Promise.resolve();
+  assert.deepEqual(revoked, ['blob:two']);
+  ui.resetShots();
+  await Promise.resolve();
+  assert.deepEqual(revoked, ['blob:two', 'blob:one']);
+  ui.destroy();
+});
+
+test('full-boot wiring of 4 UMD scripts + ui/index.html inline scripts mutates connUI.tabDirty without global tabDirty', async () => {
+  const { doc, win, el } = mockDom();
+  const origEl = el;
+  const richEl = id => {
+    const node = origEl(id);
+    if (!node._bootPatched) {
+      node._bootPatched = true;
+      node.firstElementChild = { style: {} };
+      node.lastElementChild = { remove() {} };
+      node.childElementCount = 0;
+      node.tagName = 'DIV';
+      node.replaceChildren = () => {};
+      node.matches = () => false;
+      node.closest = () => null;
+      node.querySelector = () => richEl(id + ':child');
+      node.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 });
+      node.setSelectionRange = () => {};
+    }
+    return node;
+  };
+  doc.getElementById = richEl;
+  doc.createElement = tag => ({ ...richEl('created:' + tag + ':' + Math.random()), tagName: String(tag).toUpperCase() });
+  doc.scrollingElement = { scrollTop: 0, scrollTo() {} };
+  doc.documentElement = { style: {}, dataset: {} };
+  doc.body.classList = richEl('body').classList;
+
+  const makeStorage = () => {
+    const m = new Map();
+    return {
+      getItem: k => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, String(v)),
+      removeItem: k => m.delete(k),
+    };
+  };
+
+  let nextTitles = async () => ({ ok: true, status: 200, json: async () => ({ titles: [] }) });
+  let nextDisplays = async () => ({ ok: true, status: 200, json: async () => ({ instances: [] }) });
+  const okJson = data => ({ ok: true, status: 200, json: async () => data });
+  const fetchMock = async (url) => {
+    if (url === '/api/titles') return nextTitles();
+    if (url === '/api/android/displays') return nextDisplays();
+    if (url === '/api/host') return okJson({ os: 'Linux', computer: 'PC', mobile: false });
+    if (url === '/api/queue') return okJson({ jobs: [] });
+    if (url === '/api/input') return okJson({ state: 'off' });
+    if (url === '/api/sync') return okJson({ screenshots: false, clips: false });
+    if (url === '/api/record') return okJson({ state: 'idle' });
+    if (url === '/api/devices') return okJson({ devices: [] });
+    if (url === '/api/telemetry') return okJson({ enabled: false });
+    if (url === '/api/comfort') return okJson({ active: false });
+    if (url.startsWith('/api/android/sources')) return okJson({ sources: [] });
+    if (url.startsWith('/api/android/reports')) return okJson({ reports: [], shared: false });
+    if (url.startsWith('/api/android/catalog') || url.startsWith('/api/android/search')) return okJson({ apps: [], total: 0 });
+    if (url.startsWith('/api/android/apps') || url === '/api/android') return okJson({ apps: [] });
+    if (url.startsWith('/api/sources')) return okJson({ sources: [], items: [], apps: [] });
+    if (url.startsWith('/api/meta')) return okJson({ apps: [], available: false });
+    if (url === '/api/status') return { ok: false, status: 503, json: async () => ({ error: 'offline', offline: true }) };
+    return okJson({});
+  };
+
+  class StubEventSource { close() {} addEventListener() {} }
+  class StubWebSocket { close() {} addEventListener() {} send() {} }
+  class StubImage { set src(_v) {} }
+
+  const ctx = vm.createContext({
+    document: doc,
+    location: { search: '', hash: '#apps', origin: 'http://127.0.0.1:8765', protocol: 'http:', host: '127.0.0.1:8765' },
+    history: win.history,
+    navigator: { platform: 'Linux', clipboard: { writeText: async () => {} } },
+    localStorage: makeStorage(),
+    sessionStorage: makeStorage(),
+    fetch: fetchMock,
+    URL,
+    URLSearchParams,
+    Blob,
+    EventSource: StubEventSource,
+    WebSocket: StubWebSocket,
+    Image: StubImage,
+    AbortController,
+    crypto: webcrypto,
+    console,
+    getComputedStyle: () => ({ overflowY: 'auto' }),
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    confirm: () => true,
+    alert: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    scrollY: 0,
+    scrollTo: () => {},
+    innerHeight: 900,
+    innerWidth: 1200,
+  });
+  ctx.window = ctx;
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+
+  // Load the 4 UMD scripts as browser globals (no module/exports).
+  for (const rel of ['ui/connection-ui.js', 'ui/capture-ui.js', 'ui/store-ui.js', 'ui/input-pad.js']) {
+    const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    vm.runInContext(code, ctx, { filename: rel });
+  }
+
+  // Execute the two main inline scripts from ui/index.html (core app + 4-module mount).
+  const inlineScripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  assert.ok(inlineScripts.length >= 2, 'expected main + mount inline scripts in ui/index.html');
+  vm.runInContext(inlineScripts[0], ctx, { filename: 'ui/index.html#main' });
+  vm.runInContext(inlineScripts[1], ctx, { filename: 'ui/index.html#mount' });
+
+  // Verify no legacy global tabDirty exists and all 4 controllers mounted.
+  assert.equal(vm.runInContext('typeof tabDirty', ctx), 'undefined');
+  assert.ok(ctx.frameConnectionUI && ctx.frameConnectionUI.tabDirty, 'connUI.tabDirty mounted');
+  assert.ok(ctx.frameCaptureUI && ctx.frameStoreUI && ctx.frameInputPad, 'all 4 UI modules mounted');
+
+  const tabDirty = ctx.frameConnectionUI.tabDirty;
+
+  // loadTitles(): clears connUI.tabDirty.titles on success, restores on failure.
+  tabDirty.titles = true;
+  nextTitles = async () => ({ ok: true, status: 200, json: async () => ({ titles: [{ id: 'demo', name: 'Demo', runtime_label: 'Proton', target: '' }] }) });
+  await vm.runInContext('loadTitles()', ctx);
+  assert.equal(tabDirty.titles, false, 'loadTitles() clears connUI.tabDirty.titles on success');
+
+  tabDirty.titles = true;
+  nextTitles = async () => ({ ok: false, status: 503, json: async () => ({ error: 'offline', offline: true }) });
+  await vm.runInContext('loadTitles()', ctx);
+  assert.equal(tabDirty.titles, true, 'loadTitles() restores connUI.tabDirty.titles on failure');
+
+  // loadDisplays(): clears connUI.tabDirty.displays on success, restores on failure.
+  tabDirty.displays = true;
+  nextDisplays = async () => ({ ok: true, status: 200, json: async () => ({ instances: [] }) });
+  await vm.runInContext('loadDisplays()', ctx);
+  assert.equal(tabDirty.displays, false, 'loadDisplays() clears connUI.tabDirty.displays on success');
+
+  tabDirty.displays = true;
+  nextDisplays = async () => ({ ok: false, status: 503, json: async () => ({ error: 'offline', offline: true }) });
+  await vm.runInContext('loadDisplays()', ctx);
+  assert.equal(tabDirty.displays, true, 'loadDisplays() restores connUI.tabDirty.displays on failure');
+
+  // Stale loadDisplays() failure must not re-dirty connUI.tabDirty.displays after a newer success.
+  let rejectOlder;
+  nextDisplays = () => new Promise((_res, rej) => { rejectOlder = rej; });
+  const older = vm.runInContext('loadDisplays()', ctx);
+  nextDisplays = async () => ({ ok: true, status: 200, json: async () => ({ instances: [] }) });
+  const newer = vm.runInContext('loadDisplays()', ctx);
+  await newer;
+  assert.equal(tabDirty.displays, false);
+  rejectOlder(new Error('stale failure'));
+  await older;
+  assert.equal(tabDirty.displays, false, 'stale loadDisplays() failure must not re-dirty connUI.tabDirty.displays');
+
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  ctx.frameConnectionUI.destroy();
+  ctx.frameCaptureUI.destroy();
+  ctx.frameStoreUI.destroy();
+  ctx.frameInputPad.destroy();
 });

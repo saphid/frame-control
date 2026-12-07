@@ -476,7 +476,7 @@
     function resetShots() {
       closeMenu();
       shots.gen++; shots.fill++; shots.loading = null; shots.list = []; shots.sig = null;
-      for (const p of shots.thumbs.values()) p.then(URLApi.revokeObjectURL, () => {});
+      for (const p of shots.thumbs.values()) p.then(u => URLApi.revokeObjectURL(u), () => {});
       shots.thumbs = new Map();
     }
 
@@ -518,7 +518,7 @@
     function drawShots() {
       const ids = new Set(shots.list.map(s => s.id));
       for (const [id, p] of shots.thumbs) {
-        if (!ids.has(id)) { shots.thumbs.delete(id); p.then(URLApi.revokeObjectURL, () => {}); }
+        if (!ids.has(id)) { shots.thumbs.delete(id); p.then(u => URLApi.revokeObjectURL(u), () => {}); }
       }
       const unsaved = shots.list.filter(s => !s.saved).length;
       if ($("shotCount")) {
