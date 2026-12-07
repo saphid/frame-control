@@ -25,7 +25,7 @@ def lifecycle_helpers():
     path = ROOT/'tests/decky-runtime/terminal_lifecycle.py'
     tree = ast.parse(path.read_text())
     nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-             and node.name in ('startup_events', 'timed_call')]
+             and node.name in ('startup_events', 'socket_listening_ready', 'timed_call')]
     import time
     scope = dict(json=json, time=time)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), scope)
@@ -160,6 +160,78 @@ class TerminalRpcTiming(unittest.TestCase):
         self.assertEqual(len(report['events']), 16)
         self.assertEqual(report['events'][0]['phase'], 'migration-4')
         self.assertNotIn('never retain', json.dumps(report))
+
+    def test_pre_import_and_socket_listening_capture_bounded_self_proc_stats(self):
+        import os
+        import sys
+        scope = TerminalStartupObserver().helper()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            scope['record']('module-import-started')
+            scope['record']('migration-started')
+            scope['record']('socket-listening')
+        events = [json.loads(line.split('=', 1)[1]) for line in output.getvalue().splitlines()]
+        self.assertEqual([e['phase'] for e in events],
+                         ['module-import-started', 'migration-started', 'socket-listening'])
+        self.assertNotIn('startTicks', events[1])
+        if sys.platform.startswith('linux'):
+            for event in (events[0], events[2]):
+                self.assertEqual(event['ppid'], os.getppid())
+                self.assertIs(type(event['startTicks']), int)
+                self.assertGreater(event['startTicks'], 0)
+                self.assertIs(type(event['userTicks']), int)
+                self.assertGreaterEqual(event['userTicks'], 0)
+                self.assertIs(type(event['systemTicks']), int)
+                self.assertGreaterEqual(event['systemTicks'], 0)
+                self.assertGreaterEqual(event['threadCount'], 1)
+                self.assertGreater(event['clockTicksPerSecond'], 0)
+
+    def test_startup_events_retains_valid_cpu_fields_and_drops_invalid_types(self):
+        read = lifecycle_helpers()['startup_events']
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'runtime.log'
+            good = dict(phase='module-import-started', pid=42, monotonicNs=100,
+                        ppid=10, startTicks=500, userTicks=12, systemTicks=4,
+                        threadCount=1, clockTicksPerSecond=100, secret='never-keep')
+            bad = dict(phase='socket-listening', pid=42, monotonicNs=200,
+                       ppid=True, startTicks=-1, userTicks='9', systemTicks=1.5,
+                       threadCount=2)
+            path.write_text('\n'.join([
+                'FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(good),
+                'FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(bad),
+            ]) + '\n')
+            report = read(path)
+        self.assertEqual(report['events'][0], dict(
+            phase='module-import-started', pid=42, monotonicNs=100,
+            ppid=10, startTicks=500, userTicks=12, systemTicks=4,
+            threadCount=1, clockTicksPerSecond=100))
+        self.assertEqual(report['events'][1], dict(
+            phase='socket-listening', pid=42, monotonicNs=200, threadCount=2))
+        self.assertNotIn('never-keep', json.dumps(report))
+
+    def test_socket_listening_ready_filters_excluded_pids_and_fails_fast_on_loader_exit(self):
+        ready = lifecycle_helpers()['socket_listening_ready']
+        alive = SimpleNamespace(poll=lambda: None, returncode=None)
+        exited = SimpleNamespace(poll=lambda: 1, returncode=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'runtime.log'
+            path.write_text('FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(
+                dict(phase='module-import-started', pid=101, monotonicNs=10)) + '\n')
+            self.assertFalse(ready(path, alive))
+            with self.assertRaisesRegex(RuntimeError, 'exited before Terminal socket listened: 1'):
+                ready(path, exited)
+            with path.open('a') as stream:
+                stream.write('FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(
+                    dict(phase='socket-listening', pid=101, monotonicNs=20, userTicks=50)) + '\n')
+            first = ready(path, alive)
+            self.assertEqual(first['pid'], 101)
+            self.assertEqual(first['userTicks'], 50)
+            self.assertFalse(ready(path, alive, exclude_pids={101}))
+            with path.open('a') as stream:
+                stream.write('FRAMEY_TERMINAL_STARTUP_JSON=' + json.dumps(
+                    dict(phase='socket-listening', pid=202, monotonicNs=30)) + '\n')
+            reloaded = ready(path, alive, exclude_pids={101})
+            self.assertEqual(reloaded['pid'], 202)
 
 
 if __name__ == '__main__':

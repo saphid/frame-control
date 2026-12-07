@@ -13,15 +13,175 @@ Usage: python3 - owned            # owned games + download status, JSON
 Prints one JSON object. Errors are {"error": "..."} with exit status 1.
 """
 import base64
-import http.client
 import json
 import os
 import socket
 import struct
-import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+
+
+def __getattr__(name):
+    # Keep cold imports minimal for bounded per-call RPC/event/diagnostic helpers.
+    if name == "http":
+        import http.client
+        globals()["http"] = http
+        return http
+    if name == "subprocess":
+        import subprocess
+        globals()["subprocess"] = subprocess
+        return subprocess
+    if name == "urlsplit":
+        from urllib.parse import urlsplit
+        globals()["urlsplit"] = urlsplit
+        return urlsplit
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _split_url(url):
+    """Split http(s)/ws(s) URLs without cold-importing urllib.parse/ipaddress."""
+    if not isinstance(url, str) or "://" not in url:
+        return "", "", None, None, "", ""
+    scheme, rest = url.split("://", 1)
+    scheme = scheme.lower()
+    if "#" in rest:
+        rest = rest.split("#", 1)[0]
+    query = ""
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+    if "/" in rest:
+        netloc, tail = rest.split("/", 1)
+        path = "/" + tail
+    else:
+        netloc, path = rest, ""
+    host_port = netloc.rsplit("@", 1)[-1]
+    host = None
+    port = None
+    if host_port.startswith("["):
+        end = host_port.find("]")
+        if end > 1:
+            host = host_port[1:end]
+            after = host_port[end + 1:]
+            if after.startswith(":") and after[1:].isascii() and after[1:].isdigit():
+                port = int(after[1:])
+            elif after:
+                host = None
+    elif ":" in host_port:
+        h, p = host_port.rsplit(":", 1)
+        if h and p.isascii() and p.isdigit():
+            host, port = h, int(p)
+    elif host_port:
+        host = host_port
+    return scheme, netloc, host, port, path, query
+
+
+def _http_get_json(url, timeout=5):
+    """Fetch a small JSON document over plain loopback HTTP without http.client."""
+    scheme, netloc, host, port, path, query = _split_url(url)
+    request_path = (path or "/") + (f"?{query}" if query else "")
+    http_mod = globals().get("http")
+    patched_http = (http_mod is not None and
+                    not isinstance(getattr(http_mod.client, "HTTPConnection", None), type))
+    if scheme == "https" or patched_http:
+        import http.client
+        client = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        connection = client(host, port, timeout=timeout)
+        try:
+            connection.request("GET", request_path)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise OSError(f"HTTP {response.status} {response.reason}")
+            return json.load(response)
+        except http.client.HTTPException as e:
+            raise OSError(str(e)) from None
+        finally:
+            connection.close()
+    if scheme != "http" or not host:
+        raise OSError("invalid HTTP URL")
+    sock = socket.create_connection((host, port or 80), timeout=timeout)
+    try:
+        sock.sendall((f"GET {request_path} HTTP/1.1\r\nHost: {netloc}\r\n"
+                      "Connection: close\r\n\r\n").encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed before HTTP header")
+            buf += chunk
+            if len(buf) > 65536:
+                raise OSError("oversized HTTP header")
+        raw_head, body_buf = buf.split(b"\r\n\r\n", 1)
+        lines = raw_head.split(b"\r\n")
+        parts = lines[0].decode("latin-1").split(" ", 2)
+        if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit():
+            raise OSError("malformed HTTP status line")
+        status = int(parts[1])
+        reason = parts[2] if len(parts) > 2 else ""
+        if status != 200:
+            raise OSError(f"HTTP {status} {reason}")
+        headers = {}
+        for line in lines[1:]:
+            if b":" in line:
+                k, v = line.split(b":", 1)
+                headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
+        max_body = 32 * 1024 * 1024
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            out = bytearray()
+            while True:
+                while b"\r\n" not in body_buf:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        raise OSError(f"IncompleteRead({len(out)} bytes read)")
+                    body_buf += chunk
+                    if len(body_buf) > max_body:
+                        raise OSError("oversized HTTP chunk header")
+                size_line, body_buf = body_buf.split(b"\r\n", 1)
+                size_hex = size_line.split(b";", 1)[0].strip()
+                try:
+                    size = int(size_hex, 16)
+                except ValueError:
+                    raise OSError("malformed HTTP chunk size") from None
+                if size < 0 or len(out) + size > max_body:
+                    raise OSError("oversized HTTP chunked response")
+                if size == 0:
+                    break
+                while len(body_buf) < size + 2:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        raise OSError(f"IncompleteRead({len(out) + len(body_buf)} bytes read)")
+                    body_buf += chunk
+                out.extend(body_buf[:size])
+                if body_buf[size:size + 2] != b"\r\n":
+                    raise OSError("malformed HTTP chunk terminator")
+                body_buf = body_buf[size + 2:]
+            body = bytes(out)
+        elif "content-length" in headers:
+            raw_len = headers["content-length"]
+            if not raw_len.isascii() or not raw_len.isdigit():
+                raise OSError("malformed Content-Length")
+            expected = int(raw_len)
+            if expected > max_body:
+                raise OSError("oversized HTTP response")
+            out = bytearray(body_buf)
+            while len(out) < expected:
+                chunk = sock.recv(min(65536, expected - len(out)))
+                if not chunk:
+                    raise OSError(f"IncompleteRead({len(out)} bytes read, {expected - len(out)} more expected)")
+                out.extend(chunk)
+            body = bytes(out[:expected])
+        else:
+            out = bytearray(body_buf)
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                out.extend(chunk)
+                if len(out) > max_body:
+                    raise OSError("oversized HTTP response")
+            body = bytes(out)
+    finally:
+        sock.close()
+    return json.loads(body.decode("utf-8"))
 
 CDP = "http://127.0.0.1:8080/json"
 
@@ -43,24 +203,12 @@ class Page:
     """Minimal CDP-over-WebSocket client (text frames, no extensions)."""
 
     def __init__(self, title="SharedJSContext"):
-        target = urlsplit(CDP)
-        client = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-        connection = client(target.hostname, target.port, timeout=5)
         try:
-            # CDP is a direct local endpoint. Avoid urllib.request's proxy,
-            # handler and opener imports on every bounded SSH method call.
-            path = target.path or "/"
-            if target.query:
-                path += "?" + target.query
-            connection.request("GET", path)
-            response = connection.getresponse()
-            if response.status != 200:
-                raise OSError(f"HTTP {response.status} {response.reason}")
-            pages = json.load(response)
-        except (OSError, http.client.HTTPException) as e:
+            # CDP is a direct local endpoint. Avoid http.client/email/ssl and
+            # urllib.request cold imports on every bounded SSH method call.
+            pages = _http_get_json(CDP, timeout=5)
+        except OSError as e:
             raise Fail(f"Steam's UI isn't answering on {CDP} ({e}); is Steam running?")
-        finally:
-            connection.close()
         if not isinstance(pages, list):
             raise Fail(f"Steam's UI returned an unexpected page list on {CDP}")
         url = next((p.get("webSocketDebuggerUrl") for p in pages
@@ -68,18 +216,17 @@ class Page:
                     and isinstance(p.get("webSocketDebuggerUrl"), str) and p.get("webSocketDebuggerUrl")), None)
         if not url:
             raise Fail(f"no {title} page; Steam may still be starting")
-        ws = urlsplit(url)
-        host = ws.hostname
-        port = ws.port or (443 if ws.scheme == "wss" else 80)
-        ws_path = ws.path or "/"
-        if ws.query:
-            ws_path += "?" + ws.query
-        if not host or not ws.netloc:
+        ws_scheme, ws_netloc, host, ws_port, ws_path, ws_query = _split_url(url)
+        port = ws_port or (443 if ws_scheme == "wss" else 80)
+        ws_path = ws_path or "/"
+        if ws_query:
+            ws_path += "?" + ws_query
+        if not host or not ws_netloc:
             raise Fail(f"invalid DevTools WebSocket URL for {title}")
         self.sock = socket.create_connection((host, port), timeout=30)
         try:
             key = base64.b64encode(os.urandom(16)).decode()
-            self.sock.sendall((f"GET {ws_path} HTTP/1.1\r\nHost: {ws.netloc}\r\nUpgrade: websocket\r\n"
+            self.sock.sendall((f"GET {ws_path} HTTP/1.1\r\nHost: {ws_netloc}\r\nUpgrade: websocket\r\n"
                                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                                "Sec-WebSocket-Version: 13\r\n\r\n").encode())
             head = b""
@@ -232,6 +379,7 @@ WIZARD_JS = """SteamClient.Installs.GetInstallManagerInfo().then(i => ({
 
 def steam_url(url):
     """Hand a steam:// URL to the running client (the `steam` wrapper forwards it)."""
+    import subprocess
     subprocess.Popen(["steam", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
 

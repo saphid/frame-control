@@ -1717,11 +1717,17 @@
     runningClosed = true; clearTimeout(runningTimer); runningListeners.clear();
     parent.postMessage({type:'framey:running:close',session:cacheSession},'*');
   });
+  function decodeBase64Bytes(encoded) {
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
   async function start() {
     try {
       await waitForSeed();
       const bundleNode = document.getElementById('framey-bundle');
-      const bytes = Uint8Array.from(atob(bundleNode.textContent), c=>c.charCodeAt(0));
+      const bytes = decodeBase64Bytes(bundleNode.textContent);
       const bundleText = new TextDecoder().decode(bytes);
       // Only panels referencing library globals need the extra read. A failed
       // read leaves them unavailable rather than fabricating an empty library.

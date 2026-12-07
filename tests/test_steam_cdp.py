@@ -118,7 +118,29 @@ class SteamCdp(unittest.TestCase):
             self.assertEqual(messages, [])
 
     def test_cold_helper_import_omits_general_url_opener(self):
-        result = subprocess.run([sys.executable, '-c',
-            'import sys; import frame_steam; print("urllib.request" in sys.modules)'],
+        result = subprocess.run([sys.executable, '-B', '-c',
+            'import json, sys; import frame_steam; '
+            'blocked = ("urllib.request", "urllib.parse", "http.client", "ssl", "email.parser", "subprocess"); '
+            'print(json.dumps({name: (name in sys.modules) for name in blocked}))'],
             cwd=ROOT/'ui', capture_output=True, text=True, check=True, timeout=20)
-        self.assertEqual(result.stdout.strip(), 'False')
+        loaded = json.loads(result.stdout)
+        self.assertEqual(loaded, {name: False for name in loaded})
+
+    def test_content_length_discovery_and_lazy_attributes(self):
+        with devtools('content-length') as (requests, messages, closed):
+            result = subprocess.run([sys.executable, '-B', '-c',
+                'import json, sys; import frame_steam; '
+                f'frame_steam.CDP = {frame_steam.CDP!r}; '
+                'page = frame_steam.Page(); '
+                'val = page.eval("({owned:true})"); '
+                'page.close(); '
+                'print(json.dumps({"val": val, "httpLoaded": "http.client" in sys.modules, '
+                '"sslLoaded": "ssl" in sys.modules, "subprocLoaded": "subprocess" in sys.modules}))'],
+                cwd=ROOT/'ui', capture_output=True, text=True, check=True, timeout=20)
+            self.assertTrue(closed.wait(2))
+        data = json.loads(result.stdout)
+        self.assertEqual(data, {'val': {'owned': True}, 'httpLoaded': False,
+                                'sslLoaded': False, 'subprocLoaded': False})
+        self.assertTrue(hasattr(frame_steam.http.client, 'HTTPConnection'))
+        self.assertTrue(callable(frame_steam.subprocess.Popen))
+        self.assertTrue(callable(frame_steam.urlsplit))

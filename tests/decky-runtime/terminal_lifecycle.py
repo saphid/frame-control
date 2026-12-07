@@ -112,6 +112,11 @@ def startup_events(log):
                         type(event.get('monotonicNs')) is int and isinstance(event.get('phase'), str)):
                     clean = dict(pid=event['pid'], monotonicNs=event['monotonicNs'],
                                  phase=event['phase'][:64])
+                    for key in ('ppid', 'startTicks', 'userTicks', 'systemTicks',
+                                'threadCount', 'clockTicksPerSecond'):
+                        value = event.get(key)
+                        if type(value) is int and value >= 0:
+                            clean[key] = value
                     if isinstance(event.get('errorType'), str):
                         clean['errorType'] = event['errorType'][:64]
                     report['events'].append(clean)
@@ -122,6 +127,18 @@ def startup_events(log):
     except OSError as error:
         report['unavailable'] = type(error).__name__
     return report
+
+
+def socket_listening_ready(log, backend, *, exclude_pids=()):
+    """Observe child IPC listener readiness inside the existing discovery/reload budget."""
+    if backend is not None and backend.poll() is not None:
+        raise RuntimeError('Decky loader exited before Terminal socket listened: '
+                           + str(backend.returncode))
+    excluded = set(exclude_pids)
+    for event in reversed(startup_events(log)['events']):
+        if event['phase'] == 'socket-listening' and event['pid'] not in excluded:
+            return event
+    return False
 
 
 def observe_initial_timeout(log, backend):
@@ -161,7 +178,7 @@ async def timed_call(client, method, args, timings):
     return result
 
 
-def probe(name, home, backend, processes, *, discovery_ns=None):
+def probe(name, home, backend, processes, *, discovery_ns=None, startup_timing=None):
     assert os.getuid() == 1100 and home == Path('/home/tester')
     assert not Path('/sys/class/net/eth0').exists()
     marker = home/'framey-terminal-marker'
@@ -252,10 +269,16 @@ def probe(name, home, backend, processes, *, discovery_ns=None):
     report['reloadBefore'] = identity(report['reloadPid'])
     unrelated = subprocess.Popen(['/bin/sleep','30'], start_new_session=True)
     processes.append(unrelated)
+    before_reload_pids = {event['pid'] for event in startup_events(home/'runtime.log')['events']
+                          if event['phase'] == 'socket-listening'}
     rpc('loader/reload_plugin',name)
     def reloaded():
+        if backend.poll() is not None:
+            raise RuntimeError('Decky loader exited during Terminal reload: '+str(backend.returncode))
         text=(home/'runtime.log').read_text()
-        return text.count('Loaded '+name)==2 and text.count('Unloaded '+name)==1
+        if not (text.count('Loaded '+name)==2 and text.count('Unloaded '+name)==1):
+            return False
+        return bool(socket_listening_ready(home/'runtime.log', backend, exclude_pids=before_reload_pids))
     try:
         until_ready(reloaded, 'actual Terminal reload')
     except Exception:
@@ -271,11 +294,14 @@ def probe(name, home, backend, processes, *, discovery_ns=None):
     assert rpc('loader/call_plugin_method',name,'get_config') == report['config']
     assert unrelated.poll() is None
     unrelated.terminate(); unrelated.wait(timeout=3)
+    initial_diagnostics = dict(discoveryMonotonicNs=discovery_ns,
+                               beforeFirstRpc=startup_before_first_rpc, requests=timings,
+                               afterReload=startup_events(home/'runtime.log'))
+    if startup_timing is not None:
+        initial_diagnostics['startupTiming'] = startup_timing
     report.update(calls=observed, transcript=transcript, privateInputOutput=True, resizeVerified=True,
                   explicitRemoveReaped=True, reloadReaped=True, unrelatedProcessPreserved=True,
                   configPersistedAcrossPluginReload=True, realFrameContacted=False,
                   browserVerified=False, physicalControllerVerified=False,
-                  initialRpcDiagnostics=dict(discoveryMonotonicNs=discovery_ns,
-                      beforeFirstRpc=startup_before_first_rpc, requests=timings,
-                      afterReload=startup_events(home/'runtime.log')))
+                  initialRpcDiagnostics=initial_diagnostics)
     return report

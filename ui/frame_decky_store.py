@@ -4,7 +4,6 @@ Only Frame Control owned plugin folders can be updated or removed. The store
 digest validates transport, not plugin trust; store plugins run as the user.
 """
 import base64
-import gzip
 import hashlib
 import io
 import json
@@ -12,11 +11,26 @@ import os
 from pathlib import Path
 import re
 import secrets
-import urllib.request
-import zipfile
 
 import frame_decky
 import framey_compatibility
+
+
+def __getattr__(name):
+    # Defer heavy archive/network stdlib imports until store operations need them.
+    if name == 'urllib':
+        import urllib.request
+        globals()['urllib'] = urllib
+        return urllib
+    if name == 'gzip':
+        import gzip
+        globals()['gzip'] = gzip
+        return gzip
+    if name == 'zipfile':
+        import zipfile
+        globals()['zipfile'] = zipfile
+        return zipfile
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 STORE_URL = 'https://plugins.deckbrew.xyz/plugins'
@@ -91,6 +105,7 @@ def _check_https_response(response, label):
 
 
 def catalog():
+    import urllib.request
     request = urllib.request.Request(_urls()[0], headers={'User-Agent': 'Frame-Control'})
     with urllib.request.urlopen(request, timeout=15) as response:
         _check_https_response(response, 'Decky store catalog')
@@ -144,6 +159,7 @@ def archive_info(data, expected_hash, expected_name):
         raise ValueError(f'Plugin archive exceeds the {MAX_ZIP // (1024 * 1024)} MiB download limit')
     if hashlib.sha256(data).hexdigest() != expected_hash:
         raise ValueError('Plugin archive SHA-256 did not match the store')
+    import zipfile
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         files = archive.infolist()
         if not files or len(files) > 3000 or sum(f.file_size for f in files) > MAX_UNPACKED:
@@ -451,6 +467,7 @@ def apply_script(plugin_id, digest):
         return ('FRAMEY_SHOTTY_SOURCE = '+repr(source)+'\n'
                 +'FRAMEY_SHOTTY_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY)
     if plugin_id == 28 and digest == EMU_DIGEST:
+        import gzip
         assets = Path(__file__).parent/'vendor/emuchievements-2.0.5'
         payloads = {}
         for arch, expected in EMU_BINARIES.items():
@@ -466,6 +483,7 @@ def apply_script(plugin_id, digest):
                 +'FRAMEY_EMU_MAIN = '+repr(base64.b64encode(main).decode('ascii'))+'\n'
                 +'FRAMEY_EMU_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY)
     if plugin_id == 125 and digest == LOCALSEND_DIGEST:
+        import gzip
         packed = (Path(__file__).parent/'vendor/localsend-0.4.5/aarch64.gz').read_bytes()
         data = gzip.decompress(packed)
         if hashlib.sha256(data).hexdigest() != LOCALSEND_AARCH64:
@@ -474,6 +492,7 @@ def apply_script(plugin_id, digest):
         return ('FRAMEY_LOCALSEND_AARCH64 = '+repr(base64.b64encode(packed).decode('ascii'))+'\n'
                 +'FRAMEY_LOCALSEND_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY)
     if plugin_id == 60 and digest == FILESERVER_DIGEST:
+        import gzip
         assets = Path(__file__).parent/'vendor/deckyfileserver-1.2.0'
         payloads = {}
         for arch, expected in FILESERVER_BINARIES.items():
@@ -488,6 +507,7 @@ def apply_script(plugin_id, digest):
                 +'FRAMEY_FILESERVER_HASHES = '+repr(FILESERVER_BINARIES)+'\n'
                 +'FRAMEY_FILESERVER_IPC_SOURCE = '+repr(ipc)+'\n'+APPLY)
     if plugin_id == 68 and digest == WINE_CELLAR_DIGEST:
+        import gzip
         assets = Path(__file__).parent/'vendor/wine-cellar-0.2.1'
         packed = (assets/'aarch64.gz').read_bytes()
         if hashlib.sha256(gzip.decompress(packed)).hexdigest() != WINE_CELLAR_AARCH64:
@@ -3239,6 +3259,7 @@ def change(ssh, action, plugin_id, report=lambda stage, percent=None: None, revi
     if action != 'remove':
         report('Downloading plugin archive', 30)
         url = _urls()[1] + plugin['sha256'] + '.zip'
+        import urllib.request
         with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Frame-Control'}), timeout=35) as response:
             _check_https_response(response, 'Decky plugin archive download')
             data = response.read(MAX_ZIP + 1)
