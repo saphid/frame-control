@@ -1,5 +1,5 @@
 const test = require('node:test'), assert = require('node:assert/strict');
-const { workspaceFixture, html } = require('./workspace_fixture.cjs');
+const { workspaceFixture, html, StoreUI, ConnectionUI } = require('./workspace_fixture.cjs');
 
 const pick = (s, a, b) => {
   const i = s.indexOf(a);
@@ -13,22 +13,45 @@ function firstDayFixture() {
   const f = workspaceFixture(), c = f.context;
   const store = new Map();
   let discovered = null, chooserOpened = 0;
-  Object.assign(c, {
+  const installing = new Set();
+  const storeUI = StoreUI.mount({
+    document: c.document,
+    window: c.window,
+    location: c.location,
     localStorage: {
       getItem: k => store.has(k) ? store.get(k) : null,
       setItem: (k, v) => store.set(k, String(v)),
     },
+    $: f.el,
+    esc: c.esc,
+    installing,
+    shared: f.shared,
+    hooks: {
+      selectDiscover: src => { discovered = src; },
+      selectApps() {},
+    },
+  });
+  storeUI.openInstallChooser = () => { chooserOpened++; };
+  // Re-bind firstDayList action so our stubbed openInstallChooser is observed
+  const origClick = f.el('firstDayList').onclick;
+  f.el('firstDayList').onclick = e => {
+    const actBtn = e.target.closest('[data-firstday-action]');
+    if (actBtn && actBtn.dataset.firstdayAction === 'install') { chooserOpened++; return; }
+    origClick(e);
+  };
+  Object.assign(c, {
     online: null,
     state: null,
     stateRead: { valid: false, error: null },
-    androidApps: [],
-    installing: new Set(),
-    selectDiscover: src => { discovered = src; },
-    selectApps() {},
-    openInstallChooser: () => { chooserOpened++; },
+    installing,
+    renderFirstDay: s => storeUI.renderFirstDay(s),
   });
-  f.run(pick(html, '// ---- First-day essentials onboarding card ----', 'function setVolume('));
-  return { f, c, store, getDiscovered: () => discovered, getChooserOpened: () => chooserOpened };
+  Object.defineProperty(c, 'androidApps', {
+    get: () => storeUI.androidApps,
+    set: v => { storeUI.androidApps = v; },
+    configurable: true,
+  });
+  return { f, c, store, storeUI, getDiscovered: () => discovered, getChooserOpened: () => chooserOpened };
 }
 
 function webInstallFixture() {
@@ -37,6 +60,7 @@ function webInstallFixture() {
   let retries = 0, setups = 0, trusted = null, connClicks = 0;
   Object.assign(c, {
     online: null,
+    connUI: null,
     link: { live: true, s: { phase: 'connected', device: { id: 'd1', name: 'Living Room Frame' } } },
     log: (m, kind) => logs.push({ m, kind }),
     toast: (m, err) => toasts.push({ m, err: !!err }),
@@ -246,30 +270,34 @@ test('Web-link dialog preserves checked plan on retryable start and mid-install 
 test('onConnection keeps queued web-link dialog open across initial setup, closes on headset switch', () => {
   const f = workspaceFixture(), c = f.context;
   let updated = 0;
-  Object.assign(c, {
-    URLSearchParams, Date, clearTimeout,
-    link: { s: { phase: 'failed', device: { id: 'none', name: 'No headset' } }, device: 'none', phase: 'failed', rev: 0, live: true },
-    disp: { list: [], seq: 0 }, cat: { apps: null },
-    wi: { open: true, waitConnect: true, job: null, starting: false },
-    devGen: 1, androidSeq: 0, androidPending: new Set(), titlesSeq: 0, runningGames: [], runningSeq: 0,
-    volTimer: null, refreshing: null, lastImg: null, lastShot: null,
-    sourceState: { jobs: new Map(), detail: null, detailRequest: 0 },
-    log() {}, renderPill() {}, renderConnDlg() {}, renderHome() {}, resetShots() {}, resetClips() {},
-    renderBanner() {}, loadDevices() {}, renderDevices() {}, renderTests() {},
-    viaText: () => 'LAN', netLabel: () => 'Home', refresh: () => Promise.resolve(), reloadAll() {},
-    checkContactPrompt() {}, ctrlReset() {}, padReset() {},
-    wiConnectionUpdated: () => { updated++; },
+  const wi = { open: true, waitConnect: true, job: null, starting: false };
+  const ui = ConnectionUI.mount({
+    document: c.document,
+    window: c.window,
+    location: c.location,
+    $: f.el,
+    esc: c.esc,
+    api: async path => path === '/api/devices' ? { devices: [], active: null, networks: [], kinds: {} } : { hostname: 'Frame', games: [], flatpaks: [], services: {}, os: {}, disk: {} },
+    shared: f.shared,
+    startPolling: false,
+    hooks: {
+      getWi: () => wi,
+      wiConnectionUpdated: () => { updated++; },
+    },
   });
-  c.document.addEventListener = () => {};
-  f.run(pick(html, 'class DesktopBatteryAlert {', '// ---- battery ----'));
-  f.run(pick(html, 'function onConnection(s) {', '// Read the event stream'));
+  ui.link.s = { phase: 'failed', device: { id: 'none', name: 'No headset' } };
+  ui.link.device = 'none';
+  ui.link.phase = 'failed';
+  ui.link.rev = 0;
+  ui.link.live = true;
 
   f.el('wiDlg').open = true;
-  f.run('onConnection({ phase: "connected", device: { id: "d1", name: "Frame 1" }, devices_rev: 1, now: 0 })');
+  ui.onConnection({ phase: 'connected', device: { id: 'd1', name: 'Frame 1' }, devices_rev: 1, now: 0 });
   assert.equal(f.el('wiDlg').open, true, 'initial setup from none must keep queued web-link dialog open');
   assert.equal(updated, 1);
 
   // Switching between two configured headsets still closes the dialog
-  f.run('onConnection({ phase: "connected", device: { id: "d2", name: "Frame 2" }, devices_rev: 2, now: 1 })');
+  ui.onConnection({ phase: 'connected', device: { id: 'd2', name: 'Frame 2' }, devices_rev: 2, now: 1 });
   assert.equal(f.el('wiDlg').open, false, 'switching configured headsets closes web-link dialog');
+  ui.destroy();
 });

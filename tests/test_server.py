@@ -88,6 +88,20 @@ class ServerGuards(unittest.TestCase):
                 self.assertIn(mime, headers['Content-Type'])
                 self.assertIn(marker, payload)
 
+    def test_modular_ui_assets_served_with_correct_types(self):
+        for path, mime, marker in (
+            ('/app.css', 'text/css', b':root {'),
+            ('/connection-ui.js', 'text/javascript', b'FrameConnectionUI'),
+            ('/capture-ui.js', 'text/javascript', b'FrameCaptureUI'),
+            ('/store-ui.js', 'text/javascript', b'FrameStoreUI'),
+            ('/input-pad.js', 'text/javascript', b'FrameInputPad'),
+        ):
+            with self.subTest(path=path):
+                status, headers, payload = self.request('GET', path)
+                self.assertEqual(status, 200)
+                self.assertIn(mime, headers['Content-Type'])
+                self.assertIn(marker, payload)
+
     def test_store_page_served_with_anti_framing_headers(self):
         status, headers, payload = self.request("GET", "/store")
         self.assertEqual(status, 200)

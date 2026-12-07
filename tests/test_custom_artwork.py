@@ -426,10 +426,11 @@ class ServerEndpointTests(unittest.TestCase):
 class PackagingAndUITests(unittest.TestCase):
     def test_index_loads_custom_artwork_module_and_packaging_includes_it(self):
         page = (ROOT / 'ui/index.html').read_text(encoding='utf-8')
+        store_ui = (ROOT / 'ui/store-ui.js').read_text(encoding='utf-8')
         self.assertIn('<script src="/custom-artwork.js"></script>', page)
         self.assertLess(page.index('async function api('), page.index('<script src="/custom-artwork.js"></script>'))
         self.assertIn('data-title="artwork"', page)
-        self.assertIn('data-and="artwork"', page)
+        self.assertIn('data-and="artwork"', store_ui)
         checker = (ROOT / 'app/build/check-resources.js').read_text(encoding='utf-8')
         self.assertIn('"ui/custom-artwork.js"', checker)
 
