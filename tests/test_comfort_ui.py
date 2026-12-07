@@ -124,6 +124,7 @@ const active = {...inactive,active:true,remaining:1800,
   // preserve the new headset's display rather than show "Switched headsets".
   const switchingPoll = pollComfort();
   devGen++;
+  resetComfort();
   window.connDevice = 'two';
   $('comfortStatus').textContent = 'New headset';
   if (FAIL) requests[5].reject(Error('old headset transport failed'));
@@ -286,6 +287,7 @@ const el = {textContent: 'Checking session…'};
 const $ = () => el;
 let online = true, comfortBusy = false, comfortChanging = 0, comfortRevision = 0, devGen = 0;
 let comfortActive = false, comfortHydrated = false, comfortTimer = null;
+let comfortSession = null, comfortSeen = new Set();
 const location = {hash: '#apps'};
 const document = {hidden: false};
 let calls = 0, scheduled = [], cleared = [], nextId = 1, reply = {active: false};
@@ -365,12 +367,144 @@ const clearTimeout = id => { cleared.push(id); };
   assert.ok(cleared.includes(openTimer));
 
   // Headset switch resets state and clears any running timer.
-  comfortActive = true; comfortTimer = 99; comfortHydrated = true;
+  comfortActive = true; comfortTimer = 99; comfortHydrated = true; comfortBusy = true;
+  comfortSession = 'sess-1'; comfortSeen.add('evt-1');
   resetComfort();
   assert.equal(comfortActive, false);
   assert.equal(comfortHydrated, false);
+  assert.equal(comfortBusy, false);
+  assert.equal(comfortSession, null);
+  assert.equal(comfortSeen.size, 0);
   assert.equal(comfortTimer, null);
   assert.ok(cleared.includes(99));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', js], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reset_comfort_clears_ui_and_inflight_poll_cannot_drop_new_headset(self):
+        page = (ROOT / 'ui/index.html').read_text(encoding='utf-8')
+        code = page[page.index('let comfortBusy ='):page.index('$("comfortForm").onsubmit')]
+        js = r'''
+const assert = require('node:assert/strict');
+const elements = new Map();
+const $ = id => {
+  const value = {sessionMinutes:'30', breakMinutes:'20', stillMinutes:'30'}[id] || '';
+  if (!elements.has(id)) elements.set(id, {textContent:'', hidden:true, disabled:false,
+    value, defaultValue:value, checked:true, defaultChecked:true,
+    type: /Alert$/.test(id) ? 'checkbox' : 'number'});
+  return elements.get(id);
+};
+const window = {frameApp:{notify:async()=>{}}};
+const location = {hash:'#comfort'};
+const document = {hidden:false};
+const log = ()=>{}, toast = ()=>{};
+let online = true, devGen = 0;
+const timers = new Map(), cleared = [];
+let nextTimerId = 1;
+const setTimeout = (fn, ms) => { const id = nextTimerId++; timers.set(id, {fn, ms}); return id; };
+const clearTimeout = id => { cleared.push(id); timers.delete(id); };
+const requests = [];
+const api = () => new Promise((resolve, reject) => { requests.push({resolve, reject}); });
+''' + code + r'''
+(async () => {
+  // R1: Populate Headset A active session state + UI, then switch headset while on #comfort.
+  renderComfort({
+    id: 'sess-a', active: true, time: 100, remaining: 900,
+    options: {minutes: 45, breakMinutes: 10, stillMinutes: 15, batteryAlert: false, heatAlert: false},
+    events: [{id: 'e1', kind: 'started', time: 95, message: 'Session started'}],
+  });
+  renderComfort({
+    id: 'sess-a', active: true, time: 105, remaining: 840,
+    options: {minutes: 45, breakMinutes: 10, stillMinutes: 15, batteryAlert: false, heatAlert: false},
+    events: [
+      {id: 'e1', kind: 'started', time: 95, message: 'Session started'},
+      {id: 'e2', kind: 'break', time: 104, message: 'Take a break'},
+    ],
+  });
+  assert.equal($('sessionMinutes').value, 45);
+  assert.equal($('sessionMinutes').disabled, true);
+  assert.equal($('batteryAlert').checked, false);
+  assert.equal($('sessionStart').disabled, true);
+  assert.equal($('sessionCancel').disabled, false);
+  assert.match($('comfortEvents').textContent, /Take a break/);
+  assert.equal($('comfortAnnouncement').textContent, 'Take a break');
+
+  online = false;
+  devGen++;
+  resetComfort();
+  assert.equal(comfortBusy, false);
+  assert.equal(comfortActive, false);
+  assert.equal(comfortHydrated, false);
+  assert.equal(comfortSession, null);
+  assert.equal(comfortSeen.size, 0);
+  for (const id of ['sessionMinutes', 'breakMinutes', 'stillMinutes']) {
+    assert.equal($(id).value, $(id).defaultValue, id);
+    assert.equal($(id).disabled, false, id);
+  }
+  for (const id of ['batteryAlert', 'heatAlert']) {
+    assert.equal($(id).checked, $(id).defaultChecked, id);
+    assert.equal($(id).disabled, false, id);
+  }
+  assert.equal($('sessionStart').disabled, false);
+  assert.equal($('sessionCancel').disabled, true);
+  assert.equal($('comfortEvents').textContent, '');
+  assert.equal($('comfortAnnouncement').textContent, '');
+  assert.equal($('comfortStatus').textContent, 'Checking session…');
+  assert.ok(comfortTimer !== null, 'resetComfort must re-trigger polling while #comfort is open');
+  // Firing the scheduled poll while offline renders the offline message on #comfort.
+  const offlineCb = timers.get(comfortTimer).fn;
+  await offlineCb();
+  assert.equal($('comfortStatus').textContent, 'Session status appears when the Frame is connected.');
+
+  // R2: In-flight poll from Headset A cannot block or cancel active polling on Headset B.
+  online = true;
+  location.hash = '#apps';
+  if (comfortTimer) { clearTimeout(comfortTimer); comfortTimer = null; }
+  comfortActive = true;
+  const pollA = pollComfort();
+  assert.equal(requests.length, 1);
+  assert.equal(comfortBusy, true);
+
+  // Switch to Headset B while pollA is still in flight.
+  devGen++;
+  resetComfort();
+  assert.equal(comfortBusy, false);
+  assert.equal(comfortTimer, null);
+
+  // Headset B has an active comfort session -> starts immediately despite pollA still pending.
+  syncComfortPolling({comfortActive: true});
+  assert.equal(requests.length, 2, 'Headset B poll must not be blocked by stale Headset A comfortBusy');
+  assert.equal(comfortBusy, true);
+
+  // Stale Headset A poll settles while Headset B poll is still in flight.
+  requests[0].resolve({id: 'sess-a', active: false, time: 120, events: []});
+  await pollA;
+  assert.equal(comfortBusy, true, 'Headset A finally must not clear Headset B comfortBusy');
+  assert.equal(comfortTimer, null, 'Headset A must return early without scheduling');
+
+  // Headset B poll resolves -> active polling timer is scheduled for Headset B.
+  requests[1].resolve({id: 'sess-b', active: true, time: 200, remaining: 600, events: []});
+  await new Promise(setImmediate);
+  assert.equal(comfortBusy, false);
+  assert.equal(comfortActive, true);
+  assert.ok(comfortTimer !== null);
+
+  // Reverse race: Headset C finishes and schedules a timer, then an older Headset B poll rejects.
+  const pollB = pollComfort();
+  assert.equal(requests.length, 3);
+  devGen++;
+  resetComfort();
+  syncComfortPolling({comfortActive: true});
+  assert.equal(requests.length, 4);
+  requests[3].resolve({id: 'sess-c', active: true, time: 300, remaining: 500, events: []});
+  await new Promise(setImmediate);
+  const timerC = comfortTimer;
+  assert.ok(timerC !== null);
+  requests[2].reject(Error('stale headset B failure'));
+  await pollB;
+  assert.equal(comfortTimer, timerC, 'stale poll rejection must not clear or replace Headset C timer');
+  assert.equal(comfortActive, true);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 '''
         result = subprocess.run(['node', '-e', js], capture_output=True, text=True)

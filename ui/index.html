@@ -3069,7 +3069,8 @@ async function pollComfort() {
         if ($("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
       }
     }
-    finally { comfortBusy = false; }
+    finally { if (generation === devGen) comfortBusy = false; }
+    if (generation !== devGen) return;
   }
   scheduleComfortPoll();
 }
@@ -3096,8 +3097,23 @@ function scheduleComfortPoll(delay) {
 }
 function resetComfort() {
   if (comfortTimer) { clearTimeout(comfortTimer); comfortTimer = null; }
+  comfortBusy = false;
   comfortActive = false;
   comfortHydrated = false;
+  if (typeof comfortSession !== "undefined") comfortSession = null;
+  if (typeof comfortSeen !== "undefined") comfortSeen.clear();
+  for (const id of ["sessionMinutes", "breakMinutes", "stillMinutes", "batteryAlert", "heatAlert"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = false;
+    if (el.type === "checkbox") el.checked = el.defaultChecked; else el.value = el.defaultValue;
+  }
+  if ($("sessionStart")) $("sessionStart").disabled = false;
+  if ($("sessionCancel")) $("sessionCancel").disabled = true;
+  if ($("comfortEvents")) $("comfortEvents").textContent = "";
+  if ($("comfortAnnouncement")) $("comfortAnnouncement").textContent = "";
+  if ($("comfortStatus")) $("comfortStatus").textContent = "Checking session…";
+  if (comfortViewOpen()) scheduleComfortPoll();
 }
 function syncComfortPolling(s) {
   if (!s) return;
@@ -4802,10 +4818,8 @@ async function loadOwned() {
     gm.byId = new Map(gm.owned.map(g => [g.id, g]));
   } catch (e) {
     if (generation !== devGen) return;
-    if (!gm.owned) {
-      if (typeof tabDirty !== "undefined") tabDirty.owned = true;
-      failed($("gmGrid"), e);
-    }
+    if (typeof tabDirty !== "undefined") tabDirty.owned = true;
+    if (!gm.owned) failed($("gmGrid"), e);
     if (!e.offline) log("Steam library: " + e.message, "e");
     // Keep trying while a download was in progress; one failed poll shouldn't freeze it.
     clearTimeout(gm.poll);
@@ -6210,9 +6224,9 @@ async function readShots(quiet) {
   try {
     got = await api("/api/shots");
   } catch (e) {
-    if (!quiet && gen === shots.gen) {
-      if (typeof tabDirty !== "undefined") tabDirty.shots = true;
-      shots.sig = null; failed($("shotGrid"), e);
+    if (gen === shots.gen) {
+      if (typeof tabDirty !== "undefined" && (!quiet || shots.sig === null)) tabDirty.shots = true;
+      if (!quiet) { shots.sig = null; failed($("shotGrid"), e); }
     }
     return;
   } finally { $("shotsRefresh").disabled = false; }
@@ -7104,8 +7118,12 @@ function loadActiveTab() {
   if (page === "games") {
     if (workspace.scope === "installed" && tabDirty.titles && typeof loadTitles === "function") { tabDirty.titles = false; loadTitles(); }
     if (workspace.scope === "owned" && tabDirty.owned && typeof loadOwned === "function") { tabDirty.owned = false; loadOwned(); }
+    if (workspace.scope === "store" && tabDirty.owned) {
+      if (typeof searchStore === "function" && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading) searchStore();
+      else if (typeof loadOwned === "function") { tabDirty.owned = false; loadOwned(); }
+    }
   } else if (page === "apps") {
-    if (workspace.apps === "installed" && tabDirty.android && typeof loadAndroid === "function") { tabDirty.android = false; loadAndroid(); }
+    if ((workspace.apps === "installed" || workspace.apps === "browse") && tabDirty.android && typeof loadAndroid === "function") { tabDirty.android = false; loadAndroid(); }
   } else if (page === "home") {
     if (tabDirty.android && typeof loadAndroid === "function") { tabDirty.android = false; loadAndroid(); }
   } else if (page === "capture") {
@@ -7156,6 +7174,10 @@ function selectLibrary(source = workspace.source, scope = workspace.scope, resto
   }
   if (workspace.scope === 'installed' && tabDirty.titles && typeof loadTitles === 'function') { tabDirty.titles = false; loadTitles(); }
   if (workspace.scope === 'owned' && tabDirty.owned && typeof loadOwned === 'function') { tabDirty.owned = false; loadOwned(); }
+  if (workspace.scope === 'store' && tabDirty.owned) {
+    if (typeof searchStore === 'function' && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading) searchStore();
+    else if (typeof loadOwned === 'function') { tabDirty.owned = false; loadOwned(); }
+  }
   $('getgames').hidden = installed;
   $('steamScopeTitle').textContent = store ? 'Steam store' : 'Owned, not installed';
   if (restore) { workspace.key = `games:${workspace.scope}:${workspace.source}`; restoreWorkspaceScroll(workspace.key); }
@@ -7170,7 +7192,7 @@ function selectApps(view = workspace.apps, restore = true) {
   $('appsLinux').hidden = workspace.apps !== 'linux';
   document.querySelectorAll('[data-app-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.appView === workspace.apps)));
   if (restore) {
-    if (workspace.apps === 'installed') loadAndroid();
+    if (workspace.apps === 'installed' || (workspace.apps === 'browse' && tabDirty.android)) { tabDirty.android = false; loadAndroid(); }
     workspace.key = `apps:${workspace.apps}`; restoreWorkspaceScroll(workspace.key);
   }
 }
@@ -7211,7 +7233,8 @@ function showPage(e) {
   }
   if (page === 'apps') {
     selectApps(workspace.apps, false);
-    if ((tabDirty.android || previousPage !== 'apps' || id === 'androidLibrary') && workspace.apps === 'installed') {
+    if ((workspace.apps === 'installed' && (tabDirty.android || previousPage !== 'apps' || id === 'androidLibrary')) ||
+        (workspace.apps === 'browse' && tabDirty.android)) {
       tabDirty.android = false;
       loadAndroid();
     }
@@ -8293,6 +8316,7 @@ function onConnection(s) {
     $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
     devGen++;               // answers still on their way are about the other headset
     if (typeof resetComfort === "function") resetComfort();
+    if (typeof markTabsDirty === "function") markTabsDirty();
     padReset(); ctrlReset();
     sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
     $('appDetail').close();
