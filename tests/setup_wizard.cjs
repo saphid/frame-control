@@ -88,11 +88,15 @@ test("validation helpers accept valid inputs and reject unsafe values", () => {
   assert.equal(wizard.validatePort("70000").ok, false);
   assert.equal(wizard.validatePort("abc").ok, false);
 
-  assert.equal(wizard.validateHost("192.168.1.40").ok, true);
-  assert.equal(wizard.validateHost("192.168.1.40:2222").ok, true);
-  assert.equal(wizard.validateHost("[fe80::1]:2222").ok, true);
+  assert.deepEqual(wizard.validateHost("192.168.1.40"), { ok: true, host: "192.168.1.40", embeddedPort: null, error: null });
+  assert.deepEqual(wizard.validateHost("192.168.1.40:2222"), { ok: true, host: "192.168.1.40", embeddedPort: 2222, error: null });
+  assert.deepEqual(wizard.validateHost("[fe80::1]:2222"), { ok: true, host: "fe80::1", embeddedPort: 2222, error: null });
+  assert.deepEqual(wizard.validateHost("[fe80::1%en0]"), { ok: true, host: "fe80::1%en0", embeddedPort: null, error: null });
   assert.equal(wizard.validateHost("").ok, false);
   assert.equal(wizard.validateHost("192.168.1.1:99999").ok, false);
+  assert.equal(wizard.validateHost("[fe80::1]:0").ok, false);
+  assert.equal(wizard.validateHost("[fe80::1]:70000").ok, false);
+  assert.equal(wizard.validateHost("[192.168.1.1]:22").ok, false);
   assert.equal(wizard.validateHost("-oProxyCommand=x").ok, false);
 });
 
@@ -177,6 +181,129 @@ test("unreachable devkit recommends terminal fallback and fallback button invoke
 
   await document.getElementById("setupTerminalBtn").onclick();
   assert.deepEqual(fallbackArgs, { alias: "frame-2", host: "10.0.0.9:2222", port: 2222 });
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status ok");
+});
+
+test("embedded host:port and [ipv6]:port send embeddedPort without colliding with collapsed port=22", async () => {
+  const { document } = makeDom();
+  const calls = [];
+  const api = async (endpoint, body) => {
+    calls.push([endpoint, body]);
+    if (endpoint === "/api/setup/discover") return { candidates: [] };
+    return { ok: true, status: "paired", alias: body.alias, host: body.host, message: "Paired!" };
+  };
+  const ctrl = wizard.mount({ document, api, sleep: async () => {}, storage: makeStorage() });
+  await ctrl.open({ autoDiscover: false });
+  document.getElementById("setupHost").value = "192.168.1.40:2222";
+  assert.equal(document.getElementById("setupPort").value, "22");
+
+  await ctrl.discover();
+  assert.deepEqual(calls[0], ["/api/setup/discover", { host: "192.168.1.40", port: 2222 }]);
+
+  await ctrl.pair();
+  assert.deepEqual(calls[1], ["/api/setup/pair-devkit", {
+    host: "192.168.1.40",
+    alias: "frame",
+    port: 2222,
+    wait_for_pairing_mode: false,
+  }]);
+
+  document.getElementById("setupHost").value = "[fe80::1]:2200";
+  await ctrl.pair();
+  assert.deepEqual(calls[2], ["/api/setup/pair-devkit", {
+    host: "fe80::1",
+    alias: "frame",
+    port: 2200,
+    wait_for_pairing_mode: false,
+  }]);
+});
+
+test("terminal fallback never shows green success on falsy/failed callback and normalizes bracketed IPv6", async () => {
+  const { document } = makeDom();
+  let mode = "undefined";
+  const received = [];
+  const ctrl = wizard.mount({
+    document,
+    api: async () => ({ candidates: [] }),
+    onTerminalFallback: async (args) => {
+      received.push(args);
+      if (mode === "undefined") return undefined;
+      if (mode === "false") return false;
+      if (mode === "throw") throw new Error("No terminal available");
+      return { message: "Opened Terminal" };
+    },
+    sleep: async () => {},
+    storage: makeStorage(),
+  });
+
+  await ctrl.open({ alias: "frame", host: "[fe80::1]:2222", autoDiscover: false });
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.deepEqual(received[0], { alias: "frame", host: "fe80::1", port: 2222 });
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
+
+  mode = "false";
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
+
+  mode = "throw";
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
+  assert.match(document.getElementById("setupPairStatus").textContent, /No terminal available/);
+
+  mode = "ok";
+  await document.getElementById("setupTerminalBtn").onclick();
+  assert.equal(document.getElementById("setupPairStatus").className, "sw-status ok");
+  assert.equal(document.getElementById("setupPairStatus").textContent, "Opened Terminal");
+});
+
+test("open resets stale fields/candidates, candidate click resets port, and close cancels in-flight discovery", async () => {
+  const { document } = makeDom();
+  let resolveDiscover;
+  const api = async (endpoint) => {
+    if (endpoint === "/api/setup/discover") {
+      return new Promise(resolve => { resolveDiscover = resolve; });
+    }
+    return { ok: true };
+  };
+  const ctrl = wizard.mount({ document, api, sleep: async () => {}, storage: makeStorage() });
+
+  await ctrl.open({ alias: "frame-2", host: "10.0.0.8", port: 2222, user: "deck", isNew: true, autoDiscover: false });
+  assert.equal(document.getElementById("setupAlias").value, "frame-2");
+  assert.equal(document.getElementById("setupPort").value, "2222");
+  assert.equal(document.getElementById("setupUser").value, "deck");
+  assert.equal(document.getElementById("setupAdvanced").open, true);
+
+  // Clicking a port-2222 candidate then a port-22 candidate resets #setupPort unconditionally
+  document.getElementById("setupCandidates").onclick({
+    target: { closest: () => ({ dataset: { swHost: "10.0.0.9", swPort: "2222" } }) },
+  });
+  assert.equal(document.getElementById("setupPort").value, "2222");
+  document.getElementById("setupCandidates").onclick({
+    target: { closest: () => ({ dataset: { swHost: "10.0.0.10", swPort: "22" } }) },
+  });
+  assert.equal(document.getElementById("setupHost").value, "10.0.0.10");
+  assert.equal(document.getElementById("setupPort").value, "22");
+
+  // Re-opening resets all stale fields before applying new opts
+  await ctrl.open({ autoDiscover: false });
+  assert.equal(document.getElementById("setupAlias").value, "frame");
+  assert.equal(document.getElementById("setupHost").value, "");
+  assert.equal(document.getElementById("setupPort").value, "22");
+  assert.equal(document.getElementById("setupUser").value, "");
+  assert.equal(document.getElementById("setupAdvanced").open, false);
+  assert.deepEqual(ctrl.state.candidates, []);
+
+  // Closing while discovery is in-flight invalidates runId, clears discovering, and ignores late reply
+  const runBefore = ctrl.state.discoverRunId;
+  const pending = ctrl.discover();
+  assert.equal(ctrl.state.discovering, true);
+  ctrl.close();
+  assert.equal(ctrl.state.discovering, false);
+  assert.ok(ctrl.state.discoverRunId > runBefore + 1);
+  resolveDiscover({ candidates: [{ host: "192.168.1.99", ip: "192.168.1.99", port: 22, devkit_reachable: true }] });
+  await pending;
+  assert.equal(document.getElementById("setupHost").value, "");
+  assert.deepEqual(ctrl.state.candidates, []);
 });
 
 test("checkFirstRun opens once when needs_setup is true and remembers dismissal", async () => {

@@ -3895,12 +3895,17 @@ def setup_status():
             "has_managed_config": False, "has_saved_headset": True, "default_alias_configured": False,
             "emptied": False, "active_alias": FRAME, "next_alias": FRAME, "mdns_tool": False, "os": "SteamOS",
         }
-    return frame_setup.setup_status(link=LINK, default_alias=FRAME)
+    status = frame_setup.setup_status(link=LINK, default_alias=FRAME)
+    if PRIVATE:
+        status["needs_setup"] = False
+    return status
 
 
 def setup_discover(body):
     if LOCAL:
         raise Failure("Connection setup runs on your computer, not on the headset", 400)
+    if PRIVATE:
+        raise Failure("Headsets are managed in the Frame Control app", 403)
     extra = body.get("hosts")
     if extra is None and body.get("host"):
         extra = [body.get("host")]
@@ -3908,7 +3913,7 @@ def setup_discover(body):
         return frame_setup.discover_headsets(
             extra_hosts=extra or (),
             port=body.get("port", 22),
-            devkit_port=body.get("devkit_port", frame_setup.DEVKIT_PORT),
+            devkit_port=frame_setup.DEVKIT_PORT,
             link=LINK,
         )
     except frame_setup.SetupError as e:
@@ -3928,11 +3933,12 @@ def setup_pair_devkit(body):
             alias=body.get("alias"),
             port=body.get("port"),
             user=body.get("user"),
-            devkit_port=body.get("devkit_port", frame_setup.DEVKIT_PORT),
+            devkit_port=frame_setup.DEVKIT_PORT,
             wait_for_pairing_mode=wait_mode,
             pairing_wait=pairing_wait,
             link=LINK,
             busy=lambda: _work[0],
+            work_lock=_work_lock,
         )
     except frame_setup.SetupError as e:
         raise Failure(str(e), 400) from None

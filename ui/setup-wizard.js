@@ -43,37 +43,53 @@
 
   function validateHost(raw) {
     const text = String(raw ?? '').trim();
-    if (!text) return { ok: false, host: '', error: "Enter your Steam Frame's IP address or host name." };
-    if (/[\s\x00-\x1f\x7f]/.test(text)) return { ok: false, host: text, error: 'Enter a valid IP address or host name without spaces.' };
+    if (!text) return { ok: false, host: '', embeddedPort: null, error: "Enter your Steam Frame's IP address or host name." };
+    if (/[\s\x00-\x1f\x7f]/.test(text)) {
+      return { ok: false, host: text, embeddedPort: null, error: 'Enter a valid IP address or host name without spaces.' };
+    }
     let host = text;
+    let embeddedPort = null;
     if (text.startsWith('[')) {
       const end = text.indexOf(']');
-      if (end <= 1) return { ok: false, host: text, error: 'Enter a valid IPv6 address.' };
+      if (end <= 1) return { ok: false, host: text, embeddedPort: null, error: 'Enter a valid IPv6 address.' };
       host = text.slice(1, end);
+      if (!host.includes(':')) {
+        return { ok: false, host: text, embeddedPort: null, error: 'Enter a valid IPv6 address.' };
+      }
       const rest = text.slice(end + 1);
-      if (rest && !/^:\d+$/.test(rest)) return { ok: false, host: text, error: 'Enter a valid IPv6 address and port.' };
+      if (rest) {
+        if (!/^:\d+$/.test(rest)) {
+          return { ok: false, host: text, embeddedPort: null, error: 'Enter a valid IPv6 address and port.' };
+        }
+        const p = validatePort(rest.slice(1));
+        if (!p.ok) return { ok: false, host: text, embeddedPort: null, error: p.error };
+        embeddedPort = p.port;
+      }
     } else {
       const idx = text.lastIndexOf(':');
       if (idx > 0 && !text.slice(0, idx).includes(':')) {
         const portText = text.slice(idx + 1);
         if (/^\d+$/.test(portText)) {
           const p = validatePort(portText);
-          if (!p.ok) return { ok: false, host: text, error: p.error };
+          if (!p.ok) return { ok: false, host: text, embeddedPort: null, error: p.error };
           host = text.slice(0, idx);
+          embeddedPort = p.port;
         }
       }
     }
-    if (!HOST_RE.test(host) || host.includes('..')) {
-      return { ok: false, host: text, error: `"${text}" doesn't look like a valid IP address or host name.` };
+    if (!HOST_RE.test(host) || host.includes('..') || (host.includes('%') && !host.split('%')[0].includes(':'))) {
+      return { ok: false, host: text, embeddedPort: null, error: `"${text}" doesn't look like a valid IP address or host name.` };
     }
-    return { ok: true, host: text, error: null };
+    return { ok: true, host, embeddedPort, error: null };
   }
 
   function candidateRows(candidates, selectedHost) {
     if (!Array.isArray(candidates) || !candidates.length) return '';
+    const parsedSel = selectedHost ? validateHost(selectedHost) : null;
+    const selNorm = parsedSel && parsedSel.ok ? parsedSel.host : String(selectedHost || '').trim();
     return candidates.map(c => {
       const addr = c.host || c.ip || '';
-      const selected = selectedHost && selectedHost.trim() === addr;
+      const selected = Boolean(selNorm && selNorm === addr);
       const tags = [];
       if (c.devkit_reachable) tags.push('<span class="tag sw-tag-ok">Devkit ready</span>');
       else if (c.ssh_reachable) tags.push('<span class="tag">SSH open</span>');
@@ -296,6 +312,11 @@
       updateSteps();
     }
 
+    function cancelDiscovery() {
+      state.discoverRunId += 1;
+      state.discovering = false;
+    }
+
     async function discover() {
       const runId = ++state.discoverRunId;
       state.discovering = true;
@@ -303,8 +324,12 @@
       updateSteps();
       const typedHost = get('setupHost').value.trim();
       const portCheck = validatePort(get('setupPort').value);
+      const hostCheck = typedHost ? validateHost(typedHost) : null;
       const body = { port: portCheck.ok ? portCheck.port : 22 };
-      if (typedHost && validateHost(typedHost).ok) body.host = typedHost;
+      if (hostCheck && hostCheck.ok) {
+        body.host = hostCheck.host;
+        if (hostCheck.embeddedPort != null) body.port = hostCheck.embeddedPort;
+      }
       try {
         const res = await api('/api/setup/discover', body);
         if (runId !== state.discoverRunId) return res;
@@ -313,7 +338,7 @@
           const best = state.candidates[0];
           if (!get('setupHost').value.trim() && (best.host || best.ip)) {
             get('setupHost').value = best.host || best.ip;
-            if (best.port && best.port !== 22) get('setupPort').value = String(best.port);
+            get('setupPort').value = String(best.port || 22);
           }
           get('setupDiscoverMsg').textContent = state.candidates.length === 1
             ? 'Found a Steam Frame on your network. Select it below or edit the IP.'
@@ -358,12 +383,16 @@
         get('setupAlias').focus?.();
         return { ok: false, error: aliasCheck.error };
       }
-      const portCheck = validatePort(get('setupPort').value);
-      if (!portCheck.ok) {
-        setPairStatus(portCheck.error, 'err');
-        get('setupAdvanced').open = true;
-        get('setupPort').focus?.();
-        return { ok: false, error: portCheck.error };
+      let effectivePort = hostCheck.embeddedPort;
+      if (effectivePort == null) {
+        const portCheck = validatePort(get('setupPort').value);
+        if (!portCheck.ok) {
+          setPairStatus(portCheck.error, 'err');
+          get('setupAdvanced').open = true;
+          get('setupPort').focus?.();
+          return { ok: false, error: portCheck.error };
+        }
+        effectivePort = portCheck.port;
       }
       const userVal = get('setupUser').value.trim();
 
@@ -380,7 +409,7 @@
           const payload = {
             host: hostCheck.host,
             alias: aliasCheck.alias,
-            port: portCheck.port,
+            port: effectivePort,
             ...(userVal ? { user: userVal } : {}),
             wait_for_pairing_mode: false,
           };
@@ -439,15 +468,28 @@
         if (state.firstRunHandled || state.open || readStorage(storage, DISMISSED_KEY) === '1') return false;
         state.firstRunHandled = true;
       }
+      cancelDiscovery();
+      cancelPairing(true);
       state.openedReason = reason;
       state.paired = false;
       state.fallbackRecommended = false;
-      cancelPairing(true);
+      state.candidates = [];
       setPairStatus('');
+
+      get('setupHost').value = '';
+      get('setupAlias').value = 'frame';
+      get('setupPort').value = '22';
+      get('setupUser').value = '';
+      get('setupAdvanced').open = false;
+      get('setupCandidates').innerHTML = '';
+      get('setupDiscoverMsg').textContent = opts.autoDiscover !== false
+        ? 'Looking for your Steam Frame on this network…'
+        : 'Click Rescan or enter your headset IP below.';
 
       if (opts.alias) get('setupAlias').value = opts.alias;
       if (opts.host !== undefined) get('setupHost').value = opts.host || '';
       if (opts.port) get('setupPort').value = String(opts.port);
+      if (opts.user !== undefined) get('setupUser').value = opts.user || '';
       if (opts.isNew) get('setupAdvanced').open = true;
 
       state.open = true;
@@ -458,6 +500,7 @@
     }
 
     function close() {
+      cancelDiscovery();
       cancelPairing(true);
       if (state.openedReason === 'first-run' && !state.paired) {
         writeStorage(storage, DISMISSED_KEY, '1');
@@ -511,9 +554,7 @@
       const btn = event.target?.closest?.('[data-sw-host]');
       if (!btn || state.pairing) return;
       get('setupHost').value = btn.dataset.swHost || '';
-      if (btn.dataset.swPort && btn.dataset.swPort !== '22') {
-        get('setupPort').value = btn.dataset.swPort;
-      }
+      get('setupPort').value = btn.dataset.swPort || '22';
       state.fallbackRecommended = false;
       renderCandidates();
     };
@@ -527,6 +568,7 @@
       const hostRaw = get('setupHost').value.trim();
       const portCheck = validatePort(get('setupPort').value);
       let hostArg = '';
+      let effectivePort = portCheck.ok ? portCheck.port : 22;
       if (hostRaw) {
         const hostCheck = validateHost(hostRaw);
         if (!hostCheck.ok) {
@@ -534,8 +576,9 @@
           return;
         }
         hostArg = hostCheck.host;
-        if (portCheck.ok && portCheck.port !== 22 && !hostArg.includes(':')) {
-          hostArg = `${hostArg}:${portCheck.port}`;
+        if (hostCheck.embeddedPort != null) effectivePort = hostCheck.embeddedPort;
+        if (effectivePort !== 22 && !hostArg.includes(':')) {
+          hostArg = `${hostArg}:${effectivePort}`;
         }
       }
       cancelPairing(true);
@@ -543,16 +586,21 @@
         const res = await onTerminalFallback({
           alias: aliasCheck.alias,
           host: hostArg || undefined,
-          port: portCheck.ok ? portCheck.port : 22,
+          port: effectivePort,
         });
-        if (res !== false) {
-          setPairStatus(`Opened Terminal setup for '${aliasCheck.alias}'. Follow the prompt in the Terminal window.`, 'ok');
+        if (res) {
+          const msg = (typeof res === 'object' && res.message)
+            || `Opened Terminal setup for '${aliasCheck.alias}'. Follow the prompt in the Terminal window.`;
+          setPairStatus(msg, 'ok');
+        } else {
+          setPairStatus('Could not open Terminal setup.', 'err');
         }
       } catch (err) {
         setPairStatus(err.message || 'Could not open Terminal setup.', 'err');
       }
     };
     dlg.addEventListener?.('close', () => {
+      cancelDiscovery();
       cancelPairing(true);
       if (state.openedReason === 'first-run' && !state.paired) {
         writeStorage(storage, DISMISSED_KEY, '1');

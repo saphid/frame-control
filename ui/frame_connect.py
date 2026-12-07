@@ -12,6 +12,7 @@ Env:   FRAME_USER (default steamos), FRAME_ALIAS (default frame; --alias wins, f
 """
 import base64
 import http.client
+import io
 import json
 import os
 import platform
@@ -73,8 +74,19 @@ DEVKIT_SERVICE = "_steamos-devkit._tcp"
 MAGIC_PHRASE = "900b919520e4cf601998a71eec318fec"  # fixed token Valve's client appends
 REGISTER_TIMEOUT = 60
 PAIRING_MODE_WAIT = 120  # seconds to keep asking while the user opens "Pair new host"
-# A LAN host: never go through an HTTP(S)_PROXY from the environment.
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+DEVKIT_MAX_BYTES = 65536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()
+        body = io.BytesIO(f"unexpected redirect (HTTP {code})".encode("ascii"))
+        raise urllib.error.HTTPError(req.full_url, code, f"unexpected redirect ({msg})", headers, body)
+
+
+# A LAN host: never go through an HTTP(S)_PROXY from the environment, and never follow redirects.
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def key_comment(node):
@@ -123,10 +135,17 @@ def why(e):
     return str(getattr(e, "reason", None) or e)
 
 
+def _read_bounded(resp, limit=DEVKIT_MAX_BYTES):
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"devkit response exceeded {limit} bytes")
+    return data
+
+
 def fetch_login(host, port=DEVKIT_PORT, timeout=5):
     """GET /properties.json. Raises OSError (HTTP errors included) or ValueError."""
     with _opener.open(devkit_url(host, port, "/properties.json"), timeout=timeout) as r:
-        return parse_login(r.read())
+        return parse_login(_read_bounded(r))
 
 
 def register(host, body, port=DEVKIT_PORT, timeout=REGISTER_TIMEOUT):
@@ -135,11 +154,11 @@ def register(host, body, port=DEVKIT_PORT, timeout=REGISTER_TIMEOUT):
                                  headers={"Content-Type": "text/plain"}, method="POST")
     try:
         with _opener.open(req, timeout=timeout) as r:
-            return True, r.read().decode("utf-8", "replace").strip()
+            return True, _read_bounded(r).decode("utf-8", "replace").strip()
     except urllib.error.HTTPError as e:
         with e:
-            return False, devkit_error(e.code, e.read())
-    except (OSError, http.client.HTTPException) as e:
+            return False, devkit_error(e.code, e.read(DEVKIT_MAX_BYTES))
+    except (OSError, http.client.HTTPException, ValueError) as e:
         return False, f"no answer ({why(e)})"
 
 

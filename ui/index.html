@@ -8618,7 +8618,19 @@ window.frameSetupWizard = FrameSetupWizard.mount({
     await loadDevices();
     retryNow();
   },
-  onTerminalFallback: ({ alias, host }) => setUpHeadset(alias, host),
+  onTerminalFallback: async ({ alias, host }) => {
+    log(`Set Up Connection for ${alias}…`);
+    try {
+      const res = await api("/api/devices", { action: "setup", alias, ...(host ? { host } : {}) });
+      const msg = (res && res.message) || "Done";
+      log(msg, "ok"); toast(msg);
+      return res;
+    } catch (e) {
+      log(`Set Up Connection for ${alias} failed: ${e.message}`, "e");
+      toast(`Set Up Connection for ${alias} failed: ${e.message}`, true);
+      throw e;
+    }
+  },
 });
 if (window.frameApp && window.frameApp.onSetupOpen) {
   window.frameApp.onSetupOpen(opts => {

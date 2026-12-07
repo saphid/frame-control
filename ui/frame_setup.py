@@ -11,13 +11,15 @@ pairing is unavailable, the UI offers the existing Terminal SSH password setup
 
 Python stdlib only. Runs on this computer, never on the Frame.
 """
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import http.client
+import math
 import os
 import platform
 import re
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -37,10 +39,25 @@ MAX_PAIRING_WAIT = 120
 SSH_VERIFY_ATTEMPTS = 5
 SSH_VERIFY_DELAY = 1.0
 MAX_EXTRA_HOSTS = 8
+KEYS_LOCK_NAME = "keys.frame-control.lock"
+_keys_lock = threading.Lock()
 
 
 class SetupError(ValueError):
     """Bad setup input or local prerequisite failure (HTTP 400)."""
+
+
+def _validate_duration(value, name, *, allow_zero=False, maximum=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        kind = "non-negative" if allow_zero else "positive"
+        raise SetupError(f"{name} must be a {kind} finite number")
+    if (allow_zero and value < 0) or (not allow_zero and value <= 0):
+        kind = "non-negative" if allow_zero else "positive"
+        raise SetupError(f"{name} must be a {kind} finite number")
+    out = float(value)
+    if maximum is not None:
+        out = min(out, float(maximum))
+    return out
 
 
 def validate_alias(alias=None):
@@ -81,7 +98,7 @@ def validate_port(port, default=22):
         raise SetupError(str(exc)) from None
 
 
-def validate_host_port(raw_host, port=None):
+def validate_host_port(raw_host, port=None, default_port=22):
     """Validate a host/IP (optionally with :port or [ipv6]:port) and return (host, port)."""
     if not isinstance(raw_host, str):
         raise SetupError("Enter your Steam Frame's IP address or host name")
@@ -115,7 +132,7 @@ def validate_host_port(raw_host, port=None):
     explicit_port = validate_port(port, default=None) if port is not None and port != "" else None
     if embedded_port is not None and explicit_port is not None and embedded_port != explicit_port:
         raise SetupError("Specify the port either in the address or in the port field, not two different ports")
-    final_port = embedded_port if embedded_port is not None else (explicit_port if explicit_port is not None else 22)
+    final_port = embedded_port if embedded_port is not None else (explicit_port if explicit_port is not None else default_port)
 
     try:
         host = frame_devices.check_host(parsed_host)
@@ -251,16 +268,26 @@ def _tcp_probe(host, port, timeout):
 def _resolve_ip(host, port):
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     if not infos:
         return None
-    ipv4 = next((info[4][0] for info in infos if info[0] == socket.AF_INET), None)
-    return ipv4 or infos[0][4][0]
+    chosen = next((info for info in infos if info[0] == socket.AF_INET), infos[0])
+    family, addr = chosen[0], chosen[4]
+    ip = addr[0]
+    if family == socket.AF_INET6 and len(addr) > 3 and addr[3] and "%" not in ip:
+        try:
+            ip = f"{ip}%{addr[3] if frame_host.WINDOWS else socket.if_indextoname(addr[3])}"
+        except (OSError, AttributeError):
+            ip = f"{ip}%{addr[3]}"
+    if family == socket.AF_INET6 and "%" not in ip and "%" in host:
+        ip = f"{ip}%{host.split('%', 1)[1]}"
+    return ip
 
 
 def probe_candidate(host, port=22, devkit_port=DEVKIT_PORT, timeout=DISCOVER_TIMEOUT, source="manual", advertised=False):
     """Resolve `host` and check TCP reachability on SSH `port` and Devkit `devkit_port`."""
+    timeout = _validate_duration(timeout, "timeout", allow_zero=False, maximum=30.0)
     ip = _resolve_ip(host, port)
     if not ip:
         return {
@@ -281,7 +308,8 @@ def probe_candidate(host, port=22, devkit_port=DEVKIT_PORT, timeout=DISCOVER_TIM
     login = None
     if devkit_ok:
         try:
-            login = frame_connect.fetch_login(ip, port=devkit_port, timeout=min(timeout, 2.0))
+            raw_login = frame_connect.fetch_login(ip, port=devkit_port, timeout=min(timeout, 2.0))
+            login = validate_user(raw_login) if raw_login else None
         except (OSError, http.client.HTTPException, ValueError):
             login = None
 
@@ -305,6 +333,7 @@ def discover_headsets(extra_hosts=(), port=22, devkit_port=DEVKIT_PORT, timeout=
     """Run fast local mDNS + configured-host discovery and return reachable candidates."""
     default_port = validate_port(port, default=22)
     devkit_port = validate_port(devkit_port, default=DEVKIT_PORT)
+    timeout = _validate_duration(timeout, "timeout", allow_zero=False, maximum=30.0)
     if isinstance(extra_hosts, str):
         extra_hosts = [extra_hosts]
     elif extra_hosts is None:
@@ -337,7 +366,7 @@ def discover_headsets(extra_hosts=(), port=22, devkit_port=DEVKIT_PORT, timeout=
     for raw in extra_hosts:
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             continue
-        h, p = validate_host_port(raw, port=default_port)
+        h, p = validate_host_port(raw, port=None, default_port=default_port)
         add_target(h, p, source="manual", advertised=False)
 
     try:
@@ -363,28 +392,43 @@ def discover_headsets(extra_hosts=(), port=22, devkit_port=DEVKIT_PORT, timeout=
     add_target("frame.local", default_port, source="mdns", advertised=False)
 
     results = []
-    if targets:
-        workers = min(12, len(targets))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(
-                    probe_candidate,
-                    host,
-                    p,
+    items = list(targets.items())
+    if items:
+        rows = [None] * len(items)
+        deadline = time.monotonic() + timeout + 1.5
+
+        def run_probe(idx, host_val, port_val, meta):
+            try:
+                rows[idx] = probe_candidate(
+                    host_val,
+                    port_val,
                     devkit_port=devkit_port,
                     timeout=timeout,
                     source=meta["source"],
                     advertised=meta["advertised"],
-                ): (host, p)
-                for (host, p), meta in targets.items()
-            }
-            for future in as_completed(futures):
-                try:
-                    row = future.result()
-                except OSError:
-                    continue
-                if row["advertised"] or row["source"] == "manual" or row["ssh_reachable"] or row["devkit_reachable"]:
-                    results.append(row)
+                )
+            except OSError:
+                rows[idx] = None
+
+        # Daemon threads joined against a shared deadline so a stalled mDNS lookup
+        # (e.g. macOS mDNSResponder taking ~35s on frame.local) never blocks discovery.
+        threads = [
+            threading.Thread(
+                target=run_probe,
+                args=(idx, host_val, port_val, meta),
+                daemon=True,
+            )
+            for idx, ((host_val, port_val), meta) in enumerate(items)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                thread.join(remaining)
+        for row in rows:
+            if row and (row["advertised"] or row["source"] == "manual" or row["ssh_reachable"] or row["devkit_reachable"]):
+                results.append(row)
 
     results.sort(key=lambda r: (
         not r["devkit_reachable"],
@@ -458,15 +502,19 @@ def ensure_keys(ssh_dir=None, node=None):
     comment = frame_connect.key_comment(host_name)
     ed25519_path = directory / ED25519_KEY_NAME
     devkit_path = directory / DEVKIT_KEY_NAME
-    created = []
-    if _ensure_one_key(ed25519_path, "ed25519", f"{host_name or 'computer'}->steam-frame"):
-        created.append(ED25519_KEY_NAME)
-    if _ensure_one_key(devkit_path, "rsa", comment):
-        created.append(DEVKIT_KEY_NAME)
     try:
-        devkit_pub = devkit_path.with_suffix(".pub").read_text(encoding="utf-8")
+        with _keys_lock, frame_devices.file_lock(directory / KEYS_LOCK_NAME):
+            created = []
+            if _ensure_one_key(ed25519_path, "ed25519", f"{host_name or 'computer'}->steam-frame"):
+                created.append(ED25519_KEY_NAME)
+            if _ensure_one_key(devkit_path, "rsa", comment):
+                created.append(DEVKIT_KEY_NAME)
+            try:
+                devkit_pub = devkit_path.with_suffix(".pub").read_text(encoding="utf-8")
+            except OSError as exc:
+                raise SetupError(f"Could not read the pairing public key: {exc}") from None
     except OSError as exc:
-        raise SetupError(f"Could not read the pairing public key: {exc}") from None
+        raise SetupError(f"Could not lock SSH keys directory: {exc}") from None
     return {
         "ed25519": ed25519_path,
         "devkit": devkit_path,
@@ -508,14 +556,20 @@ def write_managed_config(alias, host, port=22, user=DEFAULT_USER, config_path=No
     block = config_block_lines(alias, host, port, user)
 
     def change(lines):
-        kept, skip = [], False
-        for line in lines:
-            if line == begin:
-                skip = True
-            elif line == end:
-                skip = False
-            elif not skip:
-                kept.append(line)
+        has_begin = begin in lines
+        has_end = end in lines
+        if has_begin or has_end:
+            if not (has_begin and has_end):
+                raise SetupError(f"~/.ssh/config has an incomplete managed block for '{alias}'; repair it before saving")
+            begin_idx = lines.index(begin)
+            end_idx = lines.index(end)
+            if end_idx <= begin_idx:
+                raise SetupError(f"~/.ssh/config has malformed managed block markers for '{alias}'; repair it before saving")
+            kept = lines[:begin_idx] + lines[end_idx + 1:]
+            if begin in kept or end in kept:
+                raise SetupError(f"~/.ssh/config has duplicate managed block markers for '{alias}'; repair it before saving")
+        else:
+            kept = list(lines)
         new_lines = block + kept
         return None if new_lines == lines else new_lines
 
@@ -525,6 +579,7 @@ def write_managed_config(alias, host, port=22, user=DEFAULT_USER, config_path=No
 def verify_key_login(alias, config_path=None, attempts=SSH_VERIFY_ATTEMPTS, delay=SSH_VERIFY_DELAY):
     """Verify passwordless SSH login for `alias`, retrying briefly while sshd starts."""
     alias = validate_alias(alias)
+    delay = _validate_duration(delay, "delay", allow_zero=True, maximum=30.0)
     path = Path(config_path) if config_path is not None else frame_devices.ssh_config()
     cmd = ["ssh"]
     if path.is_file():
@@ -554,34 +609,36 @@ def verify_key_login(alias, config_path=None, attempts=SSH_VERIFY_ATTEMPTS, dela
     return False
 
 
-def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambda: 0):
+def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambda: 0, work_lock=None):
     """Import/update the newly paired headset in Frame Control's device registry."""
     if link is None:
         return None
-    link.reg.undismiss(alias)
-    link.reg.sync_from_config(seed=True)
-    dev = link.reg.by_alias(alias)
-    if dev is None:
-        dev = link.reg.add_device(
-            alias,
-            user=user,
-            port=port,
-            hosts=[host],
-            identity_files=[f"~/.ssh/{ED25519_KEY_NAME}", f"~/.ssh/{DEVKIT_KEY_NAME}"],
-        )
-    else:
-        if not any(a["host"] == host for a in dev.get("addresses") or ()):
-            link.reg.add_address(dev["id"], host, label="From Setup Wizard", first=True)
-        if dev.get("user") != user or dev.get("port") != port:
-            link.reg.update_device(dev["id"], user=user, port=port)
-    dev = link.reg.get(dev["id"])
-    if not busy():
-        active = link.active_device()
-        if not active or active.get("id") != dev["id"]:
-            link.use(dev["id"])
+    lock = work_lock if work_lock is not None else contextlib.nullcontext()
+    with lock:
+        link.reg.undismiss(alias)
+        link.reg.sync_from_config(seed=True)
+        dev = link.reg.by_alias(alias)
+        if dev is None:
+            dev = link.reg.add_device(
+                alias,
+                user=user,
+                port=port,
+                hosts=[host],
+                identity_files=[f"~/.ssh/{ED25519_KEY_NAME}", f"~/.ssh/{DEVKIT_KEY_NAME}"],
+            )
         else:
-            link.kick("switch")
-    link.devices_changed()
+            if not any(a["host"] == host for a in dev.get("addresses") or ()):
+                link.reg.add_address(dev["id"], host, label="From Setup Wizard", first=True)
+            if dev.get("user") != user or dev.get("port") != port:
+                link.reg.update_device(dev["id"], user=user, port=port)
+        dev = link.reg.get(dev["id"])
+        if not busy():
+            active = link.active_device()
+            if not active or active.get("id") != dev["id"]:
+                link.use(dev["id"])
+            else:
+                link.invalidate()
+        link.devices_changed()
     return {
         "id": dev["id"],
         "name": dev["name"],
@@ -595,7 +652,8 @@ def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambd
 def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEVKIT_PORT,
                 wait_for_pairing_mode=False, pairing_wait=MAX_PAIRING_WAIT,
                 poll_interval=PAIRING_POLL_INTERVAL, register_timeout=REGISTER_TIMEOUT,
-                verify_ssh=True, ssh_dir=None, link=None, busy=lambda: 0, node=None):
+                verify_ssh=True, ssh_dir=None, link=None, busy=lambda: 0, node=None,
+                work_lock=None):
     """Generate/reuse keys and pair with SteamOS's Devkit HTTP /register service.
 
     Only writes ~/.ssh/config and updates saved devices after /register succeeds.
@@ -604,19 +662,16 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
     clean_host, clean_port = validate_host_port(host, port=port)
     explicit_user = validate_user(user)
     clean_devkit_port = validate_port(devkit_port, default=DEVKIT_PORT)
-    if isinstance(pairing_wait, bool) or not isinstance(pairing_wait, (int, float)) or pairing_wait < 0:
-        raise SetupError("pairing_wait must be a non-negative number")
-    pairing_wait = min(float(pairing_wait), float(MAX_PAIRING_WAIT))
-    if isinstance(register_timeout, bool) or not isinstance(register_timeout, (int, float)) or register_timeout <= 0:
-        raise SetupError("register_timeout must be a positive number")
-    register_timeout = min(float(register_timeout), 60.0)
+    pairing_wait = _validate_duration(pairing_wait, "pairing_wait", allow_zero=True, maximum=MAX_PAIRING_WAIT)
+    poll_interval = _validate_duration(poll_interval, "poll_interval", allow_zero=True, maximum=MAX_PAIRING_WAIT)
+    register_timeout = _validate_duration(register_timeout, "register_timeout", allow_zero=False, maximum=60.0)
 
     directory = _ssh_dir(ssh_dir)
     config_path = directory / "config"
     keys = ensure_keys(ssh_dir=directory, node=node)
 
     try:
-        discovered_login = frame_connect.fetch_login(clean_host, port=clean_devkit_port, timeout=5)
+        raw_login = frame_connect.fetch_login(clean_host, port=clean_devkit_port, timeout=5)
     except (OSError, http.client.HTTPException, ValueError) as exc:
         return {
             "ok": False,
@@ -629,6 +684,13 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
                       f"({frame_connect.why(exc)}). Make sure Developer Mode is on, or pair with SSH password in Terminal."),
             "fallback_recommended": True,
         }
+
+    discovered_login = None
+    if raw_login:
+        try:
+            discovered_login = validate_user(raw_login)
+        except SetupError:
+            discovered_login = None
 
     effective_user = explicit_user or discovered_login or DEFAULT_USER
     try:
@@ -687,7 +749,7 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
         raise SetupError(f"Paired with headset, but couldn't update ~/.ssh/config: {exc}") from None
 
     ssh_verified = verify_key_login(alias, config_path=config_path) if verify_ssh else False
-    device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy)
+    device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy, work_lock=work_lock)
 
     return {
         "ok": True,

@@ -260,7 +260,7 @@ async function aliasConfigured(env) {
 function openSetupWizard(opts = {}) {
   const alias = opts.alias || activeAlias();
   const reason = opts.reason || "menu";
-  if (win && !win.isDestroyed() && url) {
+  if (win && !win.isDestroyed() && url && linkPage === win.webContents) {
     if (reason !== "first-run") {
       if (win.isMinimized()) win.restore();
       win.show();

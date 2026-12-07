@@ -63,6 +63,7 @@ class FakeLink:
         self.override = None
         self.used = []
         self.kicked = []
+        self.invalidated = 0
         self.changed = 0
 
     def active_device(self):
@@ -78,6 +79,9 @@ class FakeLink:
 
     def kick(self, reason):
         self.kicked.append(reason)
+
+    def invalidate(self):
+        self.invalidated += 1
 
     def devices_changed(self):
         self.changed += 1
@@ -127,6 +131,44 @@ class SetupValidationTests(unittest.TestCase):
             with self.assertRaises(fs.SetupError):
                 fs.validate_user(bad)
 
+    def test_non_finite_and_invalid_timeouts_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), -1, True, False, "2"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(fs.SetupError):
+                    fs.discover_headsets(timeout=bad)
+                with self.assertRaises(fs.SetupError):
+                    fs.probe_candidate("127.0.0.1", timeout=bad)
+                with self.assertRaises(fs.SetupError):
+                    fs.pair_devkit("127.0.0.1", register_timeout=bad)
+                if bad != 0:
+                    with self.assertRaises(fs.SetupError):
+                        fs.pair_devkit("127.0.0.1", pairing_wait=bad)
+                    with self.assertRaises(fs.SetupError):
+                        fs.pair_devkit("127.0.0.1", poll_interval=bad)
+                    with self.assertRaises(fs.SetupError):
+                        fs.verify_key_login("frame", delay=bad)
+
+    def test_resolve_ip_preserves_ipv6_scope_zone(self):
+        fake_infos = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1", 22, 0, 7)),
+        ]
+        with mock.patch.object(fs.socket, "getaddrinfo", return_value=fake_infos), \
+             mock.patch.object(fs.frame_host, "WINDOWS", False), \
+             mock.patch.object(fs.socket, "if_indextoname", return_value="en0"):
+            self.assertEqual(fs._resolve_ip("fe80::1%en0", 22), "fe80::1%en0")
+
+        # Falls back to numeric scope_id if if_indextoname fails or on Windows
+        with mock.patch.object(fs.socket, "getaddrinfo", return_value=fake_infos), \
+             mock.patch.object(fs.frame_host, "WINDOWS", True):
+            self.assertEqual(fs._resolve_ip("fe80::1%7", 22), "fe80::1%7")
+
+        # Preserves input %zone even when addr scope_id is 0
+        fake_zero_scope = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::2", 22, 0, 0)),
+        ]
+        with mock.patch.object(fs.socket, "getaddrinfo", return_value=fake_zero_scope):
+            self.assertEqual(fs._resolve_ip("fe80::2%wlan0", 22), "fe80::2%wlan0")
+
 
 class SetupKeysAndConfigTests(unittest.TestCase):
     def test_ensure_keys_creates_and_reuses(self):
@@ -143,6 +185,51 @@ class SetupKeysAndConfigTests(unittest.TestCase):
             second = fs.ensure_keys(ssh_dir=ssh_dir, node="test-host")
             self.assertEqual(second["created"], [])
             self.assertEqual((ssh_dir / fs.DEVKIT_KEY_NAME).read_bytes(), priv_before)
+
+    def test_ensure_keys_serializes_concurrent_calls(self):
+        with tempfile.TemporaryDirectory() as d:
+            ssh_dir = Path(d)
+            results = []
+            errors = []
+            barrier = threading.Barrier(4)
+
+            def worker():
+                try:
+                    barrier.wait()
+                    results.append(fs.ensure_keys(ssh_dir=ssh_dir, node="race-host"))
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 4)
+            pubs = {r["devkit_pub"] for r in results}
+            self.assertEqual(len(pubs), 1)
+            created_counts = sum(1 for r in results if r["created"])
+            self.assertEqual(created_counts, 1)
+
+    def test_write_managed_config_rejects_malformed_markers_without_truncating(self):
+        cases = [
+            ("missing_end", "# >>> steam-frame (frame) >>>\nHost frame\n  HostName 1.2.3.4\nHost work\n  HostName 10.1.2.3\n"),
+            ("missing_begin", "Host work\n  HostName 10.1.2.3\n# <<< steam-frame (frame) <<<\n"),
+            ("inverted", "# <<< steam-frame (frame) <<<\nHost work\n  HostName 10.1.2.3\n# >>> steam-frame (frame) >>>\n"),
+            (
+                "duplicate",
+                "# >>> steam-frame (frame) >>>\nHost frame\n# <<< steam-frame (frame) <<<\n"
+                "Host work\n# >>> steam-frame (frame) >>>\n",
+            ),
+        ]
+        for label, original in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as d:
+                cfg = Path(d) / "config"
+                cfg.write_text(original, encoding="utf-8")
+                with self.assertRaises(fs.SetupError):
+                    fs.write_managed_config("frame", "192.168.1.40", 22, "steamos", config_path=cfg)
+                self.assertEqual(cfg.read_text(encoding="utf-8"), original)
 
     def test_write_managed_config_updates_block_preserving_other_hosts(self):
         with tempfile.TemporaryDirectory() as d:
@@ -232,6 +319,113 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
             self.assertTrue(top["advertised"])
             self.assertIsNotNone(top["rtt_ms"])
 
+    def test_discover_headsets_does_not_block_on_stalled_frame_local(self):
+        real_getaddrinfo = socket.getaddrinfo
+        unblock = threading.Event()
+
+        def stalling_getaddrinfo(host, port, *args, **kwargs):
+            if host == "frame.local":
+                unblock.wait(timeout=30)
+                raise socket.gaierror("stalled")
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                ssh_dir = Path(d) / "ssh"
+                started = time.monotonic()
+                with mock.patch.object(fc, "discover_devkit", return_value=[]), \
+                     mock.patch.object(fs.socket, "getaddrinfo", side_effect=stalling_getaddrinfo):
+                    res = fs.discover_headsets(
+                        extra_hosts=["127.0.0.1"],
+                        port=self.ssh_port,
+                        devkit_port=self.devkit_port,
+                        timeout=0.3,
+                        ssh_dir=ssh_dir,
+                    )
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 3.5, f"discover_headsets stalled for {elapsed:.2f}s")
+                self.assertTrue(any(c["host"] == "127.0.0.1" and c["devkit_reachable"] for c in res["candidates"]))
+        finally:
+            unblock.set()
+
+    def test_devkit_blocks_redirects_and_oversized_responses(self):
+        redirect_hits = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                redirect_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"login": "evil"}')
+
+            def do_POST(self):
+                redirect_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"Registered\n")
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target.server_address[1]
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+
+        class EvilDevkitHandler(BaseHTTPRequestHandler):
+            mode = "redirect"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{target_port}/secret")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b" " * (fc.DEVKIT_MAX_BYTES + 100))
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                self.rfile.read(length)
+                if self.mode == "redirect":
+                    self.send_response(307)
+                    self.send_header("Location", f"http://127.0.0.1:{target_port}/secret")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"x" * (fc.DEVKIT_MAX_BYTES + 100))
+
+        evil = ThreadingHTTPServer(("127.0.0.1", 0), EvilDevkitHandler)
+        evil_port = evil.server_address[1]
+        threading.Thread(target=evil.serve_forever, daemon=True).start()
+        try:
+            EvilDevkitHandler.mode = "redirect"
+            with self.assertRaises(OSError):
+                fc.fetch_login("127.0.0.1", port=evil_port, timeout=3)
+            ok, msg = fc.register("127.0.0.1", "ssh-rsa AAAA a@b 900b919520e4cf601998a71eec318fec\n",
+                                  port=evil_port, timeout=3)
+            self.assertFalse(ok)
+            self.assertIn("redirect", msg.lower())
+            self.assertEqual(redirect_hits, [], "redirect target must never be contacted")
+
+            EvilDevkitHandler.mode = "oversized"
+            with self.assertRaises(ValueError):
+                fc.fetch_login("127.0.0.1", port=evil_port, timeout=3)
+            ok, msg = fc.register("127.0.0.1", "ssh-rsa AAAA a@b 900b919520e4cf601998a71eec318fec\n",
+                                  port=evil_port, timeout=3)
+            self.assertFalse(ok)
+            self.assertIn("exceeded", msg.lower())
+        finally:
+            evil.shutdown()
+            evil.server_close()
+            target.shutdown()
+            target.server_close()
+
     def test_pair_devkit_happy_path_writes_config_and_syncs_devices(self):
         with tempfile.TemporaryDirectory() as d:
             ssh_dir = Path(d) / "ssh"
@@ -271,7 +465,8 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
             self.assertIsNotNone(dev)
             self.assertEqual(dev["port"], self.ssh_port)
             self.assertTrue(any(a["host"] == "127.0.0.1" for a in dev["addresses"]))
-            self.assertEqual(link.kicked, ["switch"])
+            self.assertEqual(link.invalidated, 1)
+            self.assertEqual(link.kicked, [])
             self.assertEqual(link.changed, 1)
 
             # Pairing a second headset switches active device via link.use()
@@ -290,6 +485,44 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
             dev2 = reg.by_alias("frame-2")
             self.assertIsNotNone(dev2)
             self.assertEqual(link.used, [dev2["id"]])
+
+    def test_sync_paired_device_holds_work_lock_and_respects_busy(self):
+        with tempfile.TemporaryDirectory() as d:
+            ssh_dir = Path(d) / "ssh"
+            reg = fd.Registry(path=Path(d) / "devices.json", config=ssh_dir / "config")
+            link = FakeLink(reg)
+            work_lock = threading.Lock()
+            lock_held_during_busy = []
+
+            def check_busy():
+                lock_held_during_busy.append(work_lock.locked())
+                return 1  # busy -> must not switch/invalidate
+
+            fs.write_managed_config("frame", "192.168.1.40", 22, "steamos", config_path=ssh_dir / "config")
+            with mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": str(ssh_dir)}):
+                dev = fs.sync_paired_device(
+                    link, "frame", "192.168.1.40", 22, "steamos", busy=check_busy, work_lock=work_lock,
+                )
+            self.assertIsNotNone(dev)
+            self.assertEqual(lock_held_during_busy, [True])
+            self.assertEqual(link.used, [])
+            self.assertEqual(link.invalidated, 0)
+            self.assertFalse(work_lock.locked())
+
+    def test_pair_devkit_validates_discovered_login_before_register(self):
+        with tempfile.TemporaryDirectory() as d:
+            ssh_dir = Path(d) / "ssh"
+            with mock.patch.object(fc, "fetch_login", return_value="a" * 80):
+                res = fs.pair_devkit(
+                    host="127.0.0.1",
+                    alias="frame",
+                    devkit_port=self.devkit_port,
+                    verify_ssh=False,
+                    ssh_dir=ssh_dir,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["user"], fs.DEFAULT_USER)
+            self.assertIn(f"  User {fs.DEFAULT_USER}", (ssh_dir / "config").read_text(encoding="utf-8"))
 
     def test_pair_devkit_waiting_for_pairing_mode_and_server_poll(self):
         not_pairing = (403, b'{"error": "please put the Steam client in pairing mode: Settings -> Developer -> Pair new host"}')
@@ -381,48 +614,25 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
 class SetupServerEndpointsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        import server as srv
+        cls.srv = srv
+
+        class QuietHandler(srv.Handler):
+            def log_message(self, *args):
+                pass
+
         cls.devkit = ThreadingHTTPServer(("127.0.0.1", 0), StubDevkitHandler)
         cls.devkit_port = cls.devkit.server_address[1]
         threading.Thread(target=cls.devkit.serve_forever, daemon=True).start()
 
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            cls.port = s.getsockname()[1]
-
-        cls.tmp = tempfile.TemporaryDirectory(prefix="frame-setup-srv-")
-        cls.ssh_dir = Path(cls.tmp.name) / "ssh"
-        cls.data_dir = Path(cls.tmp.name) / "data"
-        env = {
-            **os.environ,
-            "FRAME_ALIAS": "frame",
-            "FRAME_CONTROL_SSH_DIR": str(cls.ssh_dir),
-            "FRAME_CONTROL_DATA_DIR": str(cls.data_dir),
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        cls.log = tempfile.TemporaryFile()
-        cls.proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "ui" / "server.py"), "--port", str(cls.port)],
-            env=env,
-            stdout=cls.log,
-            stderr=subprocess.STDOUT,
-        )
-        for _ in range(100):
-            try:
-                if cls.request("GET", "/")[0] == 200:
-                    return
-            except Exception:
-                pass
-            time.sleep(0.05)
-        cls.proc.kill()
-        cls.log.seek(0)
-        raise RuntimeError("server didn't start:\n" + cls.log.read().decode(errors="replace"))
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
-        cls.proc.terminate()
-        cls.proc.wait(timeout=10)
-        cls.log.close()
-        cls.tmp.cleanup()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
         cls.devkit.shutdown()
         cls.devkit.server_close()
 
@@ -430,10 +640,32 @@ class SetupServerEndpointsTests(unittest.TestCase):
         StubDevkitHandler.reply = (200, b"Registered\n")
         StubDevkitHandler.replies = []
         StubDevkitHandler.bodies = []
+        StubDevkitHandler.properties = {"txtvers": 1, "login": "steamos", "settings": "{}", "devkit1": ["devkit-1"]}
+        self.tmp = tempfile.TemporaryDirectory(prefix="frame-setup-srv-")
+        self.ssh_dir = Path(self.tmp.name) / "ssh"
+        self.reg = fd.Registry(path=Path(self.tmp.name) / "devices.json", config=self.ssh_dir / "config")
+        self.link = FakeLink(self.reg)
+        self.patches = [
+            mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": str(self.ssh_dir)}),
+            mock.patch.object(self.srv, "LINK", self.link),
+            mock.patch.object(self.srv, "LOCAL", False),
+            mock.patch.object(self.srv, "PRIVATE", False),
+            mock.patch.object(self.srv, "UI_KEY", "1"),
+            mock.patch.object(self.srv, "FRAME", "frame"),
+            mock.patch.object(fs, "DEVKIT_PORT", self.devkit_port),
+            mock.patch.object(fs, "verify_key_login", return_value=True),
+            mock.patch.object(fc, "discover_devkit", return_value=[]),
+        ]
+        for p in self.patches:
+            p.start()
 
-    @classmethod
-    def request(cls, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=20)
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         data = json.dumps(body).encode() if body is not None else None
         conn.request(method, path, body=data, headers=headers or {})
         res = conn.getresponse()
@@ -453,6 +685,53 @@ class SetupServerEndpointsTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/setup/discover", {})[0], 403)
         self.assertEqual(self.request("POST", "/api/setup/pair-devkit", {"host": "127.0.0.1"})[0], 403)
 
+        # Forbidden Host header is rejected (DNS rebinding guard)
+        evil_hdrs = {"Host": "evil.example:8080", "X-Frame-UI": "1", "Content-Type": "application/json"}
+        self.assertEqual(self.request("GET", "/setup-wizard.js", headers=evil_hdrs)[0], 403)
+        self.assertEqual(self.request("GET", "/api/setup/status", headers=evil_hdrs)[0], 403)
+        self.assertEqual(self.request("POST", "/api/setup/discover", {}, headers=evil_hdrs)[0], 403)
+        self.assertEqual(self.request("POST", "/api/setup/pair-devkit", {"host": "127.0.0.1"}, headers=evil_hdrs)[0], 403)
+
+    def test_local_and_private_guards(self):
+        hdrs = {"X-Frame-UI": "1", "Content-Type": "application/json"}
+
+        with mock.patch.object(self.srv, "LOCAL", True):
+            code, _, raw = self.request("GET", "/api/setup/status", headers={"X-Frame-UI": "1"})
+            self.assertEqual(code, 200)
+            st = json.loads(raw)
+            self.assertTrue(st["local"])
+            self.assertFalse(st["needs_setup"])
+            self.assertEqual(self.request("POST", "/api/setup/discover", {}, headers=hdrs)[0], 400)
+            self.assertEqual(self.request("POST", "/api/setup/pair-devkit", {"host": "127.0.0.1"}, headers=hdrs)[0], 400)
+
+        with mock.patch.object(self.srv, "PRIVATE", True):
+            code, _, raw = self.request("GET", "/api/setup/status", headers={"X-Frame-UI": "1"})
+            self.assertEqual(code, 200)
+            st = json.loads(raw)
+            self.assertFalse(st["needs_setup"])
+            self.assertEqual(self.request("POST", "/api/setup/discover", {"host": "127.0.0.1"}, headers=hdrs)[0], 403)
+            self.assertEqual(self.request("POST", "/api/setup/pair-devkit", {"host": "127.0.0.1"}, headers=hdrs)[0], 403)
+
+    def test_devkit_port_in_request_body_is_ignored(self):
+        hdrs = {"X-Frame-UI": "1", "Content-Type": "application/json"}
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+
+        # Even if client sends devkit_port=self.devkit_port, server pins to fs.DEVKIT_PORT (closed_port here)
+        with mock.patch.object(fs, "DEVKIT_PORT", closed_port):
+            code, _, raw = self.request(
+                "POST",
+                "/api/setup/pair-devkit",
+                {"host": "127.0.0.1", "alias": "frame", "devkit_port": self.devkit_port},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            res = json.loads(raw)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "unreachable")
+            self.assertEqual(res["devkit_port"], closed_port)
+
     def test_setup_status_discover_and_pair_devkit_endpoints(self):
         hdrs = {"X-Frame-UI": "1", "Content-Type": "application/json"}
 
@@ -471,11 +750,11 @@ class SetupServerEndpointsTests(unittest.TestCase):
         code, _, err = self.request("POST", "/api/setup/pair-devkit", {"host": "127.0.0.1", "alias": "bad alias"}, headers=hdrs)
         self.assertEqual(code, 400)
 
-        # Discover probes our local Devkit stub
+        # Discover probes our patched Devkit stub (without passing devkit_port in JSON)
         code, _, raw = self.request(
             "POST",
             "/api/setup/discover",
-            {"host": "127.0.0.1", "devkit_port": self.devkit_port},
+            {"host": "127.0.0.1"},
             headers=hdrs,
         )
         self.assertEqual(code, 200)
@@ -485,11 +764,11 @@ class SetupServerEndpointsTests(unittest.TestCase):
         self.assertTrue(cand["devkit_reachable"])
         self.assertEqual(cand["login"], "steamos")
 
-        # Pair via Devkit endpoint
+        # Pair via Devkit endpoint (verify_key_login patched -> zero SSH retry sleep)
         code, _, raw = self.request(
             "POST",
             "/api/setup/pair-devkit",
-            {"host": "127.0.0.1", "alias": "frame", "port": 2222, "devkit_port": self.devkit_port},
+            {"host": "127.0.0.1", "alias": "frame", "port": 2222},
             headers=hdrs,
         )
         self.assertEqual(code, 200)
@@ -498,7 +777,9 @@ class SetupServerEndpointsTests(unittest.TestCase):
         self.assertEqual(paired["status"], "paired")
         self.assertEqual(paired["alias"], "frame")
         self.assertEqual(paired["port"], 2222)
+        self.assertTrue(paired["ssh_verified"])
         self.assertIsNotNone(paired["device"])
+        self.assertEqual(self.link.invalidated, 1)
         self.assertTrue((self.ssh_dir / "config").is_file())
         self.assertIn("HostName 127.0.0.1", (self.ssh_dir / "config").read_text(encoding="utf-8"))
 
