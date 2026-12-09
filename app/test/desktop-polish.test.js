@@ -87,6 +87,8 @@ test("Electron wrapper uses unified frame_connect.py setup, current URLs, and al
   assert.ok(!mainJs.includes("saphid/steam-frame"), "stale saphid/steam-frame URL remains in app/main.js");
   assert.ok(mainJs.includes("https://framecontrol.fun/feedback/"));
   assert.ok(mainJs.includes("https://github.com/saphid/frame-control"));
+  assert.ok(mainJs.includes('const DISCORD_URL = "https://discord.gg/eq8VMhqGYw"'));
+  assert.match(mainJs, /label: "Join the Discord", click: \(\) => shell\.openExternal\(DISCORD_URL\)/);
   assert.equal(pkg.homepage, "https://github.com/saphid/frame-control");
 
   // macOS setup parity: no connect.sh fork in setUpConnection.

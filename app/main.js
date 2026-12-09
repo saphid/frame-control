@@ -31,6 +31,7 @@ const LOG_DIR = IS_MAC ? path.join(os.homedir(), "Library", "Logs", "Frame Contr
 const LOG = path.join(LOG_DIR, "server.log");
 const BG = "#0d1117";
 const FRAME = process.env.FRAME_ALIAS || "frame";
+const DISCORD_URL = "https://discord.gg/eq8VMhqGYw";  // permanent invite
 const preferences = preferenceStore(path.join(app.getPath("userData"), "client-preferences.json"));
 const loginItem = createLoginItem({ electronApp: app });
 
@@ -774,6 +775,7 @@ function buildMenu() {
           else shell.openExternal("https://framecontrol.fun/feedback/");  // the page isn't up
         } },
         { label: "Release Notes", click: () => shell.openExternal(updater.RELEASES) },
+        { label: "Join the Discord", click: () => shell.openExternal(DISCORD_URL) },
         { label: "Project on GitHub", click: () => shell.openExternal("https://github.com/saphid/frame-control") },
       ],
     },

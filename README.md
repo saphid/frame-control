@@ -11,8 +11,9 @@ See what the headset sees, install games and Android apps, move files and text a
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-2a475e?label=runs%20on)](#install)
 [![Checks](https://img.shields.io/github/actions/workflow/status/saphid/frame-control/checks.yml?branch=main&label=checks)](https://github.com/saphid/frame-control/actions/workflows/checks.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-66c0f4)](LICENSE)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/eq8VMhqGYw)
 
-[**Website**](https://framecontrol.fun) · [**Download**](#install) · [Trailer](#trailer) · [Features](#features) · [Set up the headset](#set-up-the-headset) · [Feedback](#feedback) · [Docs](#going-further)
+[**Website**](https://framecontrol.fun) · [**Download**](#install) · [Trailer](#trailer) · [Features](#features) · [Set up the headset](#set-up-the-headset) · [Feedback](#feedback) · [Discord](https://discord.gg/eq8VMhqGYw) · [Docs](#going-further)
 
 <br>
 
@@ -302,6 +303,11 @@ use the [feedback form](https://framecontrol.fun/feedback/). Please include:
 - what you tried and what happened
 - your computer's OS and your SteamOS build (Steam Settings → System)
 - the server log: **Frame → Show Server Log** in the app
+
+For questions, help and chat with other Frame owners, join the
+[Frame Control Discord](https://discord.gg/eq8VMhqGYw). Bugs still belong in a report or a
+[GitHub issue](https://github.com/saphid/frame-control/issues), so they're tracked
+and don't get lost in chat.
 
 Issues and PRs opened directly on GitHub by new contributors are auto-closed
 until a maintainer approves them; see [CONTRIBUTING.md](CONTRIBUTING.md).
