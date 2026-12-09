@@ -935,7 +935,8 @@
       <details id="tSentBox"><summary>Show what's been sent</summary><div class="sentlog" id="tSent"></div></details>
       <div class="row" style="margin-top:14px"><button class="small action" data-report>Report a problem</button>
         <button class="small" id="updateCheck" hidden>Check for updates</button>
-        <a class="sub" href="https://github.com/saphid/frame-control/blob/main/docs/privacy.md" target="_blank">What's collected, exactly</a></div>
+        <a class="sub" href="https://github.com/saphid/frame-control/blob/main/docs/privacy.md" target="_blank">What's collected, exactly</a>
+        <a class="sub" data-discord target="_blank" rel="noopener noreferrer">Chat on Discord</a></div>
     </section>
   </div>
   </div>
@@ -1093,6 +1094,7 @@
       <span class="sub">Often shows what went wrong, but can contain file and app names. Check it below before sending.</span></label>
     <details id="bugDiagBox"><summary>Show exactly what's included</summary><div class="sentlog" id="bugDiagText">Loading…</div></details>
     <p id="bugWarn">Sent privately to the Frame Control developer. Nothing is published.</p>
+    <p class="sub">Quick question, or want to chat? <a data-discord target="_blank" rel="noopener noreferrer">Join the Discord</a>.</p>
     <div class="row rep-actions"><span class="sub" id="bugMsg"></span><span class="spacer"></span>
       <button type="button" class="small" id="bugCancel">Cancel</button>
       <button type="button" class="small" id="bugCopy">Copy report</button>
@@ -3519,6 +3521,8 @@ function openBugReport() {
   loadBugPreview();
 }
 document.body.addEventListener("click", e => { if (e.target.closest("[data-report]")) openBugReport(); });
+const DISCORD_URL = "https://discord.gg/eq8VMhqGYw";  // permanent invite; opens in the system browser
+document.querySelectorAll("a[data-discord]").forEach(a => { a.href = DISCORD_URL; });
 $("bugDiag").onchange = () => { $("bugLogs").disabled = !$("bugDiag").checked; loadBugPreview(); };
 $("bugLogs").onchange = loadBugPreview;
 $("bugFollowup").onchange = () => {

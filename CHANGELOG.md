@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Link the new [Frame Control Discord](https://discord.gg/eq8VMhqGYw) for questions,
+  help and chat: **Help → Join the Discord** in the desktop app, Settings →
+  Privacy & updates and the Report a problem dialog in the app (desktop, iPhone
+  and Android), the website header, footer and feedback page, the README and
+  the GitHub new-issue page.
+
 - Let the exact managed Emuchievements plugin unload cleanly after its child IPC peer closes.
 
 - Add experimental NxNative games for Steam Frame: private user-added web

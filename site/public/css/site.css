@@ -44,6 +44,7 @@ code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; background: rg
   .top nav { order: 3; width: 100%; margin-left: 0; flex-wrap: wrap; gap: 0 18px; }
   .top nav a { padding: 8px 0; }
 }
+@media (max-width: 600px) { .top .end .discord { display: none; } }  /* the footer still links it */
 @media (max-width: 480px) {
   .top .end .ghost { display: none; }
   .top .wrap { padding-left: 16px; padding-right: 16px; gap: 8px; }
@@ -172,6 +173,7 @@ section.alt { background: var(--bg-2); border-block: 1px solid var(--line); }
 .split .card { padding: 36px; }
 .split .card h3 { font-size: 24px; }
 .split .card p { font-size: 16px; margin: 12px 0 24px; }
+.split .card .btns { display: flex; flex-wrap: wrap; gap: 12px; }
 @media (max-width: 760px) { .split { grid-template-columns: 1fr; } }
 
 /* ---- footer ---- */

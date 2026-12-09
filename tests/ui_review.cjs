@@ -144,6 +144,16 @@ test('only a preview matching current diagnostics consent can be sent or copied'
   assert.doesNotMatch(vm.runInContext('bugReportText().body',c),/SECRET/);
 });
 
+test('Discord links in settings and the report dialog all take the one invite URL',()=>{
+  const links=[...html.matchAll(/<a [^>]*data-discord[^>]*>/g)].map(m=>m[0]);
+  assert.equal(links.length,2);
+  for(const a of links){assert.match(a,/target="_blank"/);assert.match(a,/rel="noopener noreferrer"/);assert.doesNotMatch(a,/href=/);}
+  assert.equal((html.match(/discord\.gg\//g)||[]).length,1);
+  const anchors=[{},{}],c={document:{querySelectorAll:sel=>{assert.equal(sel,'a[data-discord]');return anchors;}}};vm.createContext(c);
+  vm.runInContext(pick(html,'const DISCORD_URL =','$("bugDiag").onchange'),c);
+  assert.deepEqual(anchors.map(a=>a.href),['https://discord.gg/eq8VMhqGYw','https://discord.gg/eq8VMhqGYw']);
+});
+
 test('clearing Steam search invalidates a pending query and loads browse instead',async()=>{
   const f=workspaceFixture();
   const pending=[];
