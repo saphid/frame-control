@@ -5,7 +5,7 @@ This guide exists to save both sides time. The process is borrowed from
 
 ## Just want to report something?
 
-Use the [feedback form](https://frame-control.pages.dev/feedback/). It needs no
+Use the [feedback form](https://framecontrol.fun/feedback/). It needs no
 GitHub account, and what you send becomes an issue here that stays open.
 
 For questions, help or a chat, join the
