@@ -40,8 +40,9 @@ natively on the Frame and stays current, and the APK's banner made it the
 store's Featured app. Don't curate an APK whose app already has a native Steam
 version.
 Open Saber Plus was first left out because GitHub reports its license as
-`NOASSERTION`; it was curated later under its MIT license, with its own release
-APK (`OpenSaberPlus.apk`).
+`NOASSERTION` and its OpenXR APK provenance had not been established. It was
+curated later under its MIT license, with its own release APK
+(`OpenSaberPlus.apk`).
 
 Default GitHub search is offline against this small list. Queries
 `topic:openxr`, `topic:oculus-quest`, and `topic:quest` explicitly call repository
@@ -80,9 +81,11 @@ explicit zero-price Android entries are returned. Covers are exposed in
 Curated GitHub entries include publisher artwork and plain-language summaries.
 Repository image URLs are pinned to inspected commits. SuperTux uses the
 upstream gameplay preview embedded in the port's README (not a headset capture).
-Open Saber Plus uses the icon and gameplay images from its repository's `doc/`.
-The hello_xr sample has a launcher icon and GitHub social banner; no published screenshot
-was found in the inspected repository/README, so its screenshot list is empty.
+Open Saber Plus uses the `icon.png` at its repository root, and gameplay GIFs
+from `doc/images/` as its banner and screenshots.
+The hello_xr sample has only a launcher icon. Its banner is unset, and no
+published screenshot was found in the inspected repository/README, so its
+screenshot list is empty.
 Uncurated topic results use the owner's avatar and GitHub's repository social
 preview. These are repository placeholders, not app screenshots. Itch's recorded
 RSS includes only covers, so screenshot lists remain empty without page scraping. VR is
