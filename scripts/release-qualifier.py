@@ -192,26 +192,43 @@ class _UnblockedSubprocess:
 GATES["api"].__globals__["subprocess"] = _UnblockedSubprocess()
 
 
+def stops_are_held():
+    return any(signum in signal.pthread_sigmask(signal.SIG_BLOCK, []) for signum in STOP_SIGNALS)
+
+
 def run(command, *, timeout=600, env=None, cwd=None):
-    """Run one command in its own process group; a stop or a timeout kills the whole group."""
+    """Run one command in its own process group; a stop or a timeout kills the whole group.
+
+    Stops stay held for the whole command: raised from inside subprocess's own
+    waiting, an exception can leave its internal lock taken and hang the next
+    wait. A stop is noticed between short waits instead. Inside an outer held
+    section (the smoke window) the command is left to finish.
+    """
     args = [str(part) for part in command]
     log("run: " + " ".join(args))
-    proc = None
-    try:
-        # Held across the fork, so a stop cannot leave a started command unowned.
-        with stops_held("while starting a command; no status posted"):
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                    encoding="utf-8", errors="replace", env=env, cwd=cwd,
-                                    start_new_session=True, preexec_fn=default_signal_mask)
-        out, err = proc.communicate(timeout=timeout)
-    except BaseException:
-        if proc is not None:
+    outermost = not stops_are_held()
+    with stops_held("while a command ran; no status posted"):
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", env=env, cwd=cwd,
+                                start_new_session=True, preexec_fn=default_signal_mask)
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                if outermost and pending_stop():
+                    raise RuntimeError("stopped")   # stops_held raises Interrupted instead
+                try:
+                    out, err = proc.communicate(timeout=max(0.01, min(0.2, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args, timeout)
+        except BaseException:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
             proc.wait()
-        raise
+            raise
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
@@ -359,6 +376,10 @@ class Qualifier:
 
         Each step counts its own runs in a row; passed() clears a step's count.
         """
+        if pending_stop():
+            # A stop killed the read (a terminal ^C reaches gh too): not GitHub's
+            # fault, and stops_held raises Interrupted in place of this.
+            raise RuntimeError("stopped")
         if not always and not any(marker in text for marker in TRANSIENT):
             return
         record = self.run_dir(sha) / "transient.json"

@@ -171,6 +171,42 @@ if os.environ.get("SIGNAL_IN_SMOKE_POPEN") == "1":
     module["entry"].__globals__["subprocess"].__dict__.update(
         {k: getattr(__import__("subprocess"), k) for k in dir(__import__("subprocess")) if not k.startswith("__")})
     module["entry"].__globals__["subprocess"].Popen = SignalledPopen
+if os.environ.get("SIGNAL_IN_WAITPID_LOCK") == "1":
+    # One real SIGHUP just after Popen._wait took its _waitpid_lock without
+    # blocking, before its try: raised there, the lock was never released.
+    real = __import__("subprocess")
+    sent = []
+
+    class SignallingLock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def acquire(self, blocking=True, timeout=-1):
+            got = self.lock.acquire(blocking, timeout)
+            if got and not blocking and not sent:
+                sent.append(1)
+                os.kill(os.getpid(), signal.SIGHUP)
+            return got
+
+        def release(self):
+            return self.lock.release()
+
+        def __enter__(self):
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+    class LockSignallingPopen(real.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if not sent:
+                self._waitpid_lock = SignallingLock(self._waitpid_lock)
+
+    shim = type(sys)("subprocess")
+    shim.__dict__.update({k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    shim.Popen = LockSignallingPopen
+    module["entry"].__globals__["subprocess"] = shim
 if os.environ.get("ERROR_THEN_SIGNAL_IN_HANDLER") == "1":
     # main() fails; a stop lands as entry() starts handling that error.
     def failing_main(self):
@@ -665,11 +701,11 @@ class ReleaseQualifier(unittest.TestCase):
                 if held:
                     self.assertIn(b"releasing it", raw.written)
 
-    def signal_at(self, method, *args):
+    def signal_at(self, method, *args, timeout=120):
         wrapper = self.dir / "signal_at.py"
         wrapper.write_text(SIGNAL_AT)
         command = [sys.executable, str(wrapper), str(QUALIFIER), method] + self.command(*args)[2:]
-        return subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=120)
+        return subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=timeout)
 
     def test_stop_signal_just_before_the_smoke_starts_never_starts_it(self):
         result = self.signal_at("run_smoke")
@@ -739,6 +775,34 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("stopped: stop signal 15", result.stdout)
         self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_inside_subprocess_waiting_does_not_hang(self):
+        self.extra_env = {"SIGNAL_IN_WAITPID_LOCK": "1"}
+        result = self.signal_at("-", timeout=60)   # the hang never ended on its own
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stopped: stop signal 1", result.stdout)
+        self.assertEqual(self.statuses(), [])
+
+    def test_a_stop_that_kills_a_gate_read_does_not_use_up_a_retry(self):
+        # A terminal ^C reaches the gate's gh too; that dead read is not GitHub's fault.
+        self.extra_env = {"FAKEGH_FAIL_ALL": "actions/workflows/checks.yml"}
+        for run in range(7):
+            self.assertIn(f"CI gates: retrying next run ({run + 1}/8)", self.run_failing())
+        q = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+        record = self.state / "runs" / self.commit / "transient.json"
+        before = record.read_text()
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        previous = signal.signal(signal.SIGINT, q["on_stop"])
+        try:
+            with self.assertRaises(q["Interrupted"]):
+                with q["stops_held"]("during the CI check; no status posted"):
+                    os.kill(os.getpid(), signal.SIGINT)   # held: pending, as during a gate read
+                    qualifier = q["Qualifier"](q["parse_args"](["--state-dir", str(self.state)]))
+                    qualifier.transient(self.commit, "CI gates", "GitHub gate read failed: gh killed")
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        self.assertEqual(record.read_text(), before)
 
     def test_signal_handler_raises_only_once(self):
         qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
