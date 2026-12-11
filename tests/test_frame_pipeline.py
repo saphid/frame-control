@@ -20,11 +20,11 @@ SHA_B = "b" * 40
 SHA_C = "c" * 40
 
 
-def raw_pr(num, sha, author="saphid", labels=(), draft=False, mergeable=True, head_repo=REPO):
+def raw_pr(num, sha, author="saphid", labels=(), draft=False, mergeable=True, head_repo=REPO, base="main"):
     return {"number": num, "title": f"PR {num}", "html_url": f"https://github.com/{REPO}/pull/{num}",
             "state": "open", "merged": False, "draft": draft, "user": {"login": author},
             "head": {"ref": f"feat/{num}", "sha": sha, "repo": {"full_name": head_repo}},
-            "base": {"ref": "main"}, "labels": [{"name": n} for n in labels],
+            "base": {"ref": base}, "labels": [{"name": n} for n in labels],
             "mergeable": mergeable, "mergeable_state": "clean" if mergeable else "dirty", "merge_commit_sha": None}
 
 
@@ -403,6 +403,36 @@ class ShepherdTest(unittest.TestCase):
         self.save()
         self.tick()
         self.assertEqual(len(self.label_calls()), 2)  # added once each, never again
+
+    def test_stacked_worker_pr_is_not_an_outside_pr(self):  # review finding
+        self.add_pr(963, SHA_A, PENDING, base="feat/rollback-and-update-health")
+        self.add_pr(964, SHA_B, PENDING, base="feat/rollback-and-update-health")
+        self.load()
+        self.gh_state["files"] = {"963": ["docs/readme-tweak.md", "ui/button.js"], "964": ["scripts/release-health.py"]}
+        self.save()
+        plan = self.tick()
+        self.assertEqual(plan.get("ai_review_labelled"), [964])  # risky route only
+        self.assertEqual(plan["decisions"], {})  # still not shepherded: its base is not main
+
+    def test_label_already_there_and_then_removed_stays_off(self):  # review finding
+        self.add_pr(676, SHA_A, FAILED, author="someone-else", labels=["ai-review"])
+        self.tick()
+        self.load()
+        self.gh_state["prs"]["676"]["labels"] = []
+        self.save()
+        self.assertIsNone(self.tick().get("ai_review_labelled"))
+        self.assertEqual(self.label_calls(), [])
+
+    def test_renaming_out_of_a_route_still_counts(self):  # review finding
+        self.add_pr(965, SHA_A, GREEN, verified=True)
+        self.load()
+        self.gh_state["files"] = {"965": [{"filename": "docs/old-greptile-config.json",
+                                           "previous_filename": ".greptile/config.json", "status": "renamed"}]}
+        self.save()
+        self.assertEqual(self.tick()["decisions"]["965"]["route"], "automation")
+        with self.assertRaises(fp.Refused):
+            self.sh.land(965, SHA_A)
+        self.assertEqual(self.merge_calls(), [])
 
     def test_no_labels_while_paused(self):
         self.add_pr(676, SHA_A, FAILED, author="someone-else")

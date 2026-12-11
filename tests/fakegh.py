@@ -51,7 +51,7 @@ def gh(state_path: Path, args: list) -> int:
         elif parts[3] == "pulls" and len(parts) == 6:  # files, reviews, comments
             page = page_of(path)
             items = state.get(parts[5], {}).get(parts[4], [])
-            out = [{"filename": f} for f in items] if parts[5] == "files" else items
+            out = [f if isinstance(f, dict) else {"filename": f} for f in items] if parts[5] == "files" else items
             out = out if page == 1 else []
         elif parts[3] == "pulls":
             out = state["prs"][parts[4]]

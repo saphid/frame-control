@@ -397,6 +397,11 @@ class Shepherd:
                 break
         return out
 
+    def is_outside(self, raw: Dict[str, Any]) -> bool:
+        """An outside contributor's PR: another author, or a branch from a fork."""
+        head_repo = ((raw.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        return (raw.get("user") or {}).get("login") != self.cfg["author"] or head_repo.lower() != self.repo.lower()
+
     def in_scope(self, raw: Dict[str, Any]) -> bool:
         """Only PRs our workers opened: authored by the configured account, from a branch in this repo."""
         head_repo = ((raw.get("head") or {}).get("repo") or {}).get("full_name") or ""
@@ -437,7 +442,8 @@ class Shepherd:
         out: List[str] = []
         for page in range(1, 31):
             batch = self.gh_json(f"repos/{self.repo}/pulls/{int(number)}/files?per_page=100&page={page}") or []
-            out.extend(str(f.get("filename") or "") for f in batch)
+            for f in batch:  # a rename's old path counts too: moving a file out of a route still touches it
+                out.extend(str(f[k]) for k in ("filename", "previous_filename") if f.get(k))
             if len(batch) < 100:
                 break
         return out
@@ -592,8 +598,13 @@ class Shepherd:
         to_label: List[Tuple[int, List[str], str]] = []  # (number, current labels, reason)
         for raw in self.open_prs():
             labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
-            if not self.in_scope(raw):  # outside PRs: the ai-review label is the only thing we ever do
+            if self.is_outside(raw):  # outside PRs: the ai-review label is the only thing we ever do
                 to_label.append((int(raw["number"]), labels, "outside contributor"))
+                continue
+            if not self.in_scope(raw):  # a worker PR stacked on another branch: label a risky route only
+                risky = self.matches(self.pr_files(int(raw["number"])), ai["risky_paths"])
+                if risky:
+                    to_label.append((int(raw["number"]), labels, "risky route: " + ", ".join(risky[:3])))
                 continue
             pr = self.pr_detail(int(raw["number"]))
             if pr["head_sha"]:
@@ -682,10 +693,14 @@ class Shepherd:
         # 3. GitHub writes and messages go out after the commit.
         if not dry_run and not self.get_control(conn, "paused", False):
             for num, labels, why in to_label:
-                if ai["label"] in labels or self.cfg["hold_label"] in labels:
-                    continue
                 if conn.execute("SELECT 1 FROM ai_review_labels WHERE pr_number = ?", (num,)).fetchone():
-                    continue  # added once; if a person took it off, it stays off
+                    continue  # decided once; if a person took it off, it stays off
+                if ai["label"] in labels:  # already there: remember that, so a later removal is respected
+                    conn.execute("INSERT OR REPLACE INTO ai_review_labels(pr_number, reason, at) VALUES (?, ?, ?)",
+                                 (num, "already labelled", now))
+                    continue
+                if self.cfg["hold_label"] in labels:
+                    continue
                 try:
                     self.add_label(num, ai["label"])
                 except RuntimeError as exc:
