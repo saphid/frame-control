@@ -42,6 +42,7 @@
       "preload.js",
       "install-link.js",
       "updater.js",
+      "update-health.js",
       "preferences.js",
       "shell-path.js",
       "login-item.js",

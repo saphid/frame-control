@@ -58,6 +58,7 @@ computer, exactly as they were sent.
 | `tab_viewed` | The first visit to each view in a session | `tab` (`home`, `apps`, `games`, `tools`, `settings`, `capture`, `devices`, `control`, or `android` from older builds) |
 | `install_finished` | Any install finishes, working or not | `kind` (apk, flatpak, steam, title, web), `ok`, `seconds`, `error_category` (only when `ok` is false), `installer_code`, `xr_layer_missing`, and see below |
 | `update_offered`, `update_started`, `update_failed` | The update banner | `to_version`, `error_category` |
+| `update_health` | Once per update, after the new version has had the page up for 5 minutes, or as soon as it fails to start twice in a row, or after rolling back | `from_version`, `to_version`, `started_ok`, `crash_loop`, `rolled_back`, `bad_launches`, `connected_ok`, `installs_ok` (see below) |
 
 `install_finished` never includes a file name, path or error message. An
 error becomes one category from this fixed list, plus Android's own
@@ -82,6 +83,23 @@ that's already public:
 - A sideloaded title: only its runtime (Proton or Linux)
 
 Any other APK is sent as `catalog: false`, with no name.
+
+`update_health` says whether a new version works about as well as the one
+before it, so a bad release can be found and withdrawn quickly
+([releasing.md](releasing.md#health-after-an-update)). It has only these
+fields: the two version numbers; `started_ok`, whether the new version's
+page loaded and stayed up for 5 minutes; `crash_loop`, whether it failed to
+start twice in a row; `rolled_back`, whether you went back to the older
+version; `bad_launches`, the most starts in a row that failed (0 to 9);
+`connected_ok`, `true` if a headset connected while the page was up, `false`
+if none did but one connected on the version before, and left out if no
+headset ever connected; and `installs_ok`, `false` if a larger share of
+installs on the Frame failed than on the version before, by more than 25
+percentage points (left out if you didn't install anything).
+The comparison is made on your computer, from counts kept in
+`telemetry/update-health.json`; the counts themselves aren't sent. The
+desktop app keeps its record of starts in `update-health.json` in its own
+data folder. Both files stay on your computer whatever you choose here.
 
 ## Compatibility results (opt-in)
 
@@ -317,6 +335,11 @@ by itself once PostHog can be reached); if you don't, nothing is sent.
 The desktop app asks GitHub for the latest release shortly after starting,
 then every 6 hours: the latest release's `update.json` on GitHub, or
 `api.github.com/repos/saphid/frame-control/releases/latest` if that fails.
+It also reads the `update.json` of the version you're running, to find out
+whether that version has been withdrawn. **Roll back** reads the older
+release's `update.json` and `SHA256SUMS`, and asks
+`api.github.com/repos/saphid/frame-control/releases` which releases exist only
+when the app doesn't know which version you had before.
 Those requests carry no id. To stop it, set
 `FRAME_CONTROL_NO_UPDATE_CHECK=1`. See [releasing.md](releasing.md).
 
