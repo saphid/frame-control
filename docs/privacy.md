@@ -150,7 +150,7 @@ scrubbed:
   names, passwords, ports, paths and queries are dropped
 - `token=`, `key=`, `password=` and similar values are replaced
 
-For failed Steam game and sideloaded title installs the error message is
+For failed Steam game, web link and sideloaded title installs the error message is
 replaced by the fixed category, even with error details on. The original
 message stays on your computer.
 

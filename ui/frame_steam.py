@@ -58,6 +58,10 @@ class Fail(Exception):
     pass
 
 
+class JavaScriptError(Fail):
+    pass
+
+
 class Page:
     """Minimal CDP-over-WebSocket client (text frames, no extensions)."""
 
@@ -204,8 +208,8 @@ class Page:
                 if isinstance(d, dict):
                     exc = d.get("exception")
                     desc = exc.get("description") if isinstance(exc, dict) else None
-                    raise Fail(desc or d.get("text") or "JS error")
-                raise Fail(str(d) if d else "JS error")
+                    raise JavaScriptError(desc or d.get("text") or "JS error")
+                raise JavaScriptError(str(d) if d else "JS error")
             inner = res.get("result")
             return inner.get("value") if isinstance(inner, dict) else None
 
@@ -359,7 +363,10 @@ def main():
         else:
             raise Fail("usage: owned | install APPID | store APPID")
     except (Fail, OSError) as e:
-        print(json.dumps({"error": str(e)}))
+        result = {"error": str(e)}
+        if cmd == "install" and isinstance(e, (JavaScriptError, TimeoutError)):
+            result["steam_error"] = "steam_js_error" if isinstance(e, JavaScriptError) else "steam_not_responding"
+        print(json.dumps(result))
         sys.exit(1)
     except Exception as e:  # keep the one-JSON-object contract for the server
         print(json.dumps({"error": f"{type(e).__name__}: {e}"}))

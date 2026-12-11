@@ -750,6 +750,40 @@ class AllowedFields(Base):
 
 
 class GameInstallFailures(Base):
+    def test_web_title_failure_keeps_the_executable_local(self):
+        import server
+        tm.update_settings({'diagnostics': True})
+        plan = dict(kind='title', name='private', exe='private-98123764.exe', url='https://example.org/private.zip')
+        job = dict(phase='download', cancel=False)
+        with mock.patch.object(server.frame_webinstall, 'download', return_value='private.zip'), \
+                mock.patch.object(server, 'ensure_master'), mock.patch.object(server, 'LINK', None), \
+                mock.patch.object(server.frame_webinstall, 'dispatch', side_effect=server.frame_android.FrameError(
+                    'private-98123764.exe is not a file in the title')):
+            server._webinstall_run(plan, job)
+        self.assertIn('private', job['error'])
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764')
+        self.assertEqual([event['properties']['error_category'] for event in self.queued()], ['title_target_missing'] * 2)
+
+    def test_steam_protocol_errors_are_not_ssh_failures(self):
+        import frame_steam
+        import server
+        import io
+        tm.update_settings({'diagnostics': True})
+        for reply, category in ((TimeoutError('timed out'), 'steam_not_responding'),
+                                (json.dumps({'id': 1, 'result': {'exceptionDetails': {
+                                    'exception': {'description': 'ReferenceError: private'}}}}), 'steam_js_error')):
+            with self.subTest(category=category), mock.patch.object(sys, 'argv', ['-', 'install', '98123764']), \
+                    mock.patch.object(frame_steam.Page, '__init__', lambda page: setattr(page, 'next_id', 0)), \
+                    mock.patch.object(frame_steam.Page, '_send'), mock.patch.object(frame_steam.Page, '_recv', side_effect=[reply]), \
+                    mock.patch('sys.stdout', new_callable=io.StringIO) as output, self.assertRaises(SystemExit):
+                frame_steam.main()
+            failure = server.Failure('helper failed')
+            failure.stdout = output.getvalue()
+            with mock.patch.object(server, 'ssh', side_effect=failure), self.assertRaises(server.Failure):
+                server.steam({'appid': '98123764', 'action': 'install'})
+            self.assertEqual([event['properties']['error_category'] for event in self.queued()[-2:]], [category] * 2)
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764')
+
     def test_specific_steam_and_title_failures(self):
         cases = {
             "Steam couldn't install private: Not enough disk space": 'frame_disk_full',

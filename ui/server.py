@@ -929,7 +929,10 @@ def steam_frame(*args, timeout=40, script="frame_steam.py", source=None):
             try:
                 parsed = json.loads(line)
                 if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) and parsed["error"]:
-                    raise Failure(parsed["error"]) from None
+                    failure = Failure(parsed["error"])
+                    if script == "frame_steam.py" and args[:1] == ("install",):
+                        failure.steam_error = parsed.get("steam_error")
+                    raise failure from None
             except (ValueError, KeyError, TypeError):
                 continue
         raise
@@ -1665,6 +1668,7 @@ def _run_title_install(token, entry, name, exe, runtime):
             _title_jobs[token].update(fields)
 
     start = time.time()
+
     def finished(ok, error=None, runtime=None):
         root = entry["plan"].get("root")
         has_appid = os.path.isfile(os.path.join(root, "steam_appid.txt")) if root else None

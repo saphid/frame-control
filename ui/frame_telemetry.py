@@ -377,6 +377,9 @@ def categorize(message):
     message may be the exception itself: one of BUG_ERRORS is internal_error."""
     if isinstance(message, BUG_ERRORS):
         return 'internal_error', None
+    steam_error = getattr(message, 'steam_error', None)
+    if steam_error in ('steam_js_error', 'steam_not_responding'):
+        return steam_error, None
     text = str(message or '')
     for name, pattern in CATEGORIES:
         m = pattern.search(text)
@@ -512,6 +515,9 @@ def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props)
             props['runtime'] = runtime
     elif kind == 'steam' and not ok:
         props = {}
+    elif kind == 'web':
+        props = {key: props[key] for key, choices in (('stage', ('download', 'install')), ('kind_detail', ('apk', 'title')))
+                 if props.get(key) in choices}
     p = {'kind': kind, 'ok': bool(ok), **{k: v for k, v in props.items() if v is not None}}
     if seconds is not None:
         p['seconds'] = round(seconds, 1)
@@ -550,7 +556,7 @@ def diagnostic(where, error, tb=None):
         return
     if where == 'POST /api/steam install':
         where = 'steam install failed'
-    message = category if where in ('title install failed', 'steam install failed') else scrub(error)
+    message = scrub(error)
     now = time.time()
     with _lock:
         if category in EXPECTED_CATEGORIES and link_failed(error):
@@ -566,6 +572,8 @@ def diagnostic(where, error, tb=None):
                       if not k.startswith('expected|') and now - ts >= REPEAT_WINDOW]:
                 _seen_errors.pop(k, None)
         _seen_errors[fingerprint] = now
+    if where in ('title install failed', 'steam install failed', 'web install failed'):
+        message = category
     exc_type = type(error).__name__ if isinstance(error, BaseException) else 'Error'
     frames = []
     if tb is None and isinstance(error, BaseException):
