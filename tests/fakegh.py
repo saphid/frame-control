@@ -40,8 +40,11 @@ def gh(state_path: Path, args: list) -> int:
         pr["labels"] = [lb for lb in pr["labels"] if lb["name"] != name]
         out = ""
     elif args[:3] == ["api", "-X", "POST"] and args[3].endswith("/approve"):
-        state.setdefault("approved", []).append(int(args[3].split("/")[-2]))
-        out = ""
+        if state.get("fail_approve"):
+            code, out = 1, "HTTP 403: Resource not accessible by integration"
+        else:
+            state.setdefault("approved", []).append(int(args[3].split("/")[-2]))
+            out = ""
     elif args[:1] == ["api"] and "-X" in args:
         path = args[3]
         sha = path.rsplit("/", 1)[-1]

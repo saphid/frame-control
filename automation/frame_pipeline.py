@@ -898,6 +898,14 @@ class Shepherd:
                          and not any(f.startswith(".github/") for f in files))
             ci_held = "" if (ci_ok or not waiting or not tri) else (
                 "it changes CI" if any(f.startswith(".github/") for f in files) else "the review says it is not safe to run")
+            if ci_ok and waiting and not dry_run and not paused:
+                # CI on a fork waits for a maintainer's approval; give it once the review says the code is safe
+                # to run and it does not change CI itself. An approval GitHub refuses goes to a maintainer.
+                for r in waiting:
+                    res = self.gh(["api", "-X", "POST", f"repos/{self.repo}/actions/runs/{r['id']}/approve"], check=False)
+                    self.audit("approve_ci", pr=num, head=head, run=r["id"], ok=res.returncode == 0)
+                    if res.returncode != 0:
+                        ci_held = f"approving it failed ({(res.stderr or res.stdout).strip()[:120]})"
             gate, why = outside_gate(tri, checks, route, ci_missing, ci_held)
             decision = gate or "waiting"
             if not tri and tried:
@@ -916,12 +924,6 @@ class Shepherd:
             plan["outside"][str(num)] = {"decision": decision, "gate": gate, "detail": why, "head": head[:12], "route": route}
             if dry_run or paused:
                 continue
-            # CI on a fork waits for a maintainer's approval; give it once the review says the code is safe
-            # to run and it does not change CI itself.
-            if ci_ok:
-                for r in waiting:
-                    if self.gh(["api", "-X", "POST", f"repos/{self.repo}/actions/runs/{r['id']}/approve"], check=False).returncode == 0:
-                        self.audit("approve_ci", pr=num, head=head, run=r["id"])
             if gate:
                 self._set_gate(num, labels, gate)
                 self._outside_message(conn, pr, tri, gate, why)

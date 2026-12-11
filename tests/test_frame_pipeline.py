@@ -786,6 +786,18 @@ class ShepherdTest(unittest.TestCase):
         self.assertIsNone(self.load().get("approved"))
         self.assertEqual(len(self.messages()), 1)
 
+    def test_failed_ci_approval_goes_to_a_maintainer(self):  # round-2 finding
+        self.outside_pr(999, SHA_A, [])
+        self.load()
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 701}]}
+        self.gh_state["fail_approve"] = True
+        self.save()
+        self.run_triage(999, SHA_A)
+        plan = self.tick()
+        self.assertEqual(plan["outside"]["999"]["gate"], "pr:needs-maintainer")
+        self.assertIn("approving it failed", plan["outside"]["999"]["detail"])
+        self.assertEqual(len(self.messages()), 1)
+
     def stall(self, num):
         with self.sh.db() as conn:
             conn.execute("UPDATE notifications SET sent_at = sent_at - 15 * 86400 WHERE key LIKE ?", (f"outside:{num}:%",))
