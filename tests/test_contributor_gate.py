@@ -8,6 +8,7 @@ Run: python3 -m unittest discover -s tests
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -33,6 +34,7 @@ function client(path) {
   return new Proxy(function () {}, {
     get(_target, name) {
       if (name === 'then') return undefined;
+      if (name === '__path') return path;
       return client(path ? `${path}.${String(name)}` : String(name));
     },
     async apply(_target, _this, args) {
@@ -54,7 +56,11 @@ function client(path) {
       if (path === 'rest.repos.getContent') {
         return { data: { content: Buffer.from(setup.approved).toString('base64') } };
       }
-      if (path === 'paginate') return setup.listed ?? [];
+      if (path === 'paginate') {
+        const listed = setup.paginated?.[args[0].__path];
+        if (args[0].__path === 'rest.issues.listEvents') return listed?.[args[1].issue_number] ?? [];
+        return listed ?? setup.listed ?? [];
+      }
       return { data: {} };
     },
   });
@@ -64,7 +70,7 @@ const payload = setup.payload;
 const context = {
   payload,
   repo: { owner: 'saphid', repo: 'frame-control' },
-  issue: { number: (payload.issue ?? payload.pull_request).number },
+  issue: { number: (payload.issue ?? payload.pull_request)?.number },
 };
 const core = { setOutput() {} };
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -101,24 +107,23 @@ def issue_payload(author, action="opened", label=None, labels=(), sender=None):
     return payload
 
 
-def pr_payload(author):
-    return {
-        "action": "opened",
-        "pull_request": {"number": 88, "user": {"login": author}},
-        "repository": {"default_branch": "main"},
-    }
+def open_pull(number, author, labels=()):
+    return {"number": number, "user": {"login": author}, "labels": [{"name": n} for n in labels]}
+
+
+SCHEDULE_PAYLOAD = {"schedule": "*/15 * * * *"}
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node to run the github-script bodies")
 class GateScripts(unittest.TestCase):
-    def run_script(self, workflow, payload, permissions=None, listed=None, fails=False):
+    def run_script(self, workflow, payload, permissions=None, listed=None, paginated=None, fails=False):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         (d / "harness.js").write_text(HARNESS)
         (d / "script.js").write_text(github_script(workflow))
         (d / "setup.json").write_text(json.dumps({
             "payload": payload, "permissions": permissions or {"saphid": "admin"},
-            "approved": APPROVED, "listed": listed or [],
+            "approved": APPROVED, "listed": listed or [], "paginated": paginated or {},
         }))
         p = subprocess.run(["node", str(d / "harness.js"), str(d / "script.js"), str(d / "setup.json")],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
@@ -142,14 +147,39 @@ class GateScripts(unittest.TestCase):
             with self.subTest(author=author):
                 self.assertEqual(self.writes(self.run_script("issue-gate.yml", issue_payload(author))), [])
 
+    def sweep(self, pulls, events=None, permissions=None, fails=False):
+        return self.run_script("pr-gate.yml", SCHEDULE_PAYLOAD, permissions=permissions, fails=fails,
+                               paginated={"rest.pulls.list": pulls, "rest.issues.listEvents": events or {}})
+
     def test_outside_pr_stays_open_with_the_review_label(self):
-        calls = self.run_script("pr-gate.yml", pr_payload("stranger"))
+        calls = self.sweep([open_pull(88, "stranger")])
         self.assertEqual(self.writes(calls), [{"api": "rest.issues.addLabels", "args": {
             "owner": "saphid", "repo": "frame-control", "issue_number": 88, "labels": ["untriaged"]}}])
-        # An issue-only approval still marks a PR for review.
-        calls = self.run_script("pr-gate.yml", pr_payload("friend"))
-        self.assertEqual([c["api"] for c in self.writes(calls)], ["rest.issues.addLabels"])
-        self.assertEqual(self.writes(self.run_script("pr-gate.yml", pr_payload("trusted"))), [])
+        # An issue-only approval still marks a PR for review; a PR approval does not.
+        calls = self.sweep([open_pull(89, "friend"), open_pull(90, "trusted")])
+        self.assertEqual([(c["api"], c["args"]["issue_number"]) for c in self.writes(calls)],
+                         [("rest.issues.addLabels", 89)])
+
+    def test_sweep_skips_collaborators_bots_and_already_marked_prs(self):
+        pulls = [open_pull(1, "saphid"), open_pull(2, "dependabot[bot]"), open_pull(3, "stranger", ("untriaged",)),
+                 open_pull(4, "helper"), open_pull(5, "someone[bot]")]
+        calls = self.sweep(pulls, permissions={"saphid": "admin", "helper": "write", "someone[bot]": "write"})
+        # Only the untrusted bot is marked, even with write access.
+        self.assertEqual([(c["api"], c["args"]["issue_number"]) for c in self.writes(calls)],
+                         [("rest.issues.addLabels", 5)])
+
+    def test_sweep_never_puts_back_a_label_a_maintainer_removed(self):
+        events = {"88": [{"event": "labeled", "label": {"name": "untriaged"}},
+                         {"event": "unlabeled", "label": {"name": "untriaged"}}],
+                  "89": [{"event": "labeled", "label": {"name": "enhancement"}}]}
+        calls = self.sweep([open_pull(88, "stranger"), open_pull(89, "stranger")], events=events)
+        self.assertEqual([(c["api"], c["args"]["issue_number"]) for c in self.writes(calls)],
+                         [("rest.issues.addLabels", 89)])
+
+    def test_failed_permission_lookup_fails_the_sweep(self):
+        # A GitHub error must not pass for "outside contributor" and label a maintainer's PR.
+        calls = self.sweep([open_pull(88, "saphid")], permissions={"saphid": "server-error"}, fails=True)
+        self.assertIsNone(calls)
 
     def test_last_read_label_no_longer_bulk_closes(self):
         listed = [{"number": n, "labels": [{"name": "untriaged"}]} for n in (70, 75, 77)]
@@ -180,6 +210,20 @@ class GateScripts(unittest.TestCase):
 
 
 class GateWorkflowText(unittest.TestCase):
+    def test_no_workflow_uses_the_blocked_pr_target_event(self):
+        # GitHub blocks this event on public repositories without an Actions policy
+        # (since 2 Dec 2026), and every run ends in startup_failure before any step.
+        # That is how the PR gate went dark; see pr-gate.yml.
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            uses = [n for n, line in enumerate(path.read_text().splitlines(), 1)
+                    if re.search(r"\bpull_request_target\b", line.split("#", 1)[0])]
+            with self.subTest(workflow=path.name):
+                self.assertEqual(uses, [], f"{path.name} uses the blocked trigger on lines {uses}")
+
+    def test_pr_gate_runs_on_a_schedule(self):
+        text = (WORKFLOWS / "pr-gate.yml").read_text()
+        self.assertRegex(text, r"(?m)^on:\n  schedule:\n    - cron: ")
+
     def test_gate_workflows_never_close_merge_or_review(self):
         for name in GATE_WORKFLOWS:
             text = (WORKFLOWS / name).read_text()
