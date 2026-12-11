@@ -215,9 +215,9 @@ jobs:
 
             if (changedTargets.length > 0) {
               if (capability === 'issue') {
-                bodyLines.push(`${formatTargets(changedTargets)} approved for issues. Future issues will not be auto-closed. PRs still require \`lgtm\` at the start of a maintainer reply (optionally after one or more \`@username\` mentions) or at the end.`);
+                bodyLines.push(`${formatTargets(changedTargets)} approved for issues. Future issues skip the \`untriaged\` review label.`);
               } else {
-                bodyLines.push(`${formatTargets(changedTargets)} approved for issues and PRs. Future issues and PRs will not be auto-closed.`);
+                bodyLines.push(`${formatTargets(changedTargets)} approved for issues and PRs. Future issues and PRs skip the \`untriaged\` review label.`);
               }
             }
 

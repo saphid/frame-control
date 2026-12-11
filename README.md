@@ -309,8 +309,8 @@ For questions, help and chat with other Frame owners, join the
 [GitHub issue](https://github.com/saphid/frame-control/issues), so they're tracked
 and don't get lost in chat.
 
-Issues and PRs opened directly on GitHub by new contributors are auto-closed
-until a maintainer approves them; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and PRs from new contributors stay open and get the `untriaged` label
+until a maintainer has reviewed them; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Going further
 
