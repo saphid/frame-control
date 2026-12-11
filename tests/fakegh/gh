@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from urllib.parse import parse_qs
 
 args = sys.argv[1:]
@@ -32,8 +33,13 @@ if args[:2] == ["release", "upload"] and os.environ.get("FAKEGH_ALLOW_RELEASE_UP
     releases = json.load(open(os.environ["FAKEGH_RELEASES"]))
     if os.environ.get("FAKEGH_UPLOAD_ERROR"):
         sys.exit(os.environ["FAKEGH_UPLOAD_ERROR"])
-    if not any(r.get("tag_name") == args[2] for r in releases):
+    found = [release for release in releases if release.get("tag_name") == args[2]]
+    if not found:
         sys.exit("release not found")
+    for asset in found[0]["assets"]:
+        if asset["name"] in args[3:]:
+            asset.update(id=999, digest="sha256:" + "e" * 64)
+    Path(os.environ["FAKEGH_RELEASES"]).write_text(json.dumps(releases))
     sys.exit(0)
 if os.environ.get("FAKEGH_FAIL_ONCE") and any(os.environ["FAKEGH_FAIL_ONCE"] in a for a in args):
     # One transient GitHub error for the Nth call naming this text ($FAKEGH_FAIL_AT, default 1).
@@ -236,8 +242,24 @@ elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[le
     found = [r for r in releases if r.get("id") == rid]
     if not found:
         sys.exit("gh: Not Found (HTTP 404)")
-    print(json.dumps(found[0]))
+    answer(found[0], json.dumps(found[0]))
+    if os.environ.get("FAKEGH_AFTER_FINAL_GET") and Path(os.environ["FAKEGH_UPLOAD"]).exists():
+        sys.stdout.flush()
+        env = os.environ.copy()
+        step = Path(env.pop("FAKEGH_AFTER_FINAL_GET"))
+        result = subprocess.run(["bash", "-eo", "pipefail", str(step)], cwd=step.parent, env=env,
+                                capture_output=True, text=True, timeout=15)
+        step.with_suffix(".json").write_text(json.dumps([result.returncode, result.stderr]))
 elif method == "POST" and endpoint.startswith("https://uploads.github.com/" + repo + "releases/"):
+    if endpoint.endswith("?name=SHA256SUMS"):
+        release_id = int(endpoint.split("/releases/")[1].split("/")[0])
+        release = next(item for item in releases if item["id"] == release_id)
+        release["assets"] = [asset for asset in release["assets"] if asset["name"] != "SHA256SUMS"]
+        data = Path(inp).read_bytes()
+        release["assets"].append(dict(name="SHA256SUMS", id=999, size=len(data),
+                                      digest="sha256:" + hashlib.sha256(data).hexdigest()))
+        Path(os.environ["FAKEGH_RELEASES"]).write_text(json.dumps(releases))
+        sys.exit(0)
     if os.environ.get("FAKEGH_SWAP_ON_UPLOAD"):
         names = os.environ["FAKEGH_SWAP_ON_UPLOAD"].split(",")
         release_id = int(endpoint.split("/releases/")[1].split("/")[0])
@@ -260,11 +282,16 @@ elif method == "PATCH" and endpoint.startswith(repo + "releases/"):
         for item in releases:
             if str(item["id"]) == rid:
                 item.update(fields)
+                if "draft" in fields:
+                    item["draft"] = fields["draft"] == "true"
         with open(os.environ["FAKEGH_RELEASES"], "w") as f:
             json.dump(releases, f)
     page = "https://github.com/saphid/frame-control/releases/tag/%s" % fields.get("tag_name")
-    answer({"id": int(rid), "tag_name": fields.get("tag_name"), "html_url": page},
-           "published %s at %s" % (fields.get("tag_name"), page))
+    response = {"id": int(rid), "tag_name": fields.get("tag_name"), "html_url": page,
+                "draft": fields.get("draft") != "false", "prerelease": fields.get("prerelease") != "false"}
+    if os.environ.get("FAKEGH_AMBIGUOUS_PATCH"):
+        response.pop("draft")
+    answer(response, json.dumps(response))
 elif method == "GET" and endpoint.startswith(repo + "commits/") and "/statuses" in endpoint:
     # Commit statuses (scripts/release-qualifier.py), newest first, from $FAKEGH_STATUSES.
     sha = endpoint[len(repo + "commits/"):].split("/")[0]

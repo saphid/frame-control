@@ -56,37 +56,12 @@ version=$(git -C "$checkout" show HEAD:app/package.json | python3 -c 'import jso
   echo "not publishing: release commit package version $version differs from $tag" >&2; exit 1;
 }
 
-# Every release, drafts included, one JSON object per line.
-gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[]' > "$tmp/releases"
-# The release whose tag_name is the tag; failing that, the one untagged-... draft
-# titled "Frame Control X.Y.Z" (release.yml's title), optionally ": subtitle".
-python3 - "$tag" "$tmp/releases" > "$tmp/release.json" <<'EOF'
-import json, re, sys
-tag, path = sys.argv[1], sys.argv[2]
-rels = [json.loads(line) for line in open(path) if line.strip()]
-hits = [r for r in rels if r.get("tag_name") == tag]
-if not hits:
-    # Exactly this version: "Frame Control 0.4.0", or that followed by ": <subtitle>".
-    # Never "Frame Control 0.4.0-rc.1" or "0.4.00", and only drafts with no real tag.
-    title = re.compile(r"Frame Control " + re.escape(tag.lstrip("v")) + r"(: .*)?", re.S)
-    hits = [r for r in rels if r.get("draft") and str(r.get("tag_name") or "").startswith("untagged-")
-            and title.fullmatch(r.get("name") or "")]
-if len(hits) != 1:
-    why = "no release" if not hits else "%d releases (ids %s)" % (len(hits), ", ".join(str(r["id"]) for r in hits))
-    sys.exit("found %s for %s; expected one draft" % (why, tag))
-r = hits[0]
-if not r.get("draft"):
-    sys.exit("not publishing: %s is already published; leave its live update manifest intact" % tag)
-json.dump(r, sys.stdout)
-EOF
-id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/release.json")
+. "$checkout/scripts/release-writer.sh"
+if [ -z "$dry" ]; then
+  writer_begin "$checkout" "$repo" "$tag" 0
+fi
+read_draft "$checkout" "$repo" required
 echo "release  $id ($(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(("draft" if r["draft"] else "published") + ", tag_name " + str(r["tag_name"]))' "$tmp/release.json"))"
-python3 - "$tmp/release.json" <<'EOF'
-import json, sys
-release = json.load(open(sys.argv[1]))
-if (release.get("body") or "").lstrip().startswith("> **WITHDRAWN"):
-    sys.exit("not publishing: this release is marked WITHDRAWN")
-EOF
 
 missing=""
 for name in $expected; do
@@ -169,9 +144,9 @@ if [ -n "$dry" ]; then
 fi
 
 for asset in $old; do
-  gh api -X DELETE "repos/$repo/releases/assets/$asset" >/dev/null
+  writer_mutate api -X DELETE "repos/$repo/releases/assets/$asset" >/dev/null
 done
-gh api -X POST "https://uploads.github.com/repos/$repo/releases/$id/assets?name=update.json" \
+writer_mutate api -X POST "https://uploads.github.com/repos/$repo/releases/$id/assets?name=update.json" \
   -H "Content-Type: application/json" --input "$tmp/update.json" > "$tmp/uploaded-manifest.json"
 asset_id=$(python3 - "$tmp/uploaded-manifest.json" "$tmp/update.json" <<'EOF'
 import hashlib, json, pathlib, sys
@@ -197,13 +172,28 @@ echo "ok       update.json"
 gh api "repos/$repo/releases/$id" > "$tmp/release-now.json"
 python3 - "$tmp/release.json" "$tmp/release-now.json" <<'EOF2'
 import json, sys
-def assets(path):
+def assets(release):
     return sorted((a["name"], a["id"], a["size"], a.get("digest"))
-                  for a in json.load(open(path))["assets"] if a["name"] != "update.json")
-if assets(sys.argv[1]) != assets(sys.argv[2]):
+                  for a in release["assets"] if a["name"] != "update.json")
+before, now = (json.load(open(path)) for path in sys.argv[1:])
+if (now.get("draft") is not True or now.get("id") != before["id"]
+        or now.get("tag_name") != before["tag_name"] or now.get("name") != before["name"]
+        or (now.get("body") or "").lstrip().startswith("> **WITHDRAWN")):
+    sys.exit("not publishing: draft identity or state changed while publishing")
+if assets(before) != assets(now):
     sys.exit("not publishing: the draft's assets changed while publishing; qualify the release again")
 EOF2
 
+writer_pending=true
 gh api -X PATCH "repos/$repo/releases/$id" -f tag_name="$tag" -f body="$(cat "$tmp/release-body.txt")" -F draft=false -F prerelease=false \
-  -f make_latest=true --jq '"published " + .tag_name + " at " + .html_url'
+  -f make_latest=true > "$tmp/published.json"
+python3 - "$id" "$tag" "$tmp/published.json" <<'EOF'
+import json, sys
+release = json.load(open(sys.argv[3]))
+if (release.get("draft") is not False or release.get("id") != int(sys.argv[1])
+        or release.get("tag_name") != sys.argv[2] or release.get("prerelease") is not False):
+    sys.exit("publication response does not confirm this release")
+print("published", release["tag_name"], "at", release["html_url"])
+EOF
+writer_pending=false
 echo "running copies will offer $tag at their next check"

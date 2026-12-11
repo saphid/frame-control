@@ -26,12 +26,13 @@ from pathlib import Path
 from unittest import mock
 
 from test_publish_release import asset_audit, draft
+from release_writer_fixture import writer_remote
 
 ROOT = Path(__file__).resolve().parent.parent
 QUALIFIER = ROOT / "scripts" / "release-qualifier.py"
 COPIED = ("publish-release.sh", "verify-release-gates.py", "verify-frame-smoke-result.py",
           "release-checksums.py", "verify-release-asset-audit.py", "release-safety-note.md",
-          "frame-smoke.sh", "verify-release-qualified.py")
+          "frame-smoke.sh", "verify-release-qualified.py", "release-writer.sh")
 
 SMOKE_SHIM = r'''"""Test stand-in: the real frame_smoke.main() with canned title steps.
 
@@ -430,6 +431,7 @@ class ReleaseQualifier(unittest.TestCase):
         self.assert_no_release_change()
 
     def test_publisher_publishes_what_was_qualified_and_refuses_changed_artifacts(self):
+        self.extra_env = writer_remote(self.dir)
         self.qualify()
         runs = self.state / "runs" / self.commit
         env = dict(self.environment(), FRAME_SMOKE_RESULT=str(runs / "smoke-result.json"),

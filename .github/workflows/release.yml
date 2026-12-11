@@ -27,7 +27,7 @@ jobs:
   # the pushed tag (the tag must already exist on GitHub, then tag_name is set
   # explicitly), so scripts/publish-release.sh and `gh release upload` find it
   # by tag. Editing a draft can make GitHub show an untagged-* name again; the
-  # upload step below recovers that exact draft if tag lookup fails. It is
+  # upload step below reattaches that exact draft before upload. It is
   # created with the REST API so the id comes straight back: the
   # release list can lag a fresh draft (v0.4.2's first run found nothing and
   # PATCHed releases/ with an empty id). tests/test_release_workflow.py runs
@@ -36,28 +36,24 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          # A rerun finds the draft even if GitHub temporarily shows untagged-*.
-          id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$tag\" or (.draft and (.tag_name | startswith(\"untagged-\")) and .name == \"Frame Control ${tag#v}\")) | .id")
-          if [ -n "$id" ] && ! [[ "$id" =~ ^[0-9]+$ ]]; then
-            echo "expected one release for $tag; found: $id" >&2
-            exit 1
-          fi
+          . scripts/release-writer.sh
+          workflow_draft 0 optional
           if [ -z "$id" ]; then
             # Given a missing tag, GitHub would create it on the default branch.
             gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null \
               || { echo "tag $tag isn't on GitHub" >&2; exit 1; }
-            id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="Frame Control ${tag#v}" \
-              -F draft=true -f body="" --jq .id)
+            writer_mutate api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="Frame Control ${tag#v}" \
+              -F draft=true -f body="" --jq .id > "$tmp/id"
+            id=$(cat "$tmp/id")
           fi
-          [ -n "$id" ] || { echo "no release id for $tag; not PATCHing releases/" >&2; exit 1; }
-          gh api -X PATCH "repos/$GH_REPO/releases/$id" -f tag_name="$tag" --jq '"release " + (.id|tostring) + " tag_name " + .tag_name'
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "no release id for $tag; not PATCHing releases/" >&2; exit 1; }
+          writer_mutate api -X PATCH "repos/$GH_REPO/releases/$id" -f tag_name="$tag" --jq '"release " + (.id|tostring) + " tag_name " + .tag_name'
 
   build:
     needs: draft
@@ -177,23 +173,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          # A release-notes edit can make GitHub expose a draft as untagged-*.
-          # Keep the normal upload path; recover only that lookup failure.
-          if result=$(gh release upload "${GITHUB_REF_NAME}" ${{ matrix.files }} --clobber 2>&1); then
-            printf '%s\n' "$result"
-            exit 0
+          . scripts/release-writer.sh
+          workflow_draft 120 required
+          current_tag=$("$writer_python" -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["tag_name"])' < "$tmp/release.json")
+          if [ "$current_tag" != "$tag" ]; then
+            writer_mutate api -X PATCH "repos/$GH_REPO/releases/$id" -f tag_name="$tag" >/dev/null
           fi
-          printf '%s\n' "$result" >&2
-          case "$result" in *"release not found"*) ;; *) exit 1 ;; esac
-          tag="${GITHUB_REF_NAME}"
-          ids=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-            --jq ".[] | select(.draft and .name == \"Frame Control ${tag#v}\" and (.tag_name == \"$tag\" or (.tag_name | startswith(\"untagged-\")))) | .id")
-          if ! [[ "$ids" =~ ^[0-9]+$ ]]; then
-            echo "expected one matching draft for $tag; found: ${ids:-none}" >&2
-            exit 1
-          fi
-          gh api -X PATCH "repos/$GH_REPO/releases/$ids" -f tag_name="$tag" >/dev/null
-          gh release upload "$tag" ${{ matrix.files }} --clobber
+          writer_mutate release upload "$tag" ${{ matrix.files }} --clobber
       # Tagged builds are attached to the release above; only other builds need artifacts.
       - uses: actions/upload-artifact@v4
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -218,12 +204,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[]' > releases.jsonl
-          python3 scripts/release-checksums.py --tag "$GITHUB_REF_NAME" < releases.jsonl > SHA256SUMS
-          # Find the same draft using its exact tag, or its version title if a
-          # draft edit made GitHub temporarily show an untagged-* tag name.
-          id=$(python3 scripts/release-checksums.py --tag "$GITHUB_REF_NAME" --id < releases.jsonl)
-          old=$(gh api "repos/$GH_REPO/releases/$id" --jq '.assets[] | select(.name == "SHA256SUMS") | .id')
-          for asset in $old; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset" >/dev/null; done
-          gh api -X POST "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=SHA256SUMS" \
-            -H "Content-Type: text/plain" --input SHA256SUMS >/dev/null
+          . scripts/release-writer.sh
+          workflow_draft 0 required
+          python3 scripts/release-checksums.py < "$tmp/release.json" > "$tmp/SHA256SUMS"
+          old=$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .id' "$tmp/release.json")
+          if [ -n "$old" ]; then
+            [[ "$old" =~ ^[1-9][0-9]*$ ]] || exit 1
+            writer_mutate api -X DELETE "repos/$GH_REPO/releases/assets/$old" >/dev/null
+          fi
+          writer_mutate api -X POST "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=SHA256SUMS" \
+            -H "Content-Type: text/plain" --input "$tmp/SHA256SUMS" >/dev/null

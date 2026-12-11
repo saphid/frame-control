@@ -15,6 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from release_writer_fixture import REF, workflow_checkout, writer_remote
+from test_release_workflow import CHECKSUM_STEP, UPLOAD_STEP, step_script
+
 ROOT = Path(__file__).resolve().parent.parent
 FAKEGH = ROOT / "tests" / "fakegh"
 INSTALLERS = ["Frame-Control-mac-arm64.dmg", "Frame-Control-mac-arm64.zip",
@@ -68,8 +71,9 @@ class PublishRelease(unittest.TestCase):
     def run_script(self, releases, *args, tags="v9.8.7", gates=None,
                    corrupt_manifest_readback=False, smoke=None, audit=None, swap_on_upload=(),
                    local_head=None, local_dirty=False, local_status_fail=False, qualified=None,
-                   local_version="9.8.7"):
+                   local_version="9.8.7", overlap=None, ambiguous_patch=False, occupied=False):
         d = Path(tempfile.mkdtemp())
+        self.fixture = d
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         checkout = d / "checkout"
         scripts = checkout / "scripts"
@@ -77,7 +81,7 @@ class PublishRelease(unittest.TestCase):
         for name in ("publish-release.sh", "verify-release-gates.py",
                      "verify-frame-smoke-result.py", "release-checksums.py",
                      "verify-release-asset-audit.py", "release-safety-note.md",
-                     "verify-release-qualified.py"):
+                     "verify-release-qualified.py", "release-writer.sh"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         app = checkout / "app"
         app.mkdir()
@@ -130,8 +134,22 @@ class PublishRelease(unittest.TestCase):
                    FAKEGH_LOG=str(d / "log"), FAKEGH_UPLOAD=str(d / "upload.json"),
                    FAKEGH_GATES=str(d / "gates.json"), FAKEGH_STATUSES=str(d / "statuses.json"),
                    FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0",
-                   FAKEGH_SWAP_ON_UPLOAD=",".join(swap_on_upload))
+                   FAKEGH_SWAP_ON_UPLOAD=",".join(swap_on_upload), **writer_remote(d))
         env.pop("FRAME_SMOKE_RESULT", None)
+        if occupied:
+            subprocess.run(["git", "-C", str(checkout), "push", "-q", str(d / "writer.git"),
+                            f"HEAD:{REF}"], check=True)
+        if ambiguous_patch:
+            env["FAKEGH_AMBIGUOUS_PATCH"] = "1"
+        if overlap:
+            worker = d / "worker"
+            workflow_checkout(worker)
+            step = worker / "upload.sh"
+            (worker / INSTALLERS[0]).write_bytes(b"replacement")
+            script = step_script(overlap).replace("${{ matrix.files }}", INSTALLERS[0])
+            step.write_text("sleep() { exit 75; }\n" + script)
+            env.update(FAKEGH_AFTER_FINAL_GET=str(step), FAKEGH_ALLOW_RELEASE_UPLOAD="1",
+                       GH_REPO="saphid/frame-control", GITHUB_REF_NAME="v9.8.7")
         if smoke is not False:
             env["FRAME_SMOKE_RESULT"] = str(d / "smoke.json")
         if audit is not False:
@@ -143,6 +161,44 @@ class PublishRelease(unittest.TestCase):
         log = [json.loads(line) for line in (d / "log").read_text().splitlines()] if (d / "log").exists() else []
         upload = json.loads((d / "upload.json").read_text()) if (d / "upload.json").exists() else None
         return p, log, upload
+
+    def writer_refs(self):
+        return subprocess.check_output(["git", "-C", str(self.fixture / "writer.git"),
+                                        "for-each-ref", "--format=%(refname)"], text=True).splitlines()
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("jq"), "workflow needs bash and jq")
+    def test_workflow_cannot_replace_assets_between_final_get_and_patch(self):
+        for step, target in ((UPLOAD_STEP, INSTALLERS[0]), (CHECKSUM_STEP, "SHA256SUMS")):
+            with self.subTest(target=target):
+                original = draft(tag_name="v9.8.7")
+                result, log, _ = self.run_script([original], "v9.8.7", overlap=step)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                code, error = json.loads((self.fixture / "worker/upload.json").read_text())
+                [published] = json.loads((self.fixture / "releases.json").read_text())
+                self.assertIs(published["draft"], False)
+                self.assertEqual(published["assets"], original["assets"], (target, code, error))
+                self.assertNotEqual(code, 0, error)
+                self.assertIn(REF, error)
+                self.assertFalse(any(call[:2] == ["release", "upload"] or "DELETE" in call for call in log))
+                self.assertEqual(self.writer_refs(), [])
+
+    def test_unconfirmed_publication_retains_the_writer_lease(self):
+        result, _, _ = self.run_script([draft()], "v9.8.7", ambiguous_patch=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unconfirmed release write", result.stderr)
+        self.assertEqual(self.writer_refs(), [REF])
+
+    def test_publisher_refuses_an_active_writer_but_dry_run_never_locks(self):
+        for args in (("v9.8.7",), ("--dry-run", "v9.8.7")):
+            result, log, upload = self.run_script([draft()], *args, occupied=True)
+            if args[0] == "--dry-run":
+                self.assertEqual(result.returncode, 0, result.stderr)
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Cannot acquire", result.stderr)
+            self.assertEqual(self.writer_refs(), [REF])
+            self.assertIsNone(upload)
+            self.assertFalse(any("-X" in call for call in log))
 
     def test_publishes_an_untagged_draft_by_title_with_the_tag_page(self):
         old = {"id": 7, "name": "update.json", "size": 1, "digest": None}

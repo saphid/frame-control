@@ -4,6 +4,12 @@ Frame Control checks for updates itself. The desktop app offers a new version
 only once it's GitHub's **latest release**, and drafts and pre-releases never
 count. So a build reaches people only when you publish it, after testing it.
 
+The release manager owns the cut, qualification review, publication,
+post-publish verification and any withdrawal. No separate per-release signoff
+is needed. Record the tag and commit at cut, the green attempts, audit, smoke,
+qualification and dry run before publishing, and the public audit and health
+verdict afterward. Stop on missing or conflicting evidence.
+
 ## Steps
 
 1. Bump `version` in `app/package.json`, commit, and push a tag:
@@ -18,8 +24,8 @@ count. So a build reaches people only when you publish it, after testing it.
    GitHub's SHA-256 digests of those uploaded bytes. Nobody is
    offered a draft. Editing a draft while installers are uploading can make
    GitHub temporarily show its tag as `untagged-…`. The workflow finds that
-   draft by its exact version title, restores the tag association and retries
-   the affected upload; it refuses ambiguous matches.
+   draft by its exact version title and restores the tag association before
+   upload; it refuses ambiguous matches.
    The Linux build runs `scripts/check-appimage-launch.py` before upload. It
    starts the built x86_64 AppImage on an isolated Xvfb display, checks that
    its bundled server answers, and checks that the server stops on exit. The
@@ -135,12 +141,15 @@ count. So a build reaches people only when you publish it, after testing it.
    installer's digest, so installers rebuilt or replaced after qualification
    are refused until the qualifier runs again (see below).
 
-   **Keep other writers off the draft while publishing.** Do not rerun the
-   installer workflow or replace assets until publishing finishes. The script
-   reads the draft again after uploading `update.json` and refuses if it sees
-   a change to any other asset. This read and the publishing `PATCH` are
-   separate requests. A replacement between them can still go live without
-   qualification. Do not publish if you cannot exclude concurrent writers.
+   **Writer exclusion.** The draft, installer and checksum steps (including
+   retries) and the live publisher take the same [per-tag lease](#release-writer-recovery).
+   The publisher holds it from draft selection through the final asset read
+   and confirmed publishing `PATCH`. Matrix uploads wait for each other;
+   no writer cancels the publisher. Each retry checks that the release is
+   still a unique, writable draft after acquiring the lease. The dry run
+   never takes a lease. Manual UI/API edits and old workflow revisions do
+   not participate: exclude those before starting. The final read catches
+   earlier asset changes, not an out-of-band write between that read and `PATCH`.
 
    The script checks that the tag is on GitHub, that exact-commit main CI
    (including e2e), native amd64/ARM64 Decky runtime and ownership/watchdog checks, signed Syncthing
@@ -161,7 +170,7 @@ count. So a build reaches people only when you publish it, after testing it.
    it latest. It
    refuses an already published release before replacing its live update
    manifest; use a new tested release for changes after publication. It
-   uses only the REST API: `gh release view` can't find a draft whose
+   uses the REST API for release operations: `gh release view` can't find a draft whose
    `tag_name` still reads `untagged-…`, and GraphQL is often rate-limited.
    Such a draft is found by its exact title (`Frame Control 0.4.0`, or that
    followed by `: subtitle`) and tied to the tag when it's published. The release page in `update.json` is always
@@ -181,6 +190,21 @@ To pull a bad release, withdraw it with `scripts/withdraw-release.py`; see
 published release back into a draft: that breaks its download links, including
 the ones the app's rollback uses. Copies that already updated stay on it until
 their users roll back; see [Rolling back](#rolling-back).
+
+## Release writer recovery
+
+`scripts/release-writer.sh` creates `refs/heads/release-writer/<tag>` only
+if absent, with a unique owner commit. Normal cleanup deletes only that exact
+owner. An interrupted job or uncertain write can leave the lease in place.
+Never expire or steal it. Inspect the owner commit and job or local publisher
+logs. Confirm the writer and its children have stopped, all requests have
+settled, and reconcile the release by ID, draft state and asset digests. If
+uncertain, stop. Only then remove the observed owner with a conditional Git
+deletion (`--force-with-lease="$ref:$owner"` and refspec `:$ref`, using the
+full ref and inspected commit SHA on the release repository). If it changed,
+stop. For a draft, rerun the necessary checks and qualification before retrying;
+an existing `update.json` alone does not invalidate qualification. If already
+published, verify the public release instead of retrying publication.
 
 ## Unattended qualification on lxso2
 
@@ -409,7 +433,7 @@ degraded, 12 bad, 1 error. Update-health signals stay `unknown` until a release
 that sends `update_health` has been updated to by enough people.
 
 **Nothing withdraws a release automatically.** A `bad` or `degraded` verdict
-goes to the maintainer, who decides. To withdraw:
+goes to the release manager, who decides. To withdraw:
 
 ```sh
 scripts/withdraw-release.py v0.4.68 --reason "installs fail on Windows"   # dry run: changes nothing
