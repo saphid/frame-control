@@ -184,6 +184,12 @@ test("spoken words never push the field past its maxlength", async () => {
   assert.equal(t.field.value.length, 5000);
   assert.equal(t.field.value, "x".repeat(4990) + " and a muc");
   assert.equal(t.status.textContent, "Not all of it fitted: the field holds 5000 characters.");
+  // An emoji on the cut is dropped whole, never split (a lone half can't be sent).
+  const emoji = setup({ value: "x".repeat(4990), words: "Hello th😀 more" });
+  emoji.field.maxLength = 5000;
+  await emoji.v.start(); await emoji.v.stop();
+  assert.equal(emoji.field.value, "x".repeat(4990) + " Hello th");
+  assert.equal(emoji.field.value.isWellFormed(), true);
   const full = setup({ value: "x".repeat(5000) });
   full.field.maxLength = 5000;
   await full.v.start(); await full.v.stop();

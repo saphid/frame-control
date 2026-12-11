@@ -90,7 +90,9 @@
       const room = max - before.length - after.length - lead.length;
       if (room <= 0) return false;
       const fits = text.length <= room;
-      const added = fits ? text : text.slice(0, room);
+      let added = fits ? text : text.slice(0, room);
+      // Never half a character (an emoji is two UTF-16 units): the report would be refused.
+      if (!fits && /[\uD800-\uDBFF]$/.test(added)) added = added.slice(0, -1);
       field.value = before + lead + added + after;
       const at = (before + lead + added).length;
       field.selectionStart = field.selectionEnd = at;
@@ -132,6 +134,7 @@
       set('transcribing', 'Turning your words into text, on this computer…');
       try {
         const audio = await recording.stop();
+        if (gen !== state.gen) return;
         if (audio.length < RATE / 2) { set('idle', "That was too short to catch anything. Try again."); return; }
         const text = (await transcribe(audio)).trim();
         if (gen !== state.gen) return;
