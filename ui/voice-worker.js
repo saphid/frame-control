@@ -18,16 +18,9 @@ let asr = null;
 self.onmessage = async ({ data }) => {
   try {
     asr ||= await pipeline("automatic-speech-recognition", "onnx-community/whisper-tiny", { dtype: "q8", device: "wasm" });
-    const options = { task: "transcribe", chunk_length_s: 30, stride_length_s: 5 };
-    // The multilingual model writes English unless told the language: use the app's
-    // language, and without a hint if Whisper doesn't know it.
-    let out;
-    try {
-      out = await asr(data.audio, data.language ? { ...options, language: data.language } : options);
-    } catch (e) {
-      if (!data.language) throw e;
-      out = await asr(data.audio, options);
-    }
+    // No language hint: the system's language says nothing about what's spoken (an English
+    // speaker on a German system got German nonsense), and Whisper then writes English.
+    const out = await asr(data.audio, { task: "transcribe", chunk_length_s: 30, stride_length_s: 5 });
     self.postMessage({ id: data.id, text: String((out && out.text) || "").trim() });
   } catch (e) {
     self.postMessage({ id: data.id, error: String((e && e.message) || e) });

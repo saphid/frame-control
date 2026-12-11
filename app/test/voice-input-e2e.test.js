@@ -78,7 +78,9 @@ test("voice input turns speech into text on this computer, with the downloaded m
   const resultFile = path.join(data, "result.json");
   const config = path.join(data, "e2e-config.json");
   fs.writeFileSync(config, JSON.stringify({ url: `http://127.0.0.1:${port}/`, wav, key: KEY, resultFile }));
-  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr", "--disable-gpu",
+  // A German system: English speech must still come out as English (a language hint taken
+  // from the system's locale once turned it into German).
+  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr", "--disable-gpu", "--lang=de",
                 path.join(__dirname, "electron", "voice-input-e2e.js"), config];
   const out = await new Promise((resolve, reject) => {
     // Not the test runner's own NODE_* variables (its child-process context): on Windows,
