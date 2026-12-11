@@ -169,7 +169,15 @@
   <div class="page" data-page="home">
     <div class="workspace-heading"><div><span class="eyebrow">Your Steam Frame</span><h1 id="homeTitle">Let's connect</h1><p id="homeReadiness" role="status">Checking your headset…</p></div><a class="workspace-link" href="#devices">Devices &amp; connection</a></div>
     <div class="home-grid"><section class="panel home-activity"><span class="eyebrow">Current activity</span><h2 id="homeActivity">Connect to see what's running</h2><p id="homeActivityNote">Your installed apps and current downloads appear here.</p><div id="homeRunning" class="home-running"></div><div class="home-actions"><a href="#library" class="workspace-link primary-link">Open Games →</a><a href="#discover" class="workspace-link">Find something new</a></div></section>
-    <section class="panel home-session"><span class="eyebrow">Background tasks</span><h2 id="homeJobs">No active tasks</h2><p id="homeDownload">Install progress stays here while you explore.</p><button class="small" id="homeLog">View activity log</button></section></div>
+    <section class="panel home-session"><span class="eyebrow">Background tasks</span>
+      <h2 id="homeJobs" role="status">Checking tasks…</h2>
+      <ul id="homeTasks"></ul><p id="homeDownload"></p>
+      <div id="homeTaskIssue" hidden><p id="homeTaskMessage" role="status"></p>
+        <button class="small" id="homeCheck" hidden>Check status</button>
+        <button class="small" id="homeDismiss">Dismiss</button>
+      </div>
+      <button class="small" id="homeLog">View activity log</button>
+    </section></div>
     <div class="quick-routes"><a href="#capture"><span>Capture &amp; Live</span><small>See and share the headset view</small></a><a href="#pad" title="Type on the headset (T)"><span>Type on the headset</span><small>Keyboard, trackpad and clipboard</small></a><a href="#comfort"><span>Family &amp; comfort</span><small>Sessions, breaks and alerts</small></a><a href="#control"><span>Control Center</span><small>Search settings and live metrics</small></a></div>
     <section class="panel now" id="device">
       <div class="shelf-head"><h2>Right now</h2></div>
@@ -1970,48 +1978,74 @@ document.body.addEventListener("click", async (e) => {
 // Android installs wait their turn in the server's install queue (queue_job in
 // server.py); `queued` holds the ones still waiting.
 const installing = new Set(), queued = new Set();
-let jobsRunning = 0;
-function showJobs() {
-  const waiting = queued.size, running = jobsRunning - waiting;
-  $("jobs").hidden = !jobsRunning;
-  $("jobsText").textContent = [running ? `${running} install${running === 1 ? "" : "s"} running` : "",
-                               waiting ? `${waiting} queued` : ""].filter(Boolean).join(", ");
-  renderHome();
-}
 async function runJob(label, key, start, onProgress = () => {}, onError = () => {}, onStart = () => {}) {
-  installing.add(key); jobsRunning++; showJobs();
+  const task = window.frameConnectionUI?.beginTask(label);
+  installing.add(key);
   window.frameWhatNext?.acted();  // installed something: no need to suggest it
   try {
     const started = await start();
     const { job } = started;
     onStart(started);
-    log(started.queued ? started.message : label + "…");
-    if (started.queued) { queued.add(key); showJobs(); }
+    if (task?.current !== false) log(started.queued ? started.message : label + "…");
+    if (started.queued) { queued.add(key); task?.update(started); }
     if (started.queued != null) loadQueue();
-    for (let misses = 0; ;) {
-      await new Promise(ok => setTimeout(ok, 1500));
-      let j;
-      try { j = await api(`/api/job?id=${encodeURIComponent(job)}`); misses = 0; }
-      catch (e) { if (++misses >= 20 || /no such job/.test(e.message)) throw e; continue; }
-      if (j.queued !== queued.has(key)) { j.queued ? queued.add(key) : queued.delete(key); showJobs(); }
-      onProgress(j);
-      if (!j.done) continue;
-      if (j.cancelled) {
-        const msg = j.error === "Removed from the install queue"
-          ? `${label}: removed from the install queue`
-          : (j.message || `${label}: cancelled`);
-        log(msg);
-        if (j.error !== "Removed from the install queue") toast(msg);
+    for (;;) {
+      const result = await readTask(`/api/job?id=${encodeURIComponent(job)}`, task);
+      if (result.queued) queued.add(key); else queued.delete(key);
+      onProgress(result);
+      if (!result.done) continue;
+      if (result.cancelled) {
+        const removed = result.error === "Removed from the install queue";
+        const message = removed ? `${label}: removed from the install queue` : result.message || `${label}: cancelled`;
+        if (task?.current !== false) { log(message); if (!removed) toast(message); }
         return null;
       }
-      if (j.error) throw new Error(j.error);
-      log(j.message, "ok"); toast(j.message);
-      return j.result || {};
+      if (result.error) throw new Error(result.error);
+      if (task?.current !== false) { log(result.message, "ok"); toast(result.message); }
+      return result.result || {};
     }
   } catch (e) {
+    task?.finish(e);
     onError(e);
-    log(`${label} failed: ${e.message}`, "e"); toast(`${label} failed: ${e.message}`, true);
-  } finally { installing.delete(key); queued.delete(key); jobsRunning--; showJobs(); }
+    if (task?.current !== false) { log(`${label}: ${e.message}`, "e"); toast(`${label}: ${e.message}`, true); }
+  } finally { installing.delete(key); queued.delete(key); task?.finish(); }
+}
+async function readTask(path, task, interval = 1500) {
+  for (let misses = 0; ;) {
+    await new Promise(resolve => setTimeout(resolve, interval));
+    let snapshot;
+    try {
+      snapshot = await api(path);
+      if (typeof snapshot?.done !== 'boolean') throw new Error('Incomplete task status');
+    }
+    catch (error) {
+      if (error.status === 404 || /no such (job|install)/i.test(error.message)) {
+        throw new Error(`Status unknown: ${error.message}. Check the destination before retrying.`);
+      }
+      if (++misses >= 20) {
+        const lost = new Error(`Status unknown: ${error.message}. Check the result before starting again.`);
+        if (task) lost.checkStatus = () => checkTaskStatus(task.label, path);
+        throw lost;
+      }
+      task?.update({checking: true, stage: 'Status unknown. Checking again…'});
+      continue;
+    }
+    if (!snapshot.done) task?.update(snapshot);
+    return snapshot;
+  }
+}
+async function checkTaskStatus(label, path) {
+  const task = connUI.beginTask(label);
+  task.update({checking: true, stage: 'Checking status…'});
+  try {
+    let result;
+    do { result = await readTask(path, task); } while (!result.done);
+    if (result.error && !result.cancelled) throw new Error(result.error);
+    const message = result.message || `${label}: ${result.cancelled ? 'cancelled' : 'finished'}`;
+    if (incompleteReceipt(result.result)) throw new Error(message);
+    if (task.current) { log(message); toast(message); }
+    task.finish();
+  } catch (error) { task.finish(error); }
 }
 async function runTransferJob(label, key, start, ui) {
   const prog = $(ui.prog), bar = prog.firstElementChild;
@@ -2157,10 +2191,12 @@ window.addEventListener("drop", e => {
   sendFiles([...e.dataTransfer.files], dirs);
 });
 function upload(file, mode, dev = window.connDevice, backupToken = null, progress = () => {}, signal = null) {
+  let task;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("Import cancelled"));
     if (file.size > 8 * 1024 ** 3) return reject(new Error("Browser uploads are limited to 8 GiB; use the desktop app to copy larger files"));
     const xhr = new XMLHttpRequest();
+    if (['push', 'push-replace', 'media'].includes(mode)) task = window.frameConnectionUI?.beginTask(`Send ${file.name}`, dev);
     const abort = () => xhr.abort();
     const cleanup = () => signal?.removeEventListener("abort", abort);
     xhr.open("POST", "/api/upload");
@@ -2176,6 +2212,7 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
     xhr.upload.onprogress = e => {
       if (e.lengthComputable) {
         const pct = 100 * e.loaded / e.total;
+        task?.update(pct >= 100 ? {stage: 'Waiting for the Frame to confirm'} : {stage: 'Uploading', percent: pct});
         if (bar) bar.style.width = pct + "%";
         progress(pct);
       }
@@ -2198,6 +2235,12 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
     xhr.onabort = () => { cleanup(); hideProg(); reject(new Error("Import cancelled")); };
     signal?.addEventListener("abort", abort, {once:true});
     xhr.send(file);
+  }).then(result => {
+    task?.finish();
+    return result;
+  }, error => {
+    task?.finish(error);
+    throw error;
   });
 }
 function copyToDownloads(file, path, dev) {
@@ -2568,26 +2611,31 @@ function confirmTitle(plan, canPush, installed) {  // installed: a Set of lower-
 }
 async function installTitle(token, choice) {
   const label = `Install ${titleId(choice.name)}`;
-  const start = await act(label, () => api("/api/titles", { action: "install", token, ...choice }));
-  if (!start) return;
+  const task = connUI.beginTask(label);
+  log(label + '…');
   const bar = $("prog").firstElementChild;
-  $("prog").style.display = "block"; bar.style.width = "0";
   let stage = "";
   try {
+    const start = await api('/api/titles', {action: 'install', token, ...choice});
+    $('prog').style.display = 'block'; bar.style.width = '0';
     for (;;) {
-      await new Promise(ok => setTimeout(ok, 1000));
-      let j;
-      try { j = await api(`/api/titles/job?token=${encodeURIComponent(start.job)}`); }
-      catch (e) { log(`${label}: ${e.message}`, "e"); return; }
-      bar.style.width = (100 * (j.fraction || 0)) + "%";
-      if (j.stage && j.stage !== stage && !j.done) { stage = j.stage; log(`${stage}…`); $("lastLog").textContent = stage + "…"; }
-      if (j.done) {
-        if (j.error) { log(`${label} failed: ${j.error}`, "e"); toast(`${label} failed: ${j.error}`, true); }
-        else { log(j.message, "ok"); toast(j.message); }
+      const snapshot = await readTask(`/api/titles/job?token=${encodeURIComponent(start.job)}`, task, 1000);
+      if (snapshot.done) {
+        if (snapshot.error) throw new Error(snapshot.error);
+        if (task.current) { log(snapshot.message, 'ok'); toast(snapshot.message); }
         break;
       }
+      if (!task.current) continue;
+      bar.style.width = (100 * (snapshot.fraction || 0)) + "%";
+      if (snapshot.stage && snapshot.stage !== stage) { stage = snapshot.stage; log(`${stage}…`); $("lastLog").textContent = stage + "…"; }
     }
-  } finally { $("prog").style.display = "none"; loadTitles(); }
+  } catch (error) {
+    task.finish(error);
+    if (task.current) { log(`${label}: ${error.message}`, 'e'); toast(`${label}: ${error.message}`, true); }
+  } finally {
+    task.finish();
+    if (task.current) { $('prog').style.display = 'none'; loadTitles(); }
+  }
 }
 let titlesSeq = 0;  // a slower, older request mustn't overwrite a newer list
 async function loadTitles() {
@@ -3140,25 +3188,29 @@ $("backupPreview").onclick = e => act("Check what a backup includes", async () =
     `<details><summary>Never copied</summary><ul>${r.excluded.map(x => `<li>${esc(x)}</li>`).join("")}</ul></details>`;
   return {message: `SteamOS build ${r.build || "unknown"}: ${rows.length} part${rows.length === 1 ? "" : "s"} to back up`};
 }, e.currentTarget);
-// Like runJob, without counting as an install in the header.
+function incompleteReceipt(receipt) {
+  return receipt?.coverage ? receipt.coverage !== 'saved' : !!receipt?.skipped?.length;
+}
 async function backupJob(label, start) {
+  const task = connUI.beginTask(label);
   log(label + "…");
   try {
     const { job } = await start();
-    for (let misses = 0; ;) {
-      await new Promise(ok => setTimeout(ok, 1500));
-      let j;
-      try { j = await api(`/api/job?id=${encodeURIComponent(job)}`); misses = 0; }
-      catch (e) { if (++misses >= 20 || /no such job/.test(e.message)) throw e; continue; }
-      backupProgress(j);
+    for (;;) {
+      const j = await readTask(`/api/job?id=${encodeURIComponent(job)}`, task);
+      if (j.done && !j.error && incompleteReceipt(j.result)) task.finish(new Error(j.message));
+      if (task.current) backupProgress(j);
+      if (j.done && !task.current && !j.error) return;
       if (!j.done) continue;
       if (j.error) throw new Error(j.error);
-      log(j.message, "ok"); toast(j.message);
+      const incomplete = j.result?.coverage ? j.result.coverage !== "saved" : !!j.result?.skipped?.length;
+      log(j.message, incomplete ? "e" : "ok"); toast(j.message, incomplete);
       return j.result || {};
     }
   } catch (e) {
-    log(`${label} failed: ${e.message}`, "e"); toast(`${label} failed: ${e.message}`, true);
-  }
+    task.finish(e);
+    if (task.current) { log(`${label}: ${e.message}`, 'e'); toast(`${label}: ${e.message}`, true); }
+  } finally { task.finish(); }
 }
 function backupProgress(j) {
   $("backupProgress").textContent = j.done ? "" : `${j.stage || "Starting"}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`;
@@ -3970,7 +4022,6 @@ const sharedState = {
   get statusReady() { return statusReady; }, set statusReady(v) { statusReady = v; },
   get telemetryReady() { return telemetryReady; }, set telemetryReady(v) { telemetryReady = v; },
   get volTimer() { return volTimer; }, set volTimer(v) { volTimer = v; },
-  get jobsRunning() { return jobsRunning; }, set jobsRunning(v) { jobsRunning = v; },
   get runningGames() { return runningGames; }, set runningGames(v) { runningGames = v; },
   get runningSeq() { return runningSeq; }, set runningSeq(v) { runningSeq = v; },
   get titlesSeq() { return titlesSeq; }, set titlesSeq(v) { titlesSeq = v; },
