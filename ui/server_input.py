@@ -288,7 +288,7 @@ class InputAgent:
     FEATURE = None  # the usage event (frame_telemetry.feature_used) for a launch, if any
 
     def __init__(self, source=None, packages=None):
-        self._launch_pending = False
+        self._launch_pending = self._failing = False
         resolved_source = (_get("HERE") / "frame_input_agent.py") if source is None else source
         self.source, self.proc, self.lock, self.write_lock = resolved_source, None, threading.Lock(), threading.Lock()
         self.packages = _get("kdeconnect_packages")() if packages is None else packages
@@ -304,18 +304,21 @@ class InputAgent:
 
     @status.setter
     def status(self, value):
-        """Every state change comes through here, so each launch is counted once: as working
-        when the agent first says it's ready, as failing if it errors first. A stop before
-        either (switching headsets, closing the page) isn't counted."""
+        """Every state change comes through here, so each connection is counted once: as working
+        when the agent first says it's ready, as failing if it errors first. The page retries a
+        failed one every few seconds, so a run of failures counts once, until one works or the
+        headset changes. A stop before either (switching headsets) isn't counted."""
         self._status = value
         state = value.get("state") if isinstance(value, dict) else None
         if state == "starting":
             self._launch_pending = True
         elif state == "off":
-            self._launch_pending = False
+            self._launch_pending = self._failing = False
         elif state in ("ready", "error") and getattr(self, "_launch_pending", False):
             self._launch_pending = False
-            if self.FEATURE:
+            repeat = state == "error" and getattr(self, "_failing", False)
+            self._failing = state == "error"
+            if self.FEATURE and not repeat:
                 _get("frame_telemetry").feature_used(
                     self.FEATURE, state == "ready", str(value.get("message") or ""),
                     "frame_unreachable" if value.get("offline") else None)

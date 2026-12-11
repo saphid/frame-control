@@ -101,7 +101,7 @@ for a catalogue app). An install from a web link (`kind: web`) also carries
   "Sending"
 - `transfer`: copying a file to the Frame's Downloads folder
 - `input`: the keyboard and trackpad controls, once each time they connect
-  to the headset
+  to the headset (if they can't, once until they do)
 - `panel`: showing a window or screen of this computer as a panel in the
   headset (Mac or PC in the headset)
 - `plugin`: installing, updating or removing a Decky store plugin

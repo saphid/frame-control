@@ -1411,9 +1411,12 @@ class FeatureUsedFromTheServer(Base):
 
     def test_input_counts_each_launch_once(self):
         agent = self.input.TouchAgent()
+        asleep = {"state": "error", "message": "Frame is asleep", "offline": True}
         for status in ({"state": "starting"}, {"state": "ready"}, {"state": "ready", "focus": 7},
                        {"state": "error", "message": "The connection to the Frame ended"},
-                       {"state": "starting"}, {"state": "error", "message": "Frame is asleep", "offline": True},
+                       {"state": "starting"}, asleep, {"state": "starting"}, asleep,  # the page retrying
+                       {"state": "starting"}, {"state": "ready"},
+                       {"state": "starting"}, asleep, {"state": "off"}, {"state": "starting"}, asleep,
                        {"state": "starting"}, {"state": "off"}, {"state": "ready"}):
             agent.status = status
         self.assertEqual(agent.status, {"state": "ready"})
@@ -1421,7 +1424,23 @@ class FeatureUsedFromTheServer(Base):
         kde = self.input.InputAgent(packages=[])
         kde.status = {"state": "starting"}
         kde.status = {"state": "ready"}
-        self.assertEqual(self.events(), [("input", True, None), ("input", False, "frame_unreachable")])
+        self.assertEqual(self.events(), [("input", True, None), ("input", False, "frame_unreachable"),
+                                         ("input", True, None), ("input", False, "frame_unreachable"),
+                                         ("input", False, "frame_unreachable")])
+
+    def test_input_unreachable_while_the_page_retries_counts_once(self):
+        # Review round 1: the page re-sends a held button release every 2 s; each relaunched the agent.
+        agent = self.input.TouchAgent()
+        err = self.server.Failure("ssh: connect to host frame.local port 22: No route to host")
+        with mock.patch.object(self.server, "ensure_master", side_effect=err), \
+                mock.patch.object(self.server, "_touch", agent):
+            for _ in range(10):
+                self.server.remote_touch({"events": [{"button": "left", "down": False}]})
+                for _ in range(500):
+                    if agent.status.get("state") == "error" and agent.launching is None:
+                        break
+                    time.sleep(0.01)
+        self.assertEqual(self.events(), [("input", False, "frame_unreachable")])
 
 
 # Every property each usage event may carry, besides the common ones. docs/privacy.md lists them;
