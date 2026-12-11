@@ -723,6 +723,7 @@ class UnreachableMessages(unittest.TestCase):
             "kex_exchange_identification: read: Connection reset by peer": "dropped",
             "Connection to <ip> closed by remote host.": "dropped",
             "close - IO is still pending on closed socket. read:1, write:0, io:0000": "dropped",
+            "ssh_dispatch_run_fatal: Connection to 192.168.1.9 port 22: Connection aborted": "dropped",
             "Timed out talking to frame": "too long",
         }
         for raw, words in cases.items():
@@ -730,6 +731,31 @@ class UnreachableMessages(unittest.TestCase):
             self.assertEqual(status, 503, raw)
             self.assertIn(words, body["error"], raw)
             self.assertTrue(body["offline"])
+
+    def test_transport_fatal_is_a_link_failure_the_status_poll_does_not_report(self):
+        # 0.4.61 on Windows: "ssh_dispatch_run_fatal: Connection to <ip> port 22: Connection aborted" from the
+        # comfort status poll arrived as an error report (category other); the poll ignores link failures.
+        import frame_host
+        import frame_telemetry
+        from unittest import mock
+        s = self.server
+        stderr = "ssh_dispatch_run_fatal: Connection to 192.168.1.9 port 22: Connection aborted\r\n"
+        self.assertTrue(frame_host.ssh_link_failed(255, stderr))
+        self.assertFalse(frame_host.ssh_link_failed(1, stderr))  # a remote command's own exit status
+        failed = subprocess.CompletedProcess(["ssh"], 255, "", stderr)
+        body = b'{"action": "status"}'
+        handler = s.Handler.__new__(s.Handler)
+        handler.path, handler.rfile = "/api/comfort", io.BytesIO(body)
+        handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+        sent = []
+        with mock.patch.object(frame_host, "run_ssh", return_value=failed), \
+                mock.patch.object(s.Handler, "local_request", return_value=True), \
+                mock.patch.object(frame_telemetry, "diagnostic") as diagnostic, \
+                mock.patch.object(s.Handler, "send_error_json", lambda self, m, st, *a: sent.append(m)), \
+                mock.patch.object(s.Handler, "send_json", lambda self, d, *a: sent.append(d)):
+            handler.do_POST()
+        diagnostic.assert_not_called()
+        self.assertIn("ssh_dispatch_run_fatal", sent[0])
 
     def test_other_errors_pass_through(self):
         for raw in ("bad Flatpak app ID", "error: No remote refs found for 'org.example.App'",

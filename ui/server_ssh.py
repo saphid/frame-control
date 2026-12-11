@@ -338,6 +338,7 @@ UNREACHABLE = [
      "answering at its address. Check the new key on the Devices tab before trusting it."),
     (re.compile(r"kex_exchange_identification|Connection closed by .* port \d+|Connection reset by .* port \d+|"
                 r"Connection to \S+ closed by remote host|client_loop: send disconnect:|"
+                r"ssh_dispatch_run_fatal: Connection to \S+ port \d+: |"
                 r"close - IO is still pending on closed socket"),
      "The connection to the Frame dropped. Try again."),
 ]

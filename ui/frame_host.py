@@ -44,6 +44,8 @@ class HostError(RuntimeError):
 SSH_LINK_FAILED = re.compile(r"^(?:ssh: connect to host |ssh: Could not resolve hostname |banner exchange: |"
                              r"kex_exchange_identification: |mux_client_\w+: |client_loop: |"
                              r"Connection (?:closed|reset) by \S+ port \d+|Connection to \S+ closed by remote host\.|"
+                             # ssh's transport died mid-session (Windows: "Connection aborted")
+                             r"ssh_dispatch_run_fatal: Connection to \S+ port \d+: |"
                              r"close - IO is still pending on closed socket\.|"
                              r"Connection timed out during banner exchange|Host key verification failed\.|"
                              r"No \S+ host key is known for |[^\n@:]{1,64}@\S+: Permission denied \()",
