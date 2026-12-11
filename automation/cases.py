@@ -100,7 +100,7 @@ PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
 JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
 ADVERBS = {'still', 'now', 'currently', 'also', 'just', 'stuck', 'and', 'but', 'keeps', 'kept', 'always', 'often',
            'sometimes', 'randomly', 'constantly'}
-SELF_WORDS = {'i', 'we', 'im', "i'm", 'the', 'my', 'a', 'an', 'fc', 'app', 'frame', 'control'}
+SELF_WORDS = {'i', 'we', 'im', "i'm", 'the', 'my', 'a', 'an', 'fc', 'app'}
 VERBS = {'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
          'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works', 'worked',
          'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'errors'}
@@ -111,12 +111,24 @@ OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'b
                 'wivrn', 'quest', 'openxr', 'vulkan', 'gpu', 'nvidia', 'amd', 'intel', 'controller', 'browser'}
 
 
+def _clause_words(text):
+    """Words of a clause, with "Frame Control" folded into one app word ("FC"): a bare "frame"
+    is the Steam Frame headset, not the app."""
+    words = re.findall(r"[A-Za-z][A-Za-z0-9']*", text)
+    out = []
+    for w in words:
+        if out and out[-1].lower() == 'frame' and w.lower() == 'control':
+            out[-1] = 'FC'
+        else:
+            out.append(w)
+    return out
+
+
 def _names_a_product(words):
     """Whether a clause names a product other than Frame Control: a mixed-case name (SteamVR,
     WiVRn), a known other owner, or a capitalised word that does not start the clause."""
     for i, w in enumerate(words):
-        if w in ('I', 'Frame', 'Control', 'FC') and not (w == 'Frame' and i + 1 < len(words)
-                                                           and words[i + 1] != 'Control'):
+        if w in ('I', 'FC'):
             continue
         if any(ch.isupper() for ch in w[1:]) or w.lower() in OTHER_OWNERS or (w[0].isupper() and i > 0):
             return True
@@ -132,10 +144,16 @@ def _ours(text, m):
     the app's own name, articles and one failure verb. Nothing after it may name another
     product ("1.0.2 of ALVR")."""
     line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-    clause = re.split(r'[.!?;]\s|\(', line)[-1]   # not at commas: "SteamVR, version 1.2.3" is SteamVR's
+    parts = re.split(r'[.!?;]\s|\(', line)   # not at commas: "SteamVR, version 1.2.3" is SteamVR's
+    clause = parts[-1]
     if '|' in clause:
         return False
-    words = re.findall(r"[A-Za-z][A-Za-z0-9']*", clause)
+    if len(parts) > 1 and line.rstrip().rfind('(') > -1 and line.rfind('(') > max(line.rfind('. '), line.rfind('; ')):
+        # A bracket right after a product is that product's: "Steam Link (version 1.3.9)".
+        before = _clause_words(line[:line.rfind('(')])[-3:]
+        if before and _names_a_product(before):
+            return False
+    words = _clause_words(clause)
     if not words or words[-1].lower() not in NEUTRAL:
         return False
     while words and words[-1].lower() in LABEL_WORDS:
@@ -164,7 +182,9 @@ def _ours(text, m):
                 return False
     elif words and words[-1].lower() not in JOINERS:
         return False
-    return not re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?[A-Z]', text[m.end():])
+    after = re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?([A-Za-z][\w.-]*)', text[m.end():])
+    # "1.0.2 of ALVR", "version 1.0.4 of steamvr": the version belongs to what follows.
+    return not (after and (after.group(1)[0].isupper() or after.group(1).lower() in OTHER_OWNERS))
 
 
 def extract_version(text):
