@@ -23,12 +23,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 REPO = 'saphid/frame-control'
 PROJECT = 343535
 MAX_BODY = 65536
-# A delivery goes to the primary worker model first. The dispatcher may move it once to the
-# fallback model; each worker passes its own route, so only one route can ever use the lease.
 ROUTES = ('primary', 'fallback')
-# The model each route must run on. Effort and service tier are recorded, not enforced: T3
-# webhook runs start at the provider's default options, which the task cannot override.
-ROUTE_MODELS = {'primary': 'gpt-6.1-sol', 'fallback': 'claude-opus-5-5'}
+WORKER_MODEL = 'gpt-6.3-astra'
 SCHEMA = '''CREATE TABLE IF NOT EXISTS reports (
  id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created INTEGER NOT NULL,
  payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
@@ -292,8 +288,8 @@ class Queue:
     def inspect(self, report_id, lease, now=None, route='primary', model=None, effort=None, service_tier=None):
         """Validate the lease and record which model started on it.
 
-        A model other than the route's refuses before anything is recorded, so a wrong-model
-        worker never suppresses the fallback. Effort and service tier are only recorded.
+        Both routes require the same model. A wrong model never suppresses failover.
+        Record the first worker's actual options, including missing values.
         """
         now = int(time.time()) if now is None else now
         for value in (effort, service_tier):
@@ -302,12 +298,11 @@ class Queue:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = self.worker_row(db, report_id, lease, now, route)
-            if model is not None and model != ROUTE_MODELS[route]:
+            if model != WORKER_MODEL:
                 raise ValueError('wrong model for route')
             # The first inspect proves a worker started on this route, so no fallback follows.
             db.execute('UPDATE dispatches SET inspected=COALESCE(inspected,?),'
-                       'worker_model=COALESCE(worker_model,?),worker_effort=COALESCE(worker_effort,?),'
-                       'worker_tier=COALESCE(worker_tier,?) WHERE report_id=?',
+                       'worker_model=?,worker_effort=?,worker_tier=? WHERE report_id=? AND worker_model IS NULL',
                        (now, model, effort, service_tier, report_id))
             worker = db.execute('SELECT worker_model,worker_effort,worker_tier FROM dispatches WHERE report_id=?',
                                 (report_id,)).fetchone()
@@ -650,8 +645,7 @@ def main():
     inspect.add_argument('lease')
     inspect.add_argument('--route', choices=ROUTES, default='primary')
     inspect.add_argument('--model', required=True,
-                         help="this run's live model; must be the route's model (%s)" % ', '.join(
-                             f'{r}: {m}' for r, m in ROUTE_MODELS.items()))
+                         help=f"this run's live model; both routes require {WORKER_MODEL}")
     inspect.add_argument('--effort', help="this run's live reasoning effort; recorded, not enforced")
     inspect.add_argument('--service-tier', help="this run's live service tier; recorded, not enforced")
     context = sub.add_parser('context', help='private retained reports with structural overlap; leads only')
