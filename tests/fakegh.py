@@ -34,6 +34,14 @@ def gh(state_path: Path, args: list) -> int:
         if label not in [lb["name"] for lb in pr["labels"]]:
             pr["labels"].append({"name": label})
         out = [{"name": lb["name"]} for lb in pr["labels"]]
+    elif args[:3] == ["api", "-X", "DELETE"] and "/labels/" in args[3]:
+        num, name = args[3].split("/")[4], args[3].rsplit("/", 1)[-1].replace("%3A", ":")
+        pr = state["prs"][num]
+        pr["labels"] = [lb for lb in pr["labels"] if lb["name"] != name]
+        out = ""
+    elif args[:3] == ["api", "-X", "POST"] and args[3].endswith("/approve"):
+        state.setdefault("approved", []).append(int(args[3].split("/")[-2]))
+        out = ""
     elif args[:1] == ["api"] and "-X" in args:
         path = args[3]
         sha = path.rsplit("/", 1)[-1]
@@ -55,6 +63,8 @@ def gh(state_path: Path, args: list) -> int:
             out = out if page == 1 else []
         elif parts[3] == "pulls":
             out = state["prs"][parts[4]]
+        elif parts[3] == "commits" and len(parts) == 5:
+            out = {"commit": {"committer": {"date": state.get("commit_dates", {}).get(parts[4], "2020-01-01T00:00:00Z")}}}
         elif parts[3] == "commits" and parts[5] == "check-runs":
             page = page_of(path)
             out = {"check_runs": state.get("checks", {}).get(parts[4], []) if page == 1 else []}
@@ -68,8 +78,13 @@ def gh(state_path: Path, args: list) -> int:
                 code, out = 1, "HTTP 502: Bad Gateway"
             else:
                 out = {"commits": state.get("compare", [])}
+        elif parts[3] == "actions" and parts[4] == "runs":  # fork runs waiting for approval
+            head = re.search(r"head_sha=([0-9a-f]+)", path).group(1)
+            out = {"workflow_runs": state.get("waiting_runs", {}).get(head, [])}
         elif parts[3] == "actions":
             out = {"workflow_runs": state.get("release_runs", [])}
+        elif parts[3] == "issues" and len(parts) == 6:  # issue comments
+            out = state.get("issue_comments", {}).get(parts[4], [])
         elif parts[3] == "issues":
             out = state.get("issues", [])
         else:

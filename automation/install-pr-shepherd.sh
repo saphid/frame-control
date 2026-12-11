@@ -39,4 +39,15 @@ if ! gh label list -R saphid/frame-control --limit 200 --json name --jq '.[].nam
   gh label create hold -R saphid/frame-control --color B60205 --description "PR shepherd keeps its hands off this PR"
 fi
 
+# The outside-PR gate labels (Julius's-factory style). Creating labels is the only other repo change.
+existing="$(gh label list -R saphid/frame-control --limit 300 --json name --jq '.[].name')"
+while IFS='|' read -r name color desc; do
+  grep -qx "$name" <<<"$existing" || gh label create "$name" -R saphid/frame-control --color "$color" --description "$desc"
+done <<'LABELS'
+pr:ready|0E8A16|Outside PR: every gate passed; a person decides to merge
+pr:needs-verification|FBCA04|Outside PR: needs a check on a real device
+pr:gate-failed|D93F0B|Outside PR: CI failed or a run-proven review finding
+pr:needs-maintainer|5319E7|Outside PR: risky route, product call or spam; a maintainer decides
+LABELS
+
 echo "Installed the PR shepherd to $DEST and $WORKFLOWS_DIR/frame-pr-shepherd.ts (config ${cfg_sha:0:12})"

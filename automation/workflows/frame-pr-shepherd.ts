@@ -120,7 +120,7 @@ function cleanupRun(runId: string, end: { readonly outcome: string; readonly rea
   ]).pipe(Effect.asVoid);
 }
 
-function guardStep(payload: { prNumber: number; headSha: string }) {
+function guardStep(payload: { prNumber: number; headSha: string }, outside = false) {
   return step(
     "guard",
     { returns: Guard },
@@ -130,6 +130,7 @@ function guardStep(payload: { prNumber: number; headSha: string }) {
       String(payload.prNumber),
       "--head",
       payload.headSha,
+      ...(outside ? ["--outside"] : []),
     ]).pipe(
       Effect.map((g) => ({ held: g.held !== false, retryable: Boolean(g.retryable), reason: String(g.reason ?? "") })),
       Effect.catch((err) => Effect.succeed({ held: true, retryable: true, reason: `guard_unavailable: ${String(err)}`.slice(0, 200) })),
@@ -345,6 +346,123 @@ const shepherdReview = workflow(
   }),
 );
 
+// ---------------- Outside PRs: triage (review + classify + reply draft) and takeover ----------------
+
+const TriageOutput = Schema.Struct({
+  classification: Schema.Literals(["bug_fix", "feature", "docs", "spam"]),
+  verdict: Schema.Literals(["APPROVED", "CHANGES_REQUESTED"]),
+  inspectedSha: Schema.String,
+  openFindings: Schema.Number,
+  findings: Schema.Array(Schema.String),
+  needsDevice: Schema.Boolean,
+  productCall: Schema.Boolean,
+  safeToRunCi: Schema.Boolean,
+  replyDraft: Schema.String,
+  summary: Schema.String,
+});
+
+const TakeoverOutput = Schema.Struct({
+  verdict: Schema.Literals(["OPENED", "FAILED"]),
+  prUrl: Schema.String,
+  reason: Schema.String,
+});
+
+const shepherdTriage = workflow(
+  "frame-shepherd-triage",
+  { version: 1, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  Effect.fn(function* (payload) {
+    if (payload.prUrl) yield* subject(payload.prUrl);
+    yield* title(`Shepherd triage (outside) #${payload.prNumber} @ ${payload.headSha.slice(0, 10)}`);
+    yield* tags(["frame-shepherd", "triage", `pr-${payload.prNumber}`]);
+    const brief = yield* step("read-brief", { returns: Schema.String }, Effect.sync(() => readFileSync(payload.promptPath, "utf8")));
+    const guard = yield* guardStep(payload, true);
+    if (guard.held) {
+      yield* step(
+        "record-held",
+        { returns: Schema.Void },
+        runShepherd(["complete-run", "--run", payload.runId, "--status", "cancelled", "--verdict", "HELD", "--reason", guard.reason]).pipe(Effect.asVoid),
+      );
+      return yield* stop(`triage skipped: ${guard.reason.slice(0, 140)}`);
+    }
+    const { res, providerFailure } = yield* runAgent("triage", payload, {
+      title: `Shepherd triage #${payload.prNumber}: ${payload.prTitle.slice(0, 56)}`,
+      brief,
+      timeout: "45 minutes",
+      returns: TriageOutput,
+    });
+    if (res.outcome === "failed") {
+      yield* step(
+        "record-failure",
+        { returns: Schema.Void },
+        runShepherd([
+          "complete-run", "--run", payload.runId, "--status", "failed", "--reason", res.reason.slice(0, 300),
+          ...(providerFailure ? ["--provider-failure"] : []),
+        ]).pipe(Effect.asVoid),
+      );
+      return yield* stop(`triage failed: ${res.reason.slice(0, 140)}`);
+    }
+    const out = res.value;
+    const recorded = yield* step(
+      "record-triage",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+      Effect.gen(function* () {
+        yield* runShepherd(["record-provider-success"]).pipe(Effect.ignore);
+        const r = yield* runShepherd<{ ok?: boolean; refused?: string }>(
+          ["record-triage", "--pr", String(payload.prNumber), "--json", "-"], 60_000, JSON.stringify(out),
+        );
+        const ok = r.ok !== false;
+        const moved = String(r.refused ?? "").startsWith("head_moved");
+        yield* runShepherd([
+          "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed",
+          "--verdict", ok ? out.verdict : moved ? "HELD" : "INVALID",
+          "--thread-id", res.thread.threadId, "--reason", (ok ? out.summary : `record-triage refused: ${r.refused}`).slice(0, 300),
+        ]);
+        return { ok, detail: String(r.refused ?? out.classification) };
+      }),
+    );
+    yield* title(`Shepherd triage #${payload.prNumber} (${out.verdict}, ${recorded.detail.slice(0, 60)})`);
+    return out;
+  }),
+);
+
+const shepherdTakeover = workflow(
+  "frame-shepherd-takeover",
+  { version: 1, payload: RunPayload, concurrency: 1, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  Effect.fn(function* (payload) {
+    if (payload.prUrl) yield* subject(payload.prUrl);
+    yield* title(`Shepherd takeover of #${payload.prNumber}`);
+    yield* tags(["frame-shepherd", "takeover", `pr-${payload.prNumber}`]);
+    const brief = yield* step("read-brief", { returns: Schema.String }, Effect.sync(() => readFileSync(payload.promptPath, "utf8")));
+    const guard = yield* guardStep(payload, true);
+    if (guard.held) {
+      yield* step(
+        "record-held",
+        { returns: Schema.Void },
+        runShepherd(["complete-run", "--run", payload.runId, "--status", "cancelled", "--verdict", "HELD", "--reason", guard.reason]).pipe(Effect.asVoid),
+      );
+      return yield* stop(`takeover skipped: ${guard.reason.slice(0, 140)}`);
+    }
+    const { res, providerFailure } = yield* runAgent("takeover", payload, {
+      title: `Shepherd takeover #${payload.prNumber}: ${payload.prTitle.slice(0, 56)}`,
+      brief,
+      timeout: "60 minutes",
+      returns: TakeoverOutput,
+    });
+    const ok = res.outcome === "done" && res.value.verdict === "OPENED";
+    yield* step(
+      "record-outcome",
+      { returns: Schema.Void },
+      runShepherd([
+        "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed",
+        "--verdict", res.outcome === "done" ? res.value.verdict : "FAILED",
+        "--reason", (res.outcome === "done" ? `${res.value.prUrl} ${res.value.reason}` : res.reason).slice(0, 300),
+        ...(res.outcome === "failed" && providerFailure ? ["--provider-failure"] : []),
+      ]).pipe(Effect.asVoid),
+    );
+    return ok ? res.value : yield* stop("takeover did not open a PR");
+  }),
+);
+
 // ---------------- Zero-model dispatcher ----------------
 
 const TickAction = Schema.Struct({
@@ -445,14 +563,21 @@ const shepherdDispatch = workflow(
             done.push(`cancel:${act.run_id}`);
             continue;
           }
-          const target = act.action === "dispatch_repair" ? shepherdRepair : act.action === "dispatch_review" ? shepherdReview : null;
+          const targets: Record<string, typeof shepherdRepair> = {
+            dispatch_repair: shepherdRepair,
+            dispatch_review: shepherdReview,
+            dispatch_triage: shepherdTriage,
+            dispatch_takeover: shepherdTakeover,
+          };
+          const target = targets[act.action] ?? null;
+          const outside = act.action === "dispatch_triage" || act.action === "dispatch_takeover";
           if (!target) {
             // e.g. dispatch_fix before the stage-4 workflow exists: release the reservation, start nothing.
             yield* runShepherd(["complete-run", "--run", act.run_id, "--status", "cancelled", "--verdict", "HELD", "--reason", `no workflow for ${act.action}`]).pipe(Effect.ignore);
             continue;
           }
           // A person may have stepped in since the tick planned this; never start it then.
-          const guard = yield* runShepherd<{ held?: boolean; reason?: string }>(["guard", "--pr", String(act.pr_number), "--head", act.head_sha]).pipe(
+          const guard = yield* runShepherd<{ held?: boolean; reason?: string }>(["guard", "--pr", String(act.pr_number), "--head", act.head_sha, ...(outside ? ["--outside"] : [])]).pipe(
             Effect.catch((err) => Effect.succeed({ held: true, reason: `guard_unavailable: ${String(err)}` })),
           );
           if (guard.held !== false) {
@@ -488,4 +613,4 @@ const shepherdDispatch = workflow(
   }),
 );
 
-export default [shepherdDispatch, shepherdRepair, shepherdReview, shepherdPauseNotice];
+export default [shepherdDispatch, shepherdRepair, shepherdReview, shepherdTriage, shepherdTakeover, shepherdPauseNotice];

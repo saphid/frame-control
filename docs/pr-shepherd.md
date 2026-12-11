@@ -4,9 +4,9 @@ The PR shepherd looks after the pull requests that our worker threads open in `s
 
 - a failed check or a merge conflict starts a repair run;
 - green checks with no review verdict on the head start an independent review run;
-- a reviewed, green head goes into one `HANDBACK: ready-to-land` message to the PM.
+- a reviewed, green head is landed by the landing policy below: a low-risk PR is merged by the controller itself (after the rollout week), and a risky PR goes to the PM in one `HANDBACK: ready-to-land` message.
 
-When a release tag's CI finishes, it starts the release qualifier at once. It never merges by itself.
+When a release tag's CI finishes, it starts the release qualifier at once. Outside contributors' PRs go through a separate triage lane and are never merged or pushed to by the shepherd. No agent ever merges: merging is controller code.
 
 It follows the design of PR Hunter (Alex's T3 Code workflow): a dispatcher with no model runs every 2 minutes, a deterministic controller reads GitHub and decides, and agent runs start only when something needs doing.
 
@@ -16,20 +16,22 @@ It follows the design of PR Hunter (Alex's T3 Code workflow): a dispatcher with 
 | --- | --- |
 | Controller | `automation/frame_pipeline.py`, installed to `~/.local/share/frame-pr-shepherd/` on lxso2 |
 | Workflows | `automation/workflows/frame-pr-shepherd.ts`, installed to `~/.t3/workflows/frame-pr-shepherd.ts` |
-| Run briefs | `automation/shepherd-prompts/repair.md` and `review.md` |
+| Run briefs | `automation/shepherd-prompts/` (`repair.md`, `review.md`, `triage.md`, `takeover.md`) |
 | State | `~/.local/state/frame-control-pipeline/` (`state.sqlite`, `status.md`, `audit.jsonl`). Never in the repo. |
 | Tests | `tests/test_frame_pipeline.py`, with the fake `gh` and `t3` in `tests/fakegh.py` |
 
-The workflow file holds four T3 workflows:
+The workflow file holds six T3 workflows:
 
 - `frame-shepherd-dispatch`: every 2 minutes, one at a time, no model. It runs `frame_pipeline.py tick` and starts the runs the plan names. Each run's key is its run id, so a replayed tick never starts a run twice.
 - `frame-shepherd-repair`: one Claude Opus 5.5 thread in a fresh worktree of the Frame Control project. It fixes a failed check, a merge conflict, or the findings of a review. It pushes through the guarded push and ends with "checks pending on new head".
 - `frame-shepherd-review`: one review round under `review-loop` rules, in a fresh Opus 5.5 thread. That thread is never the author's or a repair's thread. Only findings that a run proves count. The controller, not the agent, turns the typed verdict into the `frame-control/verified` status on the exact head the reviewer inspected.
+- `frame-shepherd-triage`: for an outside contributor's PR, one fresh Opus 5.5 thread per head. It reviews the PR under `review-loop` rules, runs the PR's code only in a network-less container, classifies the PR, and drafts a reply (see Outside contributors).
+- `frame-shepherd-takeover`: off by default. It opens our own `factory/pr-N` PR that supersedes a stalled outside PR.
 - `frame-shepherd-pause-notice`: one Resume / Keep paused question when the shepherd pauses. No answer in 24 hours means it stays paused.
 
 ## What a tick decides
 
-Only open PRs authored by `saphid` from a branch in this repo, based on `main`, are in scope. PRs from other people are never repaired, reviewed or merged; the shepherd only adds the `ai-review` label to them (see Greptile below).
+Worker PRs (authored by `saphid`, from a branch in this repo, based on `main`) go through the table below. PRs from other people or from forks go through the outside-contributor lane instead. A `saphid` PR stacked on another branch is not shepherded; it gets only the `ai-review` label, and only for a risky route.
 
 | Decision | When | What happens |
 | --- | --- | --- |
@@ -43,15 +45,46 @@ Only open PRs authored by `saphid` from a branch in this repo, based on `main`, 
 | `awaiting_verdict` | every check is green, there is no `frame-control/verified` status on this head yet, and the head turned green less than 10 minutes ago | nothing yet; the worker can still record its own `review-loop` verdict |
 | `review` | green, no verdict, and the 10 minutes have passed (at once on a head that a shepherd repair pushed) | one independent review run, at most 3 rounds per PR |
 | `repair` (`review_findings`) | the verdict on this head requests changes | one repair run with the reviewer's findings and commands. Its new head gets the next review round, which looks only at what changed. Review fixes don't use the 3 CI repair attempts. |
-| `ready` | every check is green with no cancelled attempt, and `frame-control/verified` is `success` on this exact head | part of the next `HANDBACK: ready-to-land` message |
+| `ready` | every check is green with no cancelled attempt, and `frame-control/verified` is `success` on this exact head | landed by the landing policy: an automatic merge for low risk (after the rollout), else part of the next `HANDBACK: ready-to-land` message |
+| `auto_merged` | ready, low risk, `auto_merge_low_risk` on, cleanly mergeable, and main is green after the last automated merge | the controller merged it with `--match-head-commit` (one per tick) |
 | `paused` | automation is paused | nothing |
 | `lane_held` | the Opus 5.5 lane hit its quota or rate limit | nothing until the reset time |
 
 "Every check" means every latest check run and commit status on the head commit (the repo has no branch protection, so there is no smaller "required" list). The `checks` workflow must be among them.
 
-## Ready to land (ask-to-land mode)
+## Landing policy
 
-When new PRs become ready, the shepherd sends one message to the PM thread for the batch. The message lists each PR with its full head SHA and the command to land it. Like every shepherd message to the PM, it ends with exactly one `HANDBACK:` line, which is the PM's wake protocol:
+Alex's decision (11 Dec): "Low risk PRs from us should merge without asking me, from others should be triaged like Julius's tool does."
+
+**Route map.** `ROUTE_RISKY` and `ROUTE_LOW` in `frame_pipeline.py` map path globs to a route. A PR is risky if any file it touches, including a rename's old path, is risky or unmapped. A test in `tests/test_frame_pipeline.py` fails in CI if any tracked path in the repo maps to neither route, so a new folder forces a decision.
+
+- **Risky:**
+  - the updater (`app/updater*`);
+  - release, publish and smoke scripts (`scripts/*release*`, `scripts/publish-*`, `scripts/*frame-smoke*`);
+  - `.github/**`, `.greptile/**`, `automation/**`;
+  - agent config (`.claude/**`, `AGENTS.md`);
+  - telemetry and privacy (`ui/frame_telemetry.py`, `docs/privacy*.md`);
+  - signing and installer config: `app/package.json` and its lockfile (electron-builder config and signing identity), `app/build/**`, the installer-payload checks, `ui/frame_apk_sign.py`, the Android gradle and upload files, and iOS `project.yml`, the Xcode project and the TestFlight scripts;
+  - `site/functions/**`.
+- **Low:** everything else under the known top-level folders, plus the root docs.
+
+On 11 Dec this map put 83 of 2,909 tracked paths in risky and the rest in low. Beyond the PM's list, I added `scripts/*frame-smoke*` (it also covers `verify-frame-smoke-result.py`), `.claude/**` and `AGENTS.md` (they steer the agents), and the Android gradle wrapper and requirements files (supply chain).
+
+**Low-risk worker PRs** are merged by the controller itself, never by an agent, when all of these hold:
+- every check on the exact head is green with no cancelled attempt;
+- the independent Opus 5.5 verdict (`frame-control/verified`) is on that head;
+- the PR is cleanly mergeable into `main`;
+- it has no `hold` label, and the shepherd is not paused.
+
+It merges one PR per tick, and the next waits until `main`'s checks on the previous merge commit are green. A red `main` after an automated merge pauses everything.
+
+**Risky worker PRs** are never merged automatically. They go to the PM in the ready batch.
+
+**Rollout:** `auto_merge_low_risk` is `false` for the first 7 days (until 18 Dec 2026), so low-risk PRs also go to the PM in the batch, marked `(low)`. To switch on automatic merging, set `"auto_merge_low_risk": true` in `~/.local/share/frame-pr-shepherd/config.json`. That is a one-line change, picked up on the next tick.
+
+## Ready to land
+
+When new PRs are ready for the PM, the shepherd sends one message to the PM thread for the batch. The message lists each PR with its full head SHA and the command to land it. Like every shepherd message to the PM, it ends with exactly one `HANDBACK:` line, which is the PM's wake protocol:
 
 ```text
 HANDBACK: ready-to-land — https://github.com/saphid/frame-control/pull/956, head 842b7665…; https://github.com/saphid/frame-control/pull/958, head … — proof: every check green with no cancelled attempt and a frame-control/verified success status on each exact head (python3 …/frame_pipeline.py status)
@@ -66,6 +99,33 @@ python3 ~/.local/share/frame-pr-shepherd/frame_pipeline.py land --pr 956 --head 
 ```
 
 `land` checks everything again live and then runs `gh pr merge --merge --match-head-commit <sha>`. It refuses when the head moved, a check is not green or was cancelled, the verdict is missing, the PR has `hold`, or automation is paused. No agent ever merges.
+
+## Outside contributors (factory-style triage)
+
+The shepherd never merges an outside PR, never pushes to one, and never comments on one. For each new head of an open, non-draft outside PR without `hold`, it does the following:
+
+1. **Label:** it adds `ai-review` once, so Greptile reviews the PR (advisory).
+2. **Triage run:** a fresh Opus 5.5 thread reviews the head under `review-loop` rules, so only run-proven findings count, and Greptile's comments are leads. The thread runs the PR's code only in a `docker run --network none` container. It classes the PR as `bug_fix`, `feature`, `docs` or `spam`, and says whether it needs a real device, needs a product call, and is safe to run CI on. It also drafts a reply to the contributor. `record-triage` stores the result for that exact head.
+3. **CI:** a fork PR's workflow runs wait for a maintainer's approval. The shepherd approves the waiting runs only when the triage says the code is safe to run, the PR isn't spam, and it changes nothing under `.github/`.
+4. **Gate label:** exactly one gate label is set for the head, taken from the first rule that applies:
+
+   | Rule | Gate label |
+   | --- | --- |
+   | spam, a risky route, a product call, or no CI on the head and none waiting for approval | `pr:needs-maintainer` |
+   | failed CI, or a run-proven finding | `pr:gate-failed` |
+   | it needs a real device | `pr:needs-verification` |
+   | none of the above, with green CI and an approved review | `pr:ready` |
+
+   A new head clears the old gate label.
+5. **PM message:** one message per head and gate. It holds the class, the findings and the reply draft. It ends with `HANDBACK: ready-to-land — …` for `pr:ready`; a person then merges the PR with `gh pr merge N --match-head-commit SHA`. Every other gate ends with `HANDBACK: blocked — review and post the reply draft …`. The PM posts the reply.
+
+**Takeover** (`outside.takeover`, off by default) covers a PR whose gate is `pr:gate-failed` and whose contributor has been quiet for 14 days since the PM was asked to post the requested change (no new commit and no comment from them). The shepherd starts one takeover run, which:
+- makes our own branch, `factory/pr-N`, from `main`;
+- keeps the contributor's commits and authorship, and fixes the run-proven findings;
+- pushes only through `takeover-push` (a new branch only, never theirs, never with force);
+- opens a PR whose body starts "Supersedes <link>".
+
+That PR then goes through the normal worker lanes.
 
 ## Review verdicts
 

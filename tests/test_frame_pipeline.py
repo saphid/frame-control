@@ -48,6 +48,8 @@ class ShepherdTest(unittest.TestCase):
         prompts.mkdir()
         (prompts / "repair.md").write_text("repair #{pr_number} @ {head_sha} attempt {attempt}\n{findings}", encoding="utf-8")
         (prompts / "review.md").write_text("review #{pr_number} @ {head_sha} round {round}", encoding="utf-8")
+        (prompts / "triage.md").write_text("triage #{pr_number} @ {head_sha}\n{greptile_leads}", encoding="utf-8")
+        (prompts / "takeover.md").write_text("takeover #{pr_number} @ {head_sha}", encoding="utf-8")
         cfg = fp.load_config(None)
         cfg.update({"state_dir": str(self.tmp / "state"), "prompts_dir": str(prompts),
                     "gh_cmd": [sys.executable, FAKE, "gh", str(self.state)],
@@ -175,12 +177,12 @@ class ShepherdTest(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.messages()), 1)
         last = self.messages()[0].rstrip("\n").splitlines()[-1]
-        self.assertTrue(last.startswith(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/905, head {SHA_A} — proof:"), last)
+        self.assertTrue(last.startswith(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/905, head {SHA_A} (low) — proof:"), last)
         self.assertIn(f"land --pr 905 --head {SHA_A}", self.messages()[0])
         self.add_pr(906, SHA_B, GREEN, verified=True)
         self.tick()
         self.assertEqual(len(self.messages()), 2)
-        self.assertIn(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/906, head {SHA_B} — proof:", self.messages()[1])
+        self.assertIn(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/906, head {SHA_B} (low) — proof:", self.messages()[1])
         self.assertNotIn("#905", self.messages()[1])  # never announced twice for the same head
         self.assertEqual(self.merge_calls(), [])  # ask-to-land: never merges by itself
 
@@ -258,14 +260,15 @@ class ShepherdTest(unittest.TestCase):
             self.sh.land(914, SHA_A)
         self.assertEqual(self.decision(self.tick(), 914), "repair")
 
-    def test_outside_contributor_prs_are_untouched(self):
+    def test_outside_prs_get_triage_never_a_worker_lane(self):
         self.add_pr(676, SHA_A, FAILED, author="someone-else")
         self.add_pr(915, SHA_B, FAILED, head_repo="someone-else/frame-control")
         plan = self.tick()
-        self.assertEqual(plan["decisions"], {})
-        self.assertEqual(plan["actions"], [])
+        self.assertEqual(plan["decisions"], {})  # no repair, no worker review, never ready-to-land as ours
+        self.assertEqual(sorted(a["action"] for a in plan["actions"]), ["dispatch_triage", "dispatch_triage"])
         with self.assertRaises(fp.Refused):
             self.sh.land(676, SHA_A)
+        self.assertEqual(self.sh.guarded_push(676, str(self.tmp), "main", SHA_A)["pushed"], False)
 
     def test_draft_prs_wait(self):
         self.add_pr(916, SHA_A, FAILED, draft=True)
@@ -397,7 +400,7 @@ class ShepherdTest(unittest.TestCase):
         self.assertIn({"name": "ai-review"}, prs["676"]["labels"])
         self.assertEqual(prs["951"]["labels"], [])  # routine worker PR: no credits spent
         self.assertNotIn({"name": "ai-review"}, prs["677"]["labels"])  # hold is respected
-        self.assertEqual(plan["actions"], [])  # the outside PR gets the label and nothing else
+        self.assertEqual([a["action"] for a in plan["actions"]], ["dispatch_triage"])  # outside: label + triage
         self.load()
         self.gh_state["prs"]["950"]["labels"] = []  # a person takes it off
         self.save()
@@ -501,6 +504,191 @@ class ShepherdTest(unittest.TestCase):
         self.assertIn("route:automation", str(cm.exception))
         self.assertEqual(self.merge_calls(), [])
         self.assertTrue(self.sh.land(960, SHA_A, confirm_route="automation")["merged"])
+
+    # ---- landing policy: route map and low-risk auto-merge ----
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_route_map_covers_every_tracked_path(self):
+        out = subprocess.run(["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True)
+        files = out.stdout.split()
+        if out.returncode != 0 or not files:
+            self.skipTest("not a git checkout")
+        unmapped = [f for f in files if fp.route_of(f) not in ("low", "risky")]
+        self.assertEqual(unmapped, [], "map these paths in ROUTE_RISKY or ROUTE_LOW")
+        for path, route in (("app/updater.js", "risky"), ("scripts/publish-release.sh", "risky"),
+                            ("scripts/verify-frame-smoke-result.py", "risky"), (".github/workflows/checks.yml", "risky"),
+                            (".greptile/config.json", "risky"), ("automation/bug_intake.py", "risky"),
+                            ("ui/frame_telemetry.py", "risky"), ("docs/privacy-android.md", "risky"),
+                            ("app/package.json", "risky"), ("site/functions/api/feedback.js", "risky"),
+                            ("ui/frame_server.py", "low"), ("app/main.js", "low"), ("docs/apks.md", "low"),
+                            ("tests/test_frame_pipeline.py", "low"), ("newdir/x.py", "unknown")):
+            self.assertEqual(fp.route_of(path), route, path)
+        self.assertEqual(fp.pr_route(["docs/a.md", "newdir/x.py"]), ("risky", ["newdir/x.py"]))
+
+    def ready_pr(self, num, sha, files):
+        self.add_pr(num, sha, GREEN, verified=True)
+        self.load()
+        self.gh_state.setdefault("files", {})[str(num)] = files
+        self.save()
+
+    def test_low_risk_waits_for_the_pm_during_rollout(self):
+        self.ready_pr(970, SHA_A, ["ui/x.py"])
+        plan = self.tick()
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(plan["notified"], [970])
+        self.assertIn(f"pull/970, head {SHA_A} (low)", self.messages()[0].splitlines()[-1])
+
+    def test_low_risk_auto_merges_risky_goes_to_the_pm(self):
+        self.sh.cfg["auto_merge_low_risk"] = True
+        self.ready_pr(971, SHA_A, ["ui/x.py", "docs/y.md"])
+        self.ready_pr(972, SHA_B, ["app/updater.js"])
+        plan = self.tick()
+        self.assertEqual(plan["auto_merged"], [971])
+        self.assertEqual(self.merge_calls(), [["pr", "merge", "971", "-R", REPO, "--merge", "--match-head-commit", SHA_A]])
+        self.assertEqual(plan["notified"], [972])
+        self.assertIn("risky: app/updater.js", self.messages()[0])
+
+    def test_auto_merge_one_at_a_time_and_main_green_first(self):
+        self.sh.cfg["auto_merge_low_risk"] = True
+        self.ready_pr(973, SHA_A, ["ui/x.py"])
+        self.ready_pr(974, SHA_B, ["ui/y.py"])
+        self.assertEqual(self.tick()["auto_merged"], [973])
+        plan = self.tick()  # main's checks on the merge commit have not reported yet
+        self.assertNotIn("auto_merged", plan)
+        self.assertEqual(len(self.merge_calls()), 1)
+        self.assertEqual(self.messages(), [])  # low risk is never handed to the PM while auto-merge is on
+        self.load()
+        self.gh_state["checks"]["m" * 40] = GREEN
+        self.save()
+        self.assertEqual(self.tick()["auto_merged"], [974])
+
+    def test_auto_merge_needs_a_clean_merge(self):
+        self.sh.cfg["auto_merge_low_risk"] = True
+        self.ready_pr(975, SHA_A, ["ui/x.py"])
+        self.load()
+        self.gh_state["prs"]["975"]["mergeable_state"] = "blocked"
+        self.save()
+        plan = self.tick()
+        self.assertEqual(self.merge_calls(), [])
+        self.assertTrue(any("not cleanly mergeable" in r for r in plan["blocked_reasons"]))
+
+    # ---- outside contributors: factory-style triage ----
+    def triage(self, head, verdict="APPROVED", **kw):
+        return {"inspectedSha": head, "verdict": verdict, "classification": "bug_fix", "openFindings": 0, "findings": [],
+                "needsDevice": False, "productCall": False, "safeToRunCi": True, "replyDraft": "Thanks!", "summary": "ran tests", **kw}
+
+    def outside_pr(self, num, sha, checks, files=("ui/x.py",)):
+        self.add_pr(num, sha, checks, author="someone-else", head_repo="someone-else/frame-control")
+        self.load()
+        self.gh_state.setdefault("files", {})[str(num)] = list(files)
+        self.save()
+
+    def run_triage(self, num, head, **kw):
+        plan = self.tick()
+        act = [a for a in plan["actions"] if a["action"] == "dispatch_triage" and a["pr_number"] == num][0]
+        self.sh.record_dispatch(act["run_id"], "wf-t")
+        self.sh.record_triage(num, self.triage(head, **kw))
+        self.sh.complete_run(act["run_id"], "completed", kw.get("verdict", "APPROVED"))
+        return act
+
+    def labels_of(self, num):
+        return [lb["name"] for lb in self.load()["prs"][str(num)]["labels"]]
+
+    def test_outside_pr_triage_once_per_head_then_ready_gate(self):
+        self.outside_pr(980, SHA_A, GREEN)
+        act = self.run_triage(980, SHA_A)
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"triage #980 @ {SHA_A}\n(none on this head)")
+        plan = self.tick()
+        self.assertEqual(plan["outside"]["980"]["gate"], "pr:ready")
+        self.assertEqual([a for a in plan["actions"] if a["action"] == "dispatch_triage"], [])  # once per head
+        self.assertIn("pr:ready", self.labels_of(980))
+        msg = self.messages()[-1]
+        self.assertIn("Reply draft for the contributor", msg)
+        self.assertIn("Thanks!", msg)
+        self.assertTrue(msg.splitlines()[-1].startswith(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/980, head {SHA_A} (outside PR"))
+        self.tick()
+        self.assertEqual(len(self.messages()), 1)
+        self.assertEqual(self.merge_calls(), [])  # never merged by the shepherd
+        self.outside_pr(980, SHA_B, PENDING)  # the contributor pushes: a new head gets a new triage
+        plan = self.tick()
+        self.assertNotIn("pr:ready", self.labels_of(980))
+        self.assertEqual([a["head_sha"] for a in plan["actions"] if a["action"] == "dispatch_triage"], [SHA_B])
+
+    def test_outside_gates(self):
+        green, failed = fp.summarize_checks([run("checks")], [], ["checks"], []), fp.summarize_checks([run("checks", conclusion="failure")], [], ["checks"], [])
+        pending = fp.summarize_checks([run("checks", status="queued")], [], ["checks"], [])
+        t = {"classification": "bug_fix", "verdict": "APPROVED", "open_findings": 0, "needs_device": 0, "product_call": 0}
+        cases = [
+            (None, green, "low", False, None),
+            ({**t, "classification": "spam"}, green, "low", False, "pr:needs-maintainer"),
+            (t, green, "risky", False, "pr:needs-maintainer"),
+            ({**t, "product_call": 1}, green, "low", False, "pr:needs-maintainer"),
+            (t, failed, "low", False, "pr:gate-failed"),
+            ({**t, "verdict": "CHANGES_REQUESTED", "open_findings": 1}, green, "low", False, "pr:gate-failed"),
+            (t, pending, "low", False, None),
+            (t, fp.summarize_checks([], [], ["checks"], []), "low", True, "pr:needs-maintainer"),
+            ({**t, "needs_device": 1}, green, "low", False, "pr:needs-verification"),
+            (t, green, "low", False, "pr:ready"),
+        ]
+        for tri, checks, route, missing, want in cases:
+            self.assertEqual(fp.outside_gate(tri, checks, route, missing)[0], want, (tri, route, missing))
+
+    def test_outside_gate_failed_asks_pm_to_post_the_reply(self):
+        self.outside_pr(981, SHA_A, GREEN)
+        self.run_triage(981, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["python3 x.py printed 3, needs 2"],
+                        replyDraft="Thanks! One thing: python3 x.py printed 3.")
+        self.tick()
+        self.assertEqual([g for g in self.labels_of(981) if g.startswith("pr:")], ["pr:gate-failed"])
+        last = self.messages()[-1].splitlines()[-1]
+        self.assertTrue(last.startswith(f"HANDBACK: blocked — review and post the reply draft for https://github.com/{REPO}/pull/981 (pr:gate-failed"), last)
+        self.assertFalse(any(c[:2] == ["pr", "comment"] or "/comments" in " ".join(c) and "POST" in c for c in self.load()["calls"]))
+
+    def test_fork_ci_is_approved_only_when_the_review_says_it_is_safe(self):
+        self.outside_pr(982, SHA_A, [])
+        self.outside_pr(983, SHA_B, [], files=[".github/workflows/checks.yml"])
+        self.load()
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 501}], SHA_B: [{"id": 502}]}
+        self.save()
+        self.tick()  # dispatches both triages; nothing approved before a review
+        self.assertEqual(self.load().get("approved"), None)
+        for num, head in ((982, SHA_A), (983, SHA_B)):
+            run_id = [r["id"] for r in self.sh.status()["live_runs"] if r["pr_number"] == num][0]
+            self.sh.record_triage(num, self.triage(head))
+            self.sh.complete_run(run_id, "completed", "APPROVED")
+        self.tick()
+        self.assertEqual(self.load()["approved"], [501])  # never for a PR that changes CI itself
+
+    def test_takeover_is_off_by_default_and_on_after_a_stall(self):
+        self.outside_pr(984, SHA_A, GREEN)
+        self.run_triage(984, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"])
+        self.tick()
+        with self.sh.db() as conn:  # the PM was asked 15 days ago; the contributor has been quiet since
+            conn.execute("UPDATE notifications SET sent_at = sent_at - 15 * 86400 WHERE key LIKE 'outside:984:%'")
+        self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
+        self.sh.cfg["outside"]["takeover"] = True
+        acts = [a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"]
+        self.assertEqual([(a["pr_number"], a["branch"]) for a in acts], [(984, "factory/pr-984")])
+        self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])  # once
+        self.assertFalse(self.sh.takeover_push(985, str(self.tmp))["pushed"])
+
+    def test_contributor_activity_blocks_takeover(self):
+        self.sh.cfg["outside"]["takeover"] = True
+        self.outside_pr(986, SHA_A, GREEN)
+        self.run_triage(986, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"])
+        self.tick()
+        with self.sh.db() as conn:
+            conn.execute("UPDATE notifications SET sent_at = sent_at - 15 * 86400 WHERE key LIKE 'outside:986:%'")
+        self.load()
+        self.gh_state["issue_comments"] = {"986": [{"user": {"login": "someone-else"}, "created_at": fp.iso(fp.now_ts() - 86400)}]}
+        self.save()
+        self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
+
+    def test_record_triage_refuses_a_moved_head_and_worker_prs(self):
+        self.outside_pr(987, SHA_B, GREEN)
+        with self.assertRaises(fp.Refused):
+            self.sh.record_triage(987, self.triage(SHA_A))
+        self.add_pr(988, SHA_A, GREEN)
+        with self.assertRaises(fp.Refused):
+            self.sh.record_triage(988, self.triage(SHA_A))
 
     # ---- release tags ----
     def release_run(self, run_id, tag, status="completed", conclusion="success"):

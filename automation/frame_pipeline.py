@@ -74,16 +74,81 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "fix_lane": {"enabled": False, "label": "agent:fix", "route_prefix": "route:"},
     # Greptile is an advisory AI reviewer. It reviews only PRs with this label, posts no status check,
     # and is never waited on. Its comments on the current head go to the Opus reviewer as leads.
-    "ai_review": {
-        "label": "ai-review",
-        "bot_login_contains": "greptile",
-        "risky_paths": ["app/updater*", "scripts/*release*", "scripts/*publish*", ".github/workflows/*",
-                        "automation/*", "*telemetry*", "*privacy*", ".greptile/*"],
-    },
+    # Risky-route PRs (ROUTE_RISKY) and outside contributors' PRs get this label.
+    "ai_review": {"label": "ai-review", "bot_login_contains": "greptile"},
     # Greptile reads its config from the PR's own branch, so a PR that edits it needs the PM's explicit
     # yes: `land` refuses it without --confirm-route automation.
     "route_automation_paths": [".greptile/*"],
+    # Landing policy (Alex, 11 Dec): low-risk worker PRs merge without asking, risky ones go to the PM.
+    # Rollout: false for the first 7 days (to 18 Dec 2026), so low-risk PRs also go to the PM as a
+    # batch. Then flip this one line to true and the controller merges them itself.
+    "auto_merge_low_risk": False,
+    # Outside contributors' PRs: triage only (never merge, never push to them).
+    "outside": {
+        "enabled": True,
+        # Supersede a sensible but stalled PR with our own factory/pr-N branch. Off by default.
+        "takeover": False,
+        "takeover_stall_days": 14,
+    },
 }
+
+# Route map: path globs (fnmatch, so * also crosses /) → route. Risky wins over low. A path that
+# matches neither is "unknown" and routes as risky; a test fails until every tracked path is mapped.
+ROUTE_RISKY = [
+    "app/updater*",                                                           # the auto-updater
+    "scripts/*release*", "scripts/publish-*", "scripts/*frame-smoke*",       # release, publish, smoke gates
+    ".github/*", ".greptile/*", "automation/*", ".claude/*", "AGENTS.md",     # CI, review and agent config
+    "ui/frame_telemetry.py", "docs/privacy*.md",                              # telemetry and privacy
+    "app/package.json", "app/package-lock.json", "app/build/*",               # desktop installer build + signing
+    "scripts/check-mac-installer-payload.sh", "scripts/check-appimage-launch.py", "ui/frame_apk_sign.py",
+    "android/build.gradle", "android/app/build.gradle", "android/settings.gradle", "android/gradle.properties",
+    "android/gradle/*", "android/scripts/*",                                  # Android signing + upload
+    "ios/project.yml", "ios/*.xcodeproj/*", "ios/scripts/*",                  # iOS signing + TestFlight
+    "site/functions/*",                                                       # server-side site code
+]
+ROUTE_LOW = [
+    "android/*", "apk-catalog/*", "app/*", "bench/*", "compat-db/*", "desktop/*", "docs/*", "examples/*",
+    "frame/*", "ios/*", "mac/*", "scripts/*", "site/*", "tests/*", "ui/*",
+    "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md", ".gitignore", ".gitattributes",
+]
+OUTSIDE_KINDS = ("triage", "takeover")
+GATE_LABELS = ["pr:ready", "pr:needs-verification", "pr:gate-failed", "pr:needs-maintainer"]
+
+
+def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route: str, ci_missing: bool) -> Tuple[Optional[str], str]:
+    """The factory-style gate label for an outside PR's head, or None while it is still being decided."""
+    if not triage:
+        return None, "triage review not done yet"
+    if triage["classification"] == "spam":
+        return "pr:needs-maintainer", "the review classed it as spam; a maintainer decides (the shepherd never closes PRs)"
+    if route != "low":
+        return "pr:needs-maintainer", "it touches a risky route"
+    if triage["product_call"]:
+        return "pr:needs-maintainer", "it needs a product call"
+    if checks["state"] == "failed" or triage["verdict"] == "CHANGES_REQUESTED":
+        return "pr:gate-failed", ("CI failed: " + ", ".join((checks["failed"] + checks["cancelled"])[:4])
+                                  if checks["state"] == "failed" else f"{triage['open_findings']} run-proven finding(s)")
+    if checks["state"] == "pending":
+        if ci_missing:
+            return "pr:needs-maintainer", "no CI ran on this head and none waits for approval"
+        return None, "CI pending"
+    if triage["needs_device"]:
+        return "pr:needs-verification", "it needs a check on a real device"
+    return "pr:ready", "CI green and the independent review approved"
+
+
+def route_of(path: str) -> str:
+    if any(fnmatch.fnmatchcase(path, g) for g in ROUTE_RISKY):
+        return "risky"
+    if any(fnmatch.fnmatchcase(path, g) for g in ROUTE_LOW):
+        return "low"
+    return "unknown"
+
+
+def pr_route(files: List[str]) -> Tuple[str, List[str]]:
+    """("low" | "risky", the files that make it risky). An unknown path counts as risky."""
+    risky = [f for f in files if route_of(f) != "low"]
+    return ("risky" if risky else "low"), risky
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 OK_CONCLUSIONS = {"success", "neutral", "skipped"}
@@ -121,6 +186,10 @@ CREATE TABLE IF NOT EXISTS merges (
 CREATE TABLE IF NOT EXISTS releases (
   tag TEXT NOT NULL, run_key TEXT NOT NULL, sha TEXT, state TEXT NOT NULL, detail TEXT, at INTEGER,
   PRIMARY KEY (tag, run_key));
+CREATE TABLE IF NOT EXISTS triage (
+  pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, classification TEXT, verdict TEXT, open_findings INTEGER,
+  findings TEXT, needs_device INTEGER, product_call INTEGER, safe_to_run_ci INTEGER, reply_draft TEXT,
+  summary TEXT, recorded_at INTEGER, PRIMARY KEY (pr_number, head_sha));
 CREATE TABLE IF NOT EXISTS ai_review_labels (pr_number INTEGER PRIMARY KEY, reason TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS ticks (replay_key TEXT PRIMARY KEY, plan_json TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS provider_health (
@@ -150,7 +219,7 @@ def load_config(path: Optional[str]) -> Dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if path and Path(path).exists():
         user = json.loads(Path(path).read_text(encoding="utf-8"))
-        merged = {k: {**cfg[k], **user.get(k, {})} for k in ("limits", "release", "fix_lane", "ai_review")}
+        merged = {k: {**cfg[k], **user.get(k, {})} for k in ("limits", "release", "fix_lane", "ai_review", "outside")}
         cfg.update(user)
         cfg.update(merged)
     return cfg
@@ -315,14 +384,17 @@ def ready_message(ready: List[Dict[str, Any]], controller: str) -> str:
         return " --confirm-route automation" if p.get("route_automation") else ""
 
     for p in ready:
-        lines.append(f"- #{p['number']} {p['title'][:80]} (head {p['head_sha']})")
+        why = ("low risk" if p.get("route") == "low" else
+               "risky: " + ", ".join((p.get("risky_files") or ["unknown files"])[:3]))
+        lines.append(f"- #{p['number']} {p['title'][:80]} (head {p['head_sha']}; {why})")
         if p.get("route_automation"):
             lines.append(f"  route:automation: it edits {', '.join(p['route_automation'][:3])}, which Greptile reads from "
                          f"the PR's own branch. Land it only with your explicit yes.")
     lines += ["To land one, run on lxso2 (it refuses if the head moved, a check changed, or automation is paused):"]
     for p in ready:
         lines.append(f"  python3 {controller} land --pr {p['number']} --head {p['head_sha']}{route(p)}")
-    prs = "; ".join(f"{p['url']}, head {p['head_sha']}" + (" (route:automation, needs your explicit yes)" if route(p) else "")
+    prs = "; ".join(f"{p['url']}, head {p['head_sha']}" + (" (route:automation, needs your explicit yes)" if route(p) else
+                                                           f" ({'low' if p.get('route') == 'low' else 'risky'})")
                     for p in ready)
     lines.append(f"HANDBACK: ready-to-land — {prs} — proof: every check green with no cancelled attempt and a "
                  f"frame-control/verified success status on each exact head (python3 {controller} status)")
@@ -597,15 +669,17 @@ class Shepherd:
         ai = self.cfg["ai_review"]
         to_label: List[Tuple[int, List[str], str]] = []  # (number, current labels, reason)
         already: List[int] = []  # open PRs seen with the label: remember them, so a removal is respected
+        outside: List[Dict[str, Any]] = []
         for raw in self.open_prs():
             labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
             if ai["label"] in labels:
                 already.append(int(raw["number"]))
-            if self.is_outside(raw):  # outside PRs: the ai-review label is the only thing we ever do
+            if self.is_outside(raw):  # outside PRs: the triage lane (_plan_outside), never a worker lane
                 to_label.append((int(raw["number"]), labels, "outside contributor"))
+                outside.append(raw)
                 continue
             if not self.in_scope(raw):  # a worker PR stacked on another branch: label a risky route only
-                risky = self.matches(self.pr_files(int(raw["number"])), ai["risky_paths"])
+                risky = pr_route(self.pr_files(int(raw["number"])))[1]
                 if risky:
                     to_label.append((int(raw["number"]), labels, "risky route: " + ", ".join(risky[:3])))
                 continue
@@ -615,7 +689,8 @@ class Shepherd:
             else:
                 checks, verified = {"state": "pending", "pending": [], "failed": [], "cancelled": [], "missing": ["head"]}, None
             files = self.pr_files(pr["number"])
-            risky = self.matches(files, ai["risky_paths"])
+            pr["route"], risky = pr_route(files)
+            pr["risky_files"] = risky
             if risky:
                 to_label.append((pr["number"], pr["labels"], "risky route: " + ", ".join(risky[:3])))
             pr["route_automation"] = self.matches(files, self.cfg["route_automation_paths"])
@@ -721,6 +796,9 @@ class Shepherd:
                                    f"{self.cfg['controller_path']} reset --pr {pr['number']}"))
             if sent:
                 conn.execute("UPDATE prs SET stopped = 1, stop_reason = ?, decision = 'stopped' WHERE number = ?", (detail, pr["number"]))
+        if not dry_run and self.cfg["auto_merge_low_risk"]:
+            ready = self._auto_merge(conn, plan, [p for p in ready if p.get("route") == "low"]) + \
+                [p for p in ready if p.get("route") != "low"]
         fresh = [p for p in ready if not conn.execute(
             "SELECT 1 FROM notified_ready WHERE pr_number = ? AND head_sha = ?", (p["number"], p["head_sha"])).fetchone()]
         if fresh:
@@ -732,6 +810,136 @@ class Shepherd:
                 plan["notified"] = [p["number"] for p in fresh]
             else:  # a failed send is retried next tick; a crash mid-send ("sending") is not
                 plan["blocked_reasons"].append("ready notice not sent")
+        self._plan_outside(conn, plan, now, dry_run, outside)
+
+    def _auto_merge(self, conn: sqlite3.Connection, plan: Dict[str, Any], low: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Merge ready low-risk PRs ourselves: one per tick, and only once main is green after the last
+        automated merge. Returns the PRs left for the PM (none: the rest wait for the next tick)."""
+        if not low:
+            return []
+        pending = conn.execute("SELECT pr_number FROM merges WHERE main_state = 'pending'").fetchone()
+        if pending:
+            plan["blocked_reasons"].append(f"auto-merge waits for main's checks after #{pending['pr_number']}")
+            return []
+        p = sorted(low, key=lambda x: x["number"])[0]
+        if p.get("mergeable") is not True or p.get("mergeable_state") in ("dirty", "blocked", "draft", "unknown"):
+            plan["blocked_reasons"].append(f"auto-merge: #{p['number']} is not cleanly mergeable ({p.get('mergeable_state')})")
+            return []
+        try:
+            out = self.land(p["number"], p["head_sha"], source="auto-low-risk")
+            plan["auto_merged"] = [p["number"]]
+            plan["decisions"][str(p["number"])]["decision"] = "auto_merged"
+            self.audit("auto_merge", pr=p["number"], head=p["head_sha"], merge_commit=out.get("merge_commit"))
+        except (Refused, RuntimeError) as exc:
+            plan["blocked_reasons"].append(f"auto-merge #{p['number']} refused: {exc}"[:240])
+        return []
+
+    def _plan_outside(self, conn: sqlite3.Connection, plan: Dict[str, Any], now: int, dry_run: bool,
+                      raws: List[Dict[str, Any]]) -> None:
+        """Julius's-factory-style triage for outside contributors' PRs. Never merges and never pushes to
+        them: one independent Opus review per head (run-proven findings only), CI approval once the review
+        says it is safe, a gate label, and a reply draft for the PM, who posts it."""
+        oc = self.cfg["outside"]
+        if not oc["enabled"]:
+            return
+        paused = bool(self.get_control(conn, "paused", False))
+        lane_open, _ = self.lane(conn, now)
+        live = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE state IN ('reserved', 'running')").fetchone()["c"]
+        slots = max(0, self.cfg["limits"]["max_concurrent_runs"] - live - len(plan["actions"]))
+        plan.setdefault("outside", {})
+        for raw in raws:
+            num = int(raw["number"])
+            labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
+            if raw.get("draft") or self.cfg["hold_label"] in labels:
+                plan["outside"][str(num)] = {"decision": "draft" if raw.get("draft") else "held"}
+                continue
+            pr = self.pr_detail(num)
+            head = pr["head_sha"]
+            checks, _ = self.head_checks(head)
+            files = self.pr_files(num)
+            route, risky = pr_route(files)
+            waiting = [r for r in (self.gh_json(f"repos/{self.repo}/actions/runs?head_sha={head}&status=action_required&per_page=50")
+                                   or {}).get("workflow_runs") or []]
+            ci_missing = checks["state"] == "pending" and not checks["pending"] and not waiting
+            t = conn.execute("SELECT * FROM triage WHERE pr_number = ? AND head_sha = ?", (num, head)).fetchone()
+            tri = dict(t) if t else None
+            active = conn.execute("SELECT id FROM runs WHERE pr_number = ? AND kind IN ('triage', 'takeover') "
+                                  "AND state IN ('reserved', 'running')", (num,)).fetchone()
+            tried = conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND head_sha = ? AND kind = 'triage' AND counted = 1 "
+                                 "AND state IN ('completed', 'failed', 'cancelled')", (num, head)).fetchone()
+            gate, why = outside_gate(tri, checks, route, ci_missing)
+            decision = gate or "waiting"
+            if not tri and tried:
+                gate, why, decision = "pr:needs-maintainer", "the triage review ended without a verdict", "triage_failed"
+            elif not tri and not active and not paused and not dry_run:
+                if slots > 0 and lane_open:
+                    pr["_leads"] = self.greptile_leads(num, head)
+                    pr["risky_files"] = risky
+                    plan["actions"].append(self._reserve(conn, "triage", pr, f"outside PR; route {route}", now))
+                    slots -= 1
+                    decision = "triage"
+                else:
+                    decision = "queued"
+            elif active:
+                decision = "run_active"
+            plan["outside"][str(num)] = {"decision": decision, "gate": gate, "detail": why, "head": head[:12], "route": route}
+            if dry_run or paused:
+                continue
+            # CI on a fork waits for a maintainer's approval; give it once the review says the code is safe
+            # to run and it does not change CI itself.
+            if tri and tri["safe_to_run_ci"] and tri["classification"] != "spam" and not any(f.startswith(".github/") for f in files):
+                for r in waiting:
+                    if self.gh(["api", "-X", "POST", f"repos/{self.repo}/actions/runs/{r['id']}/approve"], check=False).returncode == 0:
+                        self.audit("approve_ci", pr=num, head=head, run=r["id"])
+            if gate:
+                self._set_gate(num, labels, gate)
+                self._outside_message(conn, pr, tri, gate, why)
+            elif any(g in labels for g in GATE_LABELS) and not tri:
+                self._set_gate(num, labels, None)  # a new head: the old gate no longer applies
+            if oc["takeover"] and tri and gate == "pr:gate-failed" and tri["verdict"] == "CHANGES_REQUESTED":
+                self._maybe_takeover(conn, plan, pr, tri, now)
+
+    def _set_gate(self, num: int, labels: List[str], gate: Optional[str]) -> None:
+        for g in GATE_LABELS:
+            if g in labels and g != gate:
+                self.gh(["api", "-X", "DELETE", f"repos/{self.repo}/issues/{num}/labels/{g.replace(':', '%3A')}"], check=False)
+        if gate and gate not in labels:
+            self.add_label(num, gate)
+            self.audit("gate", pr=num, gate=gate)
+
+    def _outside_message(self, conn: sqlite3.Connection, pr: Dict[str, Any], tri: Optional[Dict[str, Any]], gate: str, why: str) -> None:
+        """One message per (PR, head, gate) with the reply draft. The PM posts it; the shepherd never comments."""
+        num, head = pr["number"], pr["head_sha"]
+        lines = [f"Outside PR #{num} {pr['title'][:80]} (head {head}): {gate}, because {why}."]
+        if tri:
+            lines.append(f"Class: {tri['classification']}. Review: {tri['verdict']}; {tri['summary'][:300]}")
+            lines += [f"- finding: {f}" for f in json.loads(tri["findings"] or "[]")[:8]]
+            lines += ["Reply draft for the contributor (post it yourself after review):", tri["reply_draft"] or "(none)"]
+        if gate == "pr:ready":
+            lines.append(f"HANDBACK: ready-to-land — {pr['url']}, head {head} (outside PR: merge by a person with "
+                         f"gh pr merge {num} --match-head-commit {head}) — proof: CI green on the head and the "
+                         f"independent review approved (python3 {self.cfg['controller_path']} status)")
+        else:
+            lines.append(f"HANDBACK: blocked — review and post the reply draft for {pr['url']} ({gate}: {why})")
+        self.notify(conn, f"outside:{num}:{head}:{gate}", "outside", "\n".join(lines))
+
+    def _maybe_takeover(self, conn: sqlite3.Connection, plan: Dict[str, Any], pr: Dict[str, Any], tri: Dict[str, Any], now: int) -> None:
+        """Supersede a sensible PR whose contributor has not answered a requested change for N days."""
+        num, head = pr["number"], pr["head_sha"]
+        asked = conn.execute("SELECT sent_at FROM notifications WHERE key = ? AND state = 'sent'",
+                             (f"outside:{num}:{head}:pr:gate-failed",)).fetchone()
+        if not asked or conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND kind = 'takeover' AND counted = 1", (num,)).fetchone():
+            return
+        author = pr["author"]
+        commit = self.gh_json(f"repos/{self.repo}/commits/{head}") or {}
+        times = [parse_iso(((commit.get("commit") or {}).get("committer") or {}).get("date") or "") or 0]
+        for c in self.gh_json(f"repos/{self.repo}/issues/{num}/comments?per_page=100") or []:
+            if (c.get("user") or {}).get("login") == author:
+                times.append(parse_iso(c.get("created_at") or "") or 0)
+        quiet_since = max([asked["sent_at"]] + times)
+        if max(times) < asked["sent_at"] and now - quiet_since >= self.cfg["outside"]["takeover_stall_days"] * 86400:
+            pr["branch"] = f"factory/pr-{num}"
+            plan["actions"].append(self._reserve(conn, "takeover", pr, "stalled after a requested change", now))
 
     def _plan_releases(self, conn: sqlite3.Connection, plan: Dict[str, Any], now: int, dry_run: bool) -> None:
         """When a release tag's CI finishes, hand off to the release qualifier at once instead of
@@ -844,8 +1052,9 @@ class Shepherd:
                 "provider": m["provider"], "model": m["model"], "options": m.get("options", {})}
 
     # ---- run state machine ----
-    def guard(self, pr_number: int, expected_head: str = "") -> Dict[str, Any]:
-        """Re-checked right before an agent starts and before any push: a person may have stepped in."""
+    def guard(self, pr_number: int, expected_head: str = "", outside: bool = False) -> Dict[str, Any]:
+        """Re-checked right before an agent starts and before any push: a person may have stepped in.
+        outside=True guards the read-only triage and takeover runs on an outside contributor's PR."""
         with self.db() as conn:
             if self.get_control(conn, "paused", False):
                 return {"held": True, "retryable": False, "reason": "automation paused"}
@@ -855,8 +1064,9 @@ class Shepherd:
             return {"held": True, "retryable": True, "reason": f"pr_lookup_failed: {exc}"}
         if pr["state"] != "open":
             return {"held": True, "retryable": False, "reason": "pr_not_open"}
-        if pr["author"] != self.cfg["author"] or pr["head_repo"].lower() != self.repo.lower():
-            return {"held": True, "retryable": False, "reason": "not an in-scope worker PR"}
+        theirs = pr["author"] != self.cfg["author"] or pr["head_repo"].lower() != self.repo.lower()
+        if theirs != outside:
+            return {"held": True, "retryable": False, "reason": "not an outside PR" if outside else "not an in-scope worker PR"}
         if self.cfg["hold_label"] in pr["labels"]:
             return {"held": True, "retryable": False, "reason": f"'{self.cfg['hold_label']}' label"}
         if expected_head and pr["head_sha"] != expected_head:
@@ -881,8 +1091,8 @@ class Shepherd:
             # the PR for a reason outside the run (hold label, pause, PR closed, or a head that really moved
             # from the dispatched one). A wrong inspectedSha or a push the run broke itself is not that.
             with self.db() as conn:
-                run0 = conn.execute("SELECT pr_number, head_sha FROM runs WHERE id = ?", (run_id,)).fetchone()
-            g = self.guard(run0["pr_number"], run0["head_sha"]) if run0 else {"held": True}
+                run0 = conn.execute("SELECT pr_number, head_sha, kind FROM runs WHERE id = ?", (run_id,)).fetchone()
+            g = self.guard(run0["pr_number"], run0["head_sha"], run0["kind"] in OUTSIDE_KINDS) if run0 else {"held": True}
             if not g["held"]:
                 verdict, reason = "HELD_UNCONFIRMED", f"guard does not hold the PR now; {reason}"
         with self.db() as conn:
@@ -985,8 +1195,54 @@ class Shepherd:
         self.audit("verdict", pr=pr_number, head=head, verdict=verdict, source=source)
         return {"ok": True, "pr": pr_number, "head": head, "status": desc}
 
+    # ---- outside PRs: triage verdicts and takeover pushes ----
+    def record_triage(self, pr_number: int, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Store the typed triage of an outside PR, for the exact head the reviewer inspected."""
+        head = str(data.get("inspectedSha") or "")
+        verdict = str(data.get("verdict") or "")
+        cls = str(data.get("classification") or "")
+        findings = [str(f)[:600] for f in data.get("findings") or []][:20]
+        if not SHA_RE.match(head):
+            raise Refused("inspectedSha must be a full 40-character SHA")
+        if verdict not in ("APPROVED", "CHANGES_REQUESTED") or cls not in ("bug_fix", "feature", "docs", "spam"):
+            raise Refused("verdict must be APPROVED or CHANGES_REQUESTED; classification bug_fix, feature, docs or spam")
+        if verdict == "APPROVED" and (findings or int(data.get("openFindings") or 0)):
+            raise Refused("APPROVED needs zero open verified findings")
+        pr = self.pr_detail(pr_number)  # recording is allowed while paused or held; a moved head is not
+        if pr["state"] != "open" or not self.is_outside(pr["_raw"]):
+            raise Refused("not an open outside PR")
+        if pr["head_sha"] != head:
+            raise Refused(f"head_moved: triage is for {head[:12]}, PR head is {pr['head_sha'][:12]}")
+        with self.db() as conn:
+            conn.execute("INSERT OR REPLACE INTO triage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (pr_number, head, cls, verdict, max(len(findings), int(data.get("openFindings") or 0)),
+                          json.dumps(findings), int(bool(data.get("needsDevice"))), int(bool(data.get("productCall"))),
+                          int(bool(data.get("safeToRunCi"))), str(data.get("replyDraft") or "")[:4000],
+                          str(data.get("summary") or "")[:1000], now_ts()))
+        self.audit("triage", pr=pr_number, head=head, verdict=verdict, classification=cls)
+        return {"ok": True, "pr": pr_number, "head": head}
+
+    def takeover_push(self, pr_number: int, worktree: str) -> Dict[str, Any]:
+        """The takeover run's only push: a new factory/pr-N branch of ours. Never the contributor's branch,
+        never a branch that already exists, never with force."""
+        if not self.cfg["outside"]["takeover"]:
+            return {"pushed": False, "refused": "takeover is off (outside.takeover)"}
+        g = self.guard(pr_number, "", outside=True)
+        if g["held"]:
+            return {"pushed": False, "refused": g["reason"]}
+        branch = f"factory/pr-{int(pr_number)}"
+        url = f"https://github.com/{self.repo}.git"
+        exists = subprocess.run(["git", "-C", worktree, "ls-remote", "--heads", url, branch], capture_output=True, text=True, timeout=60)
+        if exists.returncode != 0 or exists.stdout.strip():
+            return {"pushed": False, "refused": f"{branch} already exists or the remote is unreachable"}
+        res = subprocess.run(["git", "-C", worktree, "push", url, f"HEAD:refs/heads/{branch}"], capture_output=True, text=True, timeout=180)
+        self.audit("takeover_push", pr=pr_number, branch=branch, ok=res.returncode == 0)
+        if res.returncode != 0:
+            return {"pushed": False, "refused": "git_push_failed", "detail": (res.stderr or res.stdout).strip()[-300:]}
+        return {"pushed": True, "branch": branch}
+
     # ---- landing ----
-    def land(self, pr_number: int, head: str, confirm_route: str = "") -> Dict[str, Any]:
+    def land(self, pr_number: int, head: str, confirm_route: str = "", source: str = "pm") -> Dict[str, Any]:
         if not SHA_RE.match(head):
             raise Refused("--head must be the full 40-character SHA from the ready notice")
         g = self.guard(pr_number, head)
@@ -1016,7 +1272,7 @@ class Shepherd:
         with self.db() as conn:
             conn.execute("INSERT OR REPLACE INTO merges(pr_number, head_sha, merge_commit_sha, merged_at, main_state) "
                          "VALUES (?, ?, ?, ?, 'pending')", (pr_number, head, merge_sha, now_ts()))
-        self.audit("land", pr=pr_number, head=head, merge_commit=merge_sha)
+        self.audit("land", pr=pr_number, head=head, merge_commit=merge_sha, source=source)
         return {"merged": True, "pr": pr_number, "head": head, "merge_commit": merge_sha}
 
     # ---- guarded push (ported from PR Hunter) ----
@@ -1124,6 +1380,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("guard")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--head", default="")
+    p.add_argument("--outside", action="store_true", help="guard an outside contributor's PR (triage, takeover)")
     p = sub.add_parser("record-dispatch")
     p.add_argument("--run", required=True)
     p.add_argument("--task-id", required=True)
@@ -1146,6 +1403,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--json", dest="json_path", required=True, help="file with the typed verdict, or - for stdin")
     p.add_argument("--source", default="worker")
+    p = sub.add_parser("record-triage", help="record an outside PR's typed triage review")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--json", dest="json_path", required=True, help="file with the typed triage, or - for stdin")
+    p = sub.add_parser("takeover-push", help="push a takeover run's factory/pr-N branch (new branch only)")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--worktree", required=True)
     p = sub.add_parser("land")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--head", required=True)
@@ -1172,7 +1435,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.cmd == "tick":
             out = sh.tick(args.replay_key, args.dry_run)
         elif args.cmd == "guard":
-            out = sh.guard(args.pr, args.head)
+            out = sh.guard(args.pr, args.head, args.outside)
             out.pop("pr", None)
         elif args.cmd == "record-dispatch":
             out = sh.record_dispatch(args.run, args.task_id)
@@ -1187,6 +1450,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.cmd == "record-verdict":
             text = sys.stdin.read() if args.json_path == "-" else Path(args.json_path).read_text(encoding="utf-8")
             out = sh.record_verdict(args.pr, json.loads(text), args.source)
+        elif args.cmd == "record-triage":
+            text = sys.stdin.read() if args.json_path == "-" else Path(args.json_path).read_text(encoding="utf-8")
+            out = sh.record_triage(args.pr, json.loads(text))
+        elif args.cmd == "takeover-push":
+            out = sh.takeover_push(args.pr, args.worktree)
+            print(json.dumps(out))
+            return 0 if out.get("pushed") else 1
         elif args.cmd == "land":
             out = sh.land(args.pr, args.head, args.confirm_route)
         elif args.cmd == "guarded-push":
