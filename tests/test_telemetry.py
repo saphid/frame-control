@@ -1443,6 +1443,73 @@ class FeatureUsedFromTheServer(Base):
         self.assertEqual(self.events(), [("input", False, "frame_unreachable")])
 
 
+    def test_a_drop_racing_the_pages_next_send_counts_the_new_launch(self):
+        # Review round 2: the old helper's end was taken as the new launch's outcome, and the new
+        # launch's success went uncounted, hiding the next failure streak.
+        import io
+        import queue
+        import types
+
+        class Proc:
+            def __init__(self):
+                self.lines, self.exited, self.waited = queue.Queue(), False, threading.Event()
+                self.stdin, self.release = io.BytesIO(), threading.Event()
+                self.stdout = iter(self.lines.get, None)
+
+            def poll(self):
+                return 0 if self.exited else None
+
+            def wait(self, timeout=None):
+                self.waited.set()
+                self.release.wait(5)  # _watch is between EOF and taking the lock
+                return 0
+
+            def terminate(self):
+                pass
+
+        def wait_for(pred):
+            for _ in range(1000):
+                if pred():
+                    return
+                time.sleep(0.005)
+            self.fail("timed out")
+        agent, a, b, b_connects = self.input.TouchAgent(), Proc(), Proc(), threading.Event()
+        b.release.set()
+        procs = [a, b]
+
+        def popen(*args, **kwargs):
+            p = procs.pop(0)
+            if p is b:
+                b_connects.wait(5)
+            return p
+        with mock.patch.object(self.server, "subprocess", types.SimpleNamespace(Popen=popen, PIPE=-1)), \
+                mock.patch.object(self.server, "ensure_master"), mock.patch.object(self.server, "_touch", agent):
+            self.server.remote_touch({"events": []})
+            a.lines.put(b'{"state": "ready"}\n')
+            wait_for(lambda: agent.status.get("state") == "ready")
+            a.exited = True  # the link drops, and the page's next move arrives before _watch(a) sees it
+            a.lines.put(None)
+            a.waited.wait(5)
+            self.server.remote_touch({"events": [{"dx": 1, "dy": 0}]})
+            a.release.set()
+            wait_for(lambda: a not in self.server._live_tunnels)
+            self.assertEqual(agent.status.get("state"), "starting")  # b's launch, not a's end
+            b_connects.set()
+            wait_for(lambda: agent.proc is b)
+            b.lines.put(b'{"state": "ready"}\n')
+            wait_for(lambda: agent.status.get("state") == "ready")
+            b.exited = True
+            b.lines.put(None)
+            wait_for(lambda: agent.status.get("state") == "error")
+        err = self.server.Failure("ssh: connect to host frame.local port 22: No route to host")
+        with mock.patch.object(self.server, "ensure_master", side_effect=err), \
+                mock.patch.object(self.server, "_touch", agent):
+            for _ in range(5):
+                self.server.remote_touch({"events": [{"button": "left", "down": False}]})
+                wait_for(lambda: agent.status.get("state") == "error" and agent.launching is None)
+        self.assertEqual(self.events(), [("input", True, None), ("input", True, None),
+                                         ("input", False, "frame_unreachable")])
+
 # Every property each usage event may carry, besides the common ones. docs/privacy.md lists them;
 # test_every_usage_event_carries_only_its_listed_fields checks both against what is really sent.
 COMMON = {"app_version", "os", "arch", "python", "$lib", "$process_person_profile", "$geoip_disable", "$ip", "level"}

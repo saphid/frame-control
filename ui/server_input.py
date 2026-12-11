@@ -529,7 +529,10 @@ class InputAgent:
         except OSError:
             detail = ""
         with self.lock:
-            if self.proc is proc and self.status.get("state") != "error" and not (wanted and retry):
+            # Unless the page's next send already started a new launch: its own outcome follows.
+            relaunched = self.launching is not None and self.launching == self.generation
+            if (self.proc is proc and self.status.get("state") != "error" and not (wanted and retry)
+                    and not relaunched):
                 message = detail.splitlines()[-1] if detail else "The connection to the Frame ended"
                 if wanted:
                     message = "KDE Connect didn't reach the Frame"
