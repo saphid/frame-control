@@ -6,10 +6,13 @@ source, used only in memory by the privacy guard. No collector writes to its sou
 the bug-intake and Discord databases are opened read-only, X is read through a fixed
 read-only query on lxso1, and GitHub is read with `gh`.
 """
+import base64
+import io
 import json
 import os
 import re
 import sqlite3
+import tarfile
 import subprocess
 import urllib.error
 import urllib.request
@@ -103,12 +106,40 @@ def collect_intake(path=INTAKE_DB):
 
 
 # ------------------------------------------- PostHog problem_report (ideas etc.)
-def posthog_query_with_key(key_file, host='https://us.posthog.com', project='343535', opener=None):
-    """A HogQL query function, or None when no personal API key is provisioned on this host."""
+def posthog_key_from_op(source, run=subprocess.run):
+    """The PostHog personal API key, read at run time from 1Password through op-agent on
+    lxso1 (the fleet's only token host). The document is a keychain-export tarball; the one
+    member is parsed in memory. The value never reaches a file, a log or an argument."""
+    try:
+        p = run(['ssh', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', source['host'],
+                 f"/usr/local/bin/op-agent document get {source['document']} --vault {source['vault']}"],
+                capture_output=True, timeout=90)
+        if p.returncode:
+            raise SourceError(f'op-agent document read exited {p.returncode}')
+        with tarfile.open(fileobj=io.BytesIO(p.stdout)) as t:
+            member = next(m for m in t.getmembers() if m.isfile() and m.name.lstrip('./') == source['member'])
+            obj = json.load(t.extractfile(member))
+        key = base64.b64decode(obj['value_base64']).decode().strip()
+    except SourceError:
+        raise
+    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, StopIteration, KeyError, ValueError,
+            TypeError) as e:
+        raise SourceError(f'PostHog key not readable from 1Password ({type(e).__name__})') from None
+    if not key:
+        raise SourceError('PostHog key in 1Password is empty')
+    return key
+
+
+def posthog_query_with_key(key_file, host='https://us.posthog.com', project='343535', opener=None,
+                           key_source=None, run=subprocess.run):
+    """A HogQL query function, or None when no personal API key is available. The key comes
+    from POSTHOG_PERSONAL_API_KEY, a 0600 key file, or 1Password at run time (key_source)."""
     key_file = Path(os.path.expanduser(str(key_file))) if key_file else None
     key = (os.environ.get('POSTHOG_PERSONAL_API_KEY') or '').strip()
     if not key and key_file and key_file.exists():
         key = key_file.read_text().strip()
+    if not key and key_source:
+        key = posthog_key_from_op(key_source, run=run)
     if not key:
         return None
 

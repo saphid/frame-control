@@ -4,12 +4,15 @@ All data here is synthetic. Sources are built as temporary SQLite files with the
 schemas (the bug-intake schema is imported from automation/bug_intake.py), GitHub is a
 fake with the same methods as triage_sources.GitHub, and the model is a scripted judge.
 """
+import base64
 import hashlib
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import uuid
@@ -167,6 +170,7 @@ class Base(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.cfg = {**tri.DEFAULTS, 'state_dir': str(self.dir / 'state'), 'intake_db': str(self.dir / 'intake.db'),
                     'discord_db': str(self.dir / 'discord.db'), 'posthog_key_file': str(self.dir / 'none.key'),
+                    'posthog_op': None,
                     'pm_thread': 'pm'}
         self.store = cases.Store(self.dir / 'state/cases.sqlite')
         self.addCleanup(lambda: self.store.close())   # before the directory goes (Windows)
@@ -213,6 +217,29 @@ class Adapters(Base):
                             ['bad']]}
         obs, _ = src.collect_app_feedback(lambda sql: rows)
         self.assertEqual([(o['kind'], o['dedupe_key']) for o in obs], [('idea', 'report:R1')])
+
+    def test_posthog_key_is_read_from_the_1password_document_in_memory(self):
+        payload = json.dumps({'service': 's', 'account': 'a',
+                              'value_base64': base64.b64encode(b'phx_synthetic_key').decode()}).encode()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as t:
+            info = tarfile.TarInfo('keychain/frame-control-posthog.json')
+            info.size = len(payload)
+            t.addfile(info, io.BytesIO(payload))
+        seen = {}
+
+        def fake_ssh(cmd, **kw):
+            seen['cmd'] = cmd
+            return subprocess.CompletedProcess(cmd, 0, buf.getvalue(), b'')
+        source = {'host': 'lxso1', 'vault': 'Agents', 'document': 'doc123',
+                  'member': 'keychain/frame-control-posthog.json'}
+        self.assertEqual(src.posthog_key_from_op(source, run=fake_ssh), 'phx_synthetic_key')
+        self.assertNotIn('phx_synthetic_key', ' '.join(seen['cmd']))
+        self.assertIn('op-agent document get doc123 --vault Agents', seen['cmd'][-1])
+        broken = src.posthog_key_from_op
+        with self.assertRaises(src.SourceError) as e:
+            broken(source, run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b'not a tar', b''))
+        self.assertNotIn('phx', str(e.exception))
 
     def test_discord_maps_kinds_and_returns_names_for_the_guard(self):
         discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'upload stalls on 0.4.0 windows', ''),

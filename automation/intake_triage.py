@@ -40,6 +40,9 @@ DEFAULTS = {
     'discord_db': str(src.DISCORD_DB),
     'x_host': src.X_HOST,
     'posthog_key_file': '~/.config/frame-control-cases/posthog-personal.key',
+    # The PostHog personal API key, read in memory at run time from 1Password via op-agent on lxso1.
+    'posthog_op': {'host': 'lxso1', 'vault': 'Agents', 'document': '7aimslcb2fdgow3g6n6jj2opni',
+                   'member': 'keychain/frame-control-posthog.json'},
     'pm_thread': '',
     'max_new_issues': 5,       # more planned new issues than this in one run: open none, ask the PM
     'max_judge_calls': 30,     # per run; the rest wait for the next run
@@ -707,7 +710,8 @@ def collect_all(cfg, github, run=subprocess.run):
         errors['github-issue'] = str(e)
     steps = [
         ('posthog', lambda: src.collect_intake(cfg['intake_db'])),
-        ('app-feedback', lambda: src.collect_app_feedback(src.posthog_query_with_key(cfg['posthog_key_file']))),
+        ('app-feedback', lambda: src.collect_app_feedback(src.posthog_query_with_key(
+            cfg['posthog_key_file'], key_source=cfg.get('posthog_op')))),
         ('discord', lambda: src.collect_discord(cfg['discord_db'])),
         ('x', lambda: src.collect_x(cfg['x_host'], run=run)),
         ('github-issue', lambda: src.collect_issues(issues) if 'github-issue' not in errors else ([], [])),
