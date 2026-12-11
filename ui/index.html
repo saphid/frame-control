@@ -746,6 +746,11 @@
         <span class="desk-only">You can also drop files anywhere in this window.</span>
         <input type="file" id="fileInput" multiple hidden>
       </div>
+      <label class="sub" for="fileConflict">If a name is already in Downloads</label>
+      <select id="fileConflict" autocomplete="off">
+        <option value="keep" selected>Keep both (number the new file)</option>
+        <option value="replace">Replace existing files for the next send only</option>
+      </select>
       <label class="sub" for="apkDisplay">Android display</label>
       <select id="apkDisplay" aria-label="Android app display mode">
         <option value="auto">Automatic (detect VR)</option>
@@ -2200,12 +2205,12 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
     xhr.send(file);
   });
 }
-function copyToDownloads(file, path, dev) {
+function copyToDownloads(file, path, dev, replace = false) {
   const label = `Copy ${file.name} to ~/Downloads`;
   return path
-    ? runTransferJob(label, `transfer:${file.name}`, () => api("/api/transfer", { action: "copy-local", path }, dev),
+    ? runTransferJob(label, `transfer:${file.name}`, () => api("/api/transfer", { action: "copy-local", path, replace }, dev),
                      { prog: "prog", row: "transferProgressRow", text: "transferProgressText", cancel: "transferCancel" })
-    : act(label, () => upload(file, "push", dev));
+    : act(label, () => upload(file, replace ? "push-replace" : "push", dev));
 }
 function sendMedia(file, path, dev = window.connDevice) {
   const label = `Send ${file.name}`;
@@ -2345,12 +2350,14 @@ const TITLE_EXT = /\.(zip|exe)$/i;
 let fileSendQueue = Promise.resolve();
 function sendFiles(files, dirs = new Set()) {
   const dev = window.connDevice;
+  const replace = $("fileConflict").value === "replace";
+  $("fileConflict").value = "keep";
   window.frameWhatNext?.acted();
-  const run = fileSendQueue.then(() => sendFilesOne(files, dirs, dev));
+  const run = fileSendQueue.then(() => sendFilesOne(files, dirs, dev, replace));
   fileSendQueue = run.catch(e => toast(e.message, true));
   return fileSendQueue;
 }
-async function sendFilesOne(files, dirs, dev) {
+async function sendFilesOne(files, dirs, dev, replace = false) {
   const androidFiles = files.filter((f, i) => !dirs.has(i) && /\.(apk|obb|xapk|apks|apkm)$/i.test(f.name));
   const grouped = androidFiles.length > 1 || androidFiles.some(f => /\.(obb|xapk|apks|apkm)$/i.test(f.name));
   if (grouped && window.connDevice === dev) await importAndroidFiles(androidFiles, dev);
@@ -2369,10 +2376,10 @@ async function sendFilesOne(files, dirs, dev) {
       continue;
     }
     if (!f.size) { toast(`${f.name}: empty files aren't supported`, true); continue; }
-    if (TITLE_EXT.test(f.name)) { await sideload(f, path); continue; }
+    if (TITLE_EXT.test(f.name)) { await sideload(f, path, false, replace); continue; }
     const apk = f.name.toLowerCase().endsWith(".apk");
     if (apk) await importAndroidFiles([f], dev);
-    else await copyToDownloads(f, path, dev);
+    else await copyToDownloads(f, path, dev, replace);
   }
   $("fileInput").value = "";
   refresh();
@@ -2491,16 +2498,16 @@ function candLabel(c) {
 // Inspect (upload, or the local path in the app), confirm in the dialog, then install with progress.
 // One at a time, so a second drop doesn't take over the dialog of the first.
 let sideloadQueue = Promise.resolve();
-function sideload(file, path, isDir = false) {
+function sideload(file, path, isDir = false, replace = false) {
   const dev = window.connDevice;  // for the headset it was dropped on, even if it waits its turn
   const run = sideloadQueue.then(() => {
     if (window.connDevice !== dev) return toast(`Switched headsets: didn't add ${file.name}`, true);
-    return sideloadOne(file, path, isDir, dev);
+    return sideloadOne(file, path, isDir, dev, replace);
   });
   sideloadQueue = run.catch(() => {});
   return run;
 }
-async function sideloadOne(file, path, isDir = false, dev = window.connDevice) {
+async function sideloadOne(file, path, isDir = false, dev = window.connDevice, replace = false) {
   const canPush = !isDir && file.size > 0;
   log(`Reading ${file.name}…`);
   let r;
@@ -2508,7 +2515,7 @@ async function sideloadOne(file, path, isDir = false, dev = window.connDevice) {
   catch (e) {
     log(`${file.name}: ${e.message}`, "e");
     if (canPush && confirm(`${file.name}: ${e.message}\n\nCopy it to ~/Downloads instead?`))
-      await copyToDownloads(file, path, dev);
+      await copyToDownloads(file, path, dev, replace);
     return;
   }
   // Its own fresh list, so the dialog can say whether this replaces an installed title.
@@ -2517,7 +2524,7 @@ async function sideloadOne(file, path, isDir = false, dev = window.connDevice) {
   const choice = await confirmTitle(r.plan, canPush, installed);
   if (choice === "push") {
     api("/api/titles", { action: "discard", token: r.token }).catch(() => {});
-    await copyToDownloads(file, path, dev);
+    await copyToDownloads(file, path, dev, replace);
     return;
   }
   if (!choice) { api("/api/titles", { action: "discard", token: r.token }).catch(() => {}); return; }

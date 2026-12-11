@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -1014,7 +1015,58 @@ def _progress_emitter(report, name, total_bytes):
     return emit
 
 
-def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel):
+_PUBLISH_COPY = '''
+import itertools, os, sys
+part, requested, policy = sys.argv[1:]
+folder, name = os.path.split(requested)
+if policy == 'replace':
+    os.replace(part, requested)
+    print(name)
+    sys.exit(0)
+stem, extension = os.path.splitext(name)
+limit = os.pathconf(folder, 'PC_NAME_MAX')
+for number in itertools.count():
+    candidate = name
+    if number:
+        suffix = f' ({number})'
+        room = limit - len(suffix) - len(os.fsencode(extension))
+        if room < 1:
+            stem, extension = name, ''
+            room = limit - len(suffix)
+        candidate = os.fsencode(stem)[:room].decode('utf-8', 'ignore') + suffix + extension
+    try:
+        os.link(part, os.path.join(folder, candidate))
+    except FileExistsError:
+        continue
+    os.unlink(part)
+    print(candidate)
+    break
+'''
+
+
+def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit):
+    remote_final = f"{dest_dir}/{name}" if dest_dir else name
+    remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
+    policy = "replace" if replace else "keep"
+    try:
+        if cancel:
+            cancel.check()
+        output = _get("ssh")(
+            f"test -f {remote_part_q} && ! test -L {remote_part_q} "
+            f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
+            f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
+            f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60)
+    except BaseException:
+        _get("_cleanup_remote_part")(remote_part_q)
+        raise
+    actual = output.removesuffix("\n")
+    if not actual or "/" in actual or "\n" in actual:
+        raise Failure("The Frame did not confirm the saved filename")
+    emit(total_bytes, 100, force=True)
+    return f"Sent to ~/Downloads/{actual}" if dest_dir == "Downloads" else f"Sent {actual} to ~/{dest_dir}/"
+
+
+def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace):
     sub = _get("subprocess")
     tm = _get("time")
     tunnels = _get("_live_tunnels")
@@ -1024,7 +1076,6 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
     remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
     dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
     remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
-    remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
     if cancel:
         cancel.check()
     _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30)
@@ -1118,31 +1169,15 @@ def _push_file_rsync(path, name, dest, dest_dir, remote_final, total_bytes, time
             errors.close()
         except OSError:
             pass
-    if cancel and cancel.is_set():
-        _get("_cleanup_remote_part")(remote_part_q)
-        raise JobCancelled()
-    try:
-        _get("ssh")(
-            f"test -f {remote_part_q} && ! test -L {remote_part_q} "
-            f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
-            f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
-            f"mv -f -- {remote_part_q} {remote_final_q}",
-            timeout=60,
-        )
-    except BaseException:
-        _get("_cleanup_remote_part")(remote_part_q)
-        raise
-    emit(total_bytes, 100, force=True)
-    return f"Sent {name} to ~/{dest}"
+    return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
 
 
-def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel):
+def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace):
     sub = _get("subprocess")
     tm = _get("time")
     th = _get("threading")
     tunnels = _get("_live_tunnels")
     dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
-    remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
     for attempt in range(2):
         if cancel:
             cancel.check()
@@ -1156,13 +1191,12 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
         # never publishes a truncated file at the final path.
         remote_cmd = (
             f"set -eu; mkdir -p -- {dest_dir_q}; "
-            f"part={remote_part_q}; final={remote_final_q}; "
+            f"part={remote_part_q}; "
             f"trap 'rm -f -- \"$part\"' EXIT; "
             f"trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
             f"cat > \"$part\"; "
             f"test \"$(wc -c < \"$part\")\" -eq {total_bytes} "
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
-            f"mv -f -- \"$part\" \"$final\"; "
             f"trap - EXIT"
         )
         argv = [*_get("SSH"), alias, remote_cmd]
@@ -1244,8 +1278,7 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
             errors.seek(0)
             stderr_text = errors.read().decode("utf-8", errors="replace")
             if proc.returncode == 0:
-                emit(total_bytes, 100, force=True)
-                return f"Sent {name} to ~/{dest}"
+                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
             if cancel and cancel.is_set():
                 _get("_cleanup_remote_part")(remote_part_q)
                 raise JobCancelled()
@@ -1288,9 +1321,19 @@ def _push_file_ssh_stream(path, name, dest, dest_dir, remote_final, total_bytes,
                 pass
 
 
+@dataclass(frozen=True)
+class Download:
+    source: Path
+    replace: bool = False
+
+
 def push_file(path, dest="Downloads/", *, report=None, cancel=None):
-    """Copy a file to the Frame with live progress, atomic .part rename, and cancellation."""
-    path = Path(path)
+    """Keep both user downloads unless explicitly replacing. Internal destinations own their paths."""
+    dest_dir = dest.rstrip("/")
+    if isinstance(path, Download):
+        path, replace = path.source, path.replace
+    else:
+        path, replace = Path(path), dest_dir != "Downloads"
     name = path.name
     if cancel:
         cancel.check()
@@ -1299,17 +1342,14 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     except OSError:
         raise Failure(f"{name} is no longer available on this computer", 400) from None
     timeout = _get("_push_timeout")(total_bytes)
-    dest_dir = dest.rstrip("/")
-    remote_final = f"{dest_dir}/{name}" if dest_dir else name
     emit = _progress_emitter(report, name, total_bytes)
     # Not on Windows: a Windows rsync (cwRsync, MSYS2) wouldn't take our POSIX -e quoting.
     rsync_exe = None if _get("frame_host").WINDOWS else _get("shutil").which("rsync")
     use_rsync = (bool(rsync_exe)
                  and _get("_rsync_supports_progress2")(rsync_exe)
                  and _get("ssh")("command -v rsync >/dev/null && echo yes || true").strip() == "yes")
-    if use_rsync:
-        return _get("_push_file_rsync")(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
-    return _get("_push_file_ssh_stream")(path, name, dest, dest_dir, remote_final, total_bytes, timeout, emit, cancel)
+    send = _get("_push_file_rsync" if use_rsync else "_push_file_ssh_stream")
+    return send(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace)
 
 
 def _validate_local_file(body):
@@ -1339,10 +1379,13 @@ def transfer_local(body):
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
     if body.get("action") != "copy-local":
         raise Failure("Choose a file on this computer", 400)
-    path = _validate_local_file(body)
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise Failure("Replace must be true or false", 400)
+    path = Download(_validate_local_file(body), replace)
 
     def work(report, cancel):
         _get("ensure_master")()
         return {"message": _get("push_file")(path, report=report, cancel=cancel)}
 
-    return _get("start_job")(f"Copy {path.name} to ~/Downloads", work, progress=True, cancellable=True)
+    return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True)

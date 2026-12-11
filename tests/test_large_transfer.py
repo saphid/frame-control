@@ -180,7 +180,7 @@ class LargeTransfer(unittest.TestCase):
 
             def fake_push(path, dest="Downloads/", *, report=None, cancel=None):
                 report("Copying usb-file.bin", 50.0, bytes_sent=16, bytes_total=33)
-                return f"Sent {path.name} to ~/{dest}"
+                return f"Sent to ~/{dest}{path.source.name}"
 
             try:
                 with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
@@ -204,9 +204,9 @@ class LargeTransfer(unittest.TestCase):
                         time.sleep(0.02)
                     self.assertTrue(snap["done"])
                     self.assertIsNone(snap["error"])
-                    self.assertEqual(snap["message"], "Sent usb-file.bin to ~/Downloads/")
+                    self.assertEqual(snap["message"], "Sent to ~/Downloads/usb-file.bin")
                     push.assert_called_once()
-                    self.assertEqual(push.call_args.args, (source,))
+                    self.assertEqual(push.call_args.args, (server.server_ssh.Download(source),))
             finally:
                 httpd.shutdown()
                 worker.join(timeout=5)
@@ -225,7 +225,7 @@ class LargeTransfer(unittest.TestCase):
             done = _wait_job(started["job"])
         self.assertEqual(done["message"], "Sent large-file.bin to ~/Downloads/")
         push.assert_called_once()
-        self.assertEqual(push.call_args.args, (source,))
+        self.assertEqual(push.call_args.args, (server.server_ssh.Download(source),))
 
     def test_direct_copy_validates_desktop_file_before_ssh(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -260,20 +260,22 @@ class LargeTransfer(unittest.TestCase):
                 return p
 
             with mock.patch.object(server.frame_host, "WINDOWS", True), \
+                 mock.patch.object(server, "ssh", return_value=source.name + "\n") as publish, \
                  mock.patch.object(server, "_PUSH_STREAM_CHUNK", 128), \
                  mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
                 msg = server.push_file(
                     source,
                     report=lambda stage, pct=None, **extra: progress.append((stage, pct, extra)),
                 )
-            self.assertEqual(msg, "Sent movie sample.bin to ~/Downloads/")
+            self.assertEqual(msg, "Sent to ~/Downloads/movie sample.bin")
             self.assertEqual(len(procs), 1)
             self.assertEqual(bytes(procs[0].received), payload)
             remote_cmd = procs[0].argv[-1]
             self.assertIn("cat > \"$part\"", remote_cmd)
             self.assertIn(f"-eq {len(payload)}", remote_cmd)
             self.assertIn('|| { echo "Incomplete copy: size mismatch" >&2; exit 1; }', remote_cmd)
-            self.assertIn("mv -f -- \"$part\" \"$final\"", remote_cmd)
+            self.assertNotIn("mv -f", remote_cmd)
+            self.assertIn(source.name, publish.call_args.args[0])
             self.assertIn("trap 'rm -f -- \"$part\"' EXIT", remote_cmd)
             self.assertIn("trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM", remote_cmd)
             self.assertEqual(progress[0][1], 0.0)
@@ -295,7 +297,7 @@ class LargeTransfer(unittest.TestCase):
 
             def fake_ssh(cmd, **kw):
                 events.append(("ssh", cmd))
-                return ""
+                return source.name + "\n" if 'size mismatch' in cmd else ""
 
             def fake_popen(argv, **kw):
                 n = len(attempts)
@@ -315,7 +317,7 @@ class LargeTransfer(unittest.TestCase):
                  mock.patch.object(server, "ensure_master", side_effect=fake_ensure), \
                  mock.patch.object(server, "ssh", side_effect=fake_ssh), \
                  mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
-                self.assertEqual(server.push_file(source), "Sent file.bin to ~/Downloads/")
+                self.assertEqual(server.push_file(source), "Sent to ~/Downloads/file.bin")
         self.assertEqual(len(attempts), 2)
         self.assertEqual(bytes(attempts[1].received), b"payload")
         cleanup_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[1].startswith("rm -f -- ") and ".part" in e[1])
@@ -376,7 +378,7 @@ class LargeTransfer(unittest.TestCase):
 
             def fake_ssh(cmd, **kw):
                 ssh_cmds.append(cmd)
-                return "yes" if "command -v rsync" in cmd else ""
+                return "yes" if "command -v rsync" in cmd else source.name + "\n"
 
             def fake_popen(argv, **kw):
                 self.assertIn("-aL", argv)
@@ -397,9 +399,9 @@ class LargeTransfer(unittest.TestCase):
                     source,
                     report=lambda stage, pct=None, **extra: progress.append((stage, pct, extra)),
                 )
-            self.assertEqual(msg, "Sent big clip.mp4 to ~/Downloads/")
+            self.assertEqual(msg, "Sent to ~/Downloads/big clip.mp4")
             self.assertTrue(any(cmd.startswith("mkdir -p -- ") for cmd in ssh_cmds))
-            rename_cmds = [cmd for cmd in ssh_cmds if "mv -f -- " in cmd and "big clip.mp4" in cmd]
+            rename_cmds = [cmd for cmd in ssh_cmds if "size mismatch" in cmd and "big clip.mp4" in cmd]
             self.assertEqual(len(rename_cmds), 1, ssh_cmds)
             rename_cmd = rename_cmds[0]
             self.assertIn("test -f ", rename_cmd)
@@ -418,7 +420,7 @@ class LargeTransfer(unittest.TestCase):
 
             def fake_ssh(cmd, **kw):
                 captured.append(cmd)
-                return "yes" if "command -v rsync" in cmd else ""
+                return "yes" if "command -v rsync" in cmd else source.name + "\n"
 
             with mock.patch.object(server.frame_host, "WINDOWS", False), \
                  mock.patch.object(server.shutil, "which", return_value="/usr/bin/rsync"), \
@@ -428,7 +430,7 @@ class LargeTransfer(unittest.TestCase):
                                    side_effect=lambda argv, **kw: FakeRsyncProc(argv, [], stderr=kw.get("stderr"))):
                 server.push_file(source)
 
-            rename_cmd = next(cmd for cmd in captured if "mv -f -- " in cmd)
+            rename_cmd = next(cmd for cmd in captured if "size mismatch" in cmd)
             # Extract the relative .part path from `"$HOME"/<quoted>`
             part_rel = rename_cmd.split('"$HOME"/', 1)[1].split(" ", 1)[0].strip("'")
 
@@ -471,19 +473,18 @@ class LargeTransfer(unittest.TestCase):
             ssh_cmds = []
             cancel = server._CancelHandle(threading.Event(), server._jobs_lock)
 
-            class RaceProc(FakeStreamProc):
-                def _finish(self):
-                    super()._finish()
-                    # Cancel arrives right as ssh finishes with exit code 0
-                    cancel._event.set()
+            def completed(cmd, **kw):
+                ssh_cmds.append(cmd)
+                cancel.trigger()
+                return source.name + "\n"
 
             with mock.patch.object(server.frame_host, "WINDOWS", True), \
-                 mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw: ssh_cmds.append(cmd) or ""), \
+                 mock.patch.object(server, "ssh", side_effect=completed), \
                  mock.patch.object(server.subprocess, "Popen",
-                                   side_effect=lambda argv, **kw: RaceProc(argv, stderr=kw.get("stderr"))):
+                                   side_effect=lambda argv, **kw: FakeStreamProc(argv, stderr=kw.get("stderr"))):
                 msg = server.push_file(source, cancel=cancel)
-            self.assertEqual(msg, "Sent done.bin to ~/Downloads/")
-            self.assertEqual(ssh_cmds, [])
+            self.assertEqual(msg, "Sent to ~/Downloads/done.bin")
+            self.assertEqual(len(ssh_cmds), 1)
 
         # _run_job treats a normal work() return as completed even if cancel raced after completion
         hook_state = {}
@@ -668,7 +669,7 @@ class LargeTransfer(unittest.TestCase):
             self.assertTrue(done["cancelled"])
             self.assertTrue(procs[0].terminated)
             self.assertTrue(any(cmd.startswith("rm -f -- ") and ".part" in cmd for cmd in ssh_cmds), ssh_cmds)
-            self.assertFalse(any(cmd.startswith("mv -f -- ") for cmd in ssh_cmds), ssh_cmds)
+            self.assertFalse(any("size mismatch" in cmd for cmd in ssh_cmds), ssh_cmds)
 
 
 if __name__ == "__main__":

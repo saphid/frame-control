@@ -3305,7 +3305,7 @@ class Handler(BaseHTTPRequestHandler):
             _live_tunnels.discard(proc)
 
     def upload(self):
-        """Raw file body. X-Filename names it; X-Mode is 'push', 'apk' (install), 'apkinfo' (read only)
+        """Raw file body. X-Filename names it; X-Mode is 'push', 'push-replace', 'apk' (install), 'apkinfo' (read only)
         or 'title' (a .zip or program to sideload: inspected and kept for /api/titles install)."""
         raw_name = unquote(self.headers.get("X-Filename", ""))
         name = os.path.basename(raw_name)
@@ -3352,6 +3352,8 @@ class Handler(BaseHTTPRequestHandler):
                     backup['time'] = time.time()
                 keep = True
                 return {'message': f'Read {name}', 'token': self.headers.get('X-Android-Backup')}
+            if mode in ("push", "push-replace"):
+                dest = server_ssh.Download(dest, replace=mode == "push-replace")
             if mode == "media":
                 return push_media(dest)
             if mode == "apkinfo":
