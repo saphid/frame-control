@@ -1,14 +1,14 @@
 # Backup and recovery
 
-**Tools → Backup & recovery** copies what a factory reset would lose from the
-Steam Frame to your computer, puts it back afterwards, and gets the headset out
-of Desktop Mode. It runs from Frame Control on a computer, not from the iPhone
-app or the Frame itself.
+**Tools → Backup & recovery** copies supported saves and settings from the
+Steam Frame to your computer. You can restore selected parts later or get the
+headset out of Desktop Mode. Use Frame Control on a computer, not the iPhone
+app or the Frame itself. **Check what was saved before you reset the headset.**
 
 **Partly tested on a headset.** On a Frame running SteamOS 0.5.6 (build
 20261015.6141207), a full backup saved 26 parts (40.7 MB): 14 games' Proton
 saves, Linux game saves, Steam and desktop settings and 9 Android apps' data,
-with no sign-in files or keys in the archives. Restoring one game's saves on top
+with no known sign-in filenames or keys found in that check. Restoring one game's saves on top
 of identical files wrote nothing and left nothing behind. The session check
 reported Game Mode, so **Return to Game Mode** changed nothing. Not tested on a
 headset: a restore after a real factory reset, a restore that replaces files,
@@ -50,9 +50,15 @@ worn headset were not checked. Older SteamOS builds remain fixture-tested.
 
 ## Back up
 
-Choose **Game saves**, **Steam and desktop settings** and **Android app data**
-(all three by default), then **Back up now**. **See what's included** lists each
-part and its size first. Backing up only reads the headset.
+**Backups are not encrypted.** Game folders can contain launcher sign-ins.
+Private Android data can contain sign-ins and other personal information.
+Keep the folder private. Close games and apps before copying.
+
+**Game saves** and **Steam and desktop settings** are selected by default.
+Select **Include private Android app data** only if you want it. Use **See
+what's included** to preview the selection, then **Back up now**. Backing up
+only reads the headset. The command line also needs an explicit opt-in:
+`python3 ui/frame_backup.py backup --include-android`.
 
 Each backup is a folder named after the time it started:
 
@@ -66,10 +72,31 @@ Each backup is a folder named after the time it started:
   android/org.example.game.tar.gz  one per Android app
 ```
 
-`manifest.json` records the headset's name, SteamOS version and BUILD_ID, every
-file with its size and SHA-256, and each archive's SHA-256. It also lists what
-was skipped and why. A backup is written under a hidden `.…partial` name and
-renamed when complete, so a cut-off backup never shows up as one.
+`manifest.json` records the headset, SteamOS build, selected categories, skips
+and uncertainties. It includes archive checksums, file sizes and checksums for
+saves and settings, and file counts for Android apps. A hidden staging folder
+becomes visible only after the receipt is written.
+
+### Check before resetting
+
+1. Expand the dated receipt in **Verify and restore**. **Saved** lists parts
+   recorded at copy time, not a guarantee that every game uses those folders.
+   **Skipped** explains omissions. **Unknown** means coverage could not be
+   established, for example because files changed or the copy predates receipts.
+   **Nothing saved** is a receipt only, not a restore point.
+2. For a partial copy, keep the files you have. Close busy apps, check missing
+   files and back up again. If a game is absent, check where it stores progress.
+   Do not reset while something you need is missing or uncertain.
+3. Choose **Verify** to read the local archives and check their integrity, even
+   without a headset. This does not prove that the game will load the save.
+   Replace a damaged or missing archive from another copy, or back up again.
+   Other intact parts remain available. After a restore, open the game to
+   confirm your progress.
+
+On the command line, `backup` exits with status 1 for an empty or partial
+copy. `python3 ui/frame_backup.py verify NAME` exits with status 1 if there
+are no archives or any fail verification. An integrity check can pass for
+the saved parts of a partial copy. Read the receipt as well.
 
 ### What's saved
 
@@ -88,7 +115,10 @@ Steam and SteamVR rewrite them while they run, and an old `shortcuts.vdf` would
 point at apps that aren't installed after a reset. Open the backup folder to
 copy one by hand if you need it.
 
-### What's never copied
+### Exclusions and limits
+
+The save and settings filters check names, not file contents. They do not
+filter the private data inside an Android backup.
 
 - **Steam sign-in:** `steam.token`, `config/config.vdf`, `loginusers.vdf`,
   `registry.vdf` and `ssfn*` files.
@@ -116,9 +146,6 @@ avoid moving or relinking these folders during backup. This fix rejects links
 already present when checked, including ones introduced after discovery; it
 does not provide atomic protection against concurrent filesystem changes.
 
-Backups aren't encrypted. Game folders can still hold a launcher's login, and
-Android app data can hold an app's, so keep backups private.
-
 Android apps that are open are skipped (the helper needs the app closed); close
 them and back up again.
 
@@ -128,8 +155,8 @@ them and back up again.
    Steam with the same account.
 2. Reinstall your games, and **start each once** so Proton creates its folders.
 3. Reinstall your Android apps from Frame Control.
-4. **Tools → Backup & recovery → Restore…** on a backup. Frame Control checks
-   each part against the headset and says what it would do: how many files it
+4. In **Tools → Backup & recovery**, choose **Verify**, then **Review restore…**.
+   Frame Control checks each part against the headset and says how many files it
    replaces and how many are new.
 5. Tick the parts to restore and **Restore selected**. It asks before replacing
    anything.
@@ -142,7 +169,7 @@ Parts that can't go back yet are skipped, not failed, with the reason:
 | Start the game once | Proton hasn't made its folders yet; start the game, quit, restore |
 | Sign in to Steam first | Controller layouts go under your account's folder |
 | Install the app first / close the app first | Android app data needs the app installed and closed |
-| The backup file doesn't match its checksum | The archive changed since it was made |
+| Archive or checksum mismatch | Choose an intact copy or back up again |
 
 A restore writes only the files in the parts you chose, and only inside that
 part's folders: it never deletes a file, and a save archive can't write outside
@@ -205,8 +232,8 @@ If the button can't help, or the headset isn't reachable:
 
 `tests/test_backup.py` runs the headset-side script (`ui/frame_backup_remote.py`)
 for real against a folder laid out like the Frame's home, with only SSH faked:
-which paths are picked, that sign-in files and keys never are (also inside game
-folders), links in save/settings roots and their ancestors refused, the manifest
+which paths are picked, that known sign-in filenames are excluded from game
+folders, links in save/settings roots and their ancestors refused, the manifest
 and its checksums, restore checks
 after a reset (game not installed, no Proton folders yet, not signed in), that a
 restore replaces only its own files and keeps the old ones, unsafe archives

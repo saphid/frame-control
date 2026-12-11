@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -545,15 +546,19 @@ class Local(unittest.TestCase):
         self.home, self.store = base / 'frame', base / 'backups'
         self.release = write(base, 'os-release', 'ID=steamos\nVERSION_ID=0.4.1\nBUILD_ID=20260925.6191901\n')
         frame_home(self.home)
+        write(self.home, 'private/org.example.game/session.db', b'synthetic-app-login')
         for p in (patch.dict(os.environ, FRAME_BACKUP_DIR=str(self.store)),
                   patch.object(backup, '_ssh', side_effect=fake_ssh(self.home, self.release))):
             p.start()
             self.addCleanup(p.stop)
 
     def android_backup(self, package, destination):
-        write(Path(destination).parent, Path(destination).name, b'android archive ' + package.encode())
-        return {'package': package, 'instance': android.instance_id(package), 'files': 3, 'bytes': 42,
-                'path': str(destination), 'sha256': backup._sha256(destination)}
+        helper = runpy.run_path(str(ROOT / 'frame/android/app-data.py'))
+        instance = android.instance_id(package)
+        source = self.home / 'private'
+        with destination.open('wb') as stream:
+            helper['backup'](source, package, instance, stream)
+        return dict(helper['inspect_archive'](destination, package, instance), sha256=backup._sha256(destination))
 
     def make(self):
         apps = [{'package': 'org.example.open', 'label': 'Open app', 'running': True},
@@ -562,9 +567,114 @@ class Local(unittest.TestCase):
                 patch.object(android, 'backup_data', side_effect=self.android_backup) as data, \
                 patch.object(backup.time, 'strftime', side_effect=lambda f: '2026-10-23-120000' if f == '%Y-%m-%d-%H%M%S'
                              else '2026-10-23T12:00:00+0100'):
-            result = backup.backup(headset='My Frame')
+            result = backup.backup(kinds=backup.KINDS, headset='My Frame')
         data.assert_called_once()
         return result
+
+    def test_private_data_requires_opt_in(self):
+        apps = [{'package': 'org.example.game', 'label': 'Game', 'running': False}]
+        with patch.object(android, 'list_apps', return_value=apps), \
+                patch.object(android, 'backup_data', side_effect=self.android_backup) as data:
+            result = backup.backup()
+        data.assert_not_called()
+        folder = Path(result['path'])
+        self.assertFalse((folder / 'android').exists())
+        for archive in folder.rglob('*.tar.gz'):
+            with tarfile.open(archive) as tar:
+                self.assertNotIn(b'synthetic-app-login', [tar.extractfile(member).read() for member in tar])
+
+    def test_all_busy_is_a_receipt_not_a_backup(self):
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.busy', 'running': True}]):
+            result = backup.backup(kinds=['android'])
+        self.assertIn('Nothing saved', result['message'])
+        self.assertFalse(list(self.store.rglob('*.tar.gz')))
+        receipt = backup.list_backups()['backups'][0]
+        self.assertEqual(receipt['coverage'], 'empty')
+        self.assertIn('close', receipt['skipped'][0]['reason'])
+
+    def test_cli_reports_failure_for_an_empty_copy_and_missing_archive(self):
+        result = backup.backup(kinds=['saves'])
+        next(self.store.rglob('*.tar.gz')).unlink()
+        with patch.object(sys, 'argv', ['frame_backup.py', 'verify', result['name']]), \
+                patch.object(sys, 'stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(backup.main(), 1)
+            self.assertIn('missing', [part['status'] for part in json.loads(output.getvalue())['parts']])
+        self.reset()
+        with patch.dict(os.environ, FRAME_BACKUP_DIR=str(self.store / 'empty')), \
+                patch.object(sys, 'argv', ['frame_backup.py', 'backup']), \
+                patch.object(sys, 'stderr', io.StringIO()), patch.object(sys, 'stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(backup.main(), 1)
+            self.assertEqual(json.loads(output.getvalue())['coverage'], 'empty')
+
+    def test_empty_private_directory_does_not_become_a_restore_point(self):
+        (self.home / 'private/org.example.game/session.db').unlink()
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game'}]), \
+                patch.object(android, 'backup_data', side_effect=self.android_backup):
+            result = backup.backup(kinds=['android'])
+        self.assertEqual(result['coverage'], 'empty')
+        self.assertFalse(list(self.store.rglob('*.tar.gz')))
+
+    def test_empty_file_alone_is_not_a_save(self):
+        self.reset()
+        write(self.home, '.config/unity3d/Game/progress', b'')
+        self.assertEqual(backup.backup(kinds=['saves'])['coverage'], 'empty')
+        self.assertFalse(list(self.store.rglob('*.tar.gz')))
+
+    def test_vanished_only_save_leaves_no_empty_archive(self):
+        self.reset()
+        save = write(self.home, '.config/unity3d/Game/progress', b'only save')
+        with patch.object(backup, '_ssh', side_effect=self.vanish_before_pack(save)):
+            result = backup.backup(kinds=['saves'])
+        self.assertEqual(result['parts'], 0)
+        self.assertFalse(list(self.store.rglob('*.tar.gz')))
+        self.assertEqual(backup.list_backups()['backups'][0]['skipped'][0]['path'], '.config/unity3d/Game/progress')
+
+    def vanish_before_pack(self, path, replacement=None):
+        run = fake_ssh(self.home, self.release)
+
+        def disappear(command, **kwargs):
+            if 'pack' in shlex.split(command) and path.exists():
+                if replacement:
+                    path.rename(replacement)
+                else:
+                    path.unlink()
+            return run(command, **kwargs)
+        return disappear
+
+    def test_mixed_copy_reports_missing_path_even_when_count_and_size_match(self):
+        missing = self.home / (USER % 1234) / 'Documents/My Games/Game/profile.sav'
+        with patch.object(backup, '_ssh', side_effect=self.vanish_before_pack(missing, missing.with_suffix('.new'))):
+            result = backup.backup(kinds=['saves'])
+        receipt = backup.list_backups()['backups'][0]
+        self.assertEqual(receipt['coverage'], 'partial')
+        self.assertEqual(receipt['skipped'][0]['path'], missing.relative_to(self.home).as_posix())
+        self.assertEqual(len(receipt['saved']), 2)
+        self.assertIn('Partial', result['message'])
+        self.assertEqual(backup.verify(result['name'])['coverage'], 'partial')
+
+    def test_verification_is_local_and_fresh_restore_writes_the_original_bytes(self):
+        self.reset()
+        save = '.config/unity3d/Game/progress'
+        payload = bytes(range(256)) * 41
+        write(self.home, save, payload)
+        name = backup.backup(kinds=['saves'])['name']
+        fresh = Path(self.tmp.name) / 'fresh'
+        fresh.mkdir()
+        with patch.object(backup, '_ssh', side_effect=AssertionError('verification must be local')):
+            self.assertEqual(server.backup_action({'action': 'verify', 'name': name})['parts'][0]['status'], 'intact')
+        with patch.object(backup, '_ssh', side_effect=fake_ssh(fresh, self.release)):
+            result = backup.restore(name, ['saves:linux'], confirmed=True)
+        self.assertEqual(result['restored'][0]['written'], 1)
+        self.assertEqual((fresh / save).read_bytes(), payload)
+
+    def test_legacy_copy_has_unknown_coverage_but_remains_usable(self):
+        result = backup.backup(kinds=['saves'])
+        path = Path(result['path']) / 'manifest.json'
+        old = json.loads(path.read_text())
+        old.pop('requested', None)
+        path.write_text(json.dumps(old))
+        self.assertEqual(backup.list_backups()['backups'][0]['coverage'], 'unknown')
+        self.assertEqual(backup.restore_plan(result['name'])['parts'][0]['status'], 'ok')
 
     def test_backup_writes_a_manifest_with_checksums(self):
         result = self.make()
@@ -582,6 +692,8 @@ class Local(unittest.TestCase):
         self.assertEqual(sum(f['bytes'] for f in saves['files']), saves['bytes'])
         self.assertEqual(saves['files'][0]['sha256'], __import__('hashlib').sha256(b'save one').hexdigest())
         self.assertEqual([s['id'] for s in m['skipped']], ['android:org.example.open'])
+        with tarfile.open(folder / m['parts'][-1]['archive']) as tar:
+            self.assertEqual(tar.extractfile('data/session.db').read(), b'synthetic-app-login')
         for part in m['parts'][:-1]:
             with tarfile.open(str(folder / part['archive'])) as tar:
                 for member in tar:
@@ -641,7 +753,7 @@ class Local(unittest.TestCase):
         self.make()
         apps = [{'package': 'org.example.game', 'label': 'Game', 'running': False}]
         with patch.object(android, 'list_apps', return_value=apps), \
-                patch.object(android, 'restore_data', return_value={'restored': True}) as restore:
+                patch.object(android, 'restore_data', return_value={'previous': 'fixture-previous'}) as restore:
             result = backup.restore('2026-10-23-120000', ['android:org.example.game'], confirmed=True)
         restore.assert_called_once_with('org.example.game', str(backup.backup_path('2026-10-23-120000') /
                                                                  'android' / 'org.example.game.tar.gz'))
@@ -657,9 +769,58 @@ class Local(unittest.TestCase):
         with open(str(self.store / '2026-10-23-120000/saves/saves-1234.tar.gz'), 'ab') as f:
             f.write(b'tampered')
         with patch.object(android, 'list_apps', return_value=[]):
+            verified = backup.verify('2026-10-23-120000')
+            self.assertEqual(verified['intact'], 4)
+            self.assertEqual(verified['parts'][0]['status'], 'damaged')
+            self.assertEqual(verified['parts'][1]['status'], 'intact')
             result = backup.restore('2026-10-23-120000', ['saves:1234'], confirmed=True)
         self.assertEqual(result['restored'], [])
         self.assertIn('checksum', result['skipped'][0]['reason'])
+
+    def test_manifest_inventory_mismatch_cannot_be_restored(self):
+        result = backup.backup(kinds=['saves'])
+        path = Path(result['path']) / 'manifest.json'
+        data = json.loads(path.read_text())
+        data['parts'][0]['files'] = ['not-a-dict', {'no_path': 1}, {'path': 'a/b.dat'}]
+        path.write_text(json.dumps(data))
+        self.assertEqual(backup.verify(result['name'])['parts'][0]['status'], 'damaged')
+        restored = backup.restore(result['name'], ['saves:1234'], confirmed=True)
+        self.assertEqual(restored['restored'], [])
+
+    def test_damaged_part_during_copy_does_not_discard_another_game(self):
+        run = fake_ssh(self.home, self.release)
+
+        def damage(command, **kwargs):
+            if shlex.split(command)[-2:] == ['pack', 'saves:linux']:
+                kwargs['dst'].write(b'not a gzip archive')
+                return
+            return run(command, **kwargs)
+
+        with patch.object(backup, '_ssh', side_effect=damage):
+            result = backup.backup(kinds=['saves'])
+        self.assertEqual(result['coverage'], 'partial')
+        self.assertEqual(result['skipped'][0]['id'], 'saves:linux')
+        self.assertEqual([path.name for path in self.store.rglob('*.tar.gz')], ['saves-1234.tar.gz'])
+
+    def test_changed_size_is_unknown_after_reopening(self):
+        run = fake_ssh(self.home, self.release)
+
+        def change(command, **kwargs):
+            if shlex.split(command)[-2:] == ['pack', 'saves:linux']:
+                write(self.home, '.config/unity3d/Company/LinuxGame/prefs', b'changed')
+            return run(command, **kwargs)
+
+        with patch.object(backup, '_ssh', side_effect=change):
+            backup.backup(kinds=['saves'])
+        receipt = backup.list_backups()['backups'][0]
+        self.assertEqual(receipt['coverage'], 'partial')
+        self.assertEqual(receipt['unknown'][0]['path'], '.config/unity3d/Company/LinuxGame/prefs')
+
+    def test_no_op_is_not_reported_as_a_restore(self):
+        name = backup.backup(kinds=['saves'])['name']
+        result = backup.restore(name, ['saves:linux'], confirmed=True)
+        self.assertEqual(result['restored'], [])
+        self.assertIn('identical', result['skipped'][0]['reason'])
 
     def test_list_backups(self):
         self.make()
@@ -821,7 +982,6 @@ class Local(unittest.TestCase):
         m['parts'] = [m['parts'][0], m['parts'][1]]
         m['parts'][0]['archive_bytes'] = 'bad'
         m['parts'][0]['label'] = None
-        m['parts'][0]['files'] = ['not-a-dict', {'no_path': 1}, {'path': 'a/b.dat'}]
         m['parts'][1]['archive_bytes'] = True
         path.write_text(json.dumps(m), encoding='utf-8')
 
@@ -837,12 +997,12 @@ class Local(unittest.TestCase):
             if cmd == 'check':
                 seen_check['payload'] = json.loads(src.decode('utf-8'))
                 return {'parts': ['bogus', {'id': 'saves:1234', 'status': 'ok', 'replace': 1, 'new': 0, 'held': {}}]}
-            return {'restored': 1}
+            return {'written': 1}
 
         stages = []
         with patch.object(backup, 'remote_json', side_effect=fake_remote_json):
             plan = backup.restore_plan('2026-10-23-120000')
-            self.assertEqual(seen_check['payload']['parts'][0]['files'], ['a/b.dat'])
+            self.assertEqual(seen_check['payload']['parts'][0]['files'], [row['path'] for row in m['parts'][0]['files']])
             self.assertEqual(plan['parts'][0]['status'], 'ok')
             result = backup.restore('2026-10-23-120000', ['saves:1234'], confirmed=True,
                                     report=lambda stage, pct=None: stages.append(stage))
@@ -934,9 +1094,19 @@ class GameMode(unittest.TestCase):
 
 
 class Endpoint(unittest.TestCase):
+    def test_omitted_kinds_use_only_saves_and_settings(self):
+        with patch.object(server, 'agent_target', return_value={'name': 'Fixture'}), \
+                patch.object(server, 'ensure_master'), \
+                patch.object(server, 'start_job', side_effect=lambda label, work, progress: work(None)), \
+                patch.object(backup, 'backup') as copy:
+            server.backup_action({'action': 'backup'})
+        self.assertEqual(copy.call_args.args[1], ['saves', 'settings'])
+
     def test_guards_run_before_the_headset(self):
         with patch.object(backup, '_ssh') as ssh, patch.object(server, 'start_job') as job:
             for body in ({'action': 'plan', 'name': '../x'}, {'action': 'open', 'name': '..'},
+                         {'action': 'verify', 'name': '../x'}, {'action': 'backup', 'kinds': ['android']},
+                         {'action': 'backup', 'kinds': ['android'], 'includePrivateAndroid': 1},
                          {'action': 'restore', 'name': '2026-10-23-120000', 'parts': ['saves:1234']},
                          {'action': 'restore', 'name': '2026-10-23-120000', 'parts': ['saves:x'], 'confirm': True},
                          {'action': 'gamemode'}, {'action': 'backup', 'kinds': ['ssh-keys']}, {'action': 'nope'}):
@@ -1002,13 +1172,16 @@ class Hardening(unittest.TestCase):
             folder = store / '2026-10-23-120002'
             (folder / 'saves').mkdir(parents=True)
             archive = folder / 'saves' / 'saves-linux.tar.gz'
-            archive.write_bytes(b'dummy')
+            with tarfile.open(archive, 'w:gz') as tar:
+                info = tarfile.TarInfo('.config/unity3d/Game/save.dat')
+                info.size = 4
+                tar.addfile(info, io.BytesIO(b'data'))
             manifest_data = {
                 'format': backup.FORMAT,
                 'parts': [{
                     'id': 'saves:linux', 'kind': 'saves', 'label': 'Linux',
                     'archive': 'saves/saves-linux.tar.gz', 'sha256': backup._sha256(archive),
-                    'files': [{'path': '.config/unity3d/Game/save.dat'}],
+                    'files': backup.inspect_archive(archive),
                 }],
             }
             (folder / 'manifest.json').write_text(json.dumps(manifest_data), encoding='utf-8')

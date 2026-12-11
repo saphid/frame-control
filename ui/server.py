@@ -2228,7 +2228,7 @@ def backup_action(body):
     action = body.get("action")
     if LOCAL:
         raise Failure("Backups are made from Frame Control on your computer", 400)
-    if action in ("plan", "restore") or (action == "open" and body.get("name") is not None):
+    if action in ("verify", "plan", "restore") or (action == "open" and body.get("name") is not None):
         try:
             frame_backup.backup_path(body.get("name"))  # refused before anything reads or runs
         except frame_backup.BackupError as e:
@@ -2237,8 +2237,8 @@ def backup_action(body):
         raise Failure("Confirm first: this changes the headset", 400)
     if action == "list":
         return frame_backup.list_backups()
-    if action == "preview":
-        return frame_backup.preview()
+    if action == "verify":
+        return frame_backup.verify(body.get("name"))
     if action == "plan":
         return frame_backup.restore_plan(body.get("name"))
     if action == "session":
@@ -2255,10 +2255,14 @@ def backup_action(body):
         except frame_host.HostError as e:
             raise Failure(str(e), 500)
         return {"message": f"Opened {folder} in {frame_host.FILE_MANAGER}"}
-    if action == "backup":
-        kinds = body.get("kinds", list(frame_backup.KINDS))
+    if action in ("backup", "preview"):
+        kinds = body.get("kinds", list(frame_backup.DEFAULT_KINDS))
         if not isinstance(kinds, list) or not kinds or any(not isinstance(k, str) or k not in frame_backup.KINDS for k in kinds):
             raise Failure("Choose what to back up", 400)
+        if action == "preview":
+            return frame_backup.preview(kinds)
+        if "android" in kinds and body.get("includePrivateAndroid") is not True:
+            raise Failure("Confirm private Android data first: backups are unencrypted and may contain sign-ins", 400)
         name = agent_target()["name"]
         work = lambda report: frame_backup.backup(report, kinds, headset=name)  # noqa: E731
         label = "Back up the Frame"

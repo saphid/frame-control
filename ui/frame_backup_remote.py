@@ -65,7 +65,7 @@ EXCLUDED = [
     'Tailscale and proxy settings (secrets.env)',
     'Games themselves, Proton and runtimes (reinstall them from Steam), shader caches, Steam '
     'Cloud folders under userdata/<account>/<appid>, screenshots (Tools → Capture & Live saves them)',
-    'Android apps themselves and their shared storage (/sdcard); only private app data is saved',
+    'Android apps themselves and their shared storage (/sdcard); private data is opt-in',
     'Symbolic links, and single files over 2 GiB',
 ]
 
@@ -132,7 +132,10 @@ def _walk(rel_root, skip=()):
         return [(rel_root, st.st_size)], skipped
     if not stat.S_ISDIR(st.st_mode):
         return files, skipped
-    for top, dirs, names in os.walk(str(base)):
+    def unreadable(error):
+        skipped.append({'path': rel_root, 'reason': 'Could not read part of this folder; check access and retry'})
+
+    for top, dirs, names in os.walk(str(base), onerror=unreadable):
         rel_top = PurePosixPath(rel_root, *Path(top).relative_to(base).parts).as_posix()
         if not _backup_dir(rel_top):
             dirs[:] = []
@@ -263,9 +266,10 @@ def plan():
     ids = ['saves:' + a for a in _prefixes()] + ['saves:linux', 'settings:steam', 'settings:system']
     for part in ids:
         files, skipped = part_files(part)
-        if not files:
+        if not files and not skipped:
             continue
         parts.append({'id': part, 'kind': part.split(':')[0], 'label': part_label(part),
+                      'inventory': dict(files),
                       'files': len(files), 'bytes': sum(s for _, s in files), 'skipped': skipped,
                       'appid': part[6:] if _ascii_digits(part[6:]) else None,
                       'restorable': sum(1 for rel, _ in files
@@ -297,15 +301,16 @@ def pack(part, output):
             if st is None or not stat.S_ISREG(st.st_mode) or is_secret(rel):
                 continue
             try:
-                with open(str(path), 'rb') as src:
-                    st = os.fstat(src.fileno())
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE:
-                        continue
-                    member = tarfile.TarInfo(rel)
-                    member.size, member.mtime, member.mode = st.st_size, int(st.st_mtime), st.st_mode & 0o755
-                    archive.addfile(member, src)
+                src = open(str(path), 'rb')
             except OSError:
-                continue  # gone since the walk (a game wrote it); the manifest lists what's in the archive
+                continue
+            with src:
+                st = os.fstat(src.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE:
+                    continue
+                member = tarfile.TarInfo(rel)
+                member.size, member.mtime, member.mode = st.st_size, int(st.st_mtime), st.st_mode & 0o755
+                archive.addfile(member, src)
 
 
 def target_status(part, rel):
