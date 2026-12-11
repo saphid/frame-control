@@ -220,23 +220,37 @@ def execute(gh, p, backup_dir):
         gh.patch_release(p['rollback_release_id'], make_latest='true')
         print(f"made v{p['rollback_to']} the latest release")
     body = manifest_bytes(p['manifest_after'])
-    if p['staged_ready']:
+
+    def uploaded(name):
+        up = gh.upload_asset(p['release_id'], name, body)
+        digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+        if up.get('name') != name or up.get('size') != len(body) or up.get('digest') not in (None, digest):
+            raise SystemExit(f'the uploaded {name} differs from what was sent; run this again to retry')
+        if gh.asset_bytes(up['id']) != body:
+            raise SystemExit(f'reading {name} back gave other bytes; run this again to retry')
+        return up['id']
+
+    if not p['manifest_asset_id'] and p['staged_asset_id'] and not p['staged_ready']:
+        # An earlier run left only its staged manifest, for another rollback target. update.json
+        # is free: upload straight to it, and drop the staged one only once that is in place,
+        # so the release always has a manifest to finish from.
+        uploaded('update.json')
+        gh.delete_asset(p['staged_asset_id'])
+        staged_id = None
+    elif p['staged_ready']:
         staged_id = p['staged_asset_id']
     else:
         if p['staged_asset_id']:  # left by an earlier run that stopped before deleting update.json
             gh.delete_asset(p['staged_asset_id'])
-        up = gh.upload_asset(p['release_id'], STAGED, body)
-        digest = 'sha256:' + hashlib.sha256(body).hexdigest()
-        if up.get('name') != STAGED or up.get('size') != len(body) or up.get('digest') not in (None, digest):
-            raise SystemExit(f'the uploaded {STAGED} differs from what was sent; run this again to retry')
-        staged_id = up['id']
-    if gh.asset_bytes(staged_id) != body:
-        raise SystemExit(f'reading {STAGED} back gave other bytes; run this again to retry')
-    if p['manifest_asset_id']:
-        gh.delete_asset(p['manifest_asset_id'])
-    renamed = gh.rename_asset(staged_id, 'update.json')
-    if renamed.get('name') != 'update.json':
-        raise SystemExit(f'renaming {STAGED} to update.json failed; run this again to finish')
+        staged_id = uploaded(STAGED)
+    if staged_id:
+        if gh.asset_bytes(staged_id) != body:
+            raise SystemExit(f'reading {STAGED} back gave other bytes; run this again to retry')
+        if p['manifest_asset_id']:
+            gh.delete_asset(p['manifest_asset_id'])
+        renamed = gh.rename_asset(staged_id, 'update.json')
+        if renamed.get('name') != 'update.json':
+            raise SystemExit(f'renaming {STAGED} to update.json failed; run this again to finish')
     print(f"marked v{p['version']}'s update.json withdrawn, rollback_to {p['rollback_to']}")
     if p['notes_after'] != p['notes_before']:
         gh.patch_release(p['release_id'], body=p['notes_after'])

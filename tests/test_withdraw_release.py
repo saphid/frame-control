@@ -208,6 +208,28 @@ class Execute(unittest.TestCase):
             self.assertEqual((m['withdrawn'], m['rollback_to']), (True, '0.4.64'), fail)
             self.assertTrue(bad['body'].startswith('> **WITHDRAWN'))
 
+    def test_a_rerun_for_another_target_never_leaves_the_release_without_a_manifest(self):
+        gh = world()
+        orig_rename, orig_upload = gh.rename_asset, gh.upload_asset
+
+        def fail(*a, **k):
+            raise SystemExit('gh api failed: HTTP 502')
+        gh.rename_asset = fail  # run 1: update.json deleted, rename fails: only the staged one left
+        with self.assertRaises(SystemExit):
+            run(gh, 'v0.4.68', '--rollback-to', 'v0.4.62', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+        gh.rename_asset, gh.upload_asset = orig_rename, fail  # run 2: another target, upload fails
+        with self.assertRaises(SystemExit):
+            run(gh, 'v0.4.68', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+        names = [a['name'] for a in next(r for r in gh.rels if r['id'] == 8)['assets']]
+        self.assertTrue({'update.json', 'update-withdrawn.json'} & set(names), names)
+        gh.upload_asset = orig_upload  # run 3 finishes
+        run(gh, 'v0.4.68', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+        bad = next(r for r in gh.rels if r['id'] == 8)
+        names = [a['name'] for a in bad['assets']]
+        self.assertEqual(sorted(names), ['SHA256SUMS', 'update.json'])
+        m = json.loads(gh.blobs[next(a['id'] for a in bad['assets'] if a['name'] == 'update.json')])
+        self.assertEqual((m['withdrawn'], m['rollback_to']), (True, '0.4.64'))
+
     @unittest.skipUnless(shutil.which('node'), 'needs node')
     def test_the_desktop_app_reads_the_new_manifest_as_withdrawn(self):
         gh = world()
