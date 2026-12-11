@@ -211,6 +211,25 @@ class ConfigBlock(unittest.TestCase):
             finally:
                 fc.SSH_DIR, fc.CONFIG = saved
 
+    def test_a_guessed_name_must_be_a_steamos_devkit_not_any_ssh_server(self):
+        # #922: on a domain network whose DNS answers every name, "frame" reached a reverse-proxy
+        # VM with SSH open, and the setup paired with it as if it were the headset.
+        from unittest import mock
+        said = []
+        with mock.patch.object(fc, "configured_host", return_value=None), \
+                mock.patch.object(fc, "reachable", return_value=True), \
+                mock.patch.object(fc, "discover_devkit", return_value=[]), \
+                mock.patch.object(fc, "say", side_effect=said.append):
+            with mock.patch.object(fc, "fetch_login", side_effect=ConnectionRefusedError(111, "refused")):
+                self.assertIsNone(fc.pick_host(None))
+                self.assertTrue(any("no SteamOS devkit service there" in line for line in said), said)
+                # What was typed, or set up before, is still taken on SSH alone.
+                self.assertEqual(fc.pick_host("192.168.1.169"), ("192.168.1.169", 22))
+                with mock.patch.object(fc, "configured_host", return_value="10.0.0.5"):
+                    self.assertEqual(fc.pick_host(None), ("10.0.0.5", 22))
+            with mock.patch.object(fc, "fetch_login", return_value="steamos"):
+                self.assertEqual(fc.pick_host(None), (fc.FRAME_ALIAS + ".local", 22))
+
     def test_pick_host_rejects_out_of_range_ports_without_crashing(self):
         from unittest import mock
         said = []
