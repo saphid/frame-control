@@ -65,7 +65,9 @@ error becomes one category from this fixed list, plus Android's own
 `INSTALL_FAILED_…` code (`installer_code`) when there is one:
 `android_installer`, `apk_needs_newer_android`, `apk_wrong_abi`, `flatpak_wrong_arch`,
 `layer_missing`, `apk_repack_failed`, `rdp_client_missing`, `tool_missing`, `apk_unreadable`,
-`cant_run_on_frame`, `steam_shortcut`, `steam_not_running`,
+`cant_run_on_frame`, `title_target_missing`, `title_runtime_unsupported`,
+`title_needs_steam_app`, `steam_shortcut`, `steam_not_running`,
+`steam_not_owned`, `steam_install_failed`,
 `steam_not_responding`, `steam_js_error`, `artwork_failed`, `copy_timeout`,
 `frame_not_set_up`, `frame_auth`, `frame_unreachable`, `frame_disk_full`,
 `copy_failed`, `download_failed`, `flatpak`, `cancelled`, `desktop_closed`,
@@ -79,10 +81,15 @@ that's already public:
 - F-Droid catalogue apps: `package`. Never the version, since a local build can reuse a
   catalogue app's package name
 - Flathub apps: `flatpak_id`
-- Steam games: `steam_appid`
-- A sideloaded title: only its runtime (Proton or Linux)
+- Steam games: `steam_appid` only when the request succeeds
+- A sideloaded title: its `runtime` (Proton or Linux) on success, and whether
+  the title folder contains `steam_appid.txt` (`has_steam_appid_txt`, yes or
+  no). Frame Control does not read its contents for analytics.
+- A web link: the install type (`kind_detail`) and, on failure, the `stage`
+  (download or install), not the link.
 
-Any other APK is sent as `catalog: false`, with no name.
+For an APK, `catalog` says whether it is in the catalogue. Any other APK is
+sent as `catalog: false`, with no name.
 
 `update_health` says whether a new version works about as well as the one
 before it, so a bad release can be found and withdrawn quickly
@@ -143,9 +150,14 @@ scrubbed:
   names, passwords, ports, paths and queries are dropped
 - `token=`, `key=`, `password=` and similar values are replaced
 
+For failed Steam game and sideloaded title installs the error message is
+replaced by the fixed category, even with error details on. The original
+message stays on your computer.
+
 Expected outcomes that already have a fixed usage category aren't sent as
 `$exception`: an APK needing newer Android, a missing ssh, scp, rsync or adb, no
-RDP client installed, the headset desktop being closed, or a cancelled action.
+RDP client installed, a title requiring another Steam app that isn't installed,
+the headset desktop being closed, or a cancelled action.
 The same other error is sent at
 most once every 10 minutes. When ssh reports that it couldn't reach the Frame
 (asleep, away, or not set up yet), or that ssh and the Frame refused each

@@ -68,7 +68,7 @@ REPEAT_WINDOW = 600  # the same diagnostic error is sent at most once in this ma
 EXPECTED_CATEGORIES = ('frame_unreachable', 'frame_not_set_up', 'frame_auth')
 # Expected outcomes still belong in fixed-category usage analytics, but not in error tracking.
 NON_EXCEPTION_CATEGORIES = frozenset(('apk_needs_newer_android', 'cancelled', 'desktop_closed',
-                                      'flatpak_wrong_arch', 'rdp_client_missing'))
+                                      'flatpak_wrong_arch', 'rdp_client_missing', 'title_needs_steam_app'))
 # tool_missing is one of them only when the error names the local tool: a bare "[WinError 2]"
 # can just as well be a file missing from Frame Control itself, which is a bug worth seeing.
 NAMED_TOOL_MISSING = re.compile(r"No such file or directory: '(?:ssh|scp|rsync|adb)(?:\.exe)?'")
@@ -302,6 +302,22 @@ CATEGORIES = [
     ('download_failed', re.compile(r"\A(?:download failed: |download cut off at |downloaded \d+ bytes; |"
                                    r"the server says \d+ bytes; )|doesn't match the manifest's sha256; "
                                    r"not installing it\Z")),
+    ('title_target_missing', re.compile(r'is not a file in the title\Z')),
+    ('title_runtime_unsupported', re.compile(r"isn't a program the Frame can start\Z|can't use .+; choose one of |"
+                                             r"which Proton can't run\Z|the Frame runs ARM64 and x86-64 \(through FEX\) only\Z|"
+                                             r'\AFrame FEX is unavailable;')),
+    ('title_needs_steam_app', re.compile(r"\AUploaded, but Steam didn't register it: .*wants to run as app id "
+                                         r"[0-9]+, which is not installed\.?\Z", re.I)),
+    ('steam_not_running', re.compile(r"\ASteam's UI isn't answering on .*Connection refused|"
+                                     r"\AUploaded, but Steam didn't register it: .*not running")),
+    ('steam_not_responding', re.compile(r"\ASteam's UI (?:isn't answering on|returned an unexpected page list)|"
+                                        r'\Ano SharedJSContext page; Steam may still be starting|'
+                                        r'\A(?:invalid DevTools WebSocket URL|DevTools(?: |:))')),
+    ('steam_not_owned', re.compile(r'\AThis paid utility is not owned by the Frame account\.')),
+    ('frame_disk_full', re.compile(r"(?i)\ASteam couldn't install .*: (?:not enough (?:free )?disk space|disk full|no space left)")),
+    ('steam_install_failed', re.compile(r"\ASteam couldn't install .+: ")),
+    ('steam_shortcut', re.compile(r"\A(?:Uploaded, but Steam didn't register it: |Steam registered the title but its shortcut |"
+                                   r"steam-client-create-shortcut gave no usable answer:)")),
     ('android_installer', re.compile(r'INSTALL_(?:FAILED|PARSE_FAILED)_[A-Z_]+')),
     ('apk_needs_newer_android', re.compile(r'needs Android API')),
     ('apk_wrong_abi', re.compile(r'no arm64-v8a build')),
@@ -488,12 +504,20 @@ def frame_seen(build, version, headset=None, saved=None):
 def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props):
     """kind: apk, flatpak, steam, title or web. props must already be public (no file names).
     diagnose=False when the error is reported as a diagnostic elsewhere."""
+    if kind == 'title':
+        presence = props.get('has_steam_appid_txt')
+        runtime = props.get('runtime')
+        props = {'has_steam_appid_txt': presence} if isinstance(presence, bool) else {}
+        if ok and runtime in ('proton-experimental', 'proton-stable', 'SteamLinuxRuntime_4-arm64', 'SteamLinuxRuntime_4'):
+            props['runtime'] = runtime
+    elif kind == 'steam' and not ok:
+        props = {}
     p = {'kind': kind, 'ok': bool(ok), **{k: v for k, v in props.items() if v is not None}}
     if seconds is not None:
         p['seconds'] = round(seconds, 1)
     if error is not None:
         p['error_category'], code = categorize(error)
-        if code:
+        if code and kind == 'apk':
             p['installer_code'] = code
     elif not ok:
         p['error_category'] = 'other'
@@ -524,7 +548,9 @@ def diagnostic(where, error, tb=None):
     if category in NON_EXCEPTION_CATEGORIES or (category == 'tool_missing'
                                                  and NAMED_TOOL_MISSING.search(str(error or ''))):
         return
-    message = scrub(error)
+    if where == 'POST /api/steam install':
+        where = 'steam install failed'
+    message = category if where in ('title install failed', 'steam install failed') else scrub(error)
     now = time.time()
     with _lock:
         if category in EXPECTED_CATEGORIES and link_failed(error):
