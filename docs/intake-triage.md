@@ -33,7 +33,7 @@ One row per source item in `~/.local/state/frame-control-cases/cases.sqlite` (di
 | `app_version`, `platform` | extracted by code from fields or text |
 | `evidence`, `severity` | from the judgement: `sufficient` or the biggest gap; `low`..`critical` |
 | `summary`, `public_title`, `repro` | the only text that may reach GitHub, model-written and guard-checked |
-| `dedupe_key`, `parent`, `reporters` | exact dedupe key; the case this one merged into; reporter count including merged duplicates |
+| `dedupe_key`, `parent`, `reporters` | exact dedupe key; the case this one merged into (always the root of a duplicate chain); this item's own count of distinct reporters. The total for a case adds its duplicates at any depth (`Store.total_reporters`). |
 | `links`, `issue`, `fixed_by` | public links; the GitHub issue that carries the case; PR refs that fixed it |
 | `draft`, `note` | reply draft for the PM (never sent); why triage decided what it did |
 
@@ -54,7 +54,7 @@ Up to 30 judgements per run; the rest wait for the next run. A model outage (429
 | actionable bug from a public issue | add `bug`, `agent:fix`, `route:<area>` to that issue |
 | actionable bug from a private source | open a new issue with `bug`, `agent:fix`, `route:<area>` |
 | actionable idea | `enhancement` and `route:<area>`, on the existing issue or a new one. Never `agent:fix`: product calls stay with Alex and the PM. |
-| needs-info on a public issue | add `needs-info` |
+| needs-info on a public issue | add `needs-info`. When a later edit supplies the evidence, triage removes the `needs-info` it added itself and adds the fix-lane labels. A `needs-info` a person set stays a hold. |
 | anything else | no GitHub write |
 
 **The fix-lane contract.** An open issue with `agent:fix` is a confirmed bug that is in scope, not fixed in the latest release or on main at triage time, and not a duplicate. It has exactly one `route:*` label. The body has a summary, numbered reproduction steps when known, the versions and platform seen, the report count by source type, severity, the already-fixed check (latest release and main commit), and `Case c-…`. Risky routes (`route:updater`, `route:release`, `route:automation`, `route:telemetry`) need Alex's yes before a fix lands; the consumer enforces that. An outsider's issue keeps the gate's `untriaged` label; triage does not remove it. Removing `agent:fix` takes an issue out of the lane, and triage does not add it again for the same content.
@@ -63,13 +63,15 @@ Triage never comments, replies, closes, assigns or merges. `triage_sources.GitHu
 
 ## Privacy guard
 
-Before any new issue is opened, `cases.pii_problems` checks its title and body for: email addresses, `@handles`, IP addresses, phone numbers, home paths with account names, chat account ids, street addresses, coordinates, hardware addresses, device identifiers, links outside `github.com/saphid/frame-control` and `framecontrol.fun`, every name and handle known from the sources (Discord member names, X handles and names, GitHub logins, feedback-form usernames), and any run of 8 words copied from the private report text. A failing case is `held` with the reason, and the PM sees it. Labels on an existing issue add no text.
+Before any new issue is opened, `cases.pii_problems` checks its title and body for: email addresses, `@handles`, IP addresses, phone numbers, home paths with account names, chat account ids, street addresses, coordinates, hardware addresses, device identifiers, links outside `github.com/saphid/frame-control` and `framecontrol.fun`, every name and handle known from the sources (Discord member names, X handles and names, GitHub logins, feedback-form usernames), and any run of 8 words copied from the private report text. A failing case is `held` with the reason, and the PM sees it. Labels on an existing issue add no text. The names and handles are kept in the private store across runs, so the guard still knows them on a run where their source cannot be read.
 
 ## The issue cap and the PM
 
-If one run plans more than **5** new public issues, it opens none, marks them `held`, and lists them for the PM. The PM approves single cases with `intake_triage.py approve CASE...`. Approved cases open on the next run, still behind the privacy guard. `dismiss` closes cases without output.
+If one run plans more than **5** new public issues, it opens none, marks them `held`, and lists them for the PM. A held case stays held until the PM acts, even when new reports for it arrive. The PM approves single cases with `intake_triage.py approve CASE...`. Approved cases open on the next run, still behind the privacy guard. `approve` accepts only cases the cap held. Cases held by the privacy guard or by repeated model failures cannot be approved. A case that changed after it was held is triaged again instead of opening. `dismiss` closes cases without output.
 
-Every run that has something new sends one message to the PM thread through the local T3 CLI (`t3 thread send`): new cases by source, GitHub writes, held cases, and each new case by status with its reply draft. Drafts are marked "not sent". Contact addresses are never in the message. A draft names its channel only, for example "in-app follow-up (address in the private intake ledger)".
+Before it opens an issue, triage looks for one it opened earlier for the same case. It accepts only an issue that the owner account wrote, that is not a feedback-form issue, and whose body ends in triage's own `Case c-…` line. A failed GitHub write is reported to the PM and retried on the next run, and the other writes still happen.
+
+A run sends one message to the PM thread through the local T3 CLI (`t3 thread send`) only when it has news: verdicts given in this run, GitHub writes, held cases, or a change in which sources could not be read. A source that stays unreadable, for example the missing PostHog key, is mentioned again only when there is other news. The message lists new cases by source, GitHub writes, held cases, and each case triaged in this run by status, with its reply draft. Drafts are marked "not sent". Contact addresses are never in the message. A draft names its channel only, for example "in-app follow-up (address in the private intake ledger)".
 
 ## Schedule and model
 

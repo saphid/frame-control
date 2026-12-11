@@ -285,8 +285,13 @@ class GitHub:
     def create_label(self, name, color, description):
         self._gh('label', 'create', name, '--repo', self.repo, '--color', color, '--description', description)
 
-    def add_labels(self, number, labels):
-        self._gh('issue', 'edit', str(int(number)), '--repo', self.repo, '--add-label', ','.join(labels))
+    def add_labels(self, number, labels, remove=()):
+        args = ['issue', 'edit', str(int(number)), '--repo', self.repo]
+        if labels:
+            args += ['--add-label', ','.join(labels)]
+        if remove:
+            args += ['--remove-label', ','.join(remove)]
+        self._gh(*args)
 
     def find_case_issue(self, cid):
         """An issue triage itself opened for this case: written by the owner account, not

@@ -99,8 +99,9 @@ class FakeGitHub:
         self._labels.add(name)
         self.writes.append(('create_label', name, description))
 
-    def add_labels(self, number, labels):
-        self.writes.append(('label', number, tuple(labels)))
+    def add_labels(self, number, labels, remove=()):
+        self.writes.append(('label', number, tuple(labels)) + ((('-',) + tuple(remove)),) if remove else
+                           ('label', number, tuple(labels)))
 
     def find_case_issue(self, cid):
         return None
@@ -303,8 +304,11 @@ class Dedupe(Base):
         third, _ = self.store.upsert(x)
         self.assertEqual([self.store.get(c)['parent'] for c in (second, third)], [first, first])
         parent = self.store.get(first)
-        self.assertEqual(parent['reporters'], 4)
+        self.assertEqual(self.store.total_reporters(first), 4)
         self.assertEqual(parent['triaged_hash'], '', 'more reporters send an idea back to triage')
+        x['reporters'] = 5   # the X cluster grows: the total follows, nothing is counted twice
+        self.store.upsert({**x, 'extra': {'hash_parts': [5]}})
+        self.assertEqual(self.store.total_reporters(first), 7)
 
     def test_model_duplicate_must_be_a_candidate(self):
         gh = FakeGitHub(issues=[{'number': 2, 'title': 'Upload stalls on Windows', 'body': 'Frame Control 0.5.0',
@@ -316,7 +320,7 @@ class Dedupe(Base):
         self.run_triage(gh, judge)
         child, parent = self.by_title('stalls again'), self.by_title('Upload stalls on Windows')
         self.assertEqual((child['status'], child['parent']), ('duplicate', parent['id']))
-        self.assertEqual(parent['reporters'], 2)
+        self.assertEqual(self.store.total_reporters(parent['id']), 2)
         bad = {'kind': 'bug', 'in_scope': True, 'already_fixed': 'not-fixed', 'fixed_by': [], 'duplicate_of': '#999',
                'evidence': 'sufficient', 'severity': 'low', 'area': 'ui', 'title': '', 'summary': '', 'repro': [],
                'draft': ''}
@@ -593,6 +597,85 @@ class Output(Base):
         found.append({'number': 69, 'author': {'login': 'saphid'}, 'body': ours})
         self.assertEqual(src.GitHub(run=gh).find_case_issue(cid), 69)
 
+    def test_triage_own_needs_info_comes_off_when_the_evidence_arrives(self):
+        issue = self.outsider(5, 'Crash somewhere', [], body='it crashed')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'crash': {'evidence': 'missing-version'}}))
+        self.assertEqual(gh.writes, [('label', 5, ('needs-info',))])
+        gh._issues = [dict(issue, labels=['needs-info'], body='Frame Control 0.5.0 on Windows: crashes on start')]
+        self.run_triage(gh, ScriptedJudge({'crash': {'area': 'ui'}}))
+        self.assertEqual(gh.writes[-1], ('label', 5, ('agent:fix', 'bug', 'route:ui'), ('-', 'needs-info')))
+        self.assertEqual(self.by_title('Crash')['status'], 'published')
+
+    def test_reporters_are_counted_once_and_follow_growth(self):
+        discord_db(self.cfg['discord_db'], [('feature', 'Battery alerts', 'alert me', 'battery_alerts')])
+        rows = [['battery_alerts', 'Battery alerts', 'want', 'idle drain', 'new', 'none', f'a{i}', f'h{i}', '', '1']
+                for i in range(1)]
+
+        def x(cmd, input, **kw):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), '')
+        self.cfg['idea_min_reporters'] = 3
+        judge = ScriptedJudge({'battery': {'kind': 'idea', 'title': 'Idle battery alerts', 'summary': 'Warn on drain.'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge, x=x)
+        root = self.store.cases("parent='' AND kind='idea'")
+        self.assertEqual([c['status'] for c in root], ['pm-review'], '2 reporters, bar is 3')
+        rows += [['battery_alerts', 'Battery alerts', 'want', 'idle drain', 'new', 'none', 'a9', 'h9', '', '2']]
+        self.run_triage(gh, judge, x=x)
+        created = [w for w in gh.writes if w[0] == 'create']
+        self.assertEqual(len(created), 1, 'the X cluster grew to 2: 3 in total')
+        self.assertIn('**Reports:** 3 (Discord 1, X 2)', created[0][3])
+
+    def test_published_case_stays_published_and_takes_later_duplicates(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        judge = ScriptedJudge({'transfererror': {'title': 'Transfers drop', 'summary': 'Transfers drop.'},
+                               'drops again': {'duplicate_of': '#901'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge)
+        case = self.by_title('TransferError')
+        self.assertEqual((case['status'], case['issue']), ('published', 901))
+        gh._issues = [{'number': 901, 'title': 'Transfers drop', 'body': 'transfer drops', 'labels': ['bug'],
+                       'author': 'saphid', 'is_bot': False, 'url': 'u', 'state': 'OPEN'}]
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.1'),
+                                          exception('X', 'transfer drops again', '0.5.1')])
+        self.run_triage(gh, judge)
+        self.assertEqual(self.by_title('TransferError')['status'], 'published')
+        self.assertEqual(self.by_title('drops again')['parent'], case['id'])
+        self.assertEqual(len([w for w in gh.writes if w[0] == 'create']), 1)
+
+    def test_duplicate_of_a_duplicate_counts_at_the_root(self):
+        gh = FakeGitHub(issues=[self.outsider(2, 'Upload stalls'), self.outsider(3, 'Upload stalls too')])
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls here', 'upload stalls 0.5.0 windows', '')])
+        judge = ScriptedJudge({'stalls too': {'duplicate_of': '#2'}, 'stalls here': {'duplicate_of': '#3'},
+                               'upload stalls': {}})
+        self.run_triage(gh, judge)
+        root = self.by_title('Upload stalls')
+        self.assertEqual(self.by_title('stalls here')['parent'], root['id'])
+        self.assertEqual(self.store.total_reporters(root['id']), 3)
+
+    def test_a_failed_github_write_is_reported_and_the_run_finishes(self):
+        class Failing(FakeGitHub):
+            def add_labels(self, *a, **k):
+                raise src.SourceError('gh issue edit exited 1: HTTP 403')
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        gh = Failing(issues=[self.outsider(2, 'Keyboard input lost')])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}, 'transfer': {'summary': 'Transfers drop.'}}))
+        self.assertEqual(len([w for w in gh.writes if w[0] == 'create']), 1)
+        self.assertIn('GitHub write failed', self.sent[-1])
+        self.assertTrue((self.dir / 'state/status.md').exists())
+
+    def test_pm_hears_only_new_verdicts_and_changed_source_errors(self):
+        intake_db(self.cfg['intake_db'], [exception('A', 'alpha fails', '0.5.0')])
+        self.run_triage(FakeGitHub(), ScriptedJudge({'a:': {'evidence': 'missing-steps'}}))
+        self.assertEqual(len(self.sent), 1)
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))
+        self.assertEqual(len(self.sent), 1, 'nothing new, and the missing PostHog key is old news')
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('A', 'alpha fails', '0.5.1')])
+        self.run_triage(FakeGitHub(), ScriptedJudge({'a:': tri.ModelOutage('model HTTP 503')}))
+        self.assertEqual(len(self.sent), 1, 'a change waiting for the model is not a verdict')
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -639,6 +722,10 @@ class Guard(unittest.TestCase):
         self.assertEqual(cases.extract_version('Windows 11, Frame Control version 0.4.62, python 3.12.1'), '0.4.62')
         self.assertEqual(cases.extract_platform('on my MacBook'), 'macOS')
         self.assertLess(cases.version_key('0.4.9'), cases.version_key('v0.4.10'))
+        for text, want in (('Frame Control 0.4.10.', '0.4.10'), ('Crashes on version 0.4.9.', '0.4.9'),
+                           ('The app crashes on SteamOS 3.7.13 every launch, Frame Control 0.4.0', '0.4.0'),
+                           ('python 3.12.1 and then 0.4.2', '0.4.2')):
+            self.assertEqual(cases.extract_version(text), want, text)
 
 
 if __name__ == '__main__':

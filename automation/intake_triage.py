@@ -278,6 +278,7 @@ class Triage:
         self.log = log
         self.notes = []      # lines for the PM message
         self.judged = 0
+        self.triaged = []    # case ids given a verdict this run
 
     # -- decisions --------------------------------------------------------
     def run_pending(self):
@@ -313,10 +314,11 @@ class Triage:
         if SECURITY.search(f"{case['title']}\n{case['text']}"):
             return {'kind': 'security', 'status': 'pm-review', 'severity': 'critical',
                     'note': 'possible security report: PM only, never public'}
+        total = self.store.total_reporters(case['id'])
         if case['source'] in ('discord', 'x') and case['kind'] == 'idea' and \
-                case['reporters'] < int(self.cfg['idea_min_reporters']):
+                total < int(self.cfg['idea_min_reporters']):
             return {'status': 'pm-review', 'severity': 'low', 'summary': case['title'],
-                    'note': f"idea with {case['reporters']} reporter(s); below the issue bar"}
+                    'note': f"idea with {total} reporter(s); below the issue bar"}
         if case['source'] in ('discord', 'x') and case['kind'] == 'idea' and x.get('coverage') == 'exists':
             return {'status': 'pm-review', 'severity': 'low', 'summary': case['title'],
                     'note': 'idea the source says Frame Control already covers'}
@@ -341,6 +343,7 @@ class Triage:
         fields['triaged_hash'] = case['content_hash']
         fields['attempts'] = 0
         self.store.update(case['id'], **fields)
+        self.triaged.append(case['id'])
         if decision.get('duplicate_of_case'):
             self.store.merge_into(case['id'], decision['duplicate_of_case'])
 
@@ -367,7 +370,8 @@ class Triage:
             'routes': {k: v[3] for k, v in cases.ROUTES.items()},
             'case': {'source': SOURCE_NAMES[case['source']], 'kind_hint': case['kind'], 'title': case['title'],
                      'text': case['text'], 'app_version': version or 'unknown',
-                     'platform': case['platform'] or 'unknown', 'reporters': case['reporters'],
+                     'platform': case['platform'] or 'unknown',
+                     'reporters': self.store.total_reporters(case['id']),
                      'context': {k: v for k, v in case['extra'].items()
                                  if k in ('occurrences', 'versions', 'platforms', 'intake_status', 'answered',
                                           'coverage', 'cluster', 'labels')}},
@@ -385,18 +389,21 @@ class Triage:
         dup = a['duplicate_of']
         dup_case = None
         if dup.startswith('#'):
-            # The issue's own case: a triaged outsider/form issue, or a private case we published as it.
-            twin = self.store.cases("parent='' AND ((source IN ('github-issue','feedback-form') AND source_id=?) "
-                                    "OR (issue=? AND status='published'))", (dup[1:], int(dup[1:])))
-            dup_case = twin[0]['id'] if twin and twin[0]['id'] != case['id'] else None
+            # The issue's own case: a triaged outsider/form issue, or a private case we opened it for.
+            twin = self.store.cases("(source IN ('github-issue','feedback-form') AND source_id=?) "
+                                    "OR (privacy='private' AND issue=? AND status<>'duplicate')",
+                                    (dup[1:], int(dup[1:])))
+            dup_case = self.store.root(twin[0]['id']) if twin else None
         elif dup:
-            dup_case = dup
+            dup_case = self.store.root(dup)
+        if dup_case == case['id']:
+            dup_case, dup = None, ''
         if a['kind'] == 'security':
             d.update(status='pm-review', severity='critical', note='security: PM only, never public', draft='')
         elif a['kind'] == 'noise' or not a['in_scope']:
             d.update(status='closed', note='noise' if a['kind'] == 'noise' else 'out of scope')
-        elif dup_case and not public_source:
-            d.update(status='duplicate', duplicate_of_case=dup_case)
+        elif dup_case:
+            d.update(status='duplicate', duplicate_of_case=dup_case, note=f'matches {dup}')
         elif dup:
             d.update(status='duplicate', note=f'matches {dup}')
             if not public_source:
@@ -413,18 +420,24 @@ class Triage:
         elif a['kind'] == 'bug':
             d.update(status='actionable')
         elif a['kind'] == 'idea':
-            d.update(status='actionable' if public_source or case['reporters'] >= int(self.cfg['idea_min_reporters'])
-                     else 'pm-review', severity='low')
+            enough = self.store.total_reporters(case['id']) >= int(self.cfg['idea_min_reporters'])
+            d.update(status='actionable' if public_source or enough else 'pm-review', severity='low')
         else:
             d.update(status='pm-review')
-        held_by = sorted(set(case['extra'].get('labels', [])) & MAINTAINER_HOLDS)
+        held_by = sorted(self.maintainer_holds(case))
         if public_source and d['status'] == 'actionable' and held_by:
             d.update(status='pm-review', note=f"maintainer label {', '.join(held_by)}: left for the PM")
         if public_source:
             d['issue'] = case['extra']['number']
+        elif case['issue'] and d['status'] == 'actionable':
+            d.update(status='published', issue=case['issue'])   # its issue already exists
         if case['extra'].get('reply_drafted_by') or not case['extra'].get('reply'):
             d['draft'] = ''   # nobody to reply to, or the source's own monitor drafts the reply
         return d
+
+    def maintainer_holds(self, case):
+        """Hold labels on the issue that a person set (not ones triage added itself)."""
+        return (set(case['extra'].get('labels', [])) & MAINTAINER_HOLDS) - self.store.labels_added(case['id'])
 
     # -- output -------------------------------------------------------------
     def plan(self):
@@ -440,11 +453,13 @@ class Triage:
             labels = issue_labels(c)
             if public:
                 have = set(c['extra'].get('labels', []))
-                if not c['issue'] or (have & MAINTAINER_HOLDS and cases.AGENT_FIX in labels):
+                if not c['issue'] or (self.maintainer_holds(c) and cases.AGENT_FIX in labels):
                     continue
                 add = sorted(set(labels) - have)
-                if add and not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
-                    plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add})
+                # needs-info that triage itself added comes off once the evidence is there.
+                remove = sorted(have & self.store.labels_added(c['id']) & {'needs-info'} - set(labels))
+                if (add or remove) and not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
+                    plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
                 elif c['status'] == 'actionable':
                     self.store.update(c['id'], status='published')
             elif c['status'] in ('actionable', 'held') and not c['issue']:
@@ -452,9 +467,7 @@ class Triage:
         return plan
 
     def guard(self, case, text):
-        privates = [case['text'], case['title']] + [d['text'] for d in self.store.cases('parent=?', (case['id'],))]
-        if case['privacy'] == 'public':
-            privates = [d['text'] for d in self.store.cases("parent=? AND privacy='private'", (case['id'],))]
+        privates = [t for d in self.store.family(case['id']) if d['privacy'] == 'private' for t in (d['text'], d['title'])]
         return cases.pii_problems(text, self.identities, privates)
 
     def execute(self, plan, dry_run=False):
@@ -479,34 +492,45 @@ class Triage:
             c = p['case']
             if p['kind'] == 'create' and hold_creates and not c['approved']:
                 continue
-            if p['kind'] == 'create':
-                title, body = self.issue_title(c), issue_body(c, self.index, self.store)
-                problems = self.guard(c, f'{title}\n{body}')
-                if problems:
-                    if not dry_run:
-                        self.store.update(c['id'], status='held', approved=0,
-                                          note='privacy guard: ' + ', '.join(problems))
-                    self.notes.append(f"- `{c['id']}` held by the privacy guard ({', '.join(problems)})")
-                    continue
-                if dry_run:
-                    done.append(f"would open [{','.join(p['labels'])}] {title}")
-                    continue
-                self.ensure_labels(p['labels'], existing)
-                number = self.github.find_case_issue(c['id']) or self.github.create_issue(title, body, p['labels'])
-                self.store.record_action(c['id'], 'create', str(number), title, c['triaged_hash'])
-                self.store.update(c['id'], issue=number, status='published', approved=0)
-                done.append(f"opened #{number} [{','.join(p['labels'])}] {title}")
-            else:
-                if dry_run:
-                    done.append(f"would label #{p['issue']} +{','.join(p['labels'])}")
-                    continue
-                self.ensure_labels(p['labels'], existing)
-                self.github.add_labels(p['issue'], p['labels'])
-                self.store.record_action(c['id'], 'label', str(p['issue']), ','.join(p['labels']), c['triaged_hash'])
-                if c['status'] == 'actionable':
-                    self.store.update(c['id'], status='published')
-                done.append(f"labelled #{p['issue']} +{','.join(p['labels'])}")
+            try:
+                self.write(p, existing, done, dry_run)
+            except src.SourceError as e:
+                # Like a failing source: report it, keep going, retry next run.
+                self.notes.append(f"- `{c['id']}` GitHub write failed, retried next run: {e}")
         return done
+
+    def write(self, p, existing, done, dry_run):
+        c = p['case']
+        if p['kind'] == 'create':
+            title, body = self.issue_title(c), issue_body(c, self.index, self.store)
+            problems = self.guard(c, f'{title}\n{body}')
+            if problems:
+                if not dry_run:
+                    self.store.update(c['id'], status='held', approved=0,
+                                      note='privacy guard: ' + ', '.join(problems))
+                self.notes.append(f"- `{c['id']}` held by the privacy guard ({', '.join(problems)})")
+                return
+            if dry_run:
+                done.append(f"would open [{','.join(p['labels'])}] {title}")
+                return
+            self.ensure_labels(p['labels'], existing)
+            number = self.github.find_case_issue(c['id']) or self.github.create_issue(title, body, p['labels'])
+            self.store.record_action(c['id'], 'create', str(number), title, c['triaged_hash'])
+            self.store.update(c['id'], issue=number, status='published', approved=0)
+            done.append(f"opened #{number} [{','.join(p['labels'])}] {title}")
+        else:
+            change = ' '.join([f"+{','.join(p['labels'])}" if p['labels'] else '',
+                               f"-{','.join(p['remove'])}" if p['remove'] else '']).strip()
+            if dry_run:
+                done.append(f"would label #{p['issue']} {change}")
+                return
+            self.ensure_labels(p['labels'], existing)
+            self.github.add_labels(p['issue'], p['labels'], remove=p['remove'])
+            self.store.record_action(c['id'], 'label', str(p['issue']),
+                                     ','.join(p['labels'] + ['-' + r for r in p['remove']]), c['triaged_hash'])
+            if c['status'] == 'actionable':
+                self.store.update(c['id'], status='published')
+            done.append(f"labelled #{p['issue']} {change}")
 
     def ensure_labels(self, labels, existing):
         for label in labels:
@@ -533,9 +557,8 @@ def issue_labels(c):
 
 
 def issue_body(c, index, store):
-    kids = store.cases('parent=?', (c['id'],))
     by_source = {}
-    for x in [c] + kids:
+    for x in store.family(c['id']):
         by_source[SOURCE_NAMES[x['source']]] = by_source.get(SOURCE_NAMES[x['source']], 0) + x['reporters']
     total = sum(by_source.values())
     lines = [c['summary'], '']
@@ -569,10 +592,11 @@ def pr_summary(c):
 
 
 # ------------------------------------------------------------------ PM report
-def pm_message(store, triage, done, counts, errors, since):
-    """One private message for the PM thread, or '' when nothing new happened."""
-    fresh = store.cases('updated>=? AND triaged_hash<>\'\'', (since,))
-    if not (fresh or done or triage.notes or errors):
+def pm_message(store, triage, done, counts, errors, errors_before=None):
+    """One private message for the PM thread, or '' when nothing new happened. Verdicts are
+    the ones given this run; a source that stays unreadable is repeated only alongside news."""
+    fresh = [store.get(cid) for cid in dict.fromkeys(triage.triaged)]
+    if not (fresh or done or triage.notes or set(errors) != set(errors_before or {})):
         return ''
     lines = ['**Intake triage**', '']
     if counts:
@@ -658,7 +682,7 @@ def collect_all(cfg, github, run=subprocess.run):
 
 
 def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=False, log=print, run=subprocess.run):
-    started = int(time.time())
+    errors_before = store.last_errors()
     run_id = store.start_run()
     observations, identities, errors, issues = collect_all(cfg, github, run=run)
     counts = {}
@@ -671,7 +695,7 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
     triage = Triage(store, github, judge, index, cfg, identities, issues, log=log)
     triage.run_pending()
     done = triage.execute(triage.plan(), dry_run=dry_run)
-    message = pm_message(store, triage, done, counts, errors, started)
+    message = pm_message(store, triage, done, counts, errors, errors_before)
     if message and notify and not dry_run:
         notify(message)
     store.finish_run(run_id, 'dry-run' if dry_run else 'ok', {'new_or_changed': counts, 'errors': errors,

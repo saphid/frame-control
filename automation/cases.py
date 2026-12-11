@@ -84,20 +84,28 @@ def content_hash(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-VERSION = re.compile(r'(?<![\d.])v?(\d{1,2}\.\d{1,3}\.\d{1,3})(?![\d.])')
+VERSION = re.compile(r'(?<![\d.])v?(\d{1,2}\.\d{1,3}\.\d{1,3})(?!\d|\.\d)')
 PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bmacbook\b|\bmac\b|\bosx\b'),
              ('Linux', r'\blinux\b|\bubuntu\b|\bfedora\b|\barch\b|\bmint\b'), ('iOS', r'\biphone\b|\bios\b'),
              ('Android', r'\bandroid phone\b|\bandroid app\b'), ('SteamOS', r'\bsteam ?os\b|\bsteam deck\b'))
 
 
+OTHER_VERSIONED = re.compile(r'(?:steam ?os|python|windows|macos|ios|android|kernel|linux|obs|node|electron|'
+                             r'ubuntu|fedora|chrome|firefox|build)\W{0,3}$', re.I)
+
+
 def extract_version(text):
-    """The Frame Control version a report names, preferring a labelled one."""
+    """The Frame Control version a report names: one labelled "Frame Control" first, then
+    "version", then the first version number that does not follow another product's name."""
     text = text or ''
-    labelled = re.search(r'(?:frame control|version|app)[^\n\d]{0,30}' + VERSION.pattern, text, re.I)
-    if labelled:
-        return labelled.group(1)
-    found = VERSION.findall(text)
-    return found[0] if found else ''
+    for label in (r'frame ?control\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?', r'\bversion\W{0,3}'):
+        m = re.search(label + VERSION.pattern, text, re.I)
+        if m:
+            return m.group(1)
+    for m in VERSION.finditer(text):
+        if not OTHER_VERSIONED.search(text[max(0, m.start() - 12):m.start()]):
+            return m.group(1)
+    return ''
 
 
 def extract_platform(text):
@@ -266,7 +274,7 @@ class Store:
                  int(obs.get('reporters', 1)), json.dumps(obs.get('links', [])), json.dumps(obs.get('extra', {})),
                  h, now, now, 'duplicate' if twin else 'new', twin[0] if twin else ''))
             if twin:
-                self._bump_parent(twin[0], int(obs.get('reporters', 1)), now)
+                self._touch(twin[0], now)
             self.db.commit()
             return cid, 'new'
         if prior['content_hash'] == h:
@@ -274,17 +282,45 @@ class Store:
         # A changed hash is what sends it back to triage (see Store.pending); status stays.
         self.db.execute(
             'UPDATE cases SET kind=?,title=?,text=?,app_version=?,platform=?,links=?,extra=?,content_hash=?,'
-            'reporters=max(reporters,?),updated=? WHERE id=?',
+            'reporters=?,updated=? WHERE id=?',
             (obs.get('kind') or prior['kind'], fields['title'], fields['text'], fields['app_version'],
              fields['platform'], json.dumps(obs.get('links', [])), json.dumps(obs.get('extra', {})), h,
              int(obs.get('reporters', 1)), now, cid))
+        if prior['parent']:
+            self._touch(prior['parent'], now)
         self.db.commit()
         return cid, 'changed'
 
-    def _bump_parent(self, parent, n, now):
-        # More reporters can lift an idea over the issue bar: triage it again.
-        self.db.execute("UPDATE cases SET reporters=reporters+?, updated=?, "
-                        "triaged_hash=CASE WHEN kind='idea' THEN '' ELSE triaged_hash END WHERE id=?", (n, now, parent))
+    def _touch(self, parent, now):
+        """A duplicate arrived or grew. More reporters can lift an idea over the issue bar,
+        so an idea is triaged again."""
+        self.db.execute("UPDATE cases SET updated=?, triaged_hash=CASE WHEN kind='idea' THEN '' ELSE triaged_hash "
+                        "END WHERE id=?", (now, parent))
+
+    def root(self, cid):
+        """Follow duplicate links to the case that stands for them all."""
+        seen = set()
+        while cid and cid not in seen:
+            seen.add(cid)
+            row = self.db.execute('SELECT parent FROM cases WHERE id=?', (cid,)).fetchone()
+            if row is None or not row['parent']:
+                return cid if row is not None else None
+            cid = row['parent']
+        return None
+
+    def family(self, cid):
+        """The case and every case merged into it, at any depth."""
+        out, todo = [], [cid]
+        while todo:
+            c = self.get(todo.pop())
+            if c and c['id'] not in {o['id'] for o in out}:
+                out.append(c)
+                todo += [r['id'] for r in self.db.execute('SELECT id FROM cases WHERE parent=?', (c['id'],))]
+        return out
+
+    def total_reporters(self, cid):
+        """Reporters across a case and its duplicates; each case's `reporters` is its own count."""
+        return sum(c['reporters'] for c in self.family(cid))
 
     def update(self, cid, **fields):
         for k in JSON_FIELDS:
@@ -305,13 +341,14 @@ class Store:
         self.db.commit()
 
     def merge_into(self, child, parent):
-        """Mark `child` a duplicate of `parent` and count its reporters there."""
-        c = self.get(child)
-        if c is None or self.get(parent) is None or child == parent:
-            raise ValueError('unknown case')
+        """Mark `child` a duplicate of `parent` (or of the case `parent` itself merged into)."""
+        parent = self.root(parent)
+        if self.get(child) is None or parent is None or parent == child:
+            raise ValueError('unknown case or a merge into itself')
         self.update(child, status='duplicate', parent=parent)
-        self._bump_parent(parent, c['reporters'], int(time.time()))
+        self._touch(parent, int(time.time()))
         self.db.commit()
+        return parent
 
     def done(self, cid, kind, target, h):
         return self.db.execute('SELECT 1 FROM actions WHERE case_id=? AND kind=? AND target=? AND content_hash=?',
@@ -322,8 +359,20 @@ class Store:
                         (cid, kind, target, detail, h, int(time.time())))
         self.db.commit()
 
+    def labels_added(self, cid):
+        """Labels triage itself put on this case's issue (so they are not mistaken for a
+        maintainer's hold)."""
+        out = set()
+        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind='label'", (cid,)):
+            out.update(x for x in r['detail'].split(',') if x and not x.startswith('-'))
+        return out
+
     def actions(self, since=0):
         return [dict(r) for r in self.db.execute('SELECT * FROM actions WHERE at>=? ORDER BY at', (since,))]
+
+    def last_errors(self):
+        row = self.db.execute("SELECT counts FROM runs WHERE outcome='ok' ORDER BY id DESC LIMIT 1").fetchone()
+        return json.loads(row['counts']).get('errors', {}) if row else {}
 
     def start_run(self):
         cur = self.db.execute('INSERT INTO runs(started) VALUES(?)', (int(time.time()),))
