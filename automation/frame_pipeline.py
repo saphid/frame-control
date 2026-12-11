@@ -654,9 +654,11 @@ class Shepherd:
                 self.audit("release_handoff", tag=tag, ok=ok, detail=detail)
             else:
                 state, detail = "ci_failed", str(r.get("conclusion"))
-                self.notify(conn, f"release:{tag}:{run_key}", "release",
-                            f"Release tag {tag}: its {rel['workflow']} run ended {r.get('conclusion')}. The release qualifier "
-                            f"was not started. {r.get('html_url', '')}\n— PR shepherd")
+                if not self.notify(conn, f"release:{tag}:{run_key}", "release",
+                                   f"Release tag {tag}: its {rel['workflow']} run ended {r.get('conclusion')}. The release "
+                                   f"qualifier was not started. {r.get('html_url', '')}\n— PR shepherd"):
+                    plan["releases"][tag] = "ci_failed_notice_not_sent"
+                    continue  # no row: the next tick sends it again
             conn.execute("INSERT OR REPLACE INTO releases(tag, run_key, sha, state, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
                          (tag, run_key, r.get("head_sha") or "", state, detail, now))
             plan["releases"][tag] = state
@@ -775,8 +777,9 @@ class Shepherd:
                           now_ts(), run_id))
             deadline = "deadline_exceeded" in reason
             # Not the run's fault: a model failure, a cancel by a person or a crash, or a guard refusal
-            # (hold, moved head, pause; the brief answers NO_ACTION then). No attempt spent, no streak.
-            if provider_failure or verdict in ("HELD", "NO_ACTION") or (status == "cancelled" and not deadline):
+            # (hold, moved head, pause: verdict HELD). No attempt spent, no streak. Anything else, including
+            # NO_ACTION ("nothing to do" while the PR is still red), spends the attempt.
+            if provider_failure or verdict == "HELD" or (status == "cancelled" and not deadline):
                 self._refund(conn, run)
             elif run["kind"] == "repair":
                 good = status == "completed" and verdict in ("PUSHED", "RERUN")

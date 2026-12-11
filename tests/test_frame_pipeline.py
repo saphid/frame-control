@@ -394,6 +394,18 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(self.handoffs(), 0)
         self.assertEqual(len([m for m in self.messages() if "Release tag v1.0.0" in m]), 1)
 
+    def test_failed_release_notice_is_retried(self):  # round-2 finding
+        self.tick()
+        self.load()
+        self.gh_state["release_runs"] = [self.release_run(5, "v1.0.1", conclusion="failure")]
+        self.save()
+        self.sh.cfg["t3_cmd"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        self.assertEqual(self.tick()["releases"]["v1.0.1"], "ci_failed_notice_not_sent")
+        self.sh.cfg["t3_cmd"] = [sys.executable, FAKE, "t3", str(self.t3log)]
+        self.tick()
+        self.tick()
+        self.assertEqual(len([m for m in self.messages() if "Release tag v1.0.1" in m]), 1)
+
     def test_fix_lane_is_off(self):
         self.load()
         self.gh_state["issues"] = [{"number": 77, "title": "bug", "labels": [{"name": "agent:fix"}, {"name": "route:app"}]}]
@@ -450,11 +462,42 @@ class ShepherdTest(unittest.TestCase):
             self.add_pr(932 + i, sha, FAILED)
         for _ in range(3):
             for act in self.tick()["actions"]:
-                self.sh.complete_run(act["run_id"], "completed", "NO_ACTION", "guarded-push refused: 'hold' label")
+                self.sh.complete_run(act["run_id"], "completed", "HELD", "guarded-push refused: 'hold' label")
         st = self.sh.status()
         self.assertFalse(st["paused"])
         self.assertEqual(st["repair_failure_streak"], 0)
         self.assertEqual([p["repairs"] for p in st["prs"]], [0, 0])
+
+    def test_nothing_to_do_still_spends_the_attempt(self):  # round-2 finding: NO_ACTION looped forever
+        self.add_pr(941, SHA_A, FAILED)
+        for _ in range(3):
+            plan = self.tick()
+            self.assertEqual(self.decision(plan, 941), "repair")
+            self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "NO_ACTION", "nothing to do")
+        self.assertEqual(self.decision(self.tick(), 941), "stop_ask")
+
+    def test_findings_repair_with_nothing_to_do_stops_and_asks(self):  # round-2 finding
+        self.add_pr(942, SHA_A, GREEN)
+        self.finish_review(self.tick(), 942, SHA_A, "CHANGES_REQUESTED", ["cmd failed"])
+        plan = self.tick()
+        self.assertEqual(plan["actions"][0]["reason"], "review_findings")
+        self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "NO_ACTION", "finding passes; nothing to do")
+        self.assertEqual(self.decision(self.tick(), 942), "stop_ask")
+
+    def test_refused_review_verdict_stops_and_asks(self):  # round-2 finding: reviews started forever
+        self.add_pr(943, SHA_A, GREEN)
+        act = self.tick()["actions"][0]
+        with self.assertRaises(fp.Refused):
+            self.sh.record_verdict(943, self.verdict(SHA_A, rounds=1, openFindings=1))
+        self.sh.complete_run(act["run_id"], "failed", "INVALID", "record-verdict refused")  # what the workflow sends
+        self.assertEqual(self.decision(self.tick(), 943), "stop_ask")
+
+    def test_review_of_a_moved_head_is_free(self):
+        self.add_pr(944, SHA_A, GREEN)
+        act = self.tick()["actions"][0]
+        self.sh.complete_run(act["run_id"], "failed", "HELD", "record-verdict refused: head_moved")
+        self.add_pr(944, SHA_B, GREEN)
+        self.assertEqual(self.decision(self.tick(), 944), "review")
 
     def test_deadline_cancel_spends_the_attempt(self):  # review finding: repairs never stopped
         self.add_pr(934, SHA_A, FAILED)

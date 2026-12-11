@@ -39,7 +39,7 @@ const RunPayload = Schema.Struct({
 });
 
 const RepairOutput = Schema.Struct({
-  verdict: Schema.Literals(["PUSHED", "RERUN", "NO_ACTION", "FAILED"]),
+  verdict: Schema.Literals(["PUSHED", "RERUN", "HELD", "NO_ACTION", "FAILED"]),
   headSha: Schema.String,
   reason: Schema.String,
 });
@@ -329,8 +329,12 @@ const shepherdReview = workflow(
           }),
         );
         const ok = r.ok !== false;
+        // Only a head that moved under the review is free (the next head gets its own review). Any other
+        // refusal (bad SHA, open findings on an approval) is a review that ended without a verdict.
+        const moved = String(r.refused ?? "").startsWith("head_moved");
         yield* runShepherd([
-          "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed", "--verdict", ok ? out.verdict : "HELD",
+          "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed",
+          "--verdict", ok ? out.verdict : moved ? "HELD" : "INVALID",
           "--thread-id", res.thread.threadId, "--reason", (ok ? out.summary : `record-verdict refused: ${r.refused}`).slice(0, 300),
         ]);
         return { ok, detail: String(r.refused ?? r.status ?? "") };

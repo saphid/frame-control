@@ -22,7 +22,7 @@ STEPS
 
 1. Guard first. Run:
    `python3 {controller} guard --pr {pr_number} --head {head_sha}`
-   If it prints `"held": true`, stop at once and submit `verdict: "NO_ACTION"` with the reason it printed.
+   If it prints `"held": true`, stop at once and submit `verdict: "HELD"` with the reason it printed.
 
 2. Check out the PR head in this worktree (another worktree may hold the branch, so stay detached):
    `git fetch origin {branch} {base_branch}`, then `git checkout --detach {head_sha}`.
@@ -38,11 +38,11 @@ STEPS
 
 5. Push only with the guarded push:
    `python3 {controller} guarded-push --pr {pr_number} --worktree "$WORKTREE_PATH" --branch {branch} --expected-head {head_sha}`
-   It refuses if the PR head moved, the PR got a `hold` label, or automation is paused. If it refuses, do not retry or work around it. If its output has `"retryable": true`, submit `verdict: "FAILED"`; otherwise submit `verdict: "NO_ACTION"`. Put the refusal in `reason`.
+   It refuses if the PR head moved, the PR got a `hold` label, or automation is paused. If it refuses, do not retry or work around it. If its output has `"retryable": true`, submit `verdict: "FAILED"`; otherwise submit `verdict: "HELD"`. Put the refusal in `reason`.
 
 6. If you cannot fix it inside this run (the failure needs a headset, a secret, a product decision, or a bigger change), push nothing and submit `verdict: "FAILED"` with the exact blocker. A person will be asked.
 
 OUTPUT (via `t3_submit_output`):
-- `verdict`: `"PUSHED"` (guarded push succeeded) | `"RERUN"` (reran flaky or cancelled jobs, no push) | `"NO_ACTION"` (held, moved, or nothing to do) | `"FAILED"`
+- `verdict`: `"PUSHED"` (guarded push succeeded) | `"RERUN"` (reran flaky or cancelled jobs, no push) | `"HELD"` (the guard or the guarded push refused: hold, moved head, pause) | `"NO_ACTION"` (you found nothing to change) | `"FAILED"`
 - `headSha`: the new head after the push, or {head_sha} if nothing was pushed
 - `reason`: one line: the cause, what you changed, and which commands passed. End with "checks pending on new head" when you pushed or reran.
