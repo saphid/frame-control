@@ -168,23 +168,39 @@ class Qualifier:
         self.args = args
         self.state = Path(args.state_dir)
         self.child = None
-        self.stopping = False
+        self.stopping = False   # a stop signal arrived while the smoke ran
+        self.interrupted = False   # the smoke was sent its one SIGINT
 
     def on_signal(self, signum, _frame):
         if self.child is not None and self.child.poll() is None:
             if not self.stopping:
-                log(f"signal {signum}: asking the smoke to stop and release the headset lock")
+                log(f"signal {signum}: the smoke will be asked to stop once that cannot strand its lock")
                 self.stopping = True
-                # SIGINT is KeyboardInterrupt in frame_smoke.py, whose finally
-                # blocks clean up the titles and release only its own lock.
-                os.kill(self.child.pid, signal.SIGINT)
             return
         raise Interrupted(f"signal {signum}")
+
+    @staticmethod
+    def interruptible(out):
+        """Whether one SIGINT now runs the smoke's cleanup and lock release.
+
+        frame_smoke.py prints "Locked read-only preflight" once it owns the lock
+        and is inside the try block whose finally releases it, and "==> N passed,"
+        just before it leaves run_smoke to release the lock. A SIGINT while it is still
+        taking the lock, or while it releases it, would strand the lock.
+        """
+        try:
+            text = (out / "smoke.out").read_text(errors="replace")
+        except OSError:
+            return False
+        return ("Locked read-only preflight" in text
+                and not re.search(r"^==> [0-9]+ passed, ", text, re.M))
 
     # CI
     def check_ci(self, tag, sha):
         try:
             GATES["check_ci"](tag)
+        except GATES["GateReadError"] as error:
+            raise RuntimeError(f"CI gates unreadable, retrying next run: {error}")
         except GATES["GatePending"] as error:
             raise self.waiting_for_ci(sha, error)
         except GATES["GateError"] as error:
@@ -194,18 +210,30 @@ class Qualifier:
         workflow = getattr(error, "workflow", None)
         if workflow not in DISPATCHABLE:
             return pending(f"waiting for CI: {error}")
+        # The main CI runs before these in check_ci have passed, so any push run of
+        # theirs would be listed by now: dispatch every one still missing at once.
+        missing = []
+        for name in DISPATCHABLE:
+            try:
+                GATES["exact_runs"](name, "main", sha, ("push", "workflow_dispatch"))
+            except GATES["GateReadError"] as read:
+                raise RuntimeError(f"CI gates unreadable, retrying next run: {read}")
+            except GATES["GatePending"]:
+                missing.append(name)
         main = gh_json("git/ref/heads/main").get("object", {}).get("sha")
         if main != sha:
-            return failure(f"{workflow} never ran at the release commit and main has moved on; "
+            return failure(f"{', '.join(missing)} never ran at the release commit and main has moved on; "
                            "it can no longer run there")
         record = self.run_dir(sha) / "dispatched.json"
         sent = json.loads(record.read_text()) if record.exists() else {}
-        if time.time() - sent.get(workflow, 0) < REDISPATCH_AFTER:
-            return pending(f"waiting for dispatched {workflow} at {sha[:12]}")
-        gh("api", "-X", "POST", f"repos/{REPO}/actions/workflows/{workflow}/dispatches", "-f", "ref=main")
-        sent[workflow] = time.time()
+        due = [name for name in missing if time.time() - sent.get(name, 0) >= REDISPATCH_AFTER]
+        for name in due:
+            gh("api", "-X", "POST", f"repos/{REPO}/actions/workflows/{name}/dispatches", "-f", "ref=main")
+            sent[name] = time.time()
         record.write_text(json.dumps(sent))
-        return pending(f"dispatched {workflow} on main at {sha[:12]}; waiting for it")
+        if due:
+            return pending(f"dispatched {len(due)} path-filtered workflow(s) on main at {sha[:12]}; waiting for them")
+        return pending(f"waiting for {len(missing)} dispatched workflow(s) at {sha[:12]}")
 
     # Clean checkout of the tag commit
     def checkout(self, sha):
@@ -245,6 +273,8 @@ class Qualifier:
                       "--report", report, "--launch-x86-appimage"], timeout=3600, env=self.env())
         (folder / "asset-audit.log").write_text(result.stdout + result.stderr)
         if result.returncode or not report.exists():
+            if "GitHub read failed" in result.stderr:
+                raise RuntimeError(f"installer audit could not read GitHub, retrying next run: {tail(result.stderr)}")
             raise failure(f"installer audit failed: {tail(result.stderr) or tail(result.stdout)}")
         if not self.audit_matches(report, tag, release, work):
             raise failure("installer audit report does not match the release")
@@ -285,8 +315,10 @@ class Qualifier:
     def steam_signed_in(self):
         """True when the newest real-account "Logged On" follows any access denial."""
         try:
-            result = self.ssh(f"grep -a -e 'Logged On' -e 'Access Denied' -e 'Do not reconnect' "
-                              f"{STEAM_LOG} | tail -n 400")
+            # test -r first: the pipeline's status is tail's, so an unreadable
+            # log would otherwise look like one with no sign-in.
+            result = self.ssh(f"test -r {STEAM_LOG} && {{ grep -a -e 'Logged On' -e 'Access Denied' "
+                              f"-e 'Do not reconnect' {STEAM_LOG} | tail -n 400; }}")
         except subprocess.TimeoutExpired:
             return None
         if result.returncode:
@@ -318,7 +350,9 @@ class Qualifier:
         self.headset_ready()
         out = folder / time.strftime("smoke-%Y%m%dT%H%M%SZ", time.gmtime())
         out.mkdir()
-        env = self.env(FRAME_ALIAS=self.args.alias, FRAME_SMOKE_RESULTS=str(out))
+        # Unbuffered, so its "Locked read-only preflight" and "==> N passed" lines reach
+        # smoke.out as they happen (see interruptible).
+        env = self.env(FRAME_ALIAS=self.args.alias, FRAME_SMOKE_RESULTS=str(out), PYTHONUNBUFFERED="1")
         code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out)
         output = (out / "smoke.out").read_text(errors="replace")
         errors = (out / "smoke.err").read_text(errors="replace")
@@ -343,7 +377,8 @@ class Qualifier:
         log("run: " + " ".join(command))
         with open(out / "smoke.out", "w") as stdout, open(out / "smoke.err", "w") as stderr:
             # Its own session: a terminal ^C or systemd's stop signal reaches only
-            # this process, which turns it into one SIGINT for the smoke.
+            # this process, which turns it into one SIGINT for the smoke, sent only
+            # while that SIGINT cannot strand the headset lock.
             self.child = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr,
                                           stdin=subprocess.DEVNULL, start_new_session=True)
             try:
@@ -351,24 +386,27 @@ class Qualifier:
                 timed_out = False
                 while self.child.poll() is None:
                     if time.monotonic() > deadline and not timed_out:
-                        log("smoke timed out: asking it to stop and release the headset lock")
+                        log("smoke timed out: it will be asked to stop once that cannot strand its lock")
                         timed_out = True
-                        if not self.stopping:
-                            self.stopping = True
-                            os.kill(self.child.pid, signal.SIGINT)
                         deadline = time.monotonic() + SMOKE_STOP_GRACE
                     elif time.monotonic() > deadline:
                         self.child.kill()
                         self.child.wait()
                         raise failure(f"headset smoke did not stop; check {LOCK} on the headset")
-                    time.sleep(0.2)
+                    if (timed_out or self.stopping) and not self.interrupted and self.interruptible(out):
+                        log("asking the smoke to stop and release the headset lock")
+                        self.interrupted = True
+                        # SIGINT is KeyboardInterrupt in frame_smoke.py, whose finally
+                        # blocks clean up the titles and release only its own lock.
+                        os.kill(self.child.pid, signal.SIGINT)
+                    time.sleep(0.05)
                 code = self.child.returncode
             finally:
                 self.child = None
-        if timed_out:
-            raise failure(f"headset smoke timed out after {int(self.args.smoke_timeout)} s and was stopped")
         if self.stopping:
-            raise Interrupted("smoke stopped before it finished")
+            raise Interrupted("stop signal received during the smoke")
+        if timed_out and self.interrupted:
+            raise failure(f"headset smoke timed out after {int(self.args.smoke_timeout)} s and was stopped")
         return code
 
     def blocked(self, errors):
@@ -416,6 +454,8 @@ class Qualifier:
                      timeout=900, env=self.env())
         print(result.stdout + result.stderr, flush=True)
         if result.returncode:
+            if "GitHub gate read failed" in result.stderr or "invalid GitHub gate response" in result.stderr:
+                raise RuntimeError(f"release gates unreadable, retrying next run: {tail(result.stderr)}")
             raise failure(tail(result.stderr) or "release gates failed")
 
     def dry_run(self, tag, sha, release, smoke, audit, work):

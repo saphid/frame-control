@@ -42,6 +42,10 @@ class GateError(Exception):
     pass
 
 
+class GateReadError(GateError):
+    """GitHub could not be read; the release qualifier retries instead of failing."""
+
+
 class GatePending(GateError):
     """A required run or job has not finished, or has not started at this commit.
 
@@ -65,13 +69,13 @@ def api(path):
             capture_output=True, check=False, timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise GateError(f"GitHub gate read failed for {path}: {error}") from error
+        raise GateReadError(f"GitHub gate read failed for {path}: {error}") from error
     if result.returncode:
-        raise GateError(f"GitHub gate read failed for {path}: {result.stderr.strip()}")
+        raise GateReadError(f"GitHub gate read failed for {path}: {result.stderr.strip()}")
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as error:
-        raise GateError(f"invalid GitHub gate response for {path}: {error}") from error
+        raise GateReadError(f"invalid GitHub gate response for {path}: {error}") from error
     if not isinstance(data, dict):
         raise GateError(f"invalid GitHub gate response for {path}: expected JSON object")
     return data

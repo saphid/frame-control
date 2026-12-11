@@ -66,6 +66,8 @@ def run_smoke(args, before):
                                "preflight": before, "passed": passed, "skipped": 0,
                                "failed": len(steps) - passed, "lock_released": False,
                                "steps": steps}))
+    # The real run_smoke's last line before main() releases the lock.
+    print(f"==> {passed} passed, 0 skipped, {len(steps) - passed} failed on build test; results in {out}")
     return (0 if passed == len(steps) else 1), out
 
 
@@ -237,6 +239,12 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertFalse(self.smoke_started())
         self.assertFalse(self.lock.exists())
 
+    def test_unreadable_steam_log_is_pending_but_not_signed_out(self):
+        (self.headset / "home/.local/share/Steam/logs/connection_log.txt").unlink()
+        self.qualify()
+        self.assert_one_status("pending", "could not read the headset's Steam connection log")
+        self.assertFalse(self.smoke_started())
+
     def test_signed_out_steam_is_pending_before_any_smoke(self):
         self.set_headset(STANDBY, SIGNED_OUT)
         self.qualify()
@@ -287,15 +295,33 @@ class ReleaseQualifier(unittest.TestCase):
     def test_missing_path_filtered_run_is_dispatched_once_on_the_release_commit(self):
         self.gates = {"signed_missing": True}
         self.qualify()
-        self.assert_one_status("pending", "dispatched syncthing-flatpak-package.yml on main")
+        self.assert_one_status("pending", "dispatched 1 path-filtered workflow(s) on main")
         self.qualify()
         dispatches = [call for call in self.calls("gh.log") if call[-1:] == ["ref=main"]]
         self.assertEqual(len(dispatches), 1, dispatches)
         self.assertEqual(dispatches[0][3],
                          "repos/saphid/frame-control/actions/workflows/syncthing-flatpak-package.yml/dispatches")
         self.assertEqual(self.statuses()[0]["description"],
-                         "waiting for dispatched syncthing-flatpak-package.yml at " + self.commit[:12])
+                         "waiting for 1 dispatched workflow(s) at " + self.commit[:12])
         self.assertEqual(self.calls("ssh.log"), [])
+
+    def test_every_missing_path_filtered_run_is_dispatched_in_one_run(self):
+        self.gates = {"ownership_missing": True, "signed_missing": True,
+                      "sample_runtime_missing": True, "sample_browser_missing": True}
+        self.qualify()
+        self.assert_one_status("pending", "dispatched 4 path-filtered workflow(s) on main")
+        dispatched = sorted(call[3].split("/")[-2] for call in self.calls("gh.log") if call[-1:] == ["ref=main"])
+        self.assertEqual(dispatched, ["framey-sample-browser.yml", "framey-sample-runtime.yml",
+                                      "syncthing-candidate.yml", "syncthing-flatpak-package.yml"])
+
+    def test_transient_github_error_posts_nothing_and_the_next_run_qualifies(self):
+        self.extra_env = {"FAKEGH_FAIL_ONCE": "actions/workflows/checks.yml"}
+        failed = subprocess.run(self.command(), env=self.environment(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("retrying next run", failed.stdout)
+        self.assertEqual(self.statuses(), [])
+        self.qualify()
+        self.assert_one_status("success", "headset smoke 13/13")
 
     # --- failure
 
@@ -341,6 +367,30 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertEqual(child.returncode, 130, output)
         self.assertFalse(self.lock.exists(), output)
         self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_while_the_smoke_takes_its_lock_still_releases_it(self):
+        # The lock exists on the headset 3 s before the smoke hears so: a SIGINT in
+        # that gap would escape frame_smoke.py before its lock-releasing finally.
+        self.extra_env = {"FAKE_SMOKE": "hang", "FAKESSH_LOCK_REPLY_DELAY": "3"}
+        child = subprocess.Popen(self.command(), env=self.environment(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        deadline = time.monotonic() + 60
+        while not self.lock.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.lock.exists())
+        self.assertFalse(self.smoke_started())
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, output)
+        self.assertFalse(self.lock.exists(), output)
+        self.assertEqual(self.statuses(), [])
+
+    def test_smoke_timeout_while_it_takes_its_lock_still_releases_it(self):
+        self.extra_env = {"FAKE_SMOKE": "hang", "FAKESSH_LOCK_REPLY_DELAY": "3"}
+        self.qualify("--smoke-timeout", "0.5")
+        self.assert_one_status("failure", "headset smoke timed out")
+        self.assertFalse(self.lock.exists())
 
     def test_smoke_timeout_is_failure_and_releases_the_lock(self):
         self.extra_env = {"FAKE_SMOKE": "hang"}

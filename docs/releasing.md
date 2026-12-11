@@ -174,10 +174,11 @@ newer than the latest published release; older and `WITHDRAWN` drafts are
 ignored. Then, from a clean checkout of the exact tag commit and with that
 commit's own scripts, it:
 
-1. checks the exact-commit CI gates (`verify-release-gates.py`). If a
-   path-filtered workflow has no run at the release commit and `main` still
-   points to it, it runs `gh workflow run <workflow> --ref main` once (again
-   after 3 hours if no run appears). If `main` has moved on, that is a failure;
+1. checks the exact-commit CI gates (`verify-release-gates.py`). Once the main
+   CI has passed, every path-filtered workflow with no run at the release commit
+   is dispatched with `--ref main`, all at once, while `main` still points to it
+   (again after 3 hours if no run appears). If `main` has moved on, that is a
+   failure. A GitHub read error posts nothing; the next run retries;
 2. runs `audit-release-assets.py --launch-x86-appimage`;
 3. checks that `ssh frame` connects and, read-only, that the headset's Steam
    connection log shows a signed-in account. It never signs in;
@@ -198,8 +199,10 @@ already has `success` or `failure` is left alone; `--force` re-qualifies it. A
 reports and smoke results are kept per commit in
 `~/.local/state/frame-control-qualifier/runs/<commit>/` and reused when the
 verifiers accept them again, so a later run never repeats a passed smoke. A stop
-signal during the smoke becomes one SIGINT for it, so its cleanup removes its
-titles and releases only its own `/tmp/frame-test.lock`; nothing is posted.
+signal or the 45-minute timeout during the smoke becomes one SIGINT for it, sent
+only after it prints that it holds the lock and before its final summary line,
+so its cleanup always removes its titles and releases its own
+`/tmp/frame-test.lock`. A stop signal posts nothing.
 
 ```sh
 scripts/release-qualifier.py                          # what the timer runs
