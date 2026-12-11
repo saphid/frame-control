@@ -295,6 +295,14 @@ def scrub(text, limit=2000, *, _sub=re.sub):
     return t[:limit]
 
 
+INSTALLER_CODES = frozenset((
+    'INSTALL_FAILED_INSUFFICIENT_STORAGE', 'INSTALL_FAILED_INVALID_APK', 'INSTALL_FAILED_MISSING_SHARED_LIBRARY',
+    'INSTALL_FAILED_NO_MATCHING_ABIS', 'INSTALL_FAILED_OLDER_SDK', 'INSTALL_FAILED_UPDATE_INCOMPATIBLE',
+    'INSTALL_FAILED_VERSION_DOWNGRADE', 'INSTALL_FAILED_ALREADY_EXISTS', 'INSTALL_PARSE_FAILED_NO_CERTIFICATES',
+    'INSTALL_PARSE_FAILED_BAD_MANIFEST', 'INSTALL_PARSE_FAILED_NOT_APK',
+))
+
+
 # From the most to the least specific; the first match wins.
 CATEGORIES = [
     # A web-link download (frame_webinstall) that broke or didn't check out: not the headset,
@@ -506,7 +514,7 @@ def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props)
         p['seconds'] = round(seconds, 1)
     if error is not None:
         p['error_category'], code = categorize(error)
-        if code:
+        if kind == 'apk' and code in INSTALLER_CODES:
             p['installer_code'] = code
     elif not ok:
         p['error_category'] = 'other'
@@ -595,7 +603,7 @@ def _failure_context(where, error, category):
                 or (not marked and getattr(cause, 'ssh_exit_class', None) in ('255', 'windows_minus_one', 'other', 'none'))), None)
     if ssh is not None:
         fields.update(_ssh_fields(ssh))
-        if isinstance(ssh, PermissionError) and category == 'frame_auth':
+        if isinstance(ssh, PermissionError) and fields['ssh_exit_class'] == 'none':
             category = 'ssh_start_failed'
         elif category == 'frame_unreachable' and fields['ssh_stage'] in ('authenticate', 'verify_host'):
             category = 'frame_auth'

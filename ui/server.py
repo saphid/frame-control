@@ -993,7 +993,7 @@ def steam(body):
     try:
         res = steam_frame(action, appid)
     except Failure as e:
-        frame_telemetry.install_finished("steam", False, error=e, steam_appid=appid)
+        frame_telemetry.install_finished("steam", False, error=e)
         raise
     frame_telemetry.install_finished("steam", True, steam_appid=appid)
     return res

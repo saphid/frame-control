@@ -1403,7 +1403,7 @@ def read_meta(pkg, *, require_link=False):
     try:
         m = json.loads(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true') or 'null')
     except FrameError as error:
-        if require_link and getattr(error, 'frame_link_failed', False):
+        if require_link and (getattr(error, 'frame_link_failed', False) or isinstance(error.__cause__, OSError)):
             raise
         return None
     except ValueError:

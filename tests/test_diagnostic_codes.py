@@ -156,6 +156,42 @@ class DiagnosticCodes(test_telemetry.Base):
             self.assertIs(props['link_failed'], False)
             self.assertNotEqual(props['error_category'], 'frame_auth')
 
+    def test_only_known_apk_installer_codes_can_enter_usage(self):
+        tm.update_settings({'diagnostics': False})
+        for kind in ('title', 'steam', 'apk'):
+            tm.install_finished(kind, False, error=RuntimeError('INSTALL_FAILED_PRIVATE_PROJECT.txt'))
+        tm.install_finished('apk', False, error=RuntimeError('Failure [INSTALL_FAILED_INVALID_APK]'))
+        events = self.queued()
+        self.assertEqual([event['event'] for event in events], ['install_finished'] * 4)
+        self.assertEqual([event['properties'].get('installer_code') for event in events],
+                         [None, None, None, 'INSTALL_FAILED_INVALID_APK'])
+        self.assertNotIn('PRIVATE_PROJECT', json.dumps(events))
+
+    def test_failed_steam_ssh_request_does_not_include_an_app_id_or_key_filename(self):
+        tm.update_settings({'diagnostics': False})
+        error = server.openssh_failure('ssh', subprocess.CompletedProcess([], 255, '',
+            'Identity file /tmp/INSTALL_FAILED_PRIVATE_PROJECT.key\nprivate@private: Permission denied (publickey).'))
+        with mock.patch.object(server, 'ssh', side_effect=error), self.assertRaises(server.Failure):
+            server.steam({'action': 'install', 'appid': '98123764'})
+        event, = self.queued()
+        self.assertEqual(set(event['properties']) - set(tm.common()), {'level', 'kind', 'ok', 'error_category'})
+        self.assertNotRegex(json.dumps(event), 'PRIVATE_PROJECT|98123764')
+
+    def test_local_access_denial_is_not_a_missing_app_or_a_login_error(self):
+        meta = subprocess.CompletedProcess([], 0, json.dumps({'package': 'org.private.App', 'instance': 98123764}), '')
+        for stage, replies in (('lookup', []), ('app_and_data', [meta, meta, subprocess.CompletedProcess([], 0, '', '')])):
+            with self.subTest(stage=stage), mock.patch.object(server, 'LINK', None), \
+                    mock.patch.object(server.frame_host, 'run_ssh', side_effect=replies + [
+                        PermissionError(13, 'Access is denied', r'D:\private\Temp\private.tmp')]):
+                tm._seen_errors.clear()
+                with self.assertRaises(server.Failure) as caught:
+                    server.android({'package': 'org.private.App', 'action': 'remove'})
+                tm.diagnostic('POST /api/android remove', caught.exception)
+                props = self.details(self.queued()[-1])
+                self.assertEqual(props['error_category'], 'ssh_start_failed')
+                self.assertEqual((props['remove_stage'], props['ssh_exit_class'], props['link_failed']),
+                                 (stage, 'none', False))
+
     def test_removal_preserves_marked_lookup_and_truncated_stderr_evidence(self):
         with mock.patch.object(server, 'LINK', None), mock.patch.object(server.frame_host, 'run_ssh', side_effect=[
                 subprocess.CompletedProcess([], 4294967295, '', 'Connection to private closed by remote host.'),

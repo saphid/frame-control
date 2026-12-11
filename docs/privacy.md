@@ -61,8 +61,8 @@ computer, exactly as they were sent.
 | `update_health` | Once per update, after the new version has had the page up for 5 minutes, or as soon as it fails to start twice in a row, or after rolling back | `from_version`, `to_version`, `started_ok`, `crash_loop`, `rolled_back`, `bad_launches`, `connected_ok`, `installs_ok` (see below) |
 
 `install_finished` never includes a file name, path or error message. An
-error becomes one category from this fixed list, plus Android's own
-`INSTALL_FAILED_…` code (`installer_code`) when there is one:
+error becomes one category from this fixed list, plus an `installer_code`
+for APKs only when it matches a built-in list of Android installer errors:
 `android_installer`, `apk_needs_newer_android`, `apk_wrong_abi`, `flatpak_wrong_arch`,
 `layer_missing`, `apk_repack_failed`, `rdp_client_missing`, `tool_missing`, `apk_unreadable`,
 `cant_run_on_frame`, `steam_shortcut`, `steam_not_running`,
@@ -159,7 +159,7 @@ an existing error report, not new background events:
   `unknown`. A reset, timeout or pending Windows I/O doesn't identify a peer.
   `drop_kind` is `dns`, `timeout`, `refused`, `reset`, `closed_by_remote`,
   `io_pending`, `transport_fatal`, `sshd_disconnect`, `silent_exit`,
-  `host_key`, `key_refused` or `other`.
+  `host_key`, `key_refused` or `other`. Failed Steam requests omit the app ID.
 - Flatpak failures include `arch_check`, `flatpak_stage` and `flatpak_reason`
   (`no_match`, `remote_unavailable`, `timeout`, `link_failed` or `other`).
   A known missing ARM64 build stays a usage category, not an exception.
