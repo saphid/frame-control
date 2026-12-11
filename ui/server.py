@@ -78,6 +78,7 @@ import frame_telemetry  # noqa: E402
 import frame_update_health  # noqa: E402
 import frame_titles  # noqa: E402
 import frame_touch  # noqa: E402
+import frame_voice  # noqa: E402
 import frame_webinstall  # noqa: E402
 import frame_wireless  # noqa: E402
 import frame_vr  # noqa: E402
@@ -268,6 +269,12 @@ from server_input import (  # noqa: E402
 )
 
 UI_KEY = os.environ.get("FRAME_UI_KEY") or "1"
+# Voice input (ui/voice-input.js): the bundled speech-to-text code, and the model the
+# first use downloads (ui/frame_voice.py), served only once every file is verified.
+VOICE_VENDOR = {"/vendor/transformers/transformers.min.js": ("transformers.min.js", "text/javascript; charset=utf-8"),
+                "/vendor/transformers/ort-wasm-simd-threaded.mjs": ("ort-wasm-simd-threaded.mjs", "text/javascript; charset=utf-8"),
+                "/vendor/transformers/ort-wasm-simd-threaded.wasm": ("ort-wasm-simd-threaded.wasm", "application/wasm")}
+VOICE_MODEL_PREFIX = "/voice-model/onnx-community/whisper-tiny/"
 FRAMEY_CHECK_LOCK = threading.Lock()
 _power = frame_power.Observation()
 
@@ -2655,6 +2662,7 @@ POST = {
         "/api/webinstall/cancel": webinstall_cancel,
         "/api/telemetry": frame_telemetry.update_settings, "/api/telemetry/event": frame_telemetry.page_event,
         "/api/contact": frame_contact.save, "/api/contact/prompt": frame_contact.prompt,
+        "/api/voice": frame_voice.download,
         "/api/report/preview": report_preview, "/api/report": report_send, "/api/macview": macview_action, "/api/panels": panels_action,
         "/api/devices": lambda body: devices_post(body),
         "/api/setup/discover": lambda body: setup_discover(body),
@@ -2901,6 +2909,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path in ("/thanks-card.js", "/voice-input.js", "/voice-worker.js"):
+                self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
+            elif path in VOICE_VENDOR:
+                name, ctype = VOICE_VENDOR[path]
+                self.send_bytes((HERE / 'vendor' / 'transformers-4.3.2' / name).read_bytes(), ctype)
+            elif path.startswith(VOICE_MODEL_PREFIX):
+                found = frame_voice.model_file(path[len(VOICE_MODEL_PREFIX):])
+                if not found:
+                    self.send_json({"error": "the speech model isn't downloaded"}, 404)
+                else:
+                    self.send_bytes(found.read_bytes(), 'application/json' if found.suffix == '.json' else 'application/octet-stream')
+            elif path == "/api/voice":
+                self.send_json(frame_voice.state())
             elif path == "/control-center.css":
                 self.send_bytes((HERE / 'control-center.css').read_bytes(), 'text/css; charset=utf-8')
             elif path == "/assistant":

@@ -75,6 +75,11 @@
         "filter": ["*.gz", "*.txt", "README.md"]
       },
       {
+        "from": "../ui/vendor/transformers-4.3.2",
+        "to": "ui/vendor/transformers-4.3.2",
+        "filter": ["transformers.min.js", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm", "*.txt", "README.md"]
+      },
+      {
         "from": "../ui/vendor/localsend-0.4.5",
         "to": "ui/vendor/localsend-0.4.5",
         "filter": ["*.gz", "*.txt", "README.md"]
@@ -202,7 +207,8 @@
       "extendInfo": {
         "NSAppleEventsUsageDescription": "Frame Control opens Terminal for SSH sessions and for power actions that need the Developer Mode password.",
         "NSLocalNetworkUsageDescription": "Frame Control connects to your Steam Frame over SSH on the local network.",
-        "NSScreenCaptureUsageDescription": "Frame Control shows your Mac's windows and screens inside the Steam Frame when you ask it to."
+        "NSScreenCaptureUsageDescription": "Frame Control shows your Mac's windows and screens inside the Steam Frame when you ask it to.",
+        "NSMicrophoneUsageDescription": "Frame Control listens only while you use voice input to type feedback. Speech is turned into text on this Mac."
       },
       "artifactName": "Frame-Control-mac-${arch}.${ext}"
     },

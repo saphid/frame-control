@@ -26,6 +26,9 @@ MAX_BODY = 65536
 # A delivery goes to the primary worker model first. The dispatcher may move it once to the
 # fallback model; each worker passes its own route, so only one route can ever use the lease.
 ROUTES = ('primary', 'fallback')
+# The model each route must run on. Effort and service tier are recorded, not enforced: T3
+# webhook runs start at the provider's default options, which the task cannot override.
+ROUTE_MODELS = {'primary': 'gpt-6.1-sol', 'fallback': 'claude-opus-5-5'}
 SCHEMA = '''CREATE TABLE IF NOT EXISTS reports (
  id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created INTEGER NOT NULL,
  payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
@@ -33,7 +36,8 @@ SCHEMA = '''CREATE TABLE IF NOT EXISTS reports (
  CREATE TABLE IF NOT EXISTS dispatches (
  report_id TEXT PRIMARY KEY, lease TEXT NOT NULL, started INTEGER NOT NULL,
  outcome TEXT NOT NULL, status INTEGER, route TEXT NOT NULL DEFAULT 'primary',
- inspected INTEGER, fallback_started INTEGER);
+ inspected INTEGER, fallback_started INTEGER, worker_model TEXT, worker_effort TEXT,
+ worker_tier TEXT);
  CREATE TABLE IF NOT EXISTS dispositions (
  report_id TEXT PRIMARY KEY, lease TEXT NOT NULL, finished INTEGER NOT NULL,
  disposition TEXT NOT NULL);
@@ -141,7 +145,8 @@ class Queue:
             db.execute('BEGIN IMMEDIATE')
             columns = {row[1] for row in db.execute('PRAGMA table_info(dispatches)')}
             for column, kind in (('route', "TEXT NOT NULL DEFAULT 'primary'"),
-                                 ('inspected', 'INTEGER'), ('fallback_started', 'INTEGER')):
+                                 ('inspected', 'INTEGER'), ('fallback_started', 'INTEGER'),
+                                 ('worker_model', 'TEXT'), ('worker_effort', 'TEXT'), ('worker_tier', 'TEXT')):
                 if column not in columns:
                     db.execute(f'ALTER TABLE dispatches ADD COLUMN {column} {kind}')
             if 'inspected' not in columns:
@@ -284,16 +289,31 @@ class Queue:
             return {'id': row['id'], 'lease': lease, 'expires': now+7200,
                     'untrusted_report': json.loads(row['payload'])}
 
-    def inspect(self, report_id, lease, now=None, route='primary'):
+    def inspect(self, report_id, lease, now=None, route='primary', model=None, effort=None, service_tier=None):
+        """Validate the lease and record which model started on it.
+
+        A model other than the route's refuses before anything is recorded, so a wrong-model
+        worker never suppresses the fallback. Effort and service tier are only recorded.
+        """
         now = int(time.time()) if now is None else now
+        for value in (effort, service_tier):
+            if value is not None and not (isinstance(value, str) and re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,31}', value)):
+                raise ValueError('invalid model option')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = self.worker_row(db, report_id, lease, now, route)
+            if model is not None and model != ROUTE_MODELS[route]:
+                raise ValueError('wrong model for route')
             # The first inspect proves a worker started on this route, so no fallback follows.
-            db.execute('UPDATE dispatches SET inspected=COALESCE(inspected,?) WHERE report_id=?',
-                       (now, report_id))
+            db.execute('UPDATE dispatches SET inspected=COALESCE(inspected,?),'
+                       'worker_model=COALESCE(worker_model,?),worker_effort=COALESCE(worker_effort,?),'
+                       'worker_tier=COALESCE(worker_tier,?) WHERE report_id=?',
+                       (now, model, effort, service_tier, report_id))
+            worker = db.execute('SELECT worker_model,worker_effort,worker_tier FROM dispatches WHERE report_id=?',
+                                (report_id,)).fetchone()
         return {'untrusted_report': json.loads(row['payload']),
-                'lease_expires': row['until'], 'dispatch_outcome': row['outcome'], 'route': route}
+                'lease_expires': row['until'], 'dispatch_outcome': row['outcome'], 'route': route,
+                'worker': {'model': worker[0], 'effort': worker[1], 'service_tier': worker[2]}}
 
     def begin_fallback(self, now, grace):
         """Move one primary delivery to the fallback route if its worker never started.
@@ -629,6 +649,11 @@ def main():
     inspect.add_argument('id')
     inspect.add_argument('lease')
     inspect.add_argument('--route', choices=ROUTES, default='primary')
+    inspect.add_argument('--model', required=True,
+                         help="this run's live model; must be the route's model (%s)" % ', '.join(
+                             f'{r}: {m}' for r, m in ROUTE_MODELS.items()))
+    inspect.add_argument('--effort', help="this run's live reasoning effort; recorded, not enforced")
+    inspect.add_argument('--service-tier', help="this run's live service tier; recorded, not enforced")
     context = sub.add_parser('context', help='private retained reports with structural overlap; leads only')
     context.add_argument('id')
     context.add_argument('lease')
@@ -676,8 +701,11 @@ def main():
                 if len(raw) > 32000:
                     raise ValueError('investigation too large')
                 queue.investigate(args.id, args.lease, json.loads(raw), route=args.route)
+            elif args.command == 'inspect':
+                print(json.dumps(queue.inspect(args.id, args.lease, route=args.route, model=args.model,
+                                               effort=args.effort, service_tier=args.service_tier)))
             else:
-                print(json.dumps(getattr(queue, args.command)(args.id, args.lease, route=args.route)))
+                print(json.dumps(queue.context(args.id, args.lease, route=args.route)))
         except InvestigationError as error:
             parser.exit(1, 'investigation rejected: ' + str(error) + '\n')
         except (ValueError, OSError, TypeError, KeyError, AttributeError):

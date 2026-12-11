@@ -1,7 +1,7 @@
 // Frame Control as a desktop app (macOS, Windows, Linux): starts ui/server.py on
 // a free loopback port and shows it in a native window. The server does all the
 // work over the `frame` SSH alias; this file only hosts it.
-const { app, BrowserWindow, ClipboardItem, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, screen, session, shell } = require("electron");
+const { app, BrowserWindow, ClipboardItem, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, screen, session, shell, systemPreferences } = require("electron");
 const { execFile, spawn } = require("child_process");
 const { promisify } = require("util");
 const fs = require("fs");
@@ -329,6 +329,16 @@ ipcMain.handle("update:install", (e) => { if (fromUi(e)) installUpdate(); });
 ipcMain.handle("update:rollback", (e) => {
   const errorPageSender = win && e.sender === win.webContents && e.senderFrame && e.senderFrame.url.startsWith("data:");
   if (fromUi(e) || errorPageSender) rollBack();
+});
+// Voice input (ui/voice-input.js) asks before it listens. macOS asks the user the first
+// time; Windows answers from its microphone privacy settings; Linux has no such check.
+ipcMain.handle("voice:mic-access", async (e) => {
+  if (!fromUi(e)) return false;
+  if (process.platform !== "darwin" && process.platform !== "win32") return true;
+  const status = systemPreferences.getMediaAccessStatus("microphone");
+  if (process.platform === "win32") return status !== "denied";  // the page reports anything else getUserMedia hits
+  if (status === "not-determined") return systemPreferences.askForMediaAccess("microphone");
+  return status === "granted";
 });
 
 // The OBS source is local to this computer. Closing the Python relay's control

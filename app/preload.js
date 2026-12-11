@@ -7,7 +7,7 @@
 // It also receives frame-control://install links (docs/web-install.md): only
 // what the link asked for, never an install; the page asks the user first.
 // And it passes update state both ways: see app/updater.js. It opens the Sign in
-// with Meta window and signs out of it (app/meta-signin.js).
+// with Meta window and signs out of it (app/meta-signin.js). Voice input asks it for the microphone.
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("frameApp", {
@@ -49,6 +49,10 @@ contextBridge.exposeInMainWorld("frameApp", {
       ipcRenderer.removeAllListeners("update:state");
       ipcRenderer.on("update:state", (_e, s) => cb(s));
     },
+  },
+  // Voice input (ui/voice-input.js): whether the app may use the microphone (macOS asks).
+  voice: {
+    micAccess: () => ipcRenderer.invoke("voice:mic-access"),
   },
   // Help → Report a Problem… opens the page's report dialog (ui/frame_report.py).
   onReportProblem: (cb) => {

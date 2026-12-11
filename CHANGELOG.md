@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A one-time thank-you in the desktop app on the fifth day you use it, asking
+  what you'd like to see or improve. Answer there and then, typed or spoken
+  (voice input turns speech into text on your computer; the first use downloads
+  a 44 MB speech model), or later with Report a problem or the feedback form.
+
 - Anonymous usage statistics now count uses of the OBS source, copying a file
   to the Frame, the keyboard and trackpad, computer windows as headset panels
   and Decky store plugins (a `feature_used` event: which feature and whether
