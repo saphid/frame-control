@@ -658,16 +658,25 @@ def _ensure_utils():
     return True
 
 
-def _copy_tree(src, dest, timeout=3 * 3600, delete=False):
-    """Copy a local folder's contents to dest on the Frame (dest ends up a copy of src).
+def _copy_tree(src, dest, timeout=3 * 3600, previous=None):
+    """Copy a local folder's contents to a fresh dest on the Frame.
 
     rsync where installed (not on Windows; see server.push_file), else scp -r
-    into a fresh dest, which is what Windows has. dest must be a plain path.
+    on Windows. Reuse files from a previous build only if both their contents
+    and their final permissions match. dest must be a plain path.
     """
     name = os.path.basename(src.rstrip('/\\'))
     opts = frame_android.SSH_OPTS           # read now: the server swaps in its multiplexed options
     if _rsync():
-        cmd = ['rsync', '-a', *(['--delete'] if delete else []), '-e', shlex.join(['ssh', *opts]),
+        reuse = []
+        if previous:
+            try:
+                options = subprocess.run(['rsync', '--help'], capture_output=True, timeout=5).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                options = b''
+            if b'--link-dest' in options and b'--chmod' in options:
+                reuse = ['-c', '--chmod=Du=rwx,Dgo=rx,Fu=rwx,Fog=rx', f'--link-dest={previous}']
+        cmd = ['rsync', '-a', *reuse, '-e', shlex.join(['ssh', *opts]),
                src.rstrip('/') + '/', f'{frame_android.FRAME}:{dest.rstrip("/")}/']
     else:
         # scp -r copies src *into* dest when dest exists, so dest must not.
@@ -687,6 +696,19 @@ def _copy_tree(src, dest, timeout=3 * 3600, delete=False):
 def _rsync():
     # Not on Windows: a Windows rsync (cwRsync, MSYS2) wouldn't take the POSIX -e quoting.
     return not frame_host.WINDOWS and bool(shutil.which('rsync'))
+
+
+def _publish_title(part, directory, existed):
+    if not existed:
+        ssh(f'mv -T {part} {directory}', timeout=120)
+        return
+    ssh('python3 -', input=f'''
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+AT_FDCWD, RENAME_EXCHANGE = -100, 2
+if libc.renameat2(AT_FDCWD, {part.encode()!r}, AT_FDCWD, {directory.encode()!r}, RENAME_EXCHANGE):
+    raise SystemExit('Could not replace the installed game: ' + os.strerror(ctypes.get_errno()))
+''', timeout=120)
 
 
 _install_lock = threading.Lock()
@@ -754,21 +776,18 @@ def _install(plan, step, artwork=None):
         raise FrameError(f'steamos-prepare-upload returned an unexpected folder {directory!r}')
     registered = False
     library_ready, shortcut, steam_registered = False, None, False
+    part = f"{directory.rsplit('/', 1)[0]}/.{gid}.{os.urandom(8).hex()}.upload"
     try:
         step(f"Copying {plan['size'] / 1e6:.0f} MB to the Frame", 0.1)
-        if _rsync():
-            _copy_tree(plan['root'], directory, delete=True)
-        else:
-            part = f"{directory.rsplit('/', 1)[0]}/.{gid}.upload"
-            _copy_tree(plan['root'], part)
-            ssh(f'rm -rf {directory} && mv {part} {directory}', timeout=120)
+        _copy_tree(plan['root'], part, previous=directory if existed else None)
         # Same modes Valve's client gives an upload (rsync --chmod=Du=rwx,Dgo=rx,Fu=rwx,Fog=rx).
-        ssh(f'chmod -R 755 {directory}', timeout=300)
+        ssh(f'chmod -R 755 {part}', timeout=300)
         launch_target = plan['target']
         if direct_fex:
             launch_target = FEX_LAUNCHER
-            ssh(f'cat > {directory}/{FEX_LAUNCHER}', input=fex_launcher(plan['target']), timeout=30)
-            ssh(f'chmod 755 {directory}/{FEX_LAUNCHER}', timeout=30)
+            ssh(f'cat > {part}/{FEX_LAUNCHER}', input=fex_launcher(plan['target']), timeout=30)
+            ssh(f'chmod 755 {part}/{FEX_LAUNCHER}', timeout=30)
+        _publish_title(part, directory, existed)
         step('Registering with Steam', 0.9)
         parms = shortcut_parms(gid, directory, launch_target, plan['runtime'])
         reply = _json_out(ssh(f'{PY}steam-client-create-shortcut --parms {shlex.quote(json.dumps(parms))}',
@@ -798,6 +817,10 @@ def _install(plan, step, artwork=None):
         meta.update(runtime_label=RUNTIMES[plan['runtime']]['label'], steam=str(reply.get('success', '')).strip())
         return meta
     finally:
+        try:
+            ssh(f'rm -rf {part}', timeout=120)
+        except FrameError:
+            pass
         if steam_registered and not library_ready and not existed:
             # A newly registered title must not remain as a blank library tile. Cleanup
             # failures are swallowed so the error that got us here is the one reported.
@@ -812,7 +835,7 @@ def _install(plan, step, artwork=None):
         if not registered and not existed:
             # A first install that failed part-way: don't leave an orphan folder behind.
             try:
-                ssh(f'rm -rf {GAMES}/{gid} {GAMES}/.{gid}.upload {_json_files(gid)}', timeout=60)
+                ssh(f'rm -rf {GAMES}/{gid} {_json_files(gid)}', timeout=60)
             except FrameError:
                 pass
 
