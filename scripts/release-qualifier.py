@@ -58,6 +58,12 @@ TOKEN = re.compile(r"frame-smoke-[0-9a-f]{20}")   # its lock owner token
 TRANSIENT = ("GitHub gate read failed", "invalid GitHub gate response", "GitHub read failed",
              "download failed for", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
 TRANSIENT_LIMIT = 8
+# Put first on the smoke's PATH: logs each ssh call's pid and arguments, then
+# becomes the real ssh. The lock calls in that log carry the smoke's owner token.
+SSH_TAP = """#!/bin/sh
+printf '%s %s\\n' "$$" "$*" >> "$FRAME_QUALIFIER_SSH_LOG"
+exec "$FRAME_QUALIFIER_SSH" "$@"
+"""
 STEAM_LOG = "~/.local/share/Steam/logs/connection_log.txt"
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 
@@ -81,6 +87,10 @@ def failure(description):
 
 class Interrupted(Exception):
     pass
+
+
+class GhError(RuntimeError):
+    """A gh call failed; the qualifier counts it as a GitHub read error."""
 
 
 def log(message):
@@ -111,7 +121,7 @@ def run(command, *, timeout=600, env=None, cwd=None):
 def gh(*args, timeout=120):
     result = run(["gh", *args], timeout=timeout)
     if result.returncode:
-        raise RuntimeError(f"gh {' '.join(args[:3])} failed: {tail(result.stderr)}")
+        raise GhError(f"gh {' '.join(args[:3])} failed: {tail(result.stderr)}")
     return result.stdout
 
 
@@ -177,16 +187,19 @@ class Qualifier:
         self.stopping = False   # a stop signal arrived while the smoke ran
         self.interrupted = False   # the smoke was sent its one SIGINT
         self.token = None   # the smoke's lock owner token, seen in its own ssh calls
+        self.recovering = False   # releasing a lock the smoke left; signals wait
+        self.recovered = False   # the qualifier released a lock the smoke left
 
     def on_signal(self, signum, _frame):
-        if self.child is not None and self.child.poll() is None:
+        if self.recovering or (self.child is not None and self.child.poll() is None):
             if not self.stopping:
                 log(f"signal {signum}: the smoke will be asked to stop once that cannot strand its lock")
                 self.stopping = True
             return
         raise Interrupted(f"signal {signum}")
 
-    def interruptible(self, out, lock_calls):
+    @staticmethod
+    def interruptible(out, lock_calls):
         """Whether one SIGINT now runs the smoke's cleanup and lock release.
 
         frame_smoke.py prints "Locked read-only preflight" once it owns the lock
@@ -203,55 +216,78 @@ class Qualifier:
         return ("Locked read-only preflight" in text and not lock_calls
                 and not re.search(r"^==> [0-9]+ passed, ", text, re.M))
 
-    def lock_calls(self):
-        """The smoke's own running ssh calls on the headset lock, from /proc (Linux).
+    def lock_calls(self, out):
+        """The smoke's running ssh calls on the headset lock, from the ssh tap's log.
 
-        Their command lines carry its owner token, kept for release_stranded.
+        Also keeps the smoke's owner token, which those calls carry.
         """
-        calls = []
-        for stat in Path("/proc").glob("[0-9]*/stat"):
-            try:
-                if int(stat.read_text().rsplit(")", 1)[1].split()[1]) != self.child.pid:
-                    continue
-                command = (stat.parent / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-            except (OSError, ValueError, IndexError):
+        try:
+            lines = (out / "ssh-calls.log").read_text(errors="replace").splitlines()
+        except OSError:
+            return []
+        running = []
+        for line in lines:
+            pid, _, command = line.partition(" ")
+            if LOCK not in command:
                 continue
-            if LOCK in command:
-                calls.append(command)
-                found = TOKEN.search(command)
-                if found:
-                    self.token = found.group(0)
-        return calls
+            found = TOKEN.search(command)
+            if found:
+                self.token = found.group(0)
+            try:
+                os.kill(int(pid), 0)
+            except (ValueError, ProcessLookupError):
+                continue
+            except PermissionError:
+                pass
+            running.append(command)
+        return running
 
-    def release_stranded(self, work, env):
-        """Release the lock if it still names this run's smoke, with the smoke's own release_lock."""
+    def release_stranded(self, out, work, env):
+        """Release the lock if it still names this run's smoke, with the smoke's own release_lock.
+
+        Returns "none" (no lock of this smoke's), "released" or "failed". A stop
+        signal meanwhile waits for it.
+        """
+        self.lock_calls(out)
         if not self.token:
-            return True
+            return "none"
+        self.recovering = True
         try:
             owner = self.ssh(f"cat {LOCK}/owner 2>/dev/null").stdout.strip()
+            if owner != self.token:
+                return "none"
+            log(f"the smoke left its own headset lock {LOCK}; releasing it")
+            code = ("import sys; sys.path.insert(0, sys.argv[1]); import frame_smoke; "
+                    "sys.exit(0 if frame_smoke.release_lock(sys.argv[2]) else 1)")
+            result = run([sys.executable, "-c", code, work / "tests" / "smoke", self.token],
+                         env=env, timeout=60)
+            return "released" if result.returncode == 0 else "failed"
         except subprocess.TimeoutExpired:
-            return False
-        if owner != self.token:
-            return True
-        log(f"the smoke left its own headset lock {LOCK}; releasing it")
-        code = ("import sys; sys.path.insert(0, sys.argv[1]); import frame_smoke; "
-                "sys.exit(0 if frame_smoke.release_lock(sys.argv[2]) else 1)")
-        try:
-            return run([sys.executable, "-c", code, work / "tests" / "smoke", self.token],
-                       env=env, timeout=60).returncode == 0
-        except subprocess.TimeoutExpired:
-            return False
+            return "failed"
+        finally:
+            self.recovering = False
 
-    def transient(self, sha, step, text):
-        """Raise for a GitHub read error: retry next run, or fail after TRANSIENT_LIMIT runs."""
-        if not any(marker in text for marker in TRANSIENT):
+    def transient(self, sha, step, text, always=False):
+        """Raise for a GitHub read error: retry next run, or fail after TRANSIENT_LIMIT runs.
+
+        Each step counts its own runs in a row; passed() clears a step's count.
+        """
+        if not always and not any(marker in text for marker in TRANSIENT):
             return
         record = self.run_dir(sha) / "transient.json"
-        count = (json.loads(record.read_text()).get("count", 0) if record.exists() else 0) + 1
-        record.write_text(json.dumps({"count": count}))
-        if count >= TRANSIENT_LIMIT:
-            raise failure(f"{step}: GitHub read failed {count} runs in a row: {tail(text)}")
-        raise RuntimeError(f"{step}: GitHub read failed, retrying next run ({count}/{TRANSIENT_LIMIT}): {tail(text)}")
+        counts = json.loads(record.read_text()) if record.exists() else {}
+        counts[step] = counts.get(step, 0) + 1
+        record.write_text(json.dumps(counts))
+        if counts[step] >= TRANSIENT_LIMIT:
+            raise failure(f"{step}: failed {counts[step]} runs in a row: {tail(text)}")
+        raise RuntimeError(f"{step}: retrying next run ({counts[step]}/{TRANSIENT_LIMIT}): {tail(text)}")
+
+    def passed(self, sha, step):
+        record = self.run_dir(sha) / "transient.json"
+        if record.exists():
+            counts = json.loads(record.read_text())
+            if counts.pop(step, None) is not None:
+                record.write_text(json.dumps(counts))
 
     # CI
     def check_ci(self, tag, sha):
@@ -263,6 +299,7 @@ class Qualifier:
             raise self.waiting_for_ci(sha, error)
         except GATES["GateError"] as error:
             raise failure(f"CI gate failed: {error}")
+        self.passed(sha, "CI gates")
 
     def waiting_for_ci(self, sha, error):
         workflow = getattr(error, "workflow", None)
@@ -338,6 +375,7 @@ class Qualifier:
         if not self.audit_matches(report, tag, release, work):
             raise failure("installer audit report does not match the release")
         os.replace(report, saved)
+        self.passed(sha, "installer audit")
         return saved
 
     def audit_matches(self, path, tag, release, work):
@@ -411,12 +449,24 @@ class Qualifier:
         out.mkdir()
         # Unbuffered, so its "Locked read-only preflight" and "==> N passed" lines reach
         # smoke.out as they happen (see interruptible).
-        env = self.env(FRAME_ALIAS=self.args.alias, FRAME_SMOKE_RESULTS=str(out), PYTHONUNBUFFERED="1")
+        tap = self.state / "ssh-tap"
+        tap.mkdir(exist_ok=True)
+        (tap / "ssh").write_text(SSH_TAP)
+        (tap / "ssh").chmod(0o755)
+        env = self.env(FRAME_ALIAS=self.args.alias, FRAME_SMOKE_RESULTS=str(out), PYTHONUNBUFFERED="1",
+                       PATH=str(tap) + os.pathsep + os.environ.get("PATH", ""),
+                       FRAME_QUALIFIER_SSH=shutil.which("ssh") or "ssh",
+                       FRAME_QUALIFIER_SSH_LOG=str(out / "ssh-calls.log"))
         code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
         output = (out / "smoke.out").read_text(errors="replace")
         errors = (out / "smoke.err").read_text(errors="replace")
         print(output + errors, flush=True)
         if "could not release owned Frame lock" in errors:
+            if self.recovered:
+                # The lock is free again, but the smoke's result says it was not
+                # released, so the gate rejects it: run the smoke again next time.
+                self.transient(sha, "headset smoke lock", "the smoke could not release its headset lock; "
+                               "the qualifier released it", always=True)
             raise failure(f"smoke could not release its headset lock {LOCK}")
         if code == 2:
             raise self.blocked(errors)
@@ -442,18 +492,19 @@ class Qualifier:
                                           stdin=subprocess.DEVNULL, start_new_session=True)
             try:
                 deadline = time.monotonic() + self.args.smoke_timeout
-                timed_out = False
+                timed_out = killed = False
                 while self.child.poll() is None:
                     if time.monotonic() > deadline and not timed_out:
                         log("smoke timed out: it will be asked to stop once that cannot strand its lock")
                         timed_out = True
-                        deadline = time.monotonic() + SMOKE_STOP_GRACE
+                        deadline = time.monotonic() + self.args.smoke_stop_grace
                     elif time.monotonic() > deadline:
                         self.child.kill()
                         self.child.wait()
-                        raise failure(f"headset smoke did not stop; check {LOCK} on the headset")
-                    calls = self.lock_calls()
-                    if (timed_out or self.stopping) and not self.interrupted and self.interruptible(out, calls):
+                        killed = True
+                        break
+                    if ((timed_out or self.stopping) and not self.interrupted
+                            and self.interruptible(out, self.lock_calls(out))):
                         log("asking the smoke to stop and release the headset lock")
                         self.interrupted = True
                         # SIGINT is KeyboardInterrupt in frame_smoke.py, whose finally
@@ -463,10 +514,17 @@ class Qualifier:
                 code = self.child.returncode
             finally:
                 self.child = None
-        if not self.release_stranded(work, env):
-            raise failure(f"smoke left its headset lock {LOCK} and it could not be released")
+        released = self.release_stranded(out, work, env)
+        self.recovered = released == "released"
         if self.stopping:
+            if released == "failed":
+                log(f"the smoke's headset lock {LOCK} is still held and could not be released")
             raise Interrupted("stop signal received during the smoke")
+        if released == "failed":
+            raise failure(f"smoke left its headset lock {LOCK} and it could not be released")
+        if killed:
+            raise failure(f"headset smoke did not stop and was killed"
+                          + ("; the qualifier released its lock" if self.recovered else ""))
         if timed_out and self.interrupted:
             raise failure(f"headset smoke timed out after {int(self.args.smoke_timeout)} s and was stopped")
         return code
@@ -518,6 +576,7 @@ class Qualifier:
         if result.returncode:
             self.transient(sha, "release gates", result.stderr)
             raise failure(tail(result.stderr) or "release gates failed")
+        self.passed(sha, "release gates")
 
     def dry_run(self, tag, sha, release, smoke, audit, work):
         env = self.env(FRAME_SMOKE_RESULT=str(smoke), RELEASE_ASSET_AUDIT=str(audit))
@@ -553,32 +612,36 @@ class Qualifier:
         started = time.time()
         steps = {}
         try:
-            self.check_ci(tag, sha)
-            steps["ci"] = "passed"
             try:
-                release = CHECKSUMS["find_release"]((json.dumps(r) for r in releases()), tag)
-            except ValueError as error:
-                raise failure(f"release lookup failed: {error}")
-            work = self.checkout(sha)
-            audit = self.audit(tag, sha, release, work)
-            steps["audit"] = str(audit)
-            smoke = self.smoke(sha, work)
-            steps["smoke"] = str(smoke)
-            self.gates(tag, sha, smoke, work)
-            steps["gates"] = "passed"
-            steps["dry_run"] = self.dry_run(tag, sha, release, smoke, audit, work)
+                self.check_ci(tag, sha)
+                steps["ci"] = "passed"
+                try:
+                    release = CHECKSUMS["find_release"]((json.dumps(r) for r in releases()), tag)
+                except ValueError as error:
+                    raise failure(f"release lookup failed: {error}")
+                work = self.checkout(sha)
+                audit = self.audit(tag, sha, release, work)
+                steps["audit"] = str(audit)
+                smoke = self.smoke(sha, work)
+                steps["smoke"] = str(smoke)
+                self.gates(tag, sha, smoke, work)
+                steps["gates"] = "passed"
+                steps["dry_run"] = self.dry_run(tag, sha, release, smoke, audit, work)
+            except GhError as error:
+                self.transient(sha, "GitHub", str(error), always=True)
             passed = json.loads(smoke.read_text()).get("passed")
             outcome = Outcome("success", f"qualified: CI, installer audit, headset smoke {passed}/{passed}, "
                                          f"gates; {steps['dry_run']}")
         except Outcome as result:
             outcome = result
-        (self.run_dir(sha) / "transient.json").unlink(missing_ok=True)
         record = {"tag": tag, "commit": sha, "state": outcome.state,
                   "description": clean_text(outcome.description), "steps": steps,
                   "started": started, "finished": time.time()}
         with open(self.run_dir(sha) / "history.jsonl", "a") as history:
             history.write(json.dumps(record) + "\n")
         post_status(sha, outcome, previous)
+        # Only once the outcome is on GitHub: a failed post keeps the counts.
+        (self.run_dir(sha) / "transient.json").unlink(missing_ok=True)
         return outcome.state
 
     def main(self):
@@ -606,6 +669,7 @@ def parse_args(argv):
     parser.add_argument("--repo-url", default=f"https://github.com/{REPO}.git")
     parser.add_argument("--alias", default=os.environ.get("FRAME_ALIAS", "frame"))
     parser.add_argument("--smoke-timeout", type=float, default=SMOKE_TIMEOUT, help=argparse.SUPPRESS)
+    parser.add_argument("--smoke-stop-grace", type=float, default=SMOKE_STOP_GRACE, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.tag and not re.fullmatch(r"v" + VERSION.pattern, args.tag):
         parser.error("--tag must look like v0.4.68")

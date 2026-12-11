@@ -60,6 +60,18 @@ def run_smoke(args, before):
     if mode == "strand":
         # A smoke that wrongly believes it released its lock.
         frame_smoke.release_lock = lambda token: True
+    if mode == "release-fails":
+        # Its one release call fails, as a dropped connection does.
+        frame_smoke.release_lock = lambda token: False
+    if mode == "deaf":
+        # Ignores the qualifier's SIGINT, so only SIGKILL stops it.
+        import signal
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        time.sleep(600)
+    if mode == "stuck-hang":
+        # Its lock cannot be removed (read-only on the headset); then it hangs.
+        (headset / "frame-test.lock").chmod(0o555)
+        time.sleep(600)
     steps = [{"step": name, "ok": True} for name in STEPS]
     if mode == "fail":
         steps[6].update(ok=False, error="AssertionError: fc_smoke_x86_64 is not in the title list after installing")
@@ -335,7 +347,7 @@ class ReleaseQualifier(unittest.TestCase):
         self.extra_env = {"FAKEGH_FAIL_ONCE": "actions/workflows/checks.yml", "FAKEGH_FAIL_AT": "3"}
         failed = subprocess.run(self.command(), env=self.environment(), capture_output=True, text=True, timeout=120)
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("publisher dry run: GitHub read failed, retrying next run (1/8)", failed.stdout)
+        self.assertIn("publisher dry run: retrying next run (1/8)", failed.stdout)
         self.assertEqual(self.statuses(), [])
         self.qualify()
         self.assert_one_status("success", "headset smoke 13/13")
@@ -350,7 +362,32 @@ class ReleaseQualifier(unittest.TestCase):
             self.assertIn(f"retrying next run ({run + 1}/8)", failed.stdout)
         self.assertEqual(self.statuses(), [])
         self.qualify()
-        self.assert_one_status("failure", "installer audit: GitHub read failed 8 runs in a row")
+        self.assert_one_status("failure", "installer audit: failed 8 runs in a row")
+
+    def run_failing(self):
+        result = subprocess.run(self.command(), env=self.environment(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_persistent_gh_read_error_outside_the_gates_surfaces_after_eight_runs(self):
+        self.gates = {"signed_missing": True}
+        self.extra_env = {"FAKEGH_FAIL_ALL": "git/ref/heads/main"}
+        for run in range(7):
+            self.assertIn(f"GitHub: retrying next run ({run + 1}/8)", self.run_failing())
+        self.assertEqual(self.statuses(), [])
+        self.qualify()
+        self.assert_one_status("failure", "GitHub: failed 8 runs in a row")
+
+    def test_each_step_counts_its_own_github_errors(self):
+        # A 7-run outage in the CI gate reads, then one error in the dry run's read.
+        self.extra_env = {"FAKEGH_FAIL_ALL": "actions/workflows/checks.yml"}
+        for run in range(7):
+            self.assertIn(f"CI gates: retrying next run ({run + 1}/8)", self.run_failing())
+        self.extra_env = {"FAKEGH_FAIL_ONCE": "actions/workflows/checks.yml", "FAKEGH_FAIL_AT": "3"}
+        self.assertIn("publisher dry run: retrying next run (1/8)", self.run_failing())
+        self.assertEqual(self.statuses(), [])
+        self.qualify()
+        self.assert_one_status("success", "headset smoke 13/13")
 
     def test_inconsistent_run_list_while_dispatching_is_a_failure_not_a_crash(self):
         self.gates = {"signed_missing": True, "incomplete_workflow": "framey-sample-browser.yml"}
@@ -430,7 +467,6 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertFalse(self.lock.exists(), output)
         self.assertEqual(self.statuses(), [])
 
-    @unittest.skipUnless(sys.platform == "linux", "/proc required")
     def test_stop_signal_while_a_failed_smoke_releases_its_lock_waits_for_the_release(self):
         # run_smoke raises, so no "==> N passed" line precedes the 3 s release.
         self.extra_env = {"FAKE_SMOKE": "error", "FAKESSH_RELEASE_CONNECT_DELAY": "3"}
@@ -448,13 +484,63 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertFalse(self.lock.exists(), output)
         self.assertEqual(self.statuses(), [])
 
-    @unittest.skipUnless(sys.platform == "linux", "/proc required")
     def test_lock_left_by_the_smoke_is_released_with_its_own_token(self):
-        self.extra_env = {"FAKE_SMOKE": "strand", "FAKESSH_LOCK_REPLY_DELAY": "1"}
+        self.extra_env = {"FAKE_SMOKE": "strand"}   # its lock mkdir answers at once
         result = self.qualify()
         self.assertIn("the smoke left its own headset lock", result.stdout)
         self.assertFalse(self.lock.exists())
         self.assert_one_status("success", "headset smoke 13/13")
+
+    def test_lock_the_smoke_could_not_release_is_released_and_retried(self):
+        self.extra_env = {"FAKE_SMOKE": "release-fails"}
+        out = self.run_failing()
+        self.assertIn("headset smoke lock: retrying next run (1/8)", out)
+        self.assertIn("the qualifier released it", out)
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(self.statuses(), [])
+        self.extra_env = {}
+        self.qualify()
+        self.assert_one_status("success", "headset smoke 13/13")
+
+    def start_qualifier(self, *args):
+        child = subprocess.Popen(self.command(*args), env=self.environment(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        return child
+
+    def test_stop_signal_while_the_qualifier_releases_a_left_lock_waits_for_it(self):
+        self.extra_env = {"FAKE_SMOKE": "strand", "FAKESSH_RELEASE_CONNECT_DELAY": "3"}
+        child = self.start_qualifier()
+        seen = []
+        for line in child.stdout:
+            seen.append(line)
+            if "the smoke left its own headset lock" in line:
+                child.send_signal(signal.SIGTERM)
+                break
+        output, _ = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, "".join(seen) + output)
+        self.assertFalse(self.lock.exists(), output)
+        self.assertEqual(self.statuses(), [])
+
+    def test_smoke_killed_after_the_grace_still_has_its_lock_released(self):
+        self.extra_env = {"FAKE_SMOKE": "deaf"}
+        self.qualify("--smoke-timeout", "1", "--smoke-stop-grace", "1")
+        self.assert_one_status("failure", "headset smoke did not stop and was killed; the qualifier released its lock")
+        self.assertFalse(self.lock.exists())
+
+    def test_stop_signal_posts_nothing_even_when_the_lock_cannot_be_released(self):
+        self.extra_env = {"FAKE_SMOKE": "stuck-hang"}
+        self.addCleanup(lambda: self.lock.exists() and self.lock.chmod(0o755))
+        child = self.start_qualifier()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not (
+                self.lock.exists() and self.lock.stat().st_mode & 0o777 == 0o555):
+            time.sleep(0.05)
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, output)
+        self.assertIn("is still held and could not be released", output)
+        self.assertEqual(self.statuses(), [])
 
     def test_lock_left_by_another_owner_is_never_touched(self):
         # The smoke cannot take a busy lock, so its token never owns it.

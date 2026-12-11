@@ -4,7 +4,7 @@ tests/test_release_workflow.py. Serves the releases in $FAKEGH_RELEASES (a JSON 
 drafts included) and the tags in $FAKEGH_TAGS (space-separated); an upload's body is
 written to $FAKEGH_UPLOAD. Commit statuses are kept in $FAKEGH_STATUSES (a JSON list,
 newest first). $FAKEGH_FAIL_ONCE makes the $FAKEGH_FAIL_AT-th (default first) call naming that
-text fail with HTTP 502.
+text fail with HTTP 502, and $FAKEGH_FAIL_ALL every read naming that text.
 Every call is appended to $FAKEGH_LOG as a JSON line.
 Anything else fails; `gh release upload` works only when a release-workflow test
 explicitly sets FAKEGH_ALLOW_RELEASE_UPLOAD=1. POST .../releases (release.yml's draft step) answers as release
@@ -37,6 +37,9 @@ if os.environ.get("FAKEGH_FAIL_ONCE") and any(os.environ["FAKEGH_FAIL_ONCE"] in 
         f.write(str(seen))
     if seen == int(os.environ.get("FAKEGH_FAIL_AT", "1")):
         sys.exit("gh: HTTP 502: Bad Gateway")
+if (os.environ.get("FAKEGH_FAIL_ALL") and "-X" not in args
+        and any(os.environ["FAKEGH_FAIL_ALL"] in a for a in args)):
+    sys.exit("gh: HTTP 502: Bad Gateway")   # every read naming this text
 if not args or args[0] != "api":
     sys.exit("fakegh: only `gh api` is supported: %r" % args)
 
