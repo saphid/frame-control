@@ -92,7 +92,7 @@ class ShepherdTest(unittest.TestCase):
         for m in self.messages():  # the PM's wake protocol: exactly one HANDBACK line, and it is the last
             lines = m.rstrip("\n").splitlines()
             self.assertEqual(sum(ln.startswith("HANDBACK: ") for ln in lines), 1, m)
-            self.assertRegex(lines[-1], r"^HANDBACK: (ready-to-land|blocked) — ")
+            self.assertRegex(lines[-1], r"^HANDBACK: (ready-to-land|blocked|done) — ")
         return plan
 
     def decision(self, plan, num):
@@ -763,6 +763,61 @@ class ShepherdTest(unittest.TestCase):
             self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
         finally:
             self.sh.gh_json = real
+
+    def test_reply_drafts_never_name_people(self):  # PM: Alex's no-names rule
+        self.outside_pr(1010, SHA_A, GREEN)
+        self.run_triage(1010, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"],
+                        replyDraft="Thank you for this, @someone-else. someone-else did careful work; cc @other-dev. Keep `@property`.")
+        self.tick()
+        draft = self.messages()[-1]
+        self.assertNotIn("@someone-else", draft)
+        self.assertNotIn("someone-else did", draft)
+        self.assertNotIn("@other-dev", draft)
+        self.assertIn("Thank you for this. you did careful work", draft)
+        self.assertIn("`@property`", draft)  # code spans are left alone
+
+    def test_owner_replies_on_the_head_go_to_the_triage(self):
+        (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
+        self.outside_pr(1011, SHA_A, GREEN)
+        self.load()
+        self.gh_state["issue_comments"] = {"1011": [
+            {"user": {"login": "saphid"}, "created_at": "2026-12-11T09:30:00Z", "body": "Stop returns 409\nafter a recording."},
+            {"user": {"login": "someone-else"}, "created_at": "2026-12-11T09:31:00Z", "body": "thanks"},
+            {"user": {"login": "saphid"}, "created_at": "2019-01-01T00:00:00Z", "body": "an old head"}]}
+        self.gh_state["reviews"] = {"1011": [{"user": {"login": "saphid"}, "commit_id": SHA_A, "submitted_at": "2026-12-11T09:32:00Z",
+                                              "body": "Review on this head"},
+                                             {"user": {"login": "saphid"}, "commit_id": SHA_B, "submitted_at": "2026-12-11T09:00:00Z",
+                                              "body": "Review on an old head"}]}
+        self.save()
+        act = [a for a in self.tick()["actions"] if a["action"] == "dispatch_triage"][0]
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"),
+                         "ours:\n- (2026-12-11) Review on this head\n- (2026-12-11) Stop returns 409 after a recording.")
+
+    def test_already_answered_sends_a_one_line_note(self):  # PM: no second draft
+        self.outside_pr(1012, SHA_A, GREEN)
+        self.run_triage(1012, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"],
+                        alreadyAnswered=True, replyDraft="")
+        self.tick()
+        self.assertEqual(len(self.messages()), 1)
+        msg = self.messages()[0]
+        self.assertEqual(len(msg.strip().splitlines()), 1)
+        self.assertTrue(msg.startswith(f"HANDBACK: done — https://github.com/{REPO}/pull/1012 already answered"), msg)
+        self.assertIn("pr:gate-failed", self.labels_of(1012))  # the gate label is still set
+
+    def test_existing_triage_table_gets_the_new_column(self):
+        import sqlite3
+        db = Path(self.sh.cfg["state_dir"]) / "state.sqlite"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE triage (pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, classification TEXT, verdict TEXT, "
+                     "open_findings INTEGER, findings TEXT, needs_device INTEGER, product_call INTEGER, safe_to_run_ci INTEGER, "
+                     "reply_draft TEXT, summary TEXT, recorded_at INTEGER, PRIMARY KEY (pr_number, head_sha))")
+        conn.execute("INSERT INTO triage VALUES (676, ?, 'feature', 'CHANGES_REQUESTED', 1, '[]', 1, 1, 1, 'd', 's', 1)", (SHA_A,))
+        conn.commit()
+        conn.close()
+        with self.sh.db() as c:
+            row = c.execute("SELECT already_answered FROM triage WHERE pr_number = 676").fetchone()
+        self.assertEqual(row["already_answered"], 0)
 
     def test_outside_gates(self):
         green, failed = fp.summarize_checks([run("checks")], [], ["checks"], []), fp.summarize_checks([run("checks", conclusion="failure")], [], ["checks"], [])

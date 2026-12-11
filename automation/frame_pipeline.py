@@ -216,7 +216,7 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE TABLE IF NOT EXISTS triage (
   pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, classification TEXT, verdict TEXT, open_findings INTEGER,
   findings TEXT, needs_device INTEGER, product_call INTEGER, safe_to_run_ci INTEGER, reply_draft TEXT,
-  summary TEXT, recorded_at INTEGER, PRIMARY KEY (pr_number, head_sha));
+  summary TEXT, recorded_at INTEGER, already_answered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (pr_number, head_sha));
 CREATE TABLE IF NOT EXISTS ai_review_labels (pr_number INTEGER PRIMARY KEY, reason TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS ticks (replay_key TEXT PRIMARY KEY, plan_json TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS provider_health (
@@ -439,6 +439,21 @@ def real_text(value: Any) -> bool:
     return isinstance(value, str) and any(ch.isascii() and ch.isalnum() for ch in value[:600])
 
 
+_MENTION_RE = re.compile(r"(?<![\w.`/])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?![\w-])")
+
+
+def no_handles(text: str, login: str = "") -> str:
+    """Alex's rule: nothing we write on GitHub names people. Drop @mentions, and the PR author's login, from
+    prose (code spans in backticks are left alone), so a draft says "you" instead."""
+    parts = re.split(r"(`[^`]*`)", text)
+    for i in range(0, len(parts), 2):  # even parts are outside backticks
+        t = _MENTION_RE.sub("", parts[i])
+        if login:
+            t = re.sub(rf"(?<![\w/@-]){re.escape(login)}(?![\w-])", "you", t, flags=re.I)
+        parts[i] = re.sub(r"[ \t]+([,.;:!?])", r"\1", re.sub(r"[ \t]{2,}", " ", t))
+    return "".join(parts).replace(", .", ".").replace(",.", ".")
+
+
 def blocked_message(text: str, decision: str) -> str:
     return f"{text}\nHANDBACK: blocked — {one_line(decision)}"
 
@@ -465,6 +480,8 @@ class Shepherd:
         conn.row_factory = sqlite3.Row
         try:
             conn.executescript(SCHEMA)
+            if "already_answered" not in {r["name"] for r in conn.execute("PRAGMA table_info(triage)")}:
+                conn.execute("ALTER TABLE triage ADD COLUMN already_answered INTEGER NOT NULL DEFAULT 0")
             yield conn
         finally:
             conn.close()
@@ -579,6 +596,26 @@ class Shepherd:
             if bot in str((item.get("user") or {}).get("login") or "").lower() and item.get("commit_id") == head:
                 leads.append(f"{item.get('path', '')}:{item.get('line') or item.get('original_line') or ''}: {item.get('body', '')}")
         return [" ".join(lead.split())[:600] for lead in leads][:15]
+
+    def owner_replies(self, number: int, head: str) -> List[str]:
+        """What we (the owner account) already posted on this head: reviews and review comments on it, and
+        conversation comments since its commit. The triage uses them to avoid drafting a reply twice."""
+        commit = self.gh_json(f"repos/{self.repo}/commits/{head}") or {}
+        since = parse_iso(((commit.get("commit") or {}).get("committer") or {}).get("date") or "") or 0
+        out: List[str] = []
+        for path, field, on_head in ((f"pulls/{number}/reviews", "submitted_at", True),
+                                     (f"pulls/{number}/comments", "created_at", True),
+                                     (f"issues/{number}/comments", "created_at", False)):
+            for page in range(1, 31):
+                batch = self.gh_json(f"repos/{self.repo}/{path}?per_page=100&page={page}") or []
+                for c in batch:
+                    mine = (c.get("user") or {}).get("login") == self.cfg["author"]
+                    fresh = c.get("commit_id") == head if on_head else (parse_iso(c.get(field) or "") or 0) >= since
+                    if mine and fresh and (c.get("body") or "").strip():
+                        out.append(f"({c.get(field, '')[:10]}) " + " ".join(str(c["body"]).split())[:1500])
+                if len(batch) < 100:
+                    break
+        return out[-10:]
 
     def add_label(self, number: int, label: str) -> None:
         self.gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(number)}/labels", "-f", f"labels[]={label}"])
@@ -946,6 +983,7 @@ class Shepherd:
             elif not tri and not active and not paused and not dry_run:
                 if slots > 0 and lane_open:
                     pr["_leads"] = self.greptile_leads(num, head)
+                    pr["_owner_replies"] = self.owner_replies(num, head)
                     pr["risky_files"] = risky
                     plan["actions"].append(self._reserve(conn, "triage", pr, f"outside PR; route {route}", now))
                     slots -= 1
@@ -977,6 +1015,11 @@ class Shepherd:
     def _outside_message(self, conn: sqlite3.Connection, pr: Dict[str, Any], tri: Optional[Dict[str, Any]], gate: str, why: str) -> None:
         """One message per (PR, head, gate) with the reply draft. The PM posts it; the shepherd never comments."""
         num, head = pr["number"], pr["head_sha"]
+        if tri and tri.get("already_answered") and gate != "pr:ready":
+            self.notify(conn, f"outside:{num}:{head}:{gate}", "outside",
+                        f"HANDBACK: done — {pr['url']} already answered: our reply on head {head[:12]} covers the "
+                        f"triage findings ({gate}: {one_line(why)}); no new draft")
+            return
         lines = [f"Outside PR #{num} {pr['title'][:80]} (head {head}): {gate}, because {why}."]
         if tri:
             lines.append(f"Class: {tri['classification']}. Review: {tri['verdict']}; {tri['summary'][:300]}")
@@ -1110,6 +1153,7 @@ class Shepherd:
                   "previous_head": last["head_sha"] if last else "(none)",
                   "previous_findings": "\n".join(f"- {f}" for f in prev_findings) or "(none)",
                   "greptile_leads": "\n".join(f"- {lead}" for lead in pr.get("_leads") or []) or "(none on this head)",
+                  "owner_replies": "\n".join(f"- {r}" for r in pr.get("_owner_replies") or []) or "(none on this head)",
                   "findings": "\n".join(f"- {f}" for f in findings) or "(none)",
                   "controller": self.cfg["controller_path"], "base_branch": self.cfg["base_branch"]}
         for k, v in values.items():
@@ -1287,11 +1331,14 @@ class Shepherd:
         if pr["head_sha"] != head:
             raise Refused(f"head_moved: triage is for {head[:12]}, PR head is {pr['head_sha'][:12]}")
         with self.db() as conn:
-            conn.execute("INSERT OR REPLACE INTO triage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            draft = no_handles(str(data.get("replyDraft") or ""), pr["author"])[:4000]
+            conn.execute("INSERT OR REPLACE INTO triage(pr_number, head_sha, classification, verdict, open_findings, findings, "
+                         "needs_device, product_call, safe_to_run_ci, reply_draft, summary, recorded_at, already_answered) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (pr_number, head, cls, verdict, max(len(findings), int(data.get("openFindings") or 0)),
                           json.dumps(findings), int(bool(data.get("needsDevice"))), int(bool(data.get("productCall"))),
-                          int(bool(data.get("safeToRunCi"))), str(data.get("replyDraft") or "")[:4000],
-                          str(data.get("summary") or "")[:1000], now_ts()))
+                          int(bool(data.get("safeToRunCi"))), draft, no_handles(str(data.get("summary") or ""), pr["author"])[:1000],
+                          now_ts(), int(bool(data.get("alreadyAnswered")))))
         self.audit("triage", pr=pr_number, head=head, verdict=verdict, classification=cls)
         return {"ok": True, "pr": pr_number, "head": head}
 

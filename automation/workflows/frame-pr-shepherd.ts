@@ -357,6 +357,7 @@ const TriageOutput = Schema.Struct({
   needsDevice: Schema.Boolean,
   productCall: Schema.Boolean,
   safeToRunCi: Schema.Boolean,
+  alreadyAnswered: Schema.Boolean,
   replyDraft: Schema.String,
   summary: Schema.String,
 });
@@ -369,7 +370,7 @@ const TakeoverOutput = Schema.Struct({
 
 const shepherdTriage = workflow(
   "frame-shepherd-triage",
-  { version: 1, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  { version: 2, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
   Effect.fn(function* (payload) {
     if (payload.prUrl) yield* subject(payload.prUrl);
     yield* title(`Shepherd triage (outside) #${payload.prNumber} @ ${payload.headSha.slice(0, 10)}`);
