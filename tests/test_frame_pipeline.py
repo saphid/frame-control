@@ -735,6 +735,63 @@ class ShepherdTest(unittest.TestCase):
         self.save()
         self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
 
+    def test_unapprovable_fork_ci_goes_to_a_maintainer(self):  # review finding
+        self.outside_pr(990, SHA_A, [])
+        self.load()
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 601}]}
+        self.save()
+        self.run_triage(990, SHA_A, safeToRunCi=False)
+        plan = self.tick()
+        self.assertEqual(plan["outside"]["990"]["gate"], "pr:needs-maintainer")
+        self.assertIn("not safe to run", plan["outside"]["990"]["detail"])
+        self.assertIsNone(self.load().get("approved"))
+        self.assertEqual(len(self.messages()), 1)
+
+    def stall(self, num):
+        with self.sh.db() as conn:
+            conn.execute("UPDATE notifications SET sent_at = sent_at - 15 * 86400 WHERE key LIKE ?", (f"outside:{num}:%",))
+
+    def test_no_takeover_of_code_the_review_found_unsafe(self):  # review finding
+        self.sh.cfg["outside"]["takeover"] = True
+        self.outside_pr(991, SHA_A, GREEN)
+        self.run_triage(991, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"], safeToRunCi=False)
+        self.tick()
+        self.stall(991)
+        self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
+
+    def test_changes_requested_needs_a_proven_finding(self):  # review finding
+        self.outside_pr(992, SHA_A, GREEN)
+        with self.assertRaises(fp.Refused):
+            self.sh.record_triage(992, self.triage(SHA_A, verdict="CHANGES_REQUESTED", openFindings=0, findings=[]))
+
+    def test_review_thread_replies_count_as_contributor_activity(self):  # review finding
+        self.sh.cfg["outside"]["takeover"] = True
+        self.outside_pr(993, SHA_A, GREEN)
+        self.run_triage(993, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"])
+        self.tick()
+        self.stall(993)
+        self.load()
+        self.gh_state["comments"] = {"993": [{"user": {"login": "someone-else"}, "created_at": fp.iso(fp.now_ts() - 86400)}]}
+        self.save()
+        self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
+        self.load()
+        self.gh_state["comments"] = {}
+        self.gh_state["reviews"] = {"993": [{"user": {"login": "someone-else"}, "submitted_at": fp.iso(fp.now_ts() - 86400)}]}
+        self.save()
+        self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
+
+    def test_draft_with_a_new_head_clears_the_old_gate(self):  # review finding
+        self.outside_pr(994, SHA_A, GREEN)
+        self.run_triage(994, SHA_A)
+        self.tick()
+        self.assertIn("pr:ready", self.labels_of(994))
+        self.load()
+        pr = self.gh_state["prs"]["994"]
+        pr["head"]["sha"], pr["draft"] = SHA_B, True
+        self.save()
+        self.tick()
+        self.assertEqual([g for g in self.labels_of(994) if g.startswith("pr:")], [])
+
     def test_record_triage_refuses_a_moved_head_and_worker_prs(self):
         self.outside_pr(987, SHA_B, GREEN)
         with self.assertRaises(fp.Refused):

@@ -116,7 +116,8 @@ OUTSIDE_KINDS = ("triage", "takeover")
 GATE_LABELS = ["pr:ready", "pr:needs-verification", "pr:gate-failed", "pr:needs-maintainer"]
 
 
-def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route: str, ci_missing: bool) -> Tuple[Optional[str], str]:
+def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route: str, ci_missing: bool,
+                 ci_held: str = "") -> Tuple[Optional[str], str]:
     """The factory-style gate label for an outside PR's head, or None while it is still being decided."""
     if not triage:
         return None, "triage review not done yet"
@@ -132,6 +133,8 @@ def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route
     if checks["state"] == "pending":
         if ci_missing:
             return "pr:needs-maintainer", "no CI ran on this head and none waits for approval"
+        if ci_held:  # fork runs wait for an approval the shepherd will not give
+            return "pr:needs-maintainer", f"fork CI waits for a maintainer's approval: {ci_held}"
         return None, "CI pending"
     if triage["needs_device"]:
         return "pr:needs-verification", "it needs a check on a real device"
@@ -873,6 +876,8 @@ class Shepherd:
             labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
             if raw.get("draft") or self.cfg["hold_label"] in labels:
                 plan["outside"][str(num)] = {"decision": "draft" if raw.get("draft") else "held"}
+                if raw.get("draft") and not dry_run and not paused and any(g in labels for g in GATE_LABELS):
+                    self._set_gate(num, labels, None)  # a draft is not gated; hold keeps its label on purpose
                 continue
             pr = self.pr_detail(num)
             head = pr["head_sha"]
@@ -888,7 +893,11 @@ class Shepherd:
                                   "AND state IN ('reserved', 'running')", (num,)).fetchone()
             tried = conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND head_sha = ? AND kind = 'triage' AND counted = 1 "
                                  "AND state IN ('completed', 'failed', 'cancelled')", (num, head)).fetchone()
-            gate, why = outside_gate(tri, checks, route, ci_missing)
+            ci_ok = bool(tri and tri["safe_to_run_ci"] and tri["classification"] != "spam"
+                         and not any(f.startswith(".github/") for f in files))
+            ci_held = "" if (ci_ok or not waiting or not tri) else (
+                "it changes CI" if any(f.startswith(".github/") for f in files) else "the review says it is not safe to run")
+            gate, why = outside_gate(tri, checks, route, ci_missing, ci_held)
             decision = gate or "waiting"
             if not tri and tried:
                 gate, why, decision = "pr:needs-maintainer", "the triage review ended without a verdict", "triage_failed"
@@ -908,7 +917,7 @@ class Shepherd:
                 continue
             # CI on a fork waits for a maintainer's approval; give it once the review says the code is safe
             # to run and it does not change CI itself.
-            if tri and tri["safe_to_run_ci"] and tri["classification"] != "spam" and not any(f.startswith(".github/") for f in files):
+            if ci_ok:
                 for r in waiting:
                     if self.gh(["api", "-X", "POST", f"repos/{self.repo}/actions/runs/{r['id']}/approve"], check=False).returncode == 0:
                         self.audit("approve_ci", pr=num, head=head, run=r["id"])
@@ -917,7 +926,8 @@ class Shepherd:
                 self._outside_message(conn, pr, tri, gate, why)
             elif any(g in labels for g in GATE_LABELS) and not tri:
                 self._set_gate(num, labels, None)  # a new head: the old gate no longer applies
-            if oc["takeover"] and tri and gate == "pr:gate-failed" and tri["verdict"] == "CHANGES_REQUESTED":
+            if oc["takeover"] and tri and gate == "pr:gate-failed" and tri["verdict"] == "CHANGES_REQUESTED" and ci_ok:
+                # ci_ok: our own branch runs CI with no fork approval step, so only code the review found safe
                 self._maybe_takeover(conn, plan, pr, tri, now)
 
     def _set_gate(self, num: int, labels: List[str], gate: Optional[str]) -> None:
@@ -954,9 +964,11 @@ class Shepherd:
         author = pr["author"]
         commit = self.gh_json(f"repos/{self.repo}/commits/{head}") or {}
         times = [parse_iso(((commit.get("commit") or {}).get("committer") or {}).get("date") or "") or 0]
-        for c in self.gh_json(f"repos/{self.repo}/issues/{num}/comments?per_page=100") or []:
-            if (c.get("user") or {}).get("login") == author:
-                times.append(parse_iso(c.get("created_at") or "") or 0)
+        for path, field in ((f"issues/{num}/comments", "created_at"), (f"pulls/{num}/comments", "created_at"),
+                            (f"pulls/{num}/reviews", "submitted_at")):
+            for c in self.gh_json(f"repos/{self.repo}/{path}?per_page=100") or []:
+                if (c.get("user") or {}).get("login") == author:
+                    times.append(parse_iso(c.get(field) or "") or 0)
         quiet_since = max([asked["sent_at"]] + times)
         if max(times) < asked["sent_at"] and now - quiet_since >= self.cfg["outside"]["takeover_stall_days"] * 86400:
             pr["branch"] = f"factory/pr-{num}"
@@ -1229,6 +1241,8 @@ class Shepherd:
             raise Refused("verdict must be APPROVED or CHANGES_REQUESTED; classification bug_fix, feature, docs or spam")
         if verdict == "APPROVED" and (findings or int(data.get("openFindings") or 0)):
             raise Refused("APPROVED needs zero open verified findings")
+        if verdict == "CHANGES_REQUESTED" and not findings:
+            raise Refused("CHANGES_REQUESTED needs at least one run-proven finding")
         pr = self.pr_detail(pr_number)  # recording is allowed while paused or held; a moved head is not
         if pr["state"] != "open" or not self.is_outside(pr["_raw"]):
             raise Refused("not an open outside PR")

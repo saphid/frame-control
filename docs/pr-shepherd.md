@@ -111,15 +111,15 @@ The shepherd never merges an outside PR, never pushes to one, and never comments
 
    | Rule | Gate label |
    | --- | --- |
-   | spam, a risky route, a product call, or no CI on the head and none waiting for approval | `pr:needs-maintainer` |
+   | spam, a risky route, a product call, no CI on the head and none waiting for approval, or fork CI that waits for an approval the shepherd won't give | `pr:needs-maintainer` |
    | failed CI, or a run-proven finding | `pr:gate-failed` |
    | it needs a real device | `pr:needs-verification` |
    | none of the above, with green CI and an approved review | `pr:ready` |
 
-   A new head clears the old gate label.
+   A new head, or turning the PR into a draft, clears the old gate label. `CHANGES_REQUESTED` needs at least one run-proven finding.
 5. **PM message:** one message per head and gate. It holds the class, the findings and the reply draft. It ends with `HANDBACK: ready-to-land — …` for `pr:ready`; a person then merges the PR with `gh pr merge N --match-head-commit SHA`. Every other gate ends with `HANDBACK: blocked — review and post the reply draft …`. The PM posts the reply.
 
-**Takeover** (`outside.takeover`, off by default) covers a PR whose gate is `pr:gate-failed` and whose contributor has been quiet for 14 days since the PM was asked to post the requested change (no new commit and no comment from them). The shepherd starts one takeover run, which:
+**Takeover** (`outside.takeover`, off by default) covers a PR whose gate is `pr:gate-failed` and whose triage found the code safe to run, and whose contributor has been quiet for 14 days since the PM was asked to post the requested change. Quiet means no new commit, comment, review-thread reply or review from them. Code the triage found unsafe is never taken over, because our own branch runs CI with no fork approval step. The shepherd starts one takeover run, which:
 - makes our own branch, `factory/pr-N`, from `main`;
 - keeps the contributor's commits and authorship, and fixes the run-proven findings;
 - pushes only through `takeover-push` (a new branch only, never theirs, never with force);
