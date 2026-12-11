@@ -64,11 +64,11 @@ Alex's decision (11 Dec): "Low risk PRs from us should merge without asking me, 
   - `.github/**`, `.greptile/**`, `automation/**`;
   - agent config (`.claude/**`, `AGENTS.md`);
   - telemetry and privacy (any path with `telemetry` or `privacy` in it, such as `ui/telemetry.json` and the site's privacy page);
-  - signing and installer config: `app/package.json` and its lockfile (electron-builder config and signing identity), `app/build/**`, the installer-payload checks, `ui/frame_apk_sign.py`, the Android gradle files, `gradlew` (it runs with the keystore secrets) and the upload script, and iOS `project.yml`, the Xcode project and the TestFlight scripts;
+  - signing and installer config: `app/package.json` and its lockfile (electron-builder config and signing identity), `app/build/**`, the installer-payload checks, `ui/frame_apk_sign.py`, the Android gradle files, `gradlew` (it runs with the keystore secrets), the upload script, `frame/kdeconnect/*` (the signed Android build imports it), and iOS `project.yml`, the Xcode project and the TestFlight scripts;
   - `site/functions/**`.
 - **Low:** everything else under the known top-level folders, plus the root docs.
 
-On 11 Dec this map put 90 of 2,911 tracked paths in risky and the rest in low. A PR whose file list GitHub truncates (over 3,000 files) is risky. Beyond the PM's list, I added `scripts/*frame-smoke*` (it also covers `verify-frame-smoke-result.py`), `.claude/**` and `AGENTS.md` (they steer the agents), and the Android gradle wrapper and requirements files (supply chain).
+Risky globs ignore case, since a capital letter never makes a path safer. On 11 Dec this map put 126 of 2,911 tracked paths in risky and the rest in low. A PR whose file list GitHub truncates (over 3,000 files) is risky. Beyond the PM's list, I added `scripts/*frame-smoke*` (it also covers `verify-frame-smoke-result.py`), `.claude/**` and `AGENTS.md` (they steer the agents), and the Android gradle wrapper and requirements files (supply chain).
 
 **Low-risk worker PRs** are merged by the controller itself, never by an agent, when all of these hold:
 - every check on the exact head is green with no cancelled attempt;

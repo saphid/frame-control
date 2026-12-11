@@ -104,6 +104,7 @@ ROUTE_RISKY = [
     "android/build.gradle", "android/app/build.gradle", "android/settings.gradle", "android/gradle.properties",
     "android/gradle/*", "android/gradlew*", "android/scripts/*",              # Android signing + upload (gradlew
                                                                               # runs with the keystore secrets)
+    "frame/kdeconnect/*",                 # imported by ios/scripts/make_frame_bundle.py inside the signed Android build
     "ios/project.yml", "ios/*.xcodeproj/*", "ios/scripts/*",                  # iOS signing + TestFlight
     "site/functions/*",                                                       # server-side site code
 ]
@@ -142,7 +143,7 @@ def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route
 
 
 def route_of(path: str) -> str:
-    if any(fnmatch.fnmatchcase(path, g) for g in ROUTE_RISKY):
+    if any(fnmatch.fnmatchcase(path.lower(), g.lower()) for g in ROUTE_RISKY):  # case never makes a path safer
         return "risky"
     if any(fnmatch.fnmatchcase(path, g) for g in ROUTE_LOW):
         return "low"
@@ -564,7 +565,7 @@ class Shepherd:
         if row and row["state"] in ("sent", "sending"):
             return True
         # Exactly one HANDBACK line, the last: quote any earlier one (agent or contributor text can hold one).
-        lines = body.rstrip("\n").split("\n")
+        lines = body.splitlines() or [""]  # every line break Python knows, \r and U+2028 included
         body = "\n".join([("> " + ln if ln.lstrip().startswith("HANDBACK") else ln) for ln in lines[:-1]] + lines[-1:])
         conn.execute("INSERT INTO notifications(key, kind, body, state, created_at) VALUES (?, ?, ?, 'sending', ?) "
                      "ON CONFLICT(key) DO UPDATE SET state = 'sending', body = excluded.body", (key, kind, body, now_ts()))
@@ -966,9 +967,11 @@ class Shepherd:
         times = [parse_iso(((commit.get("commit") or {}).get("committer") or {}).get("date") or "") or 0]
         for path, field in ((f"issues/{num}/comments", "created_at"), (f"pulls/{num}/comments", "created_at"),
                             (f"pulls/{num}/reviews", "submitted_at")):
-            for c in self.gh_json(f"repos/{self.repo}/{path}?per_page=100") or []:
-                if (c.get("user") or {}).get("login") == author:
-                    times.append(parse_iso(c.get(field) or "") or 0)
+            for page in range(1, 31):  # oldest first: the latest reply can be on a later page
+                batch = self.gh_json(f"repos/{self.repo}/{path}?per_page=100&page={page}") or []
+                times += [parse_iso(c.get(field) or "") or 0 for c in batch if (c.get("user") or {}).get("login") == author]
+                if len(batch) < 100:
+                    break
         quiet_since = max([asked["sent_at"]] + times)
         if max(times) < asked["sent_at"] and now - quiet_since >= self.cfg["outside"]["takeover_stall_days"] * 86400:
             pr["branch"] = f"factory/pr-{num}"
@@ -1234,7 +1237,7 @@ class Shepherd:
         head = str(data.get("inspectedSha") or "")
         verdict = str(data.get("verdict") or "")
         cls = str(data.get("classification") or "")
-        findings = [str(f)[:600] for f in data.get("findings") or []][:20]
+        findings = [str(f)[:600] for f in data.get("findings") or [] if str(f).strip()][:20]
         if not SHA_RE.match(head):
             raise Refused("inspectedSha must be a full 40-character SHA")
         if verdict not in ("APPROVED", "CHANGES_REQUESTED") or cls not in ("bug_fix", "feature", "docs", "spam"):
