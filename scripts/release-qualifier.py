@@ -175,6 +175,23 @@ def default_signal_mask():
     signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
 
 
+class _UnblockedSubprocess:
+    """verify-release-gates.py's subprocess module, whose children start with stop
+    signals unblocked like run()'s. Its reads run while stops are held, and some
+    shells (bash as /bin/sh, as on macOS) pass a blocked mask on to gh."""
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    @staticmethod
+    def run(*args, **kwargs):
+        kwargs.setdefault("preexec_fn", default_signal_mask)
+        return subprocess.run(*args, **kwargs)
+
+
+GATES["api"].__globals__["subprocess"] = _UnblockedSubprocess()
+
+
 def run(command, *, timeout=600, env=None, cwd=None):
     """Run one command in its own process group; a stop or a timeout kills the whole group."""
     args = [str(part) for part in command]
@@ -779,22 +796,24 @@ def entry(argv):
         signal.signal(signum, on_stop)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)   # held since the script started
     try:
-        code = Qualifier(parse_args(argv)).main()
-        # Finished: from here a stop cannot cut the exit short; it still gives 130.
-        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-        late = pending_stop()
-        if late:
-            log(f"stopped: stop signal {late} received after the run finished")
-            sys.exit(130)
-        sys.exit(code)
+        # The outer try also catches a stop that lands while an error is handled.
+        try:
+            code = Qualifier(parse_args(argv)).main()
+            # Finished: from here a stop cannot cut the exit short; it still gives 130.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            late = pending_stop()
+            if late:
+                log(f"stopped: stop signal {late} received after the run finished")
+                sys.exit(130)
+            sys.exit(code)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            log(f"qualifier error: {error}")
+            sys.exit(130 if pending_stop() else 1)
     except Interrupted as stop:
         signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)   # the run is over
         log(f"stopped: {stop}")
         sys.exit(130)
-    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-        log(f"qualifier error: {error}")
-        sys.exit(130 if pending_stop() else 1)
 
 
 if __name__ == "__main__":

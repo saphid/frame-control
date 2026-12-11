@@ -171,6 +171,27 @@ if os.environ.get("SIGNAL_IN_SMOKE_POPEN") == "1":
     module["entry"].__globals__["subprocess"].__dict__.update(
         {k: getattr(__import__("subprocess"), k) for k in dir(__import__("subprocess")) if not k.startswith("__")})
     module["entry"].__globals__["subprocess"].Popen = SignalledPopen
+if os.environ.get("ERROR_THEN_SIGNAL_IN_HANDLER") == "1":
+    # main() fails; a stop lands as entry() starts handling that error.
+    def failing_main(self):
+        raise module["GhError"]("gh api releases failed: HTTP 502")
+
+    module["Qualifier"].main = failing_main
+    real_signal = module["entry"].__globals__["signal"]
+
+    class SignalShim:
+        sent = False
+
+        def __getattr__(self, name):
+            return getattr(real_signal, name)
+
+        def pthread_sigmask(self, how, signals):
+            if how == real_signal.SIG_BLOCK and not SignalShim.sent:
+                SignalShim.sent = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real_signal.pthread_sigmask(how, signals)
+
+    module["entry"].__globals__["signal"] = SignalShim()
 if os.environ.get("SIGNAL_AT_FAILURE"):
     names = module["entry"].__globals__
     failure = names["failure"]
@@ -681,6 +702,32 @@ class ReleaseQualifier(unittest.TestCase):
         self.assert_one_status("failure", "headset smoke did not stop and was killed")
         time.sleep(6)   # past the 4 s an orphaned ssh would take to reach the headset
         self.assertFalse(self.lock.exists())
+
+    def test_stop_signal_while_an_error_is_handled_still_exits_130(self):
+        self.extra_env = {"ERROR_THEN_SIGNAL_IN_HANDLER": "1"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("stopped: stop signal 15", result.stdout)
+
+    @unittest.skipUnless(os.path.exists("/proc/self/status") and os.path.exists("/bin/bash"),
+                         "Linux /proc and bash required")
+    def test_every_gh_call_starts_with_stop_signals_unblocked(self):
+        # bash as /bin/sh (as on macOS) passes a blocked signal mask on; the CI
+        # gate's gh calls run while stops are held.
+        shells = self.dir / "bash-as-sh"
+        shells.mkdir()
+        (shells / "sh").symlink_to("/bin/bash")
+        self.extra_env = {"FAKEGH_SIGBLK_LOG": str(self.dir / "sigblk.log")}
+        env = self.environment()
+        env["PATH"] = os.pathsep.join([str(ROOT / "tests" / "fakegh"), str(ROOT / "tests" / "fakessh"),
+                                       str(shells), os.environ["PATH"]])
+        result = subprocess.run(self.command(), env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = (self.dir / "sigblk.log").read_text().splitlines()
+        self.assertTrue(any("git/ref/tags" in row for row in rows), rows)
+        blocked = [row for row in rows if int(row.split()[0], 16) & ((1 << 0) | (1 << 1) | (1 << 14))]
+        self.assertEqual(blocked, [])
 
     def test_signal_handler_raises_only_once(self):
         qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
