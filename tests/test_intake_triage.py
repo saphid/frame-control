@@ -710,6 +710,48 @@ class Output(Base):
         self.run_triage(FakeGitHub(), ScriptedJudge({}))
         self.assertIn('Token exploit', self.sent[-1])
 
+    def test_an_outsider_issue_absorbs_its_unpublished_private_twin(self):
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls sometimes', 'upload stalls', '')])
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'sometimes': {'evidence': 'missing-version'}}))
+        private = self.by_title('sometimes')
+        gh._issues = [self.outsider(2, 'Upload stalls at 40%')]
+        self.run_triage(gh, ScriptedJudge({'at 40': {'duplicate_of': private['id']}}))
+        self.assertEqual(self.store.get(private['id'])['parent'], self.by_title('at 40')['id'])
+        self.assertEqual([w[1:] for w in gh.writes if w[0] in ('label', 'create')],
+                         [(2, ('agent:fix', 'bug', 'route:ui'))])
+
+    def test_a_published_issue_later_found_duplicate_leaves_the_fix_lane(self):
+        gh = FakeGitHub(issues=[self.outsider(2, 'Upload stalls'), self.outsider(3, 'Upload hangs')])
+        self.run_triage(gh, ScriptedJudge({'upload': {}}))
+        gh._issues = [dict(gh._issues[0], labels=['bug', 'agent:fix', 'route:ui']),
+                      dict(gh._issues[1], labels=['bug', 'agent:fix', 'route:ui'], body='Frame Control 0.5.0, Windows!')]
+        self.run_triage(gh, ScriptedJudge({'hangs': {'duplicate_of': '#2'}}))
+        self.assertEqual(gh.writes[-1], ('label', 3, (), ('-', 'agent:fix')))
+
+    def test_verdicts_wait_for_a_delivered_message(self):
+        intake_db(self.cfg['intake_db'], [exception('A', 'alpha fails', '0.5.0')])
+
+        def broken(msg):
+            raise RuntimeError('t3 thread send exited 1')
+        with self.assertRaises(RuntimeError):
+            tri.run_once(self.cfg, self.store, FakeGitHub(), ScriptedJudge({'a:': {'evidence': 'missing-steps'}}),
+                         lambda: FakeIndex(), broken, log=lambda *a: None, run=no_x)
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))
+        self.assertIn('alpha fails', self.sent[-1].lower() + self.by_title('A:')['title'].lower())
+        self.assertIn(self.by_title('A:')['id'], self.sent[-1])
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))
+        self.assertEqual(len(self.sent), 1, 'reported once')
+
+    def test_a_write_that_keeps_failing_is_reported_once(self):
+        class Locked(FakeGitHub):
+            def add_labels(self, *a, **k):
+                raise src.SourceError('HTTP 403 issue is locked')
+        gh = Locked(issues=[self.outsider(2, 'Keyboard input lost')])
+        for _ in range(3):
+            self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        self.assertEqual(len(self.sent), 1)
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -758,7 +800,11 @@ class Guard(unittest.TestCase):
         self.assertLess(cases.version_key('0.4.9'), cases.version_key('v0.4.10'))
         for text, want in (('Frame Control 0.4.10.', '0.4.10'), ('Crashes on version 0.4.9.', '0.4.9'),
                            ('The app crashes on SteamOS 3.7.13 every launch, Frame Control 0.4.0', '0.4.0'),
-                           ('python 3.12.1 and then 0.4.2', '0.4.2')):
+                           ('python 3.12.1 and then 0.4.2', '0.4.2'),
+                           ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
+                           ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
+                           ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
+                           ('| Frame Control version | 0.4.1 |', '0.4.1')):
             self.assertEqual(cases.extract_version(text), want, text)
 
 

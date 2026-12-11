@@ -346,6 +346,8 @@ class Triage:
         self.triaged.append(case['id'])
         if decision.get('duplicate_of_case'):
             self.store.merge_into(case['id'], decision['duplicate_of_case'])
+        if decision.get('absorb'):
+            self.store.merge_into(decision['absorb'], case['id'])
 
     def dup_candidates(self, case, limit=10):
         """Open issues (as #N) and open private-source cases (as their id), ranked by overlap."""
@@ -398,6 +400,12 @@ class Triage:
             dup_case = self.store.root(dup)
         if dup_case == case['id']:
             dup_case, dup = None, ''
+        absorb = None
+        if public_source and dup_case:
+            root = self.store.get(dup_case)
+            if root['privacy'] == 'private' and not root['issue']:
+                # The reporter's own public issue becomes the case's issue; nothing new is opened.
+                absorb, dup_case, dup = dup_case, None, ''
         if a['kind'] == 'security':
             d.update(status='pm-review', severity='critical', note='security: PM only, never public', draft='')
         elif a['kind'] == 'noise' or not a['in_scope']:
@@ -427,6 +435,8 @@ class Triage:
         held_by = sorted(self.maintainer_holds(case))
         if public_source and d['status'] == 'actionable' and held_by:
             d.update(status='pm-review', note=f"maintainer label {', '.join(held_by)}: left for the PM")
+        if absorb:
+            d['absorb'] = absorb
         if public_source:
             d['issue'] = case['extra']['number']
         elif case['issue'] and d['status'] == 'actionable':
@@ -464,6 +474,14 @@ class Triage:
                     self.store.update(c['id'], status='published')
             elif c['status'] in ('actionable', 'held') and not c['issue']:
                 plan.append({'case': c, 'kind': 'create', 'labels': labels})
+        # A public issue triage put in the fix lane and later found to be a duplicate leaves it.
+        for c in self.store.cases("status='duplicate' AND source IN ('github-issue','feedback-form') "
+                                  "AND triaged_hash=content_hash AND issue IS NOT NULL"):
+            have = set(c['extra'].get('labels', []))
+            if cases.AGENT_FIX in have & self.store.labels_added(c['id']) and \
+                    not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
+                plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': [],
+                             'remove': [cases.AGENT_FIX]})
         return plan
 
     def guard(self, case, text):
@@ -495,8 +513,11 @@ class Triage:
             try:
                 self.write(p, existing, done, dry_run)
             except src.SourceError as e:
-                # Like a failing source: report it, keep going, retry next run.
-                self.notes.append(f"- `{c['id']}` GitHub write failed, retried next run: {e}")
+                # Like a failing source: keep going, retry next run, tell the PM once.
+                target = str(p.get('issue') or 'new')
+                if not self.store.done(c['id'], 'write-failed', target, c['triaged_hash']):
+                    self.store.record_action(c['id'], 'write-failed', target, str(e)[:300], c['triaged_hash'])
+                    self.notes.append(f"- `{c['id']}` GitHub write failed, retried every run: {e}")
         return done
 
     def write(self, p, existing, done, dry_run):
@@ -595,7 +616,7 @@ def pr_summary(c):
 def pm_message(store, triage, done, counts, errors, errors_before=None):
     """One private message for the PM thread, or '' when nothing new happened. Verdicts are
     the ones given this run; a source that stays unreadable is repeated only alongside news."""
-    fresh = [store.get(cid) for cid in dict.fromkeys(triage.triaged)]
+    fresh = store.unreported()
     if not (fresh or done or triage.notes or set(errors) != set(errors_before or {})):
         return ''
     lines = ['**Intake triage**', '']
@@ -699,7 +720,8 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
     done = triage.execute(triage.plan(), dry_run=dry_run)
     message = pm_message(store, triage, done, counts, errors, errors_before)
     if message and notify and not dry_run:
-        notify(message)
+        notify(message)   # raises on failure: the verdicts stay unreported for the next run
+        store.mark_reported()
     store.finish_run(run_id, 'dry-run' if dry_run else 'ok', {'new_or_changed': counts, 'errors': errors,
                                                               'github': done})
     if dry_run:

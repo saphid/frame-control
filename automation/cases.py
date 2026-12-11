@@ -90,21 +90,26 @@ PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bm
              ('Android', r'\bandroid phone\b|\bandroid app\b'), ('SteamOS', r'\bsteam ?os\b|\bsteam deck\b'))
 
 
-OTHER_VERSIONED = re.compile(r'(?:steam ?os|python|windows|macos|ios|android|kernel|linux|obs|node|electron|'
-                             r'ubuntu|fedora|chrome|firefox|build)\W{0,3}$', re.I)
+APP_MAJORS = (0, 1)   # Frame Control is 0.x; other products in reports (macOS, Node, SteamOS...) are not
 
 
 def extract_version(text):
-    """The Frame Control version a report names: one labelled "Frame Control" first, then
-    "version", then the first version number that does not follow another product's name."""
+    """The Frame Control version a report names, or ''.
+
+    In order: a number labelled "Frame Control" (any form); the target of "updated ... to X";
+    a number labelled "app version" or "version"; then the first bare number. Unlabelled
+    numbers count only when they look like a Frame Control version (major 0 or 1), which
+    keeps out "macOS Sequoia 15.1.1", "Node.js v20.11.1", "SteamVR 2.8.3" and the like."""
     text = text or ''
-    for label in (r'frame ?control\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?', r'\bversion\W{0,3}'):
-        m = re.search(label + VERSION.pattern, text, re.I)
-        if m:
-            return m.group(1)
-    for m in VERSION.finditer(text):
-        if not OTHER_VERSIONED.search(text[max(0, m.start() - 12):m.start()]):
-            return m.group(1)
+    m = re.search(r'frame ?control\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?' + VERSION.pattern, text, re.I)
+    if m:
+        return m.group(1)
+    patterns = (r'\b(?:updat|upgrad)\w*\b[^\n]{0,40}?\bto\W{0,3}', r'\bapp(?:lication)? version\W{0,3}',
+                r'\bversion\W{0,3}', '')
+    for label in patterns:
+        for m in re.finditer(label + VERSION.pattern, text, re.I):
+            if version_key(m.group(1))[:1] in [(v,) for v in APP_MAJORS]:
+                return m.group(1)
     return ''
 
 
@@ -193,6 +198,7 @@ CREATE TABLE IF NOT EXISTS cases(
   reporters INTEGER NOT NULL DEFAULT 1, links TEXT NOT NULL DEFAULT '[]', extra TEXT NOT NULL DEFAULT '{}',
   content_hash TEXT NOT NULL, triaged_hash TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '',
   issue INTEGER, fixed_by TEXT NOT NULL DEFAULT '[]', draft TEXT NOT NULL DEFAULT '',
+  reported_hash TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '', approved INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
   first_seen INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE(source, source_id));
 CREATE INDEX IF NOT EXISTS cases_dedupe ON cases(dedupe_key);
@@ -370,6 +376,14 @@ class Store:
     def record_action(self, cid, kind, target, detail, h):
         self.db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,?,?,?)',
                         (cid, kind, target, detail, h, int(time.time())))
+        self.db.commit()
+
+    def unreported(self):
+        """Verdicts no delivered PM message has carried yet."""
+        return self.cases("triaged_hash<>'' AND reported_hash<>triaged_hash")
+
+    def mark_reported(self):
+        self.db.execute("UPDATE cases SET reported_hash=triaged_hash WHERE triaged_hash<>''")
         self.db.commit()
 
     def labels_added(self, cid):
