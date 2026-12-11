@@ -423,6 +423,31 @@ class ShepherdTest(unittest.TestCase):
         self.assertIsNone(self.tick().get("ai_review_labelled"))
         self.assertEqual(self.label_calls(), [])
 
+    def test_label_seen_while_paused_then_removed_stays_off(self):  # round-2 finding
+        self.add_pr(676, SHA_A, FAILED, author="someone-else", labels=["ai-review"])
+        self.sh.manual_pause("x")
+        self.tick()
+        self.load()
+        self.gh_state["prs"]["676"]["labels"] = []
+        self.save()
+        self.tick()
+        self.sh.resume()
+        self.assertIsNone(self.tick().get("ai_review_labelled"))
+        self.assertEqual(self.label_calls(), [])
+
+    def test_hand_added_label_on_routine_pr_removed_stays_off(self):  # round-2 finding
+        self.add_pr(951, SHA_A, PENDING, labels=["ai-review"])
+        self.load()
+        self.gh_state["files"] = {"951": ["app/main.js"]}
+        self.save()
+        self.tick()
+        self.load()
+        self.gh_state["prs"]["951"]["labels"] = []
+        self.gh_state["files"] = {"951": ["app/main.js", "automation/bug_intake.py"]}
+        self.save()
+        self.assertIsNone(self.tick().get("ai_review_labelled"))
+        self.assertEqual(self.label_calls(), [])
+
     def test_renaming_out_of_a_route_still_counts(self):  # review finding
         self.add_pr(965, SHA_A, GREEN, verified=True)
         self.load()

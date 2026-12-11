@@ -596,8 +596,11 @@ class Shepherd:
         observed = []
         ai = self.cfg["ai_review"]
         to_label: List[Tuple[int, List[str], str]] = []  # (number, current labels, reason)
+        already: List[int] = []  # open PRs seen with the label: remember them, so a removal is respected
         for raw in self.open_prs():
             labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
+            if ai["label"] in labels:
+                already.append(int(raw["number"]))
             if self.is_outside(raw):  # outside PRs: the ai-review label is the only thing we ever do
                 to_label.append((int(raw["number"]), labels, "outside contributor"))
                 continue
@@ -691,14 +694,14 @@ class Shepherd:
                 conn.execute("ROLLBACK")
             raise
         # 3. GitHub writes and messages go out after the commit.
+        if not dry_run:  # recorded even while paused: pause blocks adding the label, not remembering it
+            for num in already:
+                conn.execute("INSERT OR IGNORE INTO ai_review_labels(pr_number, reason, at) VALUES (?, ?, ?)",
+                             (num, "already labelled", now))
         if not dry_run and not self.get_control(conn, "paused", False):
             for num, labels, why in to_label:
                 if conn.execute("SELECT 1 FROM ai_review_labels WHERE pr_number = ?", (num,)).fetchone():
                     continue  # decided once; if a person took it off, it stays off
-                if ai["label"] in labels:  # already there: remember that, so a later removal is respected
-                    conn.execute("INSERT OR REPLACE INTO ai_review_labels(pr_number, reason, at) VALUES (?, ?, ?)",
-                                 (num, "already labelled", now))
-                    continue
                 if self.cfg["hold_label"] in labels:
                     continue
                 try:
