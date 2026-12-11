@@ -324,8 +324,11 @@ the guides hub, every guide, `/feedback/` and `/privacy/`:
 
 - each page answers 200;
 - each page matches the checkout in title, visible text, element ids and
-  internal links, so a stale deployment fails;
-- every internal link and `#fragment` on those pages resolves;
+  links (external ones included), so a stale deployment fails. Production's
+  Cloudflare email obfuscation is decoded first, and the scripts Cloudflare
+  injects are ignored;
+- every internal link (`href`, `src`, `poster`, and `og:image`-style meta
+  URLs) and `#fragment` on those pages resolves;
 - the home page links the Discord invite and all eight desktop downloads, and
   each download resolves on GitHub;
 - `GET /api/feedback` answers the function's 405, so Functions deployed. No

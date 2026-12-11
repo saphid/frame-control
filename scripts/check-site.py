@@ -7,14 +7,15 @@ Fetches the key pages from BASE_URL (a preview deployment or production) and
 fails unless every one:
   - answers 200 without leaving BASE_URL's host;
   - matches the checkout in --local: same <title>, visible text, element ids
-    and internal links (so a stale deployment fails, not just a broken one);
-  - has working internal links: each same-site href/src answers 200, and each
-    #fragment exists on its target page.
+    and links, external ones included (so a stale deployment fails, not just a
+    broken one);
+  - has working internal links: each same-site href, src, poster or meta URL
+    (og:image) answers 200, and each #fragment exists on its target page.
 The home page must also link the Discord invite and every desktop download,
 and each download link must resolve on GitHub. GET /api/feedback must answer
 the Pages Function's 405, which proves Functions deployed without sending a
-report. Cloudflare's email obfuscation rewrites mailto: links in production,
-so mailto: and /cdn-cgi/ links are ignored.
+report. Production's Cloudflare email obfuscation is decoded back to the
+addresses before comparing; the scripts Cloudflare injects are ignored.
 """
 import argparse
 import html.parser
@@ -49,31 +50,52 @@ DOWNLOADS = [
 ]
 DOWNLOAD_BASE = "https://github.com/saphid/frame-control/releases/latest/download/"
 UA = "frame-control-site-check/1"
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+CF_EMAIL_LINK = "/cdn-cgi/l/email-protection#"
+# Scripts Cloudflare injects in production: the email decoder and the
+# Web Analytics beacon.
+CF_INJECTED = ("/cdn-cgi/scripts/", "https://static.cloudflareinsights.com/")
+
+
+def cf_decode(hexstr):
+    """Decode Cloudflare email obfuscation: first byte is the XOR key."""
+    b = bytes.fromhex(hexstr)
+    return bytes(c ^ b[0] for c in b[1:]).decode("utf-8", "replace")
 
 
 class Page(html.parser.HTMLParser):
     def __init__(self):
         super().__init__()
         self.ids, self.links, self.title, self._in_title = set(), set(), "", False
-        self.text, self._skip = [], 0
+        self.text, self._skip, self._cf_email = [], 0, []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         for key in ("id", "name") if tag == "a" else ("id",):
             if a.get(key):
                 self.ids.add(a[key])
-        for key in ("href", "src"):
-            if a.get(key):
-                self.links.add(a[key])
+        urls = [a.get(k) for k in ("href", "src", "poster")]
+        if tag == "meta" and re.match(r"(https?:)?/", a.get("content") or ""):
+            urls.append(a["content"])
+        for url in filter(None, urls):
+            if url.startswith(CF_EMAIL_LINK):
+                url = "mailto:" + cf_decode(url[len(CF_EMAIL_LINK):])
+            if not url.startswith(CF_INJECTED):
+                self.links.add(url)
         self._in_title = tag == "title"
         if tag in ("script", "style"):
+            self._skip += 1
+        if a.get("data-cfemail"):  # an obfuscated address shown as text
+            self.text.append(cf_decode(a["data-cfemail"]))
+            self._cf_email.append(tag)
             self._skip += 1
 
     def handle_endtag(self, tag):
         if tag == "title":
             self._in_title = False
         if tag in ("script", "style") and self._skip:
+            self._skip -= 1
+        if self._cf_email and self._cf_email[-1] == tag:
+            self._cf_email.pop()
             self._skip -= 1
 
     def handle_data(self, data):
@@ -87,8 +109,7 @@ def parse(text):
     p = Page()
     p.feed(text)
     p.title = " ".join(p.title.split())
-    # Cloudflare's email obfuscation shows addresses as "[email protected]".
-    p.text = " ".join(EMAIL.sub("[email protected]", " ".join(p.text)).split())
+    p.text = " ".join(" ".join(p.text).split())
     return p
 
 
@@ -176,14 +197,10 @@ def main():
                 fail(f"{path}: visible text differs from checkout near {deployed.text[max(0, at - 40):at + 40]!r}")
             if local.ids != deployed.ids:
                 fail(f"{path}: ids differ from checkout: missing {sorted(local.ids - deployed.ids)}, extra {sorted(deployed.ids - local.ids)}")
-
-            def internal(p):
-                return {l for l in p.links if site_path(base, l, path) is not None}
-
-            if internal(local) != internal(deployed):
-                fail(f"{path}: internal links differ from checkout: missing {sorted(internal(local) - internal(deployed))}, extra {sorted(internal(deployed) - internal(local))}")
+            if local.links != deployed.links:
+                fail(f"{path}: links differ from checkout: missing {sorted(local.links - deployed.links)}, extra {sorted(deployed.links - local.links)}")
         if not any(f.startswith(tuple(pages)) for f in failures):
-            print(f"ok   {len(pages)} pages match the checkout in {args.local} (title, text, ids, internal links)")
+            print(f"ok   {len(pages)} pages match the checkout in {args.local} (title, text, ids, links)")
 
     targets = {}
     for path, page in pages.items():
