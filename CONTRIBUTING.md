@@ -35,6 +35,10 @@ The word must be at the start of the reply (optionally after one or more
 `@username` mentions) or at the end. Approved people are listed in
 [`.github/APPROVED_CONTRIBUTORS`](.github/APPROVED_CONTRIBUTORS).
 
+A maintainer may add the `ai-review` label to a PR to request an automated
+review from Greptile. It runs only on PRs with that label, and its comments are
+advisory: a maintainer still reviews and merges every PR.
+
 ## Quality bar for issues
 
 Use one of the issue templates, and keep it short, concrete and worth reading.

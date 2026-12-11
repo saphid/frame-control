@@ -34,8 +34,11 @@ User text has `@mentions` and `#123` references broken so nobody gets pinged.
 cd site
 node --test test/*.test.mjs
 npx wrangler pages dev --port 8788           # local; put GITHUB_TOKEN/GITHUB_REPO in .dev.vars to test issues
-npx wrangler pages deploy --branch main      # production
 ```
+
+Deploy with `scripts/deploy-site.sh` from the repo root: it deploys a preview,
+checks it, then deploys production and checks that too. See "Website" in
+`docs/releasing.md`.
 
 Point `GITHUB_REPO` in `.dev.vars` at a scratch repo when testing locally so test issues don't land on the real tracker.
 
