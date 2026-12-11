@@ -78,7 +78,10 @@ that's already public:
 
 - F-Droid catalogue apps: `package`. Never the version, since a local build can reuse a
   catalogue app's package name
-- Flathub apps: `flatpak_id`
+- Flathub apps: `flatpak_id` only on success. The existing install event
+  also gives the architecture check (`arch_check`: `aarch64`, `x86_64_only`,
+  `unknown` or `not_run`) and `flatpak_stage` (`remote_add`, `probe`,
+  `install` or `done`). An inconclusive check does not mean the app is missing.
 - Steam games: `steam_appid`
 - A sideloaded title: only its runtime (Proton or Linux)
 
@@ -142,6 +145,27 @@ scrubbed:
 - URLs are cut down to their scheme and a public host name, or `<url>`. User
   names, passwords, ports, paths and queries are dropped
 - `token=`, `key=`, `password=` and similar values are replaced
+
+For SSH failures, failed Flatpak installs and Android or sideloaded title
+removal, fixed categories replace the error text. These details are part of
+an existing error report, not new background events:
+
+- `link_failed` says whether the SSH helper marked a lost link. `ssh_exit_class`
+  groups exits as `255`, `windows_minus_one`, `other` or `none`. An exit code
+  alone does not prove a link failure. `ssh_stage` is `resolve`, `connect`,
+  `verify_host`, `authenticate`, `session` or `unknown`. `closed_by` is
+  `remote` only for an explicit remote close or disconnect, otherwise
+  `unknown`. A reset, timeout or pending Windows I/O doesn't identify a peer.
+  `drop_kind` is `dns`, `timeout`, `refused`, `reset`, `closed_by_remote`,
+  `io_pending`, `transport_fatal`, `sshd_disconnect`, `silent_exit`,
+  `host_key`, `key_refused` or `other`.
+- Flatpak failures include `arch_check`, `flatpak_stage` and `flatpak_reason`
+  (`no_match`, `remote_unavailable`, `timeout`, `link_failed` or `other`).
+  A known missing ARM64 build stays a usage category, not an exception.
+- `remove_stage` identifies `lookup`, `stop`, `shortcut`, `app_files` or
+  `app_and_data` when known. `cleanup_result` is `denied`, `unshare_unavailable`,
+  `link_failed` or `other`. A denied file removal is `frame_fs_permission`,
+  not an SSH login failure. No package, instance, command or path is included.
 
 Expected outcomes that already have a fixed usage category aren't sent as
 `$exception`: an APK needing newer Android, a missing ssh, scp, rsync or adb, no

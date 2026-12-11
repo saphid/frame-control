@@ -71,7 +71,8 @@ class FlatpakArm64Precheck(unittest.TestCase):
                 self.assertEqual(tm.categorize(job["error"])[0], "flatpak_wrong_arch")
                 finished.assert_called_once()
                 args, kwargs = finished.call_args
-                self.assertEqual((args[0], args[1], kwargs["flatpak_id"]), ("flatpak", False, app))
+                self.assertEqual((args[0], args[1], kwargs["arch_check"]), ("flatpak", False, "x86_64_only"))
+                self.assertNotIn("flatpak_id", kwargs)
                 self.assertEqual(tm.categorize(args[3])[0], "flatpak_wrong_arch")
 
     def test_aarch64_app_installs_cleanly(self):
@@ -90,6 +91,7 @@ class FlatpakArm64Precheck(unittest.TestCase):
         finished.assert_called_once()
         args, kwargs = finished.call_args
         self.assertEqual((args[0], args[1], kwargs["flatpak_id"]), ("flatpak", True, "org.chromium.Chromium"))
+        self.assertEqual((kwargs["arch_check"], kwargs["flatpak_stage"]), ("aarch64", "done"))
 
     def test_known_x86_64_app_is_not_blocked_if_flathub_adds_aarch64(self):
         def responder(cmd, kw, n):

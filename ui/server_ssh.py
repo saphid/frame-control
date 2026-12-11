@@ -685,6 +685,10 @@ def openssh_failure(tool, result, text=True):
                 else f"{tool} exited {result.returncode}")
     failure = Failure(strip(stderr or stdout).strip() or fallback)
     failure.stdout = stdout
+    if tool == 'ssh':
+        failure.ssh_exit_class = ('255' if result.returncode == 255 else 'windows_minus_one'
+                                  if result.returncode in (-1, 4294967295) else 'other')
+        failure.ssh_has_stderr = bool(stderr)
     if fh.ssh_link_failed(result.returncode, strip(stderr), stdout):
         fh.link_failure(failure)
     return failure
