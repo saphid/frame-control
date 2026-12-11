@@ -518,7 +518,9 @@ class ShepherdTest(unittest.TestCase):
         self.add_pr(944, SHA_B, GREEN)  # the head really moved during the review
         self.sh.complete_run(act["run_id"], "failed", "HELD", "record-verdict refused: head_moved")
         self.assertEqual(self.decision(self.tick(), 944), "review")
-        self.assertEqual(self.sh.status()["recent_runs"][-1]["verdict"], "HELD")
+        with self.sh.db() as conn:
+            row = conn.execute("SELECT verdict, counted FROM runs WHERE id = ?", (act["run_id"],)).fetchone()
+        self.assertEqual((row["verdict"], row["counted"]), ("HELD", 0))
 
     def test_unconfirmed_held_review_stops_and_asks(self):  # round-3 finding: wrong inspectedSha looped
         self.add_pr(946, SHA_A, GREEN)
