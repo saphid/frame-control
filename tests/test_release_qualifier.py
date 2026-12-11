@@ -106,6 +106,12 @@ if __name__ == "__main__":
 
 AUDIT_STUB = r'''"""Test stand-in for the installer audit: copies $FAKE_AUDIT_REPORT."""
 import os, shutil, sys
+if os.environ.get("FAKE_AUDIT") == "hang":
+    # A long download: a child that must not outlive a stopped qualifier.
+    import subprocess, time
+    child = subprocess.Popen(["sleep", "60"])
+    open(os.environ["FAKE_AUDIT_CHILD"], "w").write(str(child.pid))
+    child.wait()
 if os.environ.get("FAKE_AUDIT") == "download-502":
     sys.exit("asset audit failed: download failed for SHA256SUMS: gh: HTTP 502: Bad Gateway")
 if os.environ.get("FAKE_AUDIT") == "fail":
@@ -133,6 +139,38 @@ if method != "-":
         return original(self, *args, **kwargs)
 
     setattr(module["Qualifier"], method, signalled)
+if os.environ.get("SIGNAL_IN_FUNCTION"):
+    names = module["entry"].__globals__
+    name = os.environ["SIGNAL_IN_FUNCTION"]
+    inner = names[name]
+
+    def with_signal(*args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return inner(*args, **kwargs)
+
+    names[name] = with_signal
+if os.environ.get("SIGNAL_AFTER_MAIN") == "1":
+    main = module["Qualifier"].main
+
+    def main_then_signal(self):
+        code = main(self)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return code
+
+    module["Qualifier"].main = main_then_signal
+if os.environ.get("SIGNAL_IN_SMOKE_POPEN") == "1":
+    popen = module["entry"].__globals__["subprocess"].Popen
+
+    class SignalledPopen(popen):
+        def __init__(self, args, *rest, **kwargs):
+            if any("frame-smoke.sh" in str(part) for part in args):
+                os.kill(os.getpid(), signal.SIGTERM)   # lands while the smoke is being started
+            super().__init__(args, *rest, **kwargs)
+
+    module["entry"].__globals__["subprocess"] = type(sys)("subprocess_with_signal")
+    module["entry"].__globals__["subprocess"].__dict__.update(
+        {k: getattr(__import__("subprocess"), k) for k in dir(__import__("subprocess")) if not k.startswith("__")})
+    module["entry"].__globals__["subprocess"].Popen = SignalledPopen
 if os.environ.get("SIGNAL_AT_FAILURE"):
     names = module["entry"].__globals__
     failure = names["failure"]
@@ -564,11 +602,9 @@ class ReleaseQualifier(unittest.TestCase):
 
     def test_stop_signal_during_a_stdout_write_does_not_break_the_write(self):
         # The race from CI, forced: the signal arrives inside a write to the real
-        # buffered stdout, so its handler runs while that buffer's lock is held.
-        # A handler that writes there raises "reentrant call inside BufferedWriter".
-        qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
-        q = qualifier_module["Qualifier"](qualifier_module["parse_args"](["--state-dir", str(self.state)]))
-
+        # buffered stdout. A handler that wrote there raised "reentrant call inside
+        # BufferedWriter". Inside a held section no handler runs; outside one the
+        # handler raises Interrupted without writing.
         class SignalDuringWrite(io.RawIOBase):
             sent = False
             written = b""
@@ -583,19 +619,30 @@ class ReleaseQualifier(unittest.TestCase):
                 self.written += bytes(data)
                 return len(data)
 
-        raw = SignalDuringWrite()
-        stdout = io.TextIOWrapper(io.BufferedWriter(raw), write_through=True)
-        q.in_smoke = True   # the smoke runs, or a lock it left is being released
-        previous = signal.signal(signal.SIGTERM, q.on_signal)
-        try:
-            with mock.patch.object(sys, "stdout", stdout):
-                qualifier_module["log"]("the smoke left its own headset lock; releasing it")
-                stdout.flush()
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-        self.assertTrue(raw.sent)
-        self.assertEqual(q.stopping, signal.SIGTERM)
-        self.assertIn(b"releasing it", raw.written)
+        for held in (True, False):
+            with self.subTest(held=held):
+                qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+                raw = SignalDuringWrite()
+                stdout = io.TextIOWrapper(io.BufferedWriter(raw), write_through=True)
+                previous = signal.signal(signal.SIGTERM, qualifier_module["on_stop"])
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+                try:
+                    with self.assertRaises(qualifier_module["Interrupted"]) as stop, \
+                            mock.patch.object(sys, "stdout", stdout):
+                        if held:
+                            with qualifier_module["stops_held"]("while releasing a lock"):
+                                qualifier_module["log"]("the smoke left its own headset lock; releasing it")
+                                stdout.flush()
+                        else:
+                            qualifier_module["log"]("the smoke left its own headset lock; releasing it")
+                            stdout.flush()
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                self.assertTrue(raw.sent)
+                self.assertIn("stop signal 15", str(stop.exception))
+                if held:
+                    self.assertIn(b"releasing it", raw.written)
 
     def signal_at(self, method, *args):
         wrapper = self.dir / "signal_at.py"
@@ -637,10 +684,56 @@ class ReleaseQualifier(unittest.TestCase):
 
     def test_signal_handler_raises_only_once(self):
         qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
-        q = qualifier_module["Qualifier"](qualifier_module["parse_args"](["--state-dir", str(self.state)]))
         with self.assertRaises(qualifier_module["Interrupted"]):
-            q.on_signal(signal.SIGINT, None)
-        self.assertIsNone(q.on_signal(signal.SIGINT, None))
+            qualifier_module["on_stop"](signal.SIGINT, None)
+        self.assertIsNone(qualifier_module["on_stop"](signal.SIGINT, None))
+
+    def test_stop_signal_during_the_status_post_says_it_may_be_posted(self):
+        self.extra_env = {"SIGNAL_IN_FUNCTION": "post_status"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("received while the status was being posted; it may be on GitHub", result.stdout)
+        self.assertNotIn("no status posted", result.stdout)
+        self.assertEqual(len(self.statuses()), 1)
+
+    def test_stop_signal_after_the_run_finished_still_exits_130(self):
+        self.extra_env = {"SIGNAL_AFTER_MAIN": "1"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stopped: stop signal 15", result.stdout)
+        self.assertNotIn("no status posted", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_stop_signal_while_the_smoke_is_being_started_kills_it_before_its_lock(self):
+        self.extra_env = {"SIGNAL_IN_SMOKE_POPEN": "1"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stop signal 15 received during the smoke; no status posted", result.stdout)
+        self.assertFalse(self.smoke_started())
+        self.assertFalse(any("mkdir /tmp/frame-test.lock" in " ".join(call) for call in self.calls("ssh.log")))
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_during_a_command_leaves_none_of_its_processes(self):
+        self.extra_env = {"FAKE_AUDIT": "hang", "FAKE_AUDIT_CHILD": str(self.dir / "audit-child")}
+        child = self.start_qualifier()
+        deadline = time.monotonic() + 60
+        while not (self.dir / "audit-child").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        grandchild = int((self.dir / "audit-child").read_text())
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, output)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild, 0)
+        self.assertEqual(self.statuses(), [])
 
     def test_stop_signal_after_the_smoke_exits_still_releases_its_lock(self):
         # The smoke has exited holding its lock; the signal lands as the qualifier
