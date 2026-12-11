@@ -82,7 +82,10 @@ test("voice input turns speech into text on this computer, with the downloaded m
       let result = null;
       try { result = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (!result) {
+        let steps = "(none: its script never ran)";
+        try { steps = fs.readFileSync(resultFile + ".steps", "utf8"); } catch {}
         return reject(new Error(`no result from Electron (exit ${err ? err.code : 0}, signal ${err ? err.signal : "none"})\n`
+          + `binary: ${binary} (exists: ${fs.existsSync(binary)})\nsteps:\n${steps}\n`
           + `stdout:\n${stdout.slice(-4000)}\nstderr:\n${stderr.slice(-12000)}`));
       }
       resolve(result);
