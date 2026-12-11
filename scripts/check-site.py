@@ -79,6 +79,8 @@ class Page(html.parser.HTMLParser):
         for url in filter(None, urls):
             if url.startswith(CF_EMAIL_LINK):
                 url = "mailto:" + cf_decode(url[len(CF_EMAIL_LINK):])
+            elif url == CF_EMAIL_LINK.rstrip("#"):
+                continue  # wraps an obfuscated address shown as text (data-cfemail)
             if not url.startswith(CF_INJECTED):
                 self.links.add(url)
         self._in_title = tag == "title"
@@ -109,7 +111,7 @@ def parse(text):
     p = Page()
     p.feed(text)
     p.title = " ".join(p.title.split())
-    p.text = " ".join(" ".join(p.text).split())
+    p.text = " ".join("".join(p.text).split())
     return p
 
 
