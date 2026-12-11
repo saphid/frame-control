@@ -767,14 +767,15 @@ def _install(plan, step, artwork=None):
     images, warnings = frame_android.frame_artwork.prepare(plan['name'], icon, artwork)
     step("Syncing Valve's devkit tools to the Frame", 0.02)
     ensure_utils()
-    existed = ssh(f'test -d {GAMES}/{gid} && echo yes || true', timeout=30).strip() == 'yes'
+    existed = ssh(f'test -d {GAMES}/{gid} && test -n "$(find {GAMES}/{gid} -mindepth 1 -maxdepth 1 -print -quit)" && echo yes || true',
+                  timeout=30).strip() == 'yes'
     step('Preparing the title folder', 0.05)
     ready = _json_out(ssh(devkit_script('prepare-upload', f'--gameid {gid}'), timeout=60),
                       'steamos-prepare-upload', expect=dict)
     directory = str(ready.get('directory') or '')
     if not DIR_RE.fullmatch(directory) or not directory.endswith(f'/{GAMES}/{gid}'):
         raise FrameError(f'steamos-prepare-upload returned an unexpected folder {directory!r}')
-    registered = False
+    published = registered = False
     library_ready, shortcut, steam_registered = False, None, False
     part = f"{directory.rsplit('/', 1)[0]}/.{gid}.{os.urandom(8).hex()}.upload"
     try:
@@ -788,6 +789,7 @@ def _install(plan, step, artwork=None):
             ssh(f'cat > {part}/{FEX_LAUNCHER}', input=fex_launcher(plan['target']), timeout=30)
             ssh(f'chmod 755 {part}/{FEX_LAUNCHER}', timeout=30)
         _publish_title(part, directory, existed)
+        published = True
         step('Registering with Steam', 0.9)
         parms = shortcut_parms(gid, directory, launch_target, plan['runtime'])
         reply = _json_out(ssh(f'{PY}steam-client-create-shortcut --parms {shlex.quote(json.dumps(parms))}',
@@ -832,7 +834,7 @@ def _install(plan, step, artwork=None):
             except FrameError:
                 pass
             registered = False
-        if not registered and not existed:
+        if published and not registered and not existed:
             # A first install that failed part-way: don't leave an orphan folder behind.
             try:
                 ssh(f'rm -rf {GAMES}/{gid} {_json_files(gid)}', timeout=60)
