@@ -57,7 +57,7 @@ print(json.dumps({'arch':platform.machine(),'variant':release.get('VARIANT_ID'),
 
 
 APPLY = r'''
-import hashlib, io, json, os, pathlib, platform, shutil, subprocess, sys, tarfile, time
+import hashlib, io, json, os, pathlib, platform, re, shutil, subprocess, sys, tarfile, time
 action, token, digest = sys.argv[1:]
 home = pathlib.Path.home()
 base = home / '.local/share/frame-control/headset'
@@ -81,22 +81,29 @@ def managed():
         return unit.is_file() and isinstance(data, dict) and data.get('managedBy') == 'Frame Control'
     except (OSError, ValueError): return False
 def stopped_reason():
-    """Why the panel's user service already stopped (its own last words), or None while it runs.
-    The runtime exits within seconds when it can't start (no Chromium, SteamVR not up), and
-    waiting out the full registration time would only hide that reason."""
-    def out(*args):
+    """Return only fixed guidance for a confirmed stop, never journal text in a job diagnostic."""
+    def out(*args, expected=0):
         try:
-            return subprocess.run(args, capture_output=True, text=True, encoding='utf-8',
-                                  errors='replace', timeout=10).stdout.strip()
+            result = subprocess.run(args, capture_output=True, text=True, encoding='utf-8',
+                                    errors='replace', timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             return None
-    state = out('systemctl','--user','is-active','frame-control-headset.service')
-    if state is None or state in ('active','activating','reloading'): return None
-    invocation = out('systemctl','--user','show','-p','InvocationID','--value','frame-control-headset.service')
-    log = out('journalctl','--user','--no-pager','-o','cat',
-              *(['_SYSTEMD_INVOCATION_ID='+invocation] if invocation else ['-u','frame-control-headset.service','-n','20'])) or ''
-    said = [l.strip() for l in log.splitlines() if l.strip() and not l.startswith(('frame-control-headset.service: ','Started ','Starting ','Stopped ','Stopping '))]
-    return said[-1][-400:] if said else 'its user service stopped (' + state + ')'
+        return result.stdout.removesuffix('\n') if result.returncode == expected else None
+    state = out('systemctl','--user','is-active',unit.name,expected=3)
+    if state not in ('failed','inactive'): return None
+    stopped = 'the user service stopped. Check the headset panel service log and try again.'
+    invocation = out('systemctl','--user','show','-p','InvocationID','--value',unit.name)
+    if not re.fullmatch('[0-9a-f]{32}', invocation or '') or invocation == '0' * 32: return stopped
+    message = out('journalctl','--user','--no-pager','-o','cat','-n','1',
+                  '_SYSTEMD_INVOCATION_ID='+invocation,'_TRANSPORT=stdout')
+    return {
+        "xprop failed: [Errno 2] No such file or directory: 'xprop'": 'xprop failed. Check that xprop is installed on the Frame.',
+        'xprop failed': 'xprop failed. Check that the Frame display session is running.',
+        'Chromium is needed on the Frame to show the headset panel': 'Chromium is needed on the Frame to show the headset panel.',
+        'The headset loopback server did not start': 'The headset loopback server did not start.',
+        'The Frame Control browser window did not appear': 'The Frame Control browser window did not appear.',
+        'SteamVR did not register the Frame Control panel': 'SteamVR did not register the Frame Control panel.',
+    }.get(message, stopped)
 def drop_stale_state():
     """Before starting a stopped service: a state.json can only be left from a hard power-off (the
     runtime removes its own on exit), and must not stand for the runtime about to start."""

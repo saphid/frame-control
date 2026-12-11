@@ -126,59 +126,99 @@ class HeadsetWindow(unittest.TestCase):
         with self.assertRaises(ValueError):
             frame_headset.change(lambda *a, **k: next(replies), 'close')
 
-    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
-    def test_open_reports_why_the_service_stopped_instead_of_waiting_out_the_timeout(self):
-        # On the headset the runtime exits within a second when it can't start (seen: "xprop failed"),
-        # and open used to wait 45 s for a registration that could no longer happen, then say only
-        # "did not register within 45 seconds".
+    def open_panel(self, message, *, invocation='0123456789abcdef0123456789abcdef', show_exit=0,
+                   journal_exit=0, state='failed', status_exit=3, register=False, stale=False):
         with tempfile.TemporaryDirectory() as home:
             base = Path(home) / '.local/share/frame-control/headset'
             base.mkdir(parents=True)
             (base / 'receipt.json').write_text('{"managedBy": "Frame Control"}', encoding='utf-8')
+            if stale:
+                (base / 'state.json').write_text('{"window": "0x1"}', encoding='utf-8')
             unit = Path(home) / '.config/systemd/user/frame-control-headset.service'
             unit.parent.mkdir(parents=True)
             unit.write_text('[Unit]\n', encoding='utf-8')
             bin_dir = Path(home) / 'bin'
             bin_dir.mkdir()
             (bin_dir / 'systemctl').write_text(
-                '#!/bin/sh\ncase "$2" in is-active) echo failed; exit 3;; show) echo inv42;; esac\nexit 0\n')
+                '#!/bin/sh\ncase "$2" in\n'
+                'is-active)\n'
+                '  if [ "$3" = --quiet ]; then exit "$STATUS_EXIT"; fi\n'
+                '  if [ "$REGISTER" = yes ]; then touch "$STATE_FILE"; fi\n'
+                '  if [ "$STATUS_EXIT" = 1 ]; then echo "Failed to connect to bus" >&2; fi\n'
+                '  echo "$SERVICE_STATE"; exit "$STATUS_EXIT";;\n'
+                'show) echo "$INVOCATION"; exit "$SHOW_EXIT";;\n'
+                'esac\nexit 0\n')
             (bin_dir / 'journalctl').write_text(
-                '#!/bin/sh\ncase "$*" in *_SYSTEMD_INVOCATION_ID=inv42*) ;; *) exit 1;; esac\n'
-                "echo 'Started Frame Control headset panel.'\n"
-                "echo \"xprop failed: [Errno 2] No such file or directory: 'xprop'\"\n"
-                "echo 'frame-control-headset.service: Main process exited, code=exited, status=1/FAILURE'\n")
+                '#!/bin/sh\necho "$*" >> "$HOME/journal-args"\nprintf "%s\\n" "$MESSAGE"\nexit "$JOURNAL_EXIT"\n')
             for tool in bin_dir.iterdir():
                 tool.chmod(0o755)
-            env = {**os.environ, 'HOME': home, 'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            env = dict(os.environ, HOME=home, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                       MESSAGE=message, INVOCATION=invocation, SHOW_EXIT=str(show_exit), JOURNAL_EXIT=str(journal_exit),
+                       SERVICE_STATE=state, STATUS_EXIT=str(status_exit), REGISTER='yes' if register else 'no',
+                       STATE_FILE=str(base / 'state.json'))
             result = subprocess.run([sys.executable, '-', 'open', secrets.token_hex(12), 'none'],
-                                    input=frame_headset.APPLY, text=True, capture_output=True, env=env, timeout=20)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("The headset panel could not start: xprop failed: [Errno 2]", result.stderr)
-            self.assertNotIn('within 45 seconds', result.stderr)
+                                    input=frame_headset.APPLY.replace('/opt/steamvr/bin/linuxarm64/vrcmd', 'true'),
+                                    text=True, capture_output=True, env=env, timeout=10)
+            if stale:
+                self.assertFalse((base / 'state.json').exists())
+            args = Path(home) / 'journal-args'
+            return result, args.read_text().split() if args.exists() else []
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_reports_why_the_service_stopped_instead_of_waiting_out_the_timeout(self):
+        for message, reason in (
+            ("xprop failed: [Errno 2] No such file or directory: 'xprop'", 'xprop failed. Check that xprop is installed on the Frame.'),
+            ('xprop failed', 'xprop failed. Check that the Frame display session is running.'),
+            ('The headset loopback server did not start', 'The headset loopback server did not start.'),
+            ('The Frame Control browser window did not appear', 'The Frame Control browser window did not appear.'),
+            ('SteamVR did not register the Frame Control panel', 'SteamVR did not register the Frame Control panel.'),
+        ):
+            with self.subTest(message=message):
+                result, args = self.open_panel(message)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('_SYSTEMD_INVOCATION_ID=0123456789abcdef0123456789abcdef', args)
+                self.assertIn('_TRANSPORT=stdout', args)
+                self.assertEqual(args[args.index('-n') + 1], '1')
+                self.assertEqual(result.stderr.splitlines()[-1], 'RuntimeError: The headset panel could not start: ' + reason)
+
+    def assert_safe_stop(self, result):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('SYNTHETIC_JOURNAL_SENTINEL', result.stdout + result.stderr)
+        self.assertEqual(result.stderr.splitlines()[-1], 'RuntimeError: The headset panel could not start: '
+                         'the user service stopped. Check the headset panel service log and try again.')
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_never_echoes_unknown_journal_text_or_guesses_from_fragments(self):
+        for message in ('SYNTHETIC_JOURNAL_SENTINEL', 'xprop failed: SYNTHETIC_JOURNAL_SENTINEL',
+                        'xprop failed\nSYNTHETIC_JOURNAL_SENTINEL', 'SYNTHETIC_JOURNAL_SENTINEL\nxprop failed', ''):
+            with self.subTest(message=message):
+                result, _ = self.open_panel(message, state='inactive')
+                self.assert_safe_stop(result)
+        result, _ = self.open_panel('xprop failed', journal_exit=1)
+        self.assert_safe_stop(result)
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_never_looks_up_previous_invocations(self):
+        for options in ({'invocation': ''}, {'invocation': 'invalid'}, {'invocation': '0' * 32}, {'show_exit': 1}):
+            with self.subTest(options=options):
+                result, args = self.open_panel('Chromium is needed on the Frame to show the headset panel', **options)
+                self.assertEqual(args, [])
+                self.assert_safe_stop(result)
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_waits_for_registration_when_status_is_inconclusive(self):
+        for state, status_exit in (('', 1), ('failed', 1), ('unknown', 4), ('', 3), ('deactivating', 3), ('inactive', 0)):
+            with self.subTest(state=state, status_exit=status_exit):
+                result, args = self.open_panel('xprop failed', state=state, status_exit=status_exit, register=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Asked SteamVR to show Frame Control', result.stdout)
+                self.assertEqual(args, [])
 
     @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
     def test_a_state_file_left_by_a_power_off_does_not_hide_a_failed_start(self):
-        with tempfile.TemporaryDirectory() as home:
-            base = Path(home) / '.local/share/frame-control/headset'
-            base.mkdir(parents=True)
-            (base / 'receipt.json').write_text('{"managedBy": "Frame Control"}', encoding='utf-8')
-            (base / 'state.json').write_text('{"window": "0x1"}', encoding='utf-8')  # the runtime never removed it
-            unit = Path(home) / '.config/systemd/user/frame-control-headset.service'
-            unit.parent.mkdir(parents=True)
-            unit.write_text('[Unit]\n', encoding='utf-8')
-            bin_dir = Path(home) / 'bin'
-            bin_dir.mkdir()
-            (bin_dir / 'systemctl').write_text(
-                '#!/bin/sh\ncase "$*" in *is-active*) echo failed; exit 3;; *show*) echo inv7;; esac\nexit 0\n')
-            (bin_dir / 'journalctl').write_text('#!/bin/sh\necho "Chromium is needed on the Frame to show the headset panel"\n')
-            for tool in bin_dir.iterdir():
-                tool.chmod(0o755)
-            env = {**os.environ, 'HOME': home, 'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-            result = subprocess.run([sys.executable, '-', 'open', secrets.token_hex(12), 'none'],
-                                    input=frame_headset.APPLY, text=True, capture_output=True, env=env, timeout=20)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('could not start: Chromium is needed on the Frame', result.stderr)
-            self.assertFalse((base / 'state.json').exists())
+        result, _ = self.open_panel('Chromium is needed on the Frame to show the headset panel', stale=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('could not start: Chromium is needed on the Frame', result.stderr)
 
     @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
     def test_a_running_panels_state_file_is_kept_when_the_running_check_times_out(self):
