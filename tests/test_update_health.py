@@ -88,14 +88,14 @@ class WhenItIsSent(Base):
     def test_a_report_for_another_version_waits(self):
         os.environ["FRAME_CONTROL_VERSION"] = "0.4.69"
         uh.note_page()
-        self.assertIsNone(uh.tick(now=uh.CONNECT_WAIT + 1))
+        self.assertIsNone(uh.tick(now=uh.WINDOW + 600))
 
     def test_a_malformed_report_is_ignored(self):
         uh.note_page()
         for raw in ("not json", "[]", json.dumps({"from": "/home/jane", "to": "0.4.68"}),
                     json.dumps({"from": "0.4.68", "to": "0.4.68"})):
             os.environ["FRAME_CONTROL_UPDATE_HEALTH"] = raw
-            self.assertIsNone(uh.tick(now=uh.CONNECT_WAIT + 1))
+            self.assertIsNone(uh.tick(now=uh.WINDOW + 600))
         self.assertEqual(self.sent(), [])
 
     def test_with_usage_statistics_off_nothing_is_sent_but_it_is_recorded_here(self):
@@ -139,12 +139,16 @@ class WhatItCarries(Base):
         self.assertEqual((uh.session["installs_ok"], uh.session["installs_failed"]), (1, 1))
 
     def test_connected_ok_against_this_computers_record_of_the_version_before(self):
-        # The version before connected a headset in one session: wait up to CONNECT_WAIT.
+        # A headset connected on the version before; none in this session: false, decided at
+        # WINDOW, so short sessions can't keep it from being sent (review finding).
         uh.STATE.write_text(json.dumps({"stats": {"0.4.67": {"sessions": 3, "connected": 1,
                                                              "installs_ok": 0, "installs_failed": 0}}}))
-        uh.note_page()
-        self.assertIsNone(uh.tick(now=uh.WINDOW + 1), "not connected yet: still waiting")
-        props = uh.tick(now=uh.CONNECT_WAIT + 1)
+        for _ in range(3):  # short sessions without a headset don't hold it back
+            uh.note_page()
+            props = uh.tick(now=uh.WINDOW + 1)
+            if props:
+                break
+            self.new_session()
         self.assertIs(props["connected_ok"], False)
 
     def test_connected_ok_true_once_a_headset_connects(self):
@@ -157,6 +161,11 @@ class WhatItCarries(Base):
     def test_no_headset_before_means_no_connected_ok(self):
         uh.note_page()
         self.assertNotIn("connected_ok", uh.tick(now=uh.WINDOW + 1))
+
+    def test_a_headset_connecting_is_true_even_without_a_record_before(self):
+        uh.note_page()
+        uh.note_connected()
+        self.assertIs(uh.tick(now=uh.WINDOW + 1)["connected_ok"], True)
 
     def test_each_versions_counts_are_kept_for_the_next_comparison(self):
         os.environ["FRAME_CONTROL_UPDATE_HEALTH"] = ""

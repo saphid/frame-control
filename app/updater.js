@@ -109,7 +109,9 @@ function get(url, { headers = {}, timeout = 20000, redirects = 5 } = {}) {
       resolve(res);
     });
     req.on("timeout", () => req.destroy(new Error("timed out")));
-    req.on("error", reject);
+    // GitHub couldn't be reached at all (not an HTTP error): only then may a rollback
+    // fall back to a kept installer (rollbackTarget).
+    req.on("error", (e) => { if (e && typeof e === "object") e.offline = true; reject(e); });
   });
 }
 
@@ -294,7 +296,9 @@ async function rollbackTarget({ current, rollbackTo = null, previous = null, ski
       const r = await fetchRelease(v);
       return r.withdrawn ? null : r;
     } catch (e) {
-      const c = cached(v);
+      // A kept copy stands in only when GitHub can't be reached. When it answers but the
+      // release fails its checks (no SHA256SUMS, an error, a malformed manifest), it doesn't.
+      const c = e && e.offline ? cached(v) : null;
       if (c) return c;
       offline = offline || e;
       return null;
@@ -304,14 +308,19 @@ async function rollbackTarget({ current, rollbackTo = null, previous = null, ski
     const r = await attempt(v);
     if (r) return r;
   }
-  let v;
-  try {
-    v = await listPrevious(current, [...skip, ...tried]);
-  } catch (e) {
-    throw offline || e;
+  // The release list may name a release whose update.json says it was withdrawn: skip it
+  // and ask for the next older one.
+  for (let i = 0; i < 5; i++) {
+    let v;
+    try {
+      v = await listPrevious(current, [...skip, ...tried]);
+    } catch (e) {
+      throw offline || e;
+    }
+    if (!v || tried.has(v)) break;
+    const r = await attempt(v);
+    if (r) return r;
   }
-  const r = v && await attempt(v);
-  if (r) return r;
   if (offline) throw offline;
   throw new Error(`there's no published release older than ${current} to roll back to`);
 }

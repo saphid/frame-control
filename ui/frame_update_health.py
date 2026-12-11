@@ -19,7 +19,6 @@ import frame_telemetry
 
 STATE = frame_telemetry.STATE / 'update-health.json'
 WINDOW = 5 * 60          # seconds the page must be up before a start counts as working
-CONNECT_WAIT = 15 * 60   # how long a session may take to connect before connected_ok is false
 KEEP_VERSIONS = 4
 KEEP_SENT = 20
 VERSION_RE = re.compile(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?')
@@ -117,15 +116,14 @@ def installs_ok(now, before):
     return rate <= base + 0.25
 
 
-def connected_ok(connected, before, waited):
-    """True once a headset connects; None if none ever connected on the version before
-    (nothing to compare); False if one did before but none has after CONNECT_WAIT; else
-    None, meaning: not decided yet."""
+def connected_ok(connected, before):
+    """True if a headset connected in this session; False if none did, but one did on the
+    version before; None (left out) if none ever connected on either. Decided once the page
+    has been up WINDOW seconds: a session is never kept waiting for a headset, since people
+    whose headset won't connect tend to quit early."""
     if connected:
         return True
-    if not before or not before['connected']:
-        return None
-    return False if waited else None
+    return False if before and before['connected'] else None
 
 
 def payload(report, *, started_ok, connected=None, installs=None):
@@ -161,11 +159,8 @@ def tick(now=None):
             # Settled already: it kept failing to start, or the user went back to the older version.
             props = payload(r, started_ok=r['started_ok'] and not r['crash_loop'])
         elif r['to'] == version and session['page'] and up >= WINDOW:
-            connected = connected_ok(session['connected'], before, up >= CONNECT_WAIT)
-            waiting = connected is None and before and before['connected']  # give it CONNECT_WAIT
-            if not waiting:
-                props = payload(r, started_ok=True, connected=connected,
-                                installs=installs_ok(session, before))
+            props = payload(r, started_ok=True, connected=connected_ok(session['connected'], before),
+                            installs=installs_ok(session, before))
         if props is None:
             if changed:
                 _save(d)

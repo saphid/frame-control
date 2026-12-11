@@ -90,10 +90,12 @@ before it, so a bad release can be found and withdrawn quickly
 fields: the two version numbers; `started_ok`, whether the new version's
 page loaded and stayed up for 5 minutes; `crash_loop`, whether it failed to
 start twice in a row; `rolled_back`, whether you went back to the older
-version; `bad_launches`, how many starts in a row failed (0 to 9);
-`connected_ok`, whether a headset connected (left out if none ever connected
-on the version before); and `installs_ok`, whether installs on the Frame
-failed no more often than before (left out if you didn't install anything).
+version; `bad_launches`, the most starts in a row that failed (0 to 9);
+`connected_ok`, `true` if a headset connected while the page was up, `false`
+if none did but one connected on the version before, and left out if no
+headset ever connected; and `installs_ok`, `false` if a larger share of
+installs on the Frame failed than on the version before, by more than 25
+percentage points (left out if you didn't install anything).
 The comparison is made on your computer, from counts kept in
 `telemetry/update-health.json`; the counts themselves aren't sent. The
 desktop app keeps its record of starts in `update-health.json` in its own

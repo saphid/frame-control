@@ -584,7 +584,8 @@ async function checkWithdrawn() {
   if (!app.isPackaged) return;
   try {
     const w = await updater.withdrawal(update.current);
-    if (w && update.rollback.reason !== "crash-loop") setRollback({ reason: "withdrawn", to: w.rollbackTo });
+    // A crash loop keeps its reason, but the withdrawal's rollback_to still picks the target.
+    if (w) setRollback({ to: w.rollbackTo, ...(update.rollback.reason === "crash-loop" ? {} : { reason: "withdrawn" }) });
   } catch {}
 }
 
@@ -596,6 +597,9 @@ async function rollBack({ confirmed = false } = {}) {
   if (["finding", "downloading", "ready"].includes(rb.status) || ["downloading", "ready"].includes(update.status)) return;
   const how = howToUpdate();
   setRollback({ status: "finding", error: null });
+  // The crash-loop dialog comes before the first update check: ask now whether this version
+  // was withdrawn, so its rollback_to is the target.
+  if (!rb.to) await checkWithdrawn();
   let target;
   try {
     const name = updater.assetName(process.platform, process.arch, how.method);
@@ -649,11 +653,12 @@ async function offerCrashLoopRollback(badLaunches) {
   const previous = health.previous();
   const { response } = await ask({
     type: "warning", message: `Frame Control ${update.current} didn't start properly the last ${badLaunches} times`,
-    detail: `Roll back to ${previous ? `${previous}, the version you had before` : "the previous version"}? `
-      + `It's checked like an update, and ${update.current} won't be offered again until a newer version is out.`,
-    buttons: ["Roll Back and Restart", "Keep This Version"], defaultId: 0, cancelId: 1,
+    detail: `Roll back to an earlier version${previous ? ` (you had ${previous} before)` : ""}? `
+      + `The next step shows which version, and ${update.current} won't be offered again until a newer version is out.`,
+    buttons: ["Roll Back…", "Keep This Version"], defaultId: 0, cancelId: 1,
   });
-  if (response === 0) rollBack({ confirmed: true });
+  // The confirmation names the exact target: a withdrawal's rollback_to can differ from `previous`.
+  if (response === 0) rollBack();
 }
 
 async function offerUpdateDialog() {
@@ -669,6 +674,8 @@ async function offerUpdateDialog() {
 async function installUpdate() {
   // "error" here only ever means an install failed, so trying again is safe.
   if (update.status !== "available" && update.status !== "error") return;
+  // Never while a rollback is under way: both would replace the same install.
+  if (["finding", "downloading", "ready"].includes(update.rollback.status)) return;
   if (!update.latest || !updater.isNewer(update.latest.version, update.current)) return;
   if (!update.how || update.how.method === "manual") { shell.openExternal(update.latest.page); return; }
   setUpdate({ status: "downloading", progress: 0, error: null });

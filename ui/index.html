@@ -3591,8 +3591,9 @@ function renderUpdate(s) {
   if (!s) return;
   $("appVersion").textContent = `Version ${s.current}`;
   const r = s.latest;
+  const rolling = s.rollback && ["finding", "downloading", "ready"].includes(s.rollback.status);
   const show = r && ["available", "downloading", "ready", "error"].includes(s.status) && !upd.dismissed
-               && !(s.status === "error" && !r);
+               && !(s.status === "error" && !r) && !rolling;
   $("updateBar").hidden = !show;
   if (!show) return;
   if (s.status === "available" && upd.offered !== r.version) { upd.offered = r.version; pageEvent("update_offered", { to_version: r.version }); }

@@ -48,7 +48,8 @@ function clean(raw) {
   const r = raw.report;
   if (r && typeof r === "object" && validVersion(r.from) && validVersion(r.to) && Number.isFinite(r.at)) {
     s.report = { from: r.from, to: r.to, at: r.at, rolled_back: r.rolled_back === true,
-                 crash_loop: r.crash_loop === true, started_ok: r.started_ok === true };
+                 crash_loop: r.crash_loop === true, started_ok: r.started_ok === true,
+                 bad_launches: Number.isInteger(r.bad_launches) && r.bad_launches >= 0 ? Math.min(r.bad_launches, 99) : 0 };
   }
   return s;
 }
@@ -88,7 +89,10 @@ function createHealth({ file, version, isNewer, now = Date.now }) {
     state.version = version;
     const crashLoop = state.badLaunches >= LOOP_AFTER;
     // Kept on the report: a later good start (or the start that rolls back) resets the count.
-    if (crashLoop && state.report && state.report.to === version) state.report.crash_loop = true;
+    if (state.report && state.report.to === version) {
+      if (crashLoop) state.report.crash_loop = true;
+      state.report.bad_launches = Math.max(state.report.bad_launches, state.badLaunches);
+    }
     state.launch = { version, startedAt: now(), ui: false, survived: false, clean: false };
     write();
     return { crashLoop, badLaunches: state.badLaunches };
@@ -98,13 +102,15 @@ function createHealth({ file, version, isNewer, now = Date.now }) {
     const was = { badLaunches: state.badLaunches, survived: state.survived };
     if (isNewer(version, from)) {
       state.previous = from;
-      state.report = { from, to: version, at: now(), rolled_back: false, crash_loop: false, started_ok: false };
+      state.report = { from, to: version, at: now(), rolled_back: false, crash_loop: false, started_ok: false,
+                       bad_launches: 0 };
     } else {
       // Back on an older version, by the app or by hand: don't offer the newer one again.
       if (!state.skipped.includes(from)) state.skipped.push(from);
       if (state.report && state.report.to === from) {
         state.report = { ...state.report, rolled_back: true,
                          crash_loop: state.report.crash_loop || was.badLaunches >= LOOP_AFTER,
+                         bad_launches: Math.max(state.report.bad_launches, was.badLaunches),
                          started_ok: was.survived };
       } else {
         state.report = null;
@@ -130,7 +136,8 @@ function createHealth({ file, version, isNewer, now = Date.now }) {
     return { from: r.from, to: r.to, rolled_back: r.rolled_back,
              crash_loop: r.crash_loop || (live && state.badLaunches >= LOOP_AFTER),
              started_ok: r.rolled_back ? r.started_ok : state.survived,
-             bad_launches: live ? state.badLaunches : 0 };
+             // The most bad starts in a row the new version had, kept through a rollback.
+             bad_launches: live ? Math.max(r.bad_launches, state.badLaunches) : r.bad_launches };
   }
 
   return {

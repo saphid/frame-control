@@ -337,7 +337,7 @@ to work, and the page shows a banner. Nothing rolls back without a click.
 
 After an update the app passes a pending report to the server
 (`FRAME_CONTROL_UPDATE_HEALTH`). `ui/frame_update_health.py` adds whether a
-headset connected and whether installs failed no more often than this computer
+headset connected and whether installs failed about as often (within 25 points) as this computer
 saw on the version before. Then it sends the usage event `update_health` once.
 It sends it after the page has been up for 5 minutes, straight away after a
 crash loop, or from the older version after a rollback. Its fields are in

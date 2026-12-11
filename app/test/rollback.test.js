@@ -168,13 +168,23 @@ test("the rollback target: a withdrawal's rollback_to, then the version updated 
 });
 
 test("offline, a rollback uses the kept copy; with nothing kept it says GitHub can't be reached", async () => {
-  const offline = async () => { throw new Error("getaddrinfo ENOTFOUND github.com"); };
+  const offline = async () => { throw Object.assign(new Error("getaddrinfo ENOTFOUND github.com"), { offline: true }); };
   const stand = { version: "0.4.67", assets: [] };
   const r = await updater.rollbackTarget({ current: "0.4.68", previous: "0.4.67", fetchRelease: offline, listPrevious: offline,
                                            cached: (v) => (v === "0.4.67" ? stand : null) });
   assert.strictEqual(r, stand);
   await assert.rejects(updater.rollbackTarget({ current: "0.4.68", previous: "0.4.67", fetchRelease: offline,
                                                 listPrevious: offline }), /ENOTFOUND/);
+  // GitHub answered but the release failed its checks: the kept copy is NOT used (review finding).
+  const failsChecks = async () => { throw new Error("0.4.67 has no SHA256SUMS, so it can't be checked"); };
+  await assert.rejects(updater.rollbackTarget({ current: "0.4.68", previous: "0.4.67", fetchRelease: failsChecks,
+                                                listPrevious: async () => null, cached: () => stand }), /no SHA256SUMS/);
+});
+
+test("a release withdrawn only in its update.json is skipped, and the next older one is used", async () => {
+  const fetchRelease = async (v) => ({ version: v, withdrawn: v === "0.4.67" });
+  const listPrevious = async (current, skip) => ["0.4.67", "0.4.66"].find((v) => !skip.includes(v)) || null;
+  assert.strictEqual((await updater.rollbackTarget({ current: "0.4.68", fetchRelease, listPrevious })).version, "0.4.66");
 });
 
 test("the release list gives the newest older published release that isn't withdrawn or skipped", async () => {
@@ -206,10 +216,15 @@ test("an AppImage update keeps the replaced AppImage, and rolling back to it nee
     await updater.prepare(r, { method: "appimage", appImage }, null, "0.4.67", { cache });
     assert.strictEqual(fs.readFileSync(appImage, "utf8"), "0.4.68 bytes");
   } finally { s.restore(); }
-  // GitHub unreachable: every request fails.
+  // GitHub unreachable: every request fails before any answer.
   s = serve({});
   const original = https.get;
-  https.get = () => { throw new Error("offline"); };
+  https.get = () => {
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    queueMicrotask(() => req.emit("error", Object.assign(new Error("getaddrinfo ENOTFOUND github.com"), { code: "ENOTFOUND" })));
+    return req;
+  };
   try {
     const target = await updater.rollbackTarget({ current: "0.4.68", previous: "0.4.67", cached: (v) => cache.entry(v, name) });
     assert.strictEqual(target.version, "0.4.67");

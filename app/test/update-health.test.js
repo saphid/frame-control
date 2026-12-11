@@ -70,8 +70,9 @@ test("a crash loop then a rollback: the report says so, and the bad version is s
     assert.strictEqual(a.pendingReport().crash_loop, true);
     a.uiReached(); a.quitCleanly();                    // the user chose Roll Back: a clean quit
     a = h.start("0.4.67"); a.launched();
+    // bad_launches survives the rollback (review finding: it was sent as 0).
     assert.deepStrictEqual(a.pendingReport(),
-      { from: "0.4.67", to: "0.4.68", rolled_back: true, crash_loop: true, started_ok: false, bad_launches: 0 });
+      { from: "0.4.67", to: "0.4.68", rolled_back: true, crash_loop: true, started_ok: false, bad_launches: 2 });
     assert.deepStrictEqual(a.skipped(), ["0.4.68"]);
     assert.strictEqual(a.previous(), null);
     // Updating past it clears the skip.
