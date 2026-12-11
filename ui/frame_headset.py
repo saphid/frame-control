@@ -97,6 +97,15 @@ def stopped_reason():
               *(['_SYSTEMD_INVOCATION_ID='+invocation] if invocation else ['-u','frame-control-headset.service','-n','20'])) or ''
     said = [l.strip() for l in log.splitlines() if l.strip() and not l.startswith(('frame-control-headset.service: ','Started ','Starting ','Stopped ','Stopping '))]
     return said[-1][-400:] if said else 'its user service stopped (' + state + ')'
+def drop_stale_state():
+    """Before starting a stopped service: a state.json can only be left from a hard power-off (the
+    runtime removes its own on exit), and must not stand for the runtime about to start."""
+    try:
+        running = subprocess.run(['systemctl','--user','is-active','--quiet','frame-control-headset.service'],
+                                 timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        running = False
+    if not running: (base/'state.json').unlink(missing_ok=True)
 def show():
     deadline = time.monotonic() + 45
     checked = 0
@@ -132,6 +141,7 @@ try:
         print(json.dumps({'message':'Closed the Frame Control headset panel.'}))
     elif action == 'open':
         if not managed(): raise RuntimeError('Install the headset panel first')
+        drop_stale_state()
         systemd('start','frame-control-headset.service')
         print(json.dumps(show()))
     else:
@@ -167,6 +177,7 @@ try:
               'Restart=no\nKillMode=control-group\nTimeoutStopSec=45\n')
             receipt.write_text(json.dumps({'managedBy':'Frame Control','version':digest[:16]})+'\n')
             systemd('daemon-reload')
+            drop_stale_state()
             systemd('start','frame-control-headset.service')
             result = show()
         except Exception:

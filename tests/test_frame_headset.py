@@ -157,6 +157,30 @@ class HeadsetWindow(unittest.TestCase):
             self.assertNotIn('within 45 seconds', result.stderr)
 
     @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_a_state_file_left_by_a_power_off_does_not_hide_a_failed_start(self):
+        with tempfile.TemporaryDirectory() as home:
+            base = Path(home) / '.local/share/frame-control/headset'
+            base.mkdir(parents=True)
+            (base / 'receipt.json').write_text('{"managedBy": "Frame Control"}', encoding='utf-8')
+            (base / 'state.json').write_text('{"window": "0x1"}', encoding='utf-8')  # the runtime never removed it
+            unit = Path(home) / '.config/systemd/user/frame-control-headset.service'
+            unit.parent.mkdir(parents=True)
+            unit.write_text('[Unit]\n', encoding='utf-8')
+            bin_dir = Path(home) / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'systemctl').write_text(
+                '#!/bin/sh\ncase "$*" in *is-active*) echo failed; exit 3;; *show*) echo inv7;; esac\nexit 0\n')
+            (bin_dir / 'journalctl').write_text('#!/bin/sh\necho "Chromium is needed on the Frame to show the headset panel"\n')
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            env = {**os.environ, 'HOME': home, 'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            result = subprocess.run([sys.executable, '-', 'open', secrets.token_hex(12), 'none'],
+                                    input=frame_headset.APPLY, text=True, capture_output=True, env=env, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('could not start: Chromium is needed on the Frame', result.stderr)
+            self.assertFalse((base / 'state.json').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
     def test_open_still_waits_while_the_service_runs(self):
         with tempfile.TemporaryDirectory() as home:
             base = Path(home) / '.local/share/frame-control/headset'
