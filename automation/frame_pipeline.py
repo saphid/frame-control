@@ -123,6 +123,10 @@ OUTSIDE_KINDS = ("triage", "takeover")
 GATE_LABELS = ["pr:ready", "pr:needs-verification", "pr:gate-failed", "pr:needs-maintainer"]
 
 
+def outside_notice_key(number: int, head: str, gate: str) -> str:
+    return f"outside:{number}:{head}:{POLICY}:{gate}"
+
+
 def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route: str, ci_missing: bool,
                  ci_held: str = "") -> Tuple[Optional[str], str]:
     """The factory-style gate label for an outside PR's head, or None while it is still being decided."""
@@ -1057,7 +1061,7 @@ class Shepherd:
         """One message per (PR, head, gate) with the reply draft. The PM posts it; the shepherd never comments."""
         num, head = pr["number"], pr["head_sha"]
         if tri and tri.get("already_answered") and gate != "pr:ready":
-            self.notify(conn, f"outside:{num}:{head}:answered", "outside",  # once per head, whatever the gate
+            self.notify(conn, outside_notice_key(num, head, "answered"), "outside",
                         f"HANDBACK: done — {pr['url']} already answered: our reply on head {head[:12]} covers the "
                         f"review findings; no new draft (gate now {gate})")
             return
@@ -1076,13 +1080,13 @@ class Shepherd:
                          f"independent review approved (python3 {self.cfg['controller_path']} status)")
         else:
             lines.append(f"HANDBACK: blocked — review and post the reply draft for {pr['url']} ({gate}: {one_line(why)})")
-        self.notify(conn, f"outside:{num}:{head}:{gate}", "outside", "\n".join(lines))
+        self.notify(conn, outside_notice_key(num, head, gate), "outside", "\n".join(lines))
 
     def _maybe_takeover(self, conn: sqlite3.Connection, plan: Dict[str, Any], pr: Dict[str, Any], tri: Dict[str, Any], now: int) -> None:
         """Supersede a sensible PR whose contributor has not answered a requested change for N days."""
         num, head = pr["number"], pr["head_sha"]
         asked = conn.execute("SELECT MIN(sent_at) AS sent_at FROM notifications WHERE key IN (?, ?) AND state = 'sent'",
-                             (f"outside:{num}:{head}:pr:gate-failed", f"outside:{num}:{head}:answered")).fetchone()
+                             (outside_notice_key(num, head, "pr:gate-failed"), outside_notice_key(num, head, "answered"))).fetchone()
         asked = asked if asked and asked["sent_at"] else None
         if not asked or conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND kind = 'takeover' AND counted = 1", (num,)).fetchone():
             return

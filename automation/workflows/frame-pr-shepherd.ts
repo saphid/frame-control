@@ -124,6 +124,21 @@ function cleanupRun(runId: string, end: { readonly outcome: string; readonly rea
   ]).pipe(Effect.asVoid);
 }
 
+function rejectWrongHead(runId: string, threadId: string, lane: "Review" | "Triage") {
+  return Effect.gen(function* () {
+    const reason = `${lane} inspected a different head`;
+    yield* step(
+      "record-wrong-head",
+      { returns: Schema.Void },
+      runShepherd([
+        "complete-run", "--run", runId, "--status", "failed", "--verdict", "INVALID",
+        "--thread-id", threadId, "--reason", reason,
+      ]).pipe(Effect.asVoid),
+    );
+    return yield* stop(reason);
+  });
+}
+
 function guardStep(payload: { prNumber: number; headSha: string }, outside = false) {
   return step(
     "guard",
@@ -318,7 +333,7 @@ const shepherdReview = workflow(
       return yield* stop(`review failed: ${res.reason.slice(0, 140)}`);
     }
     const out = res.value;
-    if (out.inspectedSha !== payload.headSha) return yield* stop("Review inspected a different head");
+    if (out.inspectedSha !== payload.headSha) return yield* rejectWrongHead(payload.runId, res.thread.threadId, "Review");
     // The controller, not the agent, posts frame-control/verified, and only for the head the agent inspected.
     const recorded = yield* step(
       "record-verdict",
@@ -412,7 +427,7 @@ const shepherdTriage = workflow(
       return yield* stop(`triage failed: ${res.reason.slice(0, 140)}`);
     }
     const out = res.value;
-    if (out.inspectedSha !== payload.headSha) return yield* stop("Triage inspected a different head");
+    if (out.inspectedSha !== payload.headSha) return yield* rejectWrongHead(payload.runId, res.thread.threadId, "Triage");
     const recorded = yield* step(
       "record-triage",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },

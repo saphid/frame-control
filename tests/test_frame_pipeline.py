@@ -1018,6 +1018,21 @@ class ShepherdTest(unittest.TestCase):
         self.tick()
         self.assertEqual(self.load()["approved"], [501])  # never for a PR that changes CI itself
 
+    def test_legacy_notices_neither_hide_new_findings_nor_start_takeover(self):
+        self.sh.cfg["outside"]["takeover"] = True
+        self.outside_pr(984, SHA_A, GREEN)
+        sent = fp.now_ts() - 15 * 86400
+        with self.sh.db() as conn:
+            for suffix in ("pr:gate-failed", "answered"):
+                conn.execute("INSERT INTO notifications(key, kind, body, state, created_at, sent_at) "
+                             "VALUES (?, 'outside', 'old notice', 'sent', ?, ?)",
+                             (f"outside:984:{SHA_A}:{suffix}", sent, sent))
+        self.run_triage(984, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["new finding"])
+        self.assertEqual(self.tick()["actions"], [])
+        self.assertEqual(self.tick()["actions"], [])
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("new finding", self.messages()[0])
+
     def test_takeover_is_off_by_default_and_on_after_a_stall(self):
         self.outside_pr(984, SHA_A, GREEN)
         self.run_triage(984, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"])
