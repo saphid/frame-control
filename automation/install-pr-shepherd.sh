@@ -8,6 +8,16 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${FRAME_SHEPHERD_DIR:-$HOME/.local/share/frame-pr-shepherd}"
 WORKFLOWS_DIR="${T3CODE_WORKFLOWS:-${T3CODE_HOME:-$HOME/.t3}/workflows}"
 
+python3 -B - "$REPO_DIR/automation" "$DEST/config.json" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from frame_pipeline import Refused, Shepherd, load_config
+try:
+    Shepherd(load_config(sys.argv[2]))
+except Refused as exc:
+    sys.exit(str(exc))
+PY
+
 mkdir -p "$DEST/shepherd-prompts" "$WORKFLOWS_DIR"
 cp "$REPO_DIR/automation/frame_pipeline.py" "$DEST/frame_pipeline.py"
 chmod +x "$DEST/frame_pipeline.py"

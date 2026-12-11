@@ -36,6 +36,8 @@ def run(name, status="completed", conclusion="success"):
 GREEN = [run("checks"), run("e2e"), run("draft", conclusion="skipped")]
 FAILED = [run("checks", conclusion="failure"), run("e2e")]
 PENDING = [run("checks", status="in_progress"), run("e2e")]
+ASTRA = {"provider": "codex", "model": "gpt-6.3-astra", "options": {"reasoningEffort": "high"}}
+REVIEW = {"provider": "codex", "models": ["gpt-6.3-astra"], "options": {"reasoningEffort": "high"}}
 
 
 class ShepherdTest(unittest.TestCase):
@@ -75,9 +77,10 @@ class ShepherdTest(unittest.TestCase):
         self.load()
         self.gh_state["prs"][str(num)] = raw_pr(num, sha, **kw)
         self.gh_state["checks"][sha] = checks
-        if verified:
-            self.gh_state["statuses"][sha] = [{"context": "frame-control/verified", "state": "success"}]
         self.save()
+        if verified:
+            self.sh.record_verdict(num, self.verdict(sha))
+            self.load()
 
     def messages(self):
         if not self.t3log.exists():
@@ -116,7 +119,8 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(self.decision(plan, 902), "repair")
         self.assertEqual([a["action"] for a in plan["actions"]], ["dispatch_repair"])
         act = plan["actions"][0]
-        self.assertEqual((act["model"], act["provider"], act["head_sha"]), ("claude-opus-5-5", "claudeAgent", SHA_A))
+        self.assertEqual({key: act[key] for key in ASTRA}, ASTRA)
+        self.assertEqual(act["head_sha"], SHA_A)
         self.assertIn("ci_failed: checks", act["reason"])
         self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"repair #902 @ {SHA_A} attempt 1\n(none)")
         self.sh.record_dispatch(act["run_id"], "wf-1")
@@ -206,7 +210,8 @@ class ShepherdTest(unittest.TestCase):
         plan = self.tick()
         self.assertEqual(self.decision(plan, 907), "review")
         act = plan["actions"][0]
-        self.assertEqual((act["action"], act["model"], act["head_sha"]), ("dispatch_review", "claude-opus-5-5", SHA_A))
+        self.assertEqual((act["action"], act["head_sha"]), ("dispatch_review", SHA_A))
+        self.assertEqual({key: act[key] for key in ASTRA}, ASTRA)
         self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"review #907 @ {SHA_A} round 1")
 
     def test_hold_label_keeps_automation_away(self):
@@ -294,8 +299,69 @@ class ShepherdTest(unittest.TestCase):
 
     # ---- verdicts and the independent review lane ----
     def verdict(self, head, verdict="APPROVED", **kw):
-        return {"headSha": head, "verdict": verdict, "rounds": 3, "models": ["claude-opus-5-5"], "openFindings": 0,
+        return {**REVIEW, "headSha": head, "verdict": verdict, "rounds": 3, "openFindings": 0,
                 "summary": "ok", **kw}
+
+    def test_reject_wrong_policy_before_side_effects(self):
+        for override in ({"provider": "other"}, {"model": "other"}, {"options": {}}, {"options": {"reasoningEffort": "low"}}):
+            with self.assertRaises(fp.Refused):
+                fp.Shepherd({**self.sh.cfg, "model": {**ASTRA, **override}})
+        for override in ({"provider": "other"}, {"models": ["gpt-6.3-astra", "other"]}, {"models": []},
+                         {"models": "gpt-6.3-astra"}, {"options": {}}, {"options": {"reasoningEffort": "low"}}):
+            with self.assertRaises(fp.Refused):
+                self.sh.record_verdict(920, self.verdict(SHA_A, **override))
+            with self.assertRaises(fp.Refused):
+                self.sh.record_triage(920, self.triage(SHA_A, **override))
+        self.assertFalse(self.load().get("calls"))
+
+    def test_legacy_status_and_attempt_do_not_authorize_land_or_block_fresh_review(self):
+        self.sh.cfg["prompts_dir"] = str(ROOT / "automation" / "shepherd-prompts")
+        self.add_pr(920, SHA_A, GREEN)
+        self.gh_state["statuses"][SHA_A] = [{"context": "frame-control/verified", "state": "success",
+                                             "description": "review-loop approved: 1 round, Opus 5.5, no open findings"}]
+        self.save()
+        with self.sh.db() as conn:
+            conn.execute("INSERT INTO runs(id, kind, pr_number, head_sha, state, created_at) VALUES ('old', 'review', 920, ?, 'completed', 1)", (SHA_A,))
+            conn.execute("INSERT INTO verdicts(pr_number, head_sha, verdict, models) VALUES (920, ?, 'APPROVED', ?)", (SHA_A, '["claude-opus-5-5"]'))
+            conn.execute("INSERT INTO verdicts(pr_number, head_sha, verdict, models) VALUES (920, ?, 'APPROVED', ?)", (SHA_B, '["claude-opus-5-5"]'))
+        with self.assertRaises(fp.Refused):
+            self.sh.land(920, SHA_A)
+        self.assertEqual(self.decision(self.sh.tick(dry_run=True), 920), "review")
+        self.assertFalse(self.merge_calls())
+        plan = self.tick()
+        brief = Path(plan["actions"][0]["prompt_path"]).read_text()
+        self.assertIn("PREVIOUSLY REVIEWED HEAD: (none)", brief)
+        self.assertIn("`codex` / `gpt-6.3-astra` with `reasoningEffort: high`", brief)
+        self.finish_review(plan, 920, SHA_A, "APPROVED")
+        self.assertEqual(self.decision(self.tick(), 920), "ready")
+        self.assertIn("codex/gpt-6.3-astra/high", self.load()["statuses"][SHA_A][0]["description"])
+        with self.sh.db() as conn:
+            conn.execute("UPDATE verdicts SET policy = NULL")
+        with self.assertRaises(fp.Refused):
+            self.sh.land(920, SHA_A)
+
+    def test_legacy_triage_cannot_approve_fork_ci(self):
+        self.outside_pr(922, SHA_B, GREEN)
+        self.run_triage(922, SHA_B)
+        self.load()
+        self.gh_state["waiting_runs"] = {SHA_B: [{"id": 1}]}
+        self.save()
+        with self.sh.db() as conn:
+            conn.execute("UPDATE triage SET policy = NULL")
+            conn.execute("UPDATE runs SET policy = NULL")
+        plan = self.tick()
+        self.assertEqual(plan["outside"]["922"]["decision"], "triage")
+        self.assertFalse(self.load().get("approved"))
+        self.assertEqual({key: plan["actions"][0][key] for key in ASTRA}, ASTRA)
+
+    def test_replay_refuses_legacy_model(self):
+        self.add_pr(920, SHA_A, GREEN)
+        plan = self.tick("old")
+        plan["actions"][0]["model"] = "other"
+        with self.sh.db() as conn:
+            conn.execute("UPDATE ticks SET plan_json = ?", (json.dumps(plan),))
+        with self.assertRaises(fp.Refused):
+            self.tick("old")
 
     def test_record_verdict_posts_status_on_exact_head(self):
         self.add_pr(920, SHA_A, GREEN)
@@ -303,7 +369,7 @@ class ShepherdTest(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(self.load()["statuses"][SHA_A][0]["context"], "frame-control/verified")
         self.assertEqual(self.decision(self.tick(), 920), "ready")
-        for bad in (self.verdict(SHA_B), self.verdict(SHA_A, models=["gpt-6.2-sol"]),
+        for bad in (self.verdict(SHA_B), self.verdict(SHA_A, models=["claude-opus-5-5"]),
                     self.verdict(SHA_A, openFindings=1), self.verdict("abc")):
             with self.assertRaises(fp.Refused):
                 self.sh.record_verdict(920, bad)
@@ -650,7 +716,7 @@ class ShepherdTest(unittest.TestCase):
 
     # ---- outside contributors: factory-style triage ----
     def triage(self, head, verdict="APPROVED", **kw):
-        return {"inspectedSha": head, "verdict": verdict, "classification": "bug_fix", "openFindings": 0, "findings": [],
+        return {**REVIEW, "inspectedSha": head, "verdict": verdict, "classification": "bug_fix", "openFindings": 0, "findings": [],
                 "needsDevice": False, "productCall": False, "safeToRunCi": True, "replyDraft": "Thanks!", "summary": "ran tests", **kw}
 
     def outside_pr(self, num, sha, checks, files=("ui/x.py",)):
@@ -951,6 +1017,21 @@ class ShepherdTest(unittest.TestCase):
             self.sh.complete_run(run_id, "completed", "APPROVED")
         self.tick()
         self.assertEqual(self.load()["approved"], [501])  # never for a PR that changes CI itself
+
+    def test_legacy_notices_neither_hide_new_findings_nor_start_takeover(self):
+        self.sh.cfg["outside"]["takeover"] = True
+        self.outside_pr(984, SHA_A, GREEN)
+        sent = fp.now_ts() - 15 * 86400
+        with self.sh.db() as conn:
+            for suffix in ("pr:gate-failed", "answered"):
+                conn.execute("INSERT INTO notifications(key, kind, body, state, created_at, sent_at) "
+                             "VALUES (?, 'outside', 'old notice', 'sent', ?, ?)",
+                             (f"outside:984:{SHA_A}:{suffix}", sent, sent))
+        self.run_triage(984, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["new finding"])
+        self.assertEqual(self.tick()["actions"], [])
+        self.assertEqual(self.tick()["actions"], [])
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("new finding", self.messages()[0])
 
     def test_takeover_is_off_by_default_and_on_after_a_stall(self):
         self.outside_pr(984, SHA_A, GREEN)

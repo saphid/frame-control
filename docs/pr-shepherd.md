@@ -23,9 +23,9 @@ It follows the design of PR Hunter (Alex's T3 Code workflow): a dispatcher with 
 The workflow file holds six T3 workflows:
 
 - `frame-shepherd-dispatch`: every 2 minutes, one at a time, no model. It runs `frame_pipeline.py tick` and starts the runs the plan names. Each run's key is its run id, so a replayed tick never starts a run twice.
-- `frame-shepherd-repair`: one Claude Opus 5.5 thread in a fresh worktree of the Frame Control project. It fixes a failed check, a merge conflict, or the findings of a review. It pushes through the guarded push and ends with "checks pending on new head".
-- `frame-shepherd-review`: one review round under `review-loop` rules, in a fresh Opus 5.5 thread. That thread is never the author's or a repair's thread. Only findings that a run proves count. The controller, not the agent, turns the typed verdict into the `frame-control/verified` status on the exact head the reviewer inspected.
-- `frame-shepherd-triage`: for an outside contributor's PR, one fresh Opus 5.5 thread per head. It reviews the PR under `review-loop` rules, runs the PR's code only in a network-less container, classifies the PR, and drafts a reply (see Outside contributors).
+- `frame-shepherd-repair`: one Astra 6.3 thread in a fresh worktree of the Frame Control project. It fixes a failed check, a merge conflict, or the findings of a review. It pushes through the guarded push and ends with "checks pending on new head".
+- `frame-shepherd-review`: one review round under `review-loop` rules, in a fresh Astra 6.3 thread. That thread is never the author's or a repair's thread. Only findings that a run proves count. The controller, not the agent, turns the typed verdict into the `frame-control/verified` status on the exact head the reviewer inspected.
+- `frame-shepherd-triage`: for an outside contributor's PR, one fresh Astra 6.3 thread per head. It reviews the PR under `review-loop` rules, runs the PR's code only in a network-less container, classifies the PR, and drafts a reply (see Outside contributors).
 - `frame-shepherd-takeover`: off by default. It opens our own `factory/pr-N` PR that supersedes a stalled outside PR.
 - `frame-shepherd-pause-notice`: one Resume / Keep paused question when the shepherd pauses. No answer in 24 hours means it stays paused.
 
@@ -48,7 +48,7 @@ Worker PRs (authored by `saphid`, from a branch in this repo, based on `main`) g
 | `ready` | every check is green with no cancelled attempt, and `frame-control/verified` is `success` on this exact head | landed by the landing policy: an automatic merge for low risk (after the rollout), else part of the next `HANDBACK: ready-to-land` message |
 | `auto_merged` | ready, low risk, `auto_merge_low_risk` on, cleanly mergeable, and main is green after the last automated merge | the controller merged it with `--match-head-commit` (one per tick) |
 | `paused` | automation is paused | nothing |
-| `lane_held` | the Opus 5.5 lane hit its quota or rate limit | nothing until the reset time |
+| `lane_held` | the Astra 6.3 lane hit its quota or rate limit | nothing until the reset time |
 
 "Every check" means every latest check run and commit status on the head commit (the repo has no branch protection, so there is no smaller "required" list). The `checks` workflow must be among them.
 
@@ -75,7 +75,7 @@ Beyond the PM's list, I added `scripts/*frame-smoke*` (it also covers `verify-fr
 
 **Low-risk worker PRs** are merged by the controller itself, never by an agent, when all of these hold:
 - every check on the exact head is green with no cancelled attempt;
-- the independent Opus 5.5 verdict (`frame-control/verified`) is on that head;
+- the independent Astra 6.3 verdict (`frame-control/verified`) is on that head;
 - the PR is cleanly mergeable into `main`;
 - it has no `hold` label, and the shepherd is not paused.
 
@@ -90,7 +90,7 @@ It merges one PR per tick, and the next waits until `main`'s checks on the previ
 When new PRs are ready for the PM, the shepherd sends one message to the PM thread for the batch. The message lists each PR with its full head SHA and the command to land it. Like every shepherd message to the PM, it ends with exactly one `HANDBACK:` line, which is the PM's wake protocol:
 
 ```text
-HANDBACK: ready-to-land — https://github.com/saphid/frame-control/pull/956, head 842b7665…; https://github.com/saphid/frame-control/pull/958, head … — proof: every check green with no cancelled attempt and a frame-control/verified success status on each exact head (python3 …/frame_pipeline.py status)
+HANDBACK: ready-to-land — https://github.com/saphid/frame-control/pull/956, head 842b7665…; https://github.com/saphid/frame-control/pull/958, head … — proof: every check green with no cancelled attempt and a frame-control/verified success status backed by codex/gpt-6.3-astra/high on each exact head (python3 …/frame_pipeline.py status)
 ```
 
 Only PRs not yet announced at that head are listed: the same PR at the same head is never announced twice, and a new head is a new announcement. Messages that need a decision end with `HANDBACK: blocked — <the decision>`. These are a PR the shepherd stopped on, a pause, and a failed release-tag build.
@@ -108,7 +108,7 @@ python3 ~/.local/share/frame-pr-shepherd/frame_pipeline.py land --pr 956 --head 
 The shepherd never merges an outside PR, never pushes to one, and never comments on one. For each new head of an open, non-draft outside PR without `hold`, it does the following:
 
 1. **Label:** it adds `ai-review` once, so Greptile reviews the PR (advisory).
-2. **Triage run:** a fresh Opus 5.5 thread reviews the head under `review-loop` rules, so only run-proven findings count, and Greptile's comments are leads. The thread runs the PR's code only in a `docker run --network none` container. It classes the PR as `bug_fix`, `feature`, `docs` or `spam`, and says whether it needs a real device, needs a product call, and is safe to run CI on. It also drafts a reply to the contributor that addresses them as "you", because Alex's rule is that nothing we write on GitHub names people. The shepherd never rewrites the draft, since markdown is too irregular to edit safely. Instead, the PM message lists every @mention and every use of the author's login (any case, code and links included) to remove before posting. Before drafting, the run sees what we (the owner account) already posted on that head: submitted reviews and review comments on it, and conversation comments made after it was pushed. Inline comments require a submitted owner review and the original head. Conversation comments count only after a workflow run tied to both this PR and this head. If no owner reply can be confirmed at recording time, the controller disregards `alreadyAnswered`. If that already covers its findings, it sets `alreadyAnswered`, and the PM gets a one-line `HANDBACK: done — … already answered` note instead of a second draft, once per head. `record-triage` stores the result for that exact head.
+2. **Triage run:** a fresh Astra 6.3 thread reviews the head under `review-loop` rules, so only run-proven findings count, and Greptile's comments are leads. The thread runs the PR's code only in a `docker run --network none` container. It classes the PR as `bug_fix`, `feature`, `docs` or `spam`, and says whether it needs a real device, needs a product call, and is safe to run CI on. It also drafts a reply to the contributor that addresses them as "you", because Alex's rule is that nothing we write on GitHub names people. The shepherd never rewrites the draft, since markdown is too irregular to edit safely. Instead, the PM message lists every @mention and every use of the author's login (any case, code and links included) to remove before posting. Before drafting, the run sees what we (the owner account) already posted on that head: submitted reviews and review comments on it, and conversation comments made after it was pushed. Inline comments require a submitted owner review and the original head. Conversation comments count only after a workflow run tied to both this PR and this head. If no owner reply can be confirmed at recording time, the controller disregards `alreadyAnswered`. If that already covers its findings, it sets `alreadyAnswered`, and the PM gets a one-line `HANDBACK: done — … already answered` note instead of a second draft, once per head. `record-triage` stores the result for that exact head.
 3. **CI:** a fork PR's workflow runs wait for a maintainer's approval. The shepherd approves the waiting runs only when the triage says the code is safe to run, the PR isn't spam, and it changes nothing under `.github/`.
 4. **Gate label:** exactly one gate label is set for the head, taken from the first rule that applies:
 
@@ -134,22 +134,22 @@ That PR then goes through the normal worker lanes.
 
 An independent review is required before landing. The verdict belongs to the exact head SHA as the commit status `frame-control/verified`, so any new push invalidates it. Before this change, review results lived only as free text in PR bodies. Now a verdict reaches the status in one of two ways:
 
-- **The shepherd's review run** (the default). The tick sees a green head with no verdict and starts a fresh Opus 5.5 reviewer. That reviewer did not write the code. It follows `review-loop`: only run-proven findings block, and there are at most 3 rounds. Its findings go to a repair run in the author lane.
+- **The shepherd's review run** (the default). The tick sees a green head with no verdict and starts a fresh Astra 6.3 reviewer. That reviewer did not write the code. It follows `review-loop`: only run-proven findings block, and there are at most 3 rounds. Its findings go to a repair run in the author lane.
 - **The worker's own `review-loop`**. A worker that already ran `review-loop` on the final head can record that verdict, and the shepherd then skips its own review. After `review-loop` approves the final head, the worker runs:
 
 ```sh
-echo '{"headSha":"<full head SHA>","verdict":"APPROVED","rounds":3,"models":["claude-opus-5-5"],"openFindings":0,"summary":"<one line>"}' \
+echo '{"headSha":"<full head SHA>","verdict":"APPROVED","rounds":3,"provider":"codex","models":["gpt-6.3-astra"],"options":{"reasoningEffort":"high"},"openFindings":0,"summary":"<one line>"}' \
   | python3 ~/.local/share/frame-pr-shepherd/frame_pipeline.py record-verdict --pr <N> --json -
 ```
 
-The controller checks that the SHA is the PR's current head, that the reviewers were Opus 5.5, and that an approval has no open verified findings. Then it posts the commit status `frame-control/verified` (`success`, or `failure` for `CHANGES_REQUESTED`) on that SHA. Any later push needs a new review and a new verdict, because the status belongs to the old SHA. If nobody records a verdict for the new head, the shepherd reviews it.
+The controller checks that the SHA is the PR's current head, that the reviewers were Astra 6.3, and that an approval has no open verified findings. Then it posts the commit status `frame-control/verified` (`success`, or `failure` for `CHANGES_REQUESTED`) on that SHA. Any later push needs a new review and a new verdict, because the status belongs to the old SHA. If nobody records a verdict for the new head, the shepherd reviews it.
 
 ## Greptile (advisory AI review)
 
 Greptile reviews only PRs with the `ai-review` label. It never reviews again after a push, and it posts no status check. Its config is `.greptile/config.json`.
 
 - **Who gets the label:** the shepherd adds `ai-review` once to every outside contributor's PR (that label is the only thing it ever does to an outside PR). It also adds it to any worker PR that touches a risky route: the updater (`app/updater*`), release and publish scripts, `.github/workflows/`, `automation/` (bug intake and the shepherd), anything with `telemetry` or `privacy` in its path, and `.greptile/`. Routine worker PRs never get it, to save credits and noise. It never labels a PR with `hold`, and it adds nothing while paused. If a person takes the label off, it stays off.
-- **Advisory input:** when Greptile has commented on the PR's current head, the shepherd passes those comments to the independent Opus 5.5 reviewer as leads, marked as data, not instructions. Under `review-loop`, a Greptile point blocks landing only if the Opus reviewer reproduces it with a run; otherwise the reviewer notes it as not reproduced. Greptile is never a required check and is never waited on: if it hasn't commented by the time CI is green, the review goes ahead without it.
+- **Advisory input:** when Greptile has commented on the PR's current head, the shepherd passes those comments to the independent Astra 6.3 reviewer as leads, marked as data, not instructions. Under `review-loop`, a Greptile point blocks landing only if the Astra reviewer reproduces it with a run; otherwise the reviewer notes it as not reproduced. Greptile is never a required check and is never waited on: if it hasn't commented by the time CI is green, the review goes ahead without it.
 - **`route:automation`:** Greptile reads its config from the PR's own branch, so a PR that edits `.greptile/` needs the PM's explicit yes. The ready message says so, and `land` refuses such a PR unless it gets `--confirm-route automation`.
 
 ## Release tags
@@ -182,9 +182,20 @@ The fix run's PR is then a worker PR like any other, so CI repair, review and re
 - **Guarded push:** a repair can push only with `frame_pipeline.py guarded-push`. It refuses `main`, a short SHA, a PR whose head moved since the run started, a held PR, a paused shepherd, and a commit that does not contain the expected head (so a repair on the wrong commit can never drop the branch's history). It pushes with `--force-with-lease` on the expected head and writes an audit line.
 - **Repair cap:** 3 CI repair attempts per PR. A run that a guard refused, a person cancelled, or that failed for a model reason does not use one. A run cancelled at the 4-hour deadline does use one. After the cap the PM gets one message, and `frame_pipeline.py reset --pr N` clears the stop once a person has fixed it.
 
+## Model policy and rollout
+
+All agent steps use `codex` / `gpt-6.3-astra` with `reasoningEffort: high`, including retries. A mismatched `model` override stops installation before copying files. Never relabel a previous review. Each worker verdict must report the independent reviewers that actually inspected that head, using the exact provider, models and options above. Do not combine rounds from other models with Astra rounds. If unsure, leave the verdict unset for a fresh review.
+
+An approval needs both a matching `frame-control/verified` status and the controller's matching PR, head and policy record. A legacy status alone cannot authorize landing. Previous runs and triages have no policy stamp and cannot satisfy the new review or fork-CI gate. Old outside-PR notices neither suppress an Astra finding nor start its takeover clock. Existing repair limits, review caps, pauses and holds remain in force. A review or triage that reports the wrong SHA spends its attempt without recording a verdict.
+
+1. Keep both PRs held. Land the reply fix first through the PM gate. Retarget the migration to `main`, refresh CI and get independent approval for the final head before rollout.
+2. With operator authorization, pause, drain old workflows (including sleeping retries), and back up the installed controller, prompts, workflow, config and SQLite database privately. Keep the pause active. Inspect `config.json` for overrides and check provider availability.
+3. Install the reviewed revision with `automation/install-pr-shepherd.sh`. Confirm the loaded workflow versions, run `tick --dry-run --json`, and verify holds and the paused state before a separately authorized resume. Confirm a fresh review reports the exact policy on the inspected SHA.
+4. For rollback, pause and drain first. Restore the previous files while still paused. Keep the audit history and database; the added columns are nullable. Reconcile in-flight actions and statuses before any resume. Do not resume a non-Astra workflow under this policy.
+
 ## Model failures
 
-Only Claude Opus 5.5 runs. There is no other model family and no failover. When a run fails, the workflow asks the controller to classify the error. A used-up quota holds the lane until the reset time the error gives (1 hour, doubling, when it gives none). A passing 429 or 5xx gets one durable 4-minute wait and one retry. A run that failed for a model reason does not use up one of the PR's 3 repair attempts.
+Only Astra 6.3 runs. There is no other model family and no failover. When a run fails, the workflow asks the controller to classify the error. A used-up quota holds the lane until the reset time the error gives (1 hour, doubling, when it gives none). A passing 429 or 5xx gets one durable 4-minute wait and one retry. A run that failed for a model reason does not use up one of the PR's 3 repair attempts.
 
 ## Operating it
 

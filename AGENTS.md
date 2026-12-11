@@ -12,10 +12,10 @@ From another authorized fleet host use SSH to lxso2 and the same command. Do not
 
 # Pull requests and the PR shepherd
 
-Open the PR and stop: do not wait on CI. The PR shepherd on lxso2 reads the checks every 2 minutes. When they fail, it starts a short repair run. When they pass, it starts an independent Opus 5.5 review of the head. Then the controller merges a low-risk PR itself, or hands a risky one to the PM (see the route map in `docs/pr-shepherd.md`). No agent merges, you included. If your own `review-loop` already approved the final head, record that verdict, and the shepherd skips its review (see `docs/pr-shepherd.md`):
+Open the PR and stop: do not wait on CI. The PR shepherd on lxso2 reads the checks every 2 minutes. When they fail, it starts a short repair run. When they pass, it starts an independent Astra 6.3 review of the head. Then the controller merges a low-risk PR itself, or hands a risky one to the PM (see the route map in `docs/pr-shepherd.md`). No agent merges, you included. If a fresh independent `review-loop` reviewer using only `codex` / `gpt-6.3-astra` with `reasoningEffort: high` approved the final head, record that verdict, and the shepherd skips its review (see `docs/pr-shepherd.md`):
 
 ```sh
-echo '{"headSha":"<full head SHA>","verdict":"APPROVED","rounds":3,"models":["claude-opus-5-5"],"openFindings":0,"summary":"<one line>"}' \
+echo '{"headSha":"<full head SHA>","verdict":"APPROVED","rounds":3,"provider":"codex","models":["gpt-6.3-astra"],"options":{"reasoningEffort":"high"},"openFindings":0,"summary":"<one line>"}' \
   | python3 ~/.local/share/frame-pr-shepherd/frame_pipeline.py record-verdict --pr <N> --json -
 ```
 

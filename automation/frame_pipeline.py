@@ -35,6 +35,9 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 HOME = Path.home()
+ASTRA = {"provider": "codex", "model": "gpt-6.3-astra", "options": {"reasoningEffort": "high"}}
+APPROVED_MODELS = frozenset([ASTRA["model"]])
+POLICY = f"{ASTRA['provider']}/{ASTRA['model']}/{ASTRA['options']['reasoningEffort']}"
 DEFAULT_CONFIG: Dict[str, Any] = {
     "repo": "saphid/frame-control",
     "author": "saphid",
@@ -46,8 +49,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pm_thread": "mcp:launch:c405909b75b53ea7a85bc3697d2923ad749ae8856c59a4c0717d6dc12264b8a4",
     "t3_project": "74cd7f55-05d4-49bd-8d6d-8719bad00083",
     "controller_path": str(Path(__file__).resolve()),
-    # Opus 5.5 only (Alex's rule). One model, no other families, no failover.
-    "model": {"provider": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "high"}},
+    "model": ASTRA,
     "hold_label": "hold",
     "verified_context": "frame-control/verified",
     "required_checks": ["checks"],
@@ -73,7 +75,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Stage 4 (issue → fix run → PR). Off: see Shepherd._plan_issues for the contract.
     "fix_lane": {"enabled": False, "label": "agent:fix", "route_prefix": "route:"},
     # Greptile is an advisory AI reviewer. It reviews only PRs with this label, posts no status check,
-    # and is never waited on. Its comments on the current head go to the Opus reviewer as leads.
+    # and is never waited on. Its comments on the current head go to the Astra reviewer as leads.
     # Risky-route PRs (ROUTE_RISKY) and outside contributors' PRs get this label.
     "ai_review": {"label": "ai-review", "bot_login_contains": "greptile"},
     # Greptile reads its config from the PR's own branch, so a PR that edits it needs the PM's explicit
@@ -119,6 +121,10 @@ ROUTE_LOW = [
 ]
 OUTSIDE_KINDS = ("triage", "takeover")
 GATE_LABELS = ["pr:ready", "pr:needs-verification", "pr:gate-failed", "pr:needs-maintainer"]
+
+
+def outside_notice_key(number: int, head: str, gate: str) -> str:
+    return f"outside:{number}:{head}:{POLICY}:{gate}"
 
 
 def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route: str, ci_missing: bool,
@@ -183,7 +189,6 @@ REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 REVERT_PR_RE = re.compile(r'^Revert "[^\n]*\(#(\d+)\)', re.M)
 RESET_IN_RE = re.compile(r"(?:resets?|try again|retry)\s+in\s+((?:\d+\s*[dhms]\w*\s*)+)", re.I)
 RESET_AT_RE = re.compile(r"resets?\s+at\s+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d)?)", re.I)
-APPROVED_MODELS = {"claude-opus-5-5"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -424,7 +429,7 @@ def ready_message(ready: List[Dict[str, Any]], controller: str) -> str:
                                                            f" ({'low' if p.get('route') == 'low' else 'risky'})")
                     for p in ready)
     lines.append(f"HANDBACK: ready-to-land — {one_line(prs)} — proof: every check green with no cancelled attempt and a "
-                 f"frame-control/verified success status on each exact head (python3 {controller} status)")
+                 f"frame-control/verified success status backed by {POLICY} on each exact head (python3 {controller} status)")
     return "\n".join(lines)
 
 
@@ -462,8 +467,19 @@ class Refused(Exception):
     pass
 
 
+def require_review_policy(data: Dict[str, Any]) -> List[str]:
+    models = data.get("models")
+    if (data.get("provider") != ASTRA["provider"] or data.get("options") != ASTRA["options"]
+            or not isinstance(models, list) or not models
+            or any(not isinstance(model, str) or model not in APPROVED_MODELS for model in models)):
+        raise Refused(f"review evidence must specify {POLICY} only")
+    return models
+
+
 class Shepherd:
     def __init__(self, cfg: Dict[str, Any]):
+        if cfg.get("model") != ASTRA:
+            raise Refused(f"model override refused: expected {POLICY}")
         self.cfg = cfg
         self.repo = cfg["repo"]
         self.state_dir = Path(cfg["state_dir"]).expanduser()
@@ -478,6 +494,9 @@ class Shepherd:
         conn.row_factory = sqlite3.Row
         try:
             conn.executescript(SCHEMA)
+            for table in ("runs", "verdicts", "triage"):
+                if "policy" not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN policy TEXT")
             if "already_answered" not in {r["name"] for r in conn.execute("PRAGMA table_info(triage)")}:
                 conn.execute("ALTER TABLE triage ADD COLUMN already_answered INTEGER NOT NULL DEFAULT 0")
             yield conn
@@ -549,7 +568,7 @@ class Shepherd:
             "merge_commit_sha": raw.get("merge_commit_sha") or "", "_raw": raw,
         }
 
-    def head_checks(self, sha: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    def head_checks(self, sha: str, pr_number: Optional[int] = None) -> Tuple[Dict[str, Any], Optional[str]]:
         runs: List[Dict[str, Any]] = []
         for page in range(1, 6):
             data = self.gh_json(f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100&page={page}") or {}
@@ -560,7 +579,19 @@ class Shepherd:
         combined = self.gh_json(f"repos/{self.repo}/commits/{sha}/status?per_page=100") or {}
         statuses = combined.get("statuses") or []
         ctx = self.cfg["verified_context"]
-        verified = next((s.get("state") for s in statuses if s.get("context") == ctx), None)
+        status = next((item for item in statuses if item.get("context") == ctx), {})
+        verified = None
+        if pr_number is not None and str(status.get("description")).startswith(POLICY + ": "):
+            with self.db() as conn:
+                evidence = conn.execute("SELECT verdict, models, open_findings, rounds FROM verdicts "
+                                        "WHERE pr_number = ? AND head_sha = ? AND policy = ?",
+                                        (pr_number, sha, POLICY)).fetchone()
+            if (evidence and status.get("state") == "success" and evidence["verdict"] == "APPROVED"
+                    and evidence["open_findings"] == 0 and (evidence["rounds"] or 0) >= 1
+                    and set(json.loads(evidence["models"] or "[]")) == APPROVED_MODELS):
+                verified = "success"
+            elif evidence and status.get("state") == "failure" and evidence["verdict"] == "CHANGES_REQUESTED":
+                verified = "failure"
         return summarize_checks(runs, statuses, self.cfg["required_checks"], [ctx]), verified
 
     def pr_files(self, number: int, changed: Optional[int] = None) -> List[str]:
@@ -716,7 +747,11 @@ class Shepherd:
             if replay_key:
                 row = conn.execute("SELECT plan_json FROM ticks WHERE replay_key = ?", (replay_key,)).fetchone()
                 if row:
-                    return {**json.loads(row["plan_json"]), "replayed": True}
+                    saved = json.loads(row["plan_json"])
+                    for action in saved["actions"]:
+                        if action["action"].startswith("dispatch_") and any(action.get(key) != value for key, value in ASTRA.items()):
+                            raise Refused("cannot replay a dispatch for a different model policy")
+                    return {**saved, "replayed": True}
             now = now_ts()
             plan: Dict[str, Any] = {"tick_at": iso(now), "actions": [], "blocked_reasons": [], "decisions": {},
                                     "notified": [], "main_sha": "", "releases": {}}
@@ -784,7 +819,7 @@ class Shepherd:
                 continue
             pr = self.pr_detail(int(raw["number"]))
             if pr["head_sha"]:
-                checks, verified = self.head_checks(pr["head_sha"])
+                checks, verified = self.head_checks(pr["head_sha"], pr["number"])
             else:
                 checks, verified = {"state": "pending", "pending": [], "failed": [], "cancelled": [], "missing": ["head"]}, None
             files = self.pr_files(pr["number"], pr["_raw"].get("changed_files"))
@@ -830,8 +865,9 @@ class Shepherd:
                         "SELECT new_head FROM runs WHERE pr_number = ? AND kind = 'repair' AND new_head IS NOT NULL", (num,))},
                     "review_rounds": conn.execute("SELECT COUNT(*) AS c FROM runs WHERE pr_number = ? AND kind = 'review' "
                                                   "AND counted = 1 AND verdict = 'CHANGES_REQUESTED'", (num,)).fetchone()["c"],
-                    "review_tried": q("SELECT 1 FROM runs WHERE pr_number = ? AND head_sha = ? AND kind = 'review' "
-                                      "AND counted = 1 AND state IN ('completed', 'failed', 'cancelled')"),
+                    "review_tried": conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND head_sha = ? AND kind = 'review' "
+                                                 "AND counted = 1 AND state IN ('completed', 'failed', 'cancelled') AND policy = ?",
+                                                 (num, head, POLICY)).fetchone() is not None,
                     "findings_repair_tried": q("SELECT 1 FROM runs WHERE pr_number = ? AND head_sha = ? AND kind = 'repair' "
                                                "AND counted = 1 AND reason = 'review_findings'"),
                 }
@@ -941,7 +977,7 @@ class Shepherd:
     def _plan_outside(self, conn: sqlite3.Connection, plan: Dict[str, Any], now: int, dry_run: bool,
                       raws: List[Dict[str, Any]]) -> None:
         """Julius's-factory-style triage for outside contributors' PRs. Never merges and never pushes to
-        them: one independent Opus review per head (run-proven findings only), CI approval once the review
+        them: one independent Astra review per head (run-proven findings only), CI approval once the review
         says it is safe, a gate label, and a reply draft for the PM, who posts it."""
         oc = self.cfg["outside"]
         if not oc["enabled"]:
@@ -967,12 +1003,12 @@ class Shepherd:
             waiting = [r for r in (self.gh_json(f"repos/{self.repo}/actions/runs?head_sha={head}&status=action_required&per_page=50")
                                    or {}).get("workflow_runs") or []]
             ci_missing = checks["state"] == "pending" and not checks["pending"] and not waiting
-            t = conn.execute("SELECT * FROM triage WHERE pr_number = ? AND head_sha = ?", (num, head)).fetchone()
+            t = conn.execute("SELECT * FROM triage WHERE pr_number = ? AND head_sha = ? AND policy = ?", (num, head, POLICY)).fetchone()
             tri = dict(t) if t else None
             active = conn.execute("SELECT id FROM runs WHERE pr_number = ? AND kind IN ('triage', 'takeover') "
                                   "AND state IN ('reserved', 'running')", (num,)).fetchone()
             tried = conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND head_sha = ? AND kind = 'triage' AND counted = 1 "
-                                 "AND state IN ('completed', 'failed', 'cancelled')", (num, head)).fetchone()
+                                 "AND state IN ('completed', 'failed', 'cancelled') AND policy = ?", (num, head, POLICY)).fetchone()
             ci_ok = bool(tri and tri["safe_to_run_ci"] and tri["classification"] != "spam"
                          and not any(f.startswith(".github/") for f in files))
             ci_held = "" if (ci_ok or not waiting or not tri) else (
@@ -1025,13 +1061,13 @@ class Shepherd:
         """One message per (PR, head, gate) with the reply draft. The PM posts it; the shepherd never comments."""
         num, head = pr["number"], pr["head_sha"]
         if tri and tri.get("already_answered") and gate != "pr:ready":
-            self.notify(conn, f"outside:{num}:{head}:answered", "outside",  # once per head, whatever the gate
+            self.notify(conn, outside_notice_key(num, head, "answered"), "outside",
                         f"HANDBACK: done — {pr['url']} already answered: our reply on head {head[:12]} covers the "
                         f"review findings; no new draft (gate now {gate})")
             return
         lines = [f"Outside PR #{num} {pr['title'][:80]} (head {head}): {gate}, because {why}."]
         if tri:
-            lines.append(f"Class: {tri['classification']}. Review: {tri['verdict']}; {tri['summary'][:300]}")
+            lines.append(f"Class: {tri['classification']}. Review: {tri['verdict']} ({POLICY}); {tri['summary'][:300]}")
             lines += [f"- finding: {f}" for f in json.loads(tri["findings"] or "[]")[:8]]
             lines += ["Reply draft for the contributor (post it yourself after review):", tri["reply_draft"] or "(none)"]
             names = names_in(tri["reply_draft"] or "", pr["author"])
@@ -1044,13 +1080,13 @@ class Shepherd:
                          f"independent review approved (python3 {self.cfg['controller_path']} status)")
         else:
             lines.append(f"HANDBACK: blocked — review and post the reply draft for {pr['url']} ({gate}: {one_line(why)})")
-        self.notify(conn, f"outside:{num}:{head}:{gate}", "outside", "\n".join(lines))
+        self.notify(conn, outside_notice_key(num, head, gate), "outside", "\n".join(lines))
 
     def _maybe_takeover(self, conn: sqlite3.Connection, plan: Dict[str, Any], pr: Dict[str, Any], tri: Dict[str, Any], now: int) -> None:
         """Supersede a sensible PR whose contributor has not answered a requested change for N days."""
         num, head = pr["number"], pr["head_sha"]
         asked = conn.execute("SELECT MIN(sent_at) AS sent_at FROM notifications WHERE key IN (?, ?) AND state = 'sent'",
-                             (f"outside:{num}:{head}:pr:gate-failed", f"outside:{num}:{head}:answered")).fetchone()
+                             (outside_notice_key(num, head, "pr:gate-failed"), outside_notice_key(num, head, "answered"))).fetchone()
         asked = asked if asked and asked["sent_at"] else None
         if not asked or conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND kind = 'takeover' AND counted = 1", (num,)).fetchone():
             return
@@ -1147,15 +1183,17 @@ class Shepherd:
             if not conn.execute("SELECT 1 FROM prs WHERE number = ?", (num,)).fetchone():
                 conn.execute("INSERT INTO prs(number, repairs) VALUES (?, 1)", (num,))
         attempts = (conn.execute("SELECT repairs FROM prs WHERE number = ?", (num,)).fetchone() or {"repairs": 0})["repairs"]
-        last = conn.execute("SELECT head_sha, findings FROM verdicts WHERE pr_number = ? ORDER BY recorded_at DESC LIMIT 1", (num,)).fetchone()
-        here = conn.execute("SELECT findings, summary FROM verdicts WHERE pr_number = ? AND head_sha = ?", (num, pr["head_sha"])).fetchone()
+        last = conn.execute("SELECT head_sha, findings FROM verdicts WHERE pr_number = ? AND policy = ? AND head_sha != ? "
+                            "ORDER BY recorded_at DESC LIMIT 1", (num, POLICY, pr["head_sha"])).fetchone()
+        here = conn.execute("SELECT findings, summary FROM verdicts WHERE pr_number = ? AND head_sha = ? AND policy = ?",
+                            (num, pr["head_sha"], POLICY)).fetchone()
         findings = json.loads(here["findings"] or "[]") if here else []
         if here and not findings:
             findings = [here["summary"] or "(the review gave no detail)"]
         rounds = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE pr_number = ? AND kind = 'review' AND counted = 1 "
                               "AND verdict = 'CHANGES_REQUESTED'", (num,)).fetchone()["c"]
-        conn.execute("INSERT INTO runs(id, kind, pr_number, head_sha, reason, state, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', ?)",
-                     (run_id, kind, num, pr["head_sha"], reason, now))
+        conn.execute("INSERT INTO runs(id, kind, pr_number, head_sha, reason, state, created_at, policy) VALUES (?, ?, ?, ?, ?, 'reserved', ?, ?)",
+                     (run_id, kind, num, pr["head_sha"], reason, now, POLICY))
         run_dir = self.state_dir / "runs" / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         tpl = (Path(self.cfg["prompts_dir"]) / f"{kind}.md").read_text(encoding="utf-8")
@@ -1173,12 +1211,11 @@ class Shepherd:
         for k, v in values.items():
             tpl = tpl.replace("{" + k + "}", v)
         (run_dir / "brief.md").write_text(tpl, encoding="utf-8")
-        m = self.cfg["model"]
-        self.audit("reserve", run=run_id, kind=kind, pr=num, head=pr["head_sha"])
+        self.audit("reserve", run=run_id, kind=kind, pr=num, head=pr["head_sha"], policy=POLICY)
         return {"action": f"dispatch_{kind}", "run_id": run_id, "pr_number": num, "pr_url": pr["url"],
                 "pr_title": pr["title"], "branch": pr["branch"], "head_sha": pr["head_sha"], "reason": reason,
                 "prompt_path": str(run_dir / "brief.md"), "project": self.cfg["t3_project"],
-                "provider": m["provider"], "model": m["model"], "options": m.get("options", {})}
+                **ASTRA}
 
     # ---- run state machine ----
     def guard(self, pr_number: int, expected_head: str = "", outside: bool = False) -> Dict[str, Any]:
@@ -1295,15 +1332,13 @@ class Shepherd:
         head = str(data.get("headSha") or "")
         verdict = str(data.get("verdict") or "")
         rounds = int(data.get("rounds") or 0)
-        models = [str(m) for m in data.get("models") or []]
+        models = require_review_policy(data)
         open_findings = int(data.get("openFindings") or 0)
         if not SHA_RE.match(head):
             raise Refused("headSha must be a full 40-character SHA")
         if verdict not in ("APPROVED", "CHANGES_REQUESTED"):
             raise Refused("verdict must be APPROVED or CHANGES_REQUESTED")
-        if not models or not set(models) <= APPROVED_MODELS:
-            raise Refused(f"models must be Opus 5.5 reviewers only ({', '.join(sorted(APPROVED_MODELS))})")
-        if verdict == "APPROVED" and (open_findings or rounds < 1):
+        if verdict == "APPROVED" and (open_findings or data.get("findings") or rounds < 1):
             raise Refused("APPROVED needs at least one round and zero open verified findings")
         pr = self.pr_detail(pr_number)  # recording is allowed while paused or held; a moved head is not
         if pr["state"] != "open" or pr["author"] != self.cfg["author"] or pr["head_repo"].lower() != self.repo.lower():
@@ -1311,22 +1346,23 @@ class Shepherd:
         if pr["head_sha"] != head:
             raise Refused(f"head_moved: verdict is for {head[:12]}, PR head is {pr['head_sha'][:12]}")
         if verdict == "APPROVED":
-            desc = f"review-loop approved: {rounds} round{'s' if rounds != 1 else ''}, Opus 5.5, no open findings"
+            desc = f"{POLICY}: review-loop approved, {rounds} round{'s' if rounds != 1 else ''}, no open findings"
         else:
-            desc = f"review-loop requests changes: {open_findings} open verified finding(s)"
+            desc = f"{POLICY}: review-loop requests changes, {open_findings} open verified finding(s)"
         self.post_status(head, "success" if verdict == "APPROVED" else "failure", desc)
         with self.db() as conn:
             findings = [f[:600] for f in data.get("findings") or [] if real_text(f)][:20]
             conn.execute("INSERT OR REPLACE INTO verdicts(pr_number, head_sha, verdict, rounds, models, open_findings, "
-                         "summary, findings, source, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         "summary, findings, source, recorded_at, policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (pr_number, head, verdict, rounds, json.dumps(models), open_findings,
-                          str(data.get("summary") or "")[:1000], json.dumps(findings), source, now_ts()))
-        self.audit("verdict", pr=pr_number, head=head, verdict=verdict, source=source)
+                          str(data.get("summary") or "")[:1000], json.dumps(findings), source, now_ts(), POLICY))
+        self.audit("verdict", pr=pr_number, head=head, verdict=verdict, source=source, policy=POLICY)
         return {"ok": True, "pr": pr_number, "head": head, "status": desc}
 
     # ---- outside PRs: triage verdicts and takeover pushes ----
     def record_triage(self, pr_number: int, data: Dict[str, Any]) -> Dict[str, Any]:
         """Store the typed triage of an outside PR, for the exact head the reviewer inspected."""
+        require_review_policy(data)
         head = str(data.get("inspectedSha") or "")
         verdict = str(data.get("verdict") or "")
         cls = str(data.get("classification") or "")
@@ -1348,13 +1384,13 @@ class Shepherd:
         with self.db() as conn:
             draft = str(data.get("replyDraft") or "")[:4000]
             conn.execute("INSERT OR REPLACE INTO triage(pr_number, head_sha, classification, verdict, open_findings, findings, "
-                         "needs_device, product_call, safe_to_run_ci, reply_draft, summary, recorded_at, already_answered) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         "needs_device, product_call, safe_to_run_ci, reply_draft, summary, recorded_at, already_answered, policy) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (pr_number, head, cls, verdict, max(len(findings), int(data.get("openFindings") or 0)),
                           json.dumps(findings), int(bool(data.get("needsDevice"))), int(bool(data.get("productCall"))),
                           int(bool(data.get("safeToRunCi"))), draft, str(data.get("summary") or "")[:1000],
-                          now_ts(), int(answered)))
-        self.audit("triage", pr=pr_number, head=head, verdict=verdict, classification=cls)
+                          now_ts(), int(answered), POLICY))
+        self.audit("triage", pr=pr_number, head=head, verdict=verdict, classification=cls, policy=POLICY)
         return {"ok": True, "pr": pr_number, "head": head}
 
     def takeover_push(self, pr_number: int, worktree: str) -> Dict[str, Any]:
@@ -1386,7 +1422,7 @@ class Shepherd:
         pr = g["pr"]
         if pr["draft"] or pr["base"] != self.cfg["base_branch"]:
             raise Refused("draft or wrong base branch")
-        checks, verified = self.head_checks(head)
+        checks, verified = self.head_checks(head, pr_number)
         if checks["state"] != "green":
             raise Refused(f"checks are {checks['state']}: {', '.join((checks['failed'] + checks['cancelled'] + checks['pending'])[:5])}")
         if verified != "success":
@@ -1484,7 +1520,7 @@ class Shepherd:
             "repair_failure_streak": self.get_control(conn, "repair_failure_streak", 0),
             "prs": [dict(r) for r in conn.execute("SELECT number, head_sha, decision, detail, repairs, stopped FROM prs ORDER BY number")],
             "live_runs": [dict(r) for r in conn.execute("SELECT id, kind, pr_number, state FROM runs WHERE state IN ('reserved', 'running')")],
-            "recent_runs": [dict(r) for r in conn.execute("SELECT id, state, verdict, detail FROM runs ORDER BY created_at DESC LIMIT 10")],
+            "recent_runs": [dict(r) for r in conn.execute("SELECT id, state, verdict, detail, policy FROM runs ORDER BY created_at DESC LIMIT 10")],
             "lane": [dict(r) for r in conn.execute("SELECT model, circuit, until, last_class FROM provider_health")],
         }
 
@@ -1561,8 +1597,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--pr", type=int, required=True)
     sub.add_parser("status")
     args = ap.parse_args(argv)
-    sh = Shepherd(load_config(args.config))
     try:
+        sh = Shepherd(load_config(args.config))
         if args.cmd == "init":
             with sh.db() as conn:
                 sh.write_status(conn)
