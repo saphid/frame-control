@@ -190,6 +190,16 @@ test("spoken words never push the field past its maxlength", async () => {
   await emoji.v.start(); await emoji.v.stop();
   assert.equal(emoji.field.value, "x".repeat(4990) + " Hello th");
   assert.equal(emoji.field.value.isWellFormed(), true);
+  // A flag is two code points: kept whole or not at all.
+  const flag = setup({ value: "x".repeat(4990), words: "Hello 🇦🇺 mate" });
+  flag.field.maxLength = 5000;
+  await flag.v.start(); await flag.v.stop();
+  assert.equal(flag.field.value, "x".repeat(4990) + " Hello ");
+  // Nothing fits: the field is left exactly as it was (no stray space).
+  const none = setup({ value: "x".repeat(4998), words: "😀 sounds great" });
+  none.field.maxLength = 5000;
+  await none.v.start(); await none.v.stop();
+  assert.equal(none.field.value, "x".repeat(4998));
   const full = setup({ value: "x".repeat(5000) });
   full.field.maxLength = 5000;
   await full.v.start(); await full.v.stop();

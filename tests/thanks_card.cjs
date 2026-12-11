@@ -146,6 +146,25 @@ test("an ask that comes up while it waits (the contact prompt) takes the visit",
   assert.equal(t.preferences.saved.thanksCardShown, undefined, "still due for a later visit");
 });
 
+test("it claims the visit before saving, so a prompt checking meanwhile stands back", async () => {
+  let release, claimed = false, claimedBeforeSave = null;
+  const document = makeDom();
+  const saved = { activeDays: "4", lastActiveDay: "2026-12-10" };
+  const preferences = {
+    async read() { return { ...saved }; },
+    async write(key, value) {
+      if (key === "thanksCardShown") { claimedBeforeSave = claimed; await new Promise(r => { release = r; }); }
+      saved[key] = value;
+      return true;
+    },
+  };
+  const card = Thanks.mount({ document, preferences, today: () => "2026-12-11", send: async () => ({}), onClaim: () => { claimed = true; } });
+  await tick(); await tick(); await tick();
+  assert.equal(claimedBeforeSave, true, "a contact prompt checking now sees the visit taken");
+  release();
+  assert.equal(await card.decided, true);
+});
+
 test("it waits for the first-run checks and for the Setup Wizard or notices to close", async () => {
   let release;
   const ready = new Promise(resolve => { release = resolve; });
@@ -267,7 +286,7 @@ test("the page wires it on the desktop app with the voice button, the later rout
   assert.match(html, /<b id="thanksTitle">Thanks for using Frame Control!<\/b> <span id="thanksAsk">I'd love to hear what you'd like to see or improve\.<\/span>/);
   assert.match(html, /<textarea id="thanksText"[^>]* aria-labelledby="thanksAsk"/, "the field is named by what to write");
   assert.match(html, /onVisible: fn => window\.addEventListener\("focus", fn\)/, "visibilitychange never fires with backgroundThrottling off");
-  assert.match(html, /onShow: \(\) => \{\n      oneOffCardShown = true;/);
+  assert.match(html, /onClaim: \(\) => \{ oneOffCardShown = true; \},/);
   assert.match(html, /Or later: <button type="button" class="linkish" data-report>Help → Report a Problem…<\/button>/);
   assert.ok(html.includes('href="https://framecontrol.fun/feedback/"'));
   assert.match(html, /never sent anywhere\. The first time, it downloads a 44 MB speech model from Hugging Face\./);

@@ -80,6 +80,20 @@
       if (s.status !== 'ready') throw new Error(s.error || "Couldn't get the speech model.");
     }
 
+    // As much of text as fits in room UTF-16 units, cut between whole characters as people
+    // see them: never half an emoji (a lone surrogate gets the report refused) or a flag.
+    function fitWhole(text, room) {
+      let out = '';
+      const parts = typeof Intl === 'object' && Intl.Segmenter
+        ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), g => g.segment)
+        : Array.from(text);
+      for (const part of parts) {
+        if (out.length + part.length > room) break;
+        out += part;
+      }
+      return out;
+    }
+
     // Adds the words at the cursor, within the field's maxlength (setting .value skips it).
     // Returns false when only part of it, or nothing, fitted.
     function insert(text) {
@@ -90,9 +104,8 @@
       const room = max - before.length - after.length - lead.length;
       if (room <= 0) return false;
       const fits = text.length <= room;
-      let added = fits ? text : text.slice(0, room);
-      // Never half a character (an emoji is two UTF-16 units): the report would be refused.
-      if (!fits && /[\uD800-\uDBFF]$/.test(added)) added = added.slice(0, -1);
+      const added = fits ? text : fitWhole(text, room);
+      if (!added) return false;
       field.value = before + lead + added + after;
       const at = (before + lead + added).length;
       field.selectionStart = field.selectionEnd = at;

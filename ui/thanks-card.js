@@ -37,6 +37,7 @@
 
   // askedElsewhere(): resolves true when another card or prompt had this visit's ask.
   // ready, blocked, onChange: as ui/community-card.js. send(text) posts the answer.
+  // onClaim(): called once it has taken this visit's ask, just before it saves and shows.
   // onVisible(fn): calls fn when the window is brought back (to count a new day then).
   function mount({
     document,
@@ -49,6 +50,7 @@
     onVisible = () => {},
     send,
     onShow = () => {},
+    onClaim = () => {},
     onHide = () => {},
     onSent = () => {},
   }) {
@@ -92,6 +94,7 @@
       await Community.whenClear(blocked, onChange);
       // Again after waiting: another ask (the contact prompt) may have come up meanwhile.
       if (state.shown || await askedElsewhere()) return false;
+      onClaim();  // this visit's ask is taken from here on, even while "shown" is being saved
       // Saved before it shows: if saving fails, it never shows (so it can't repeat).
       try {
         if (await preferences.write('thanksCardShown', '1') !== true) return false;

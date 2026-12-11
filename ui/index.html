@@ -3461,7 +3461,7 @@ async function loadContact() {
 let resolveCommunityShown;
 const communityShown = new Promise(resolve => { resolveCommunityShown = resolve; });
 let contactPromptShown = false;  // this visit: then the thank-you card waits for another one
-let oneOffCardShown = false;  // the thank-you card showed later in this visit (a new day while it ran)
+let oneOffCardShown = false;  // the thank-you card took this visit's ask (even later in it, on a new day)
 // One time only, only once the Frame has connected, and never in a visit that showed the privacy
 // notice (two asks in a row is nagging): checked at load and whenever the Frame connects.
 async function checkContactPrompt() {
@@ -4130,8 +4130,8 @@ try {
     // backgroundThrottling off (app/main.js) the page never becomes hidden.
     onVisible: fn => window.addEventListener("focus", fn),
     send: text => FrameThanksCard.sendReport(api, text),
+    onClaim: () => { oneOffCardShown = true; },
     onShow: () => {
-      oneOffCardShown = true;
       if (voice || !window.frameApp.voice || typeof AudioWorkletNode === "undefined" || typeof WebAssembly === "undefined") return;
       $("thanksMic").hidden = $("thanksMicNote").hidden = false;
       voice = FrameVoiceInput.mount({
