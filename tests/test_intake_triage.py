@@ -969,6 +969,27 @@ class Output(Base):
             q('SELECT 1')
         self.assertNotIn('phx_synthetic', str(e.exception))
 
+    def test_round7_a_person_puts_agent_fix_back_after_triage_took_it_off(self):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        gh._issues = [dict(issue, labels=['bug', 'agent:fix', 'route:ui'])]
+        tri.main(['--config', str(self.write_cfg()), 'dismiss', self.by_title('Keyboard')['id']])
+        self.run_triage(gh, ScriptedJudge({}))                      # takes its own agent:fix off
+        n = len(gh.writes)
+        for _ in range(2):                                         # a person puts it back
+            self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes[n:], [])
+
+    def test_round7_a_failed_issue_read_only_fails_github(self):
+        class Broken(FakeGitHub):
+            def issues(self, state='open'):
+                raise subprocess.TimeoutExpired('gh', 180)
+        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
+        self.run_triage(Broken(), ScriptedJudge({'wifi': {'evidence': 'missing-steps'}}))
+        self.assertIn('GitHub issues (failed (TimeoutExpired))', self.sent[-1])
+        self.assertEqual(self.by_title('Wifi')['status'], 'needs-info')
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -1037,6 +1058,8 @@ class Guard(unittest.TestCase):
                            ('SteamVR version is 1.2.3', ''), ('Steam Link app on 1.3.9', ''),
                            ('my Quest firmware version is 1.0.3, Windows 11', ''), ('the app is on 0.5.0', '0.5.0'),
                            ('my current app version is 0.4.8', '0.4.8'),
+                           ('SteamVR, version 1.2.3', ''), ('Using Steam Link, version is 1.3.9', ''),
+                           ('my virtual desktop is on 1.33.4', ''), ('I updated SteamVR and now it is on 1.0.3', ''),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),

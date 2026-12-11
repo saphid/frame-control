@@ -98,6 +98,7 @@ LABEL_WORDS = {'version', 'ver', 'v', 'app', 'release', 'the', 'my', 'current', 
 PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
 # What may come before "version N" when the version is ours: nothing, or a joining word.
 JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
+SUBJECTS = {'i', 'we', 'fc', 'app', 'control', 'still', 'now', 'currently', 'and', 'but', 'also'}
 # Lower-case subjects that are never Frame Control ("headset firmware on 1.0.3").
 OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'bios', 'os', 'sdk', 'api', 'plugin',
                 'mod', 'game', 'client', 'proton', 'mesa', 'link', 'headset', 'steam', 'steamvr', 'python', 'node',
@@ -113,7 +114,7 @@ def _ours(text, m):
     ("Steam Link on 1.3.9", "SteamVR on 1.0.4"); and nothing after it names another product
     ("1.0.2 of ALVR")."""
     line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-    clause = re.split(r'[.!?;(,]\s', line)[-1]
+    clause = re.split(r'[.!?;(]\s', line)[-1]   # not at commas: "SteamVR, version 1.2.3" is SteamVR's
     if '|' in clause:
         return False
     words = re.findall(r"[A-Za-z][A-Za-z0-9']*", clause)
@@ -131,9 +132,13 @@ def _ours(text, m):
             if words and words[-1].lower() not in JOINERS:
                 return False
         elif words:
+            # "<subject> is/on N": only a person, the app or a verb ("crashes on", "stalls on")
+            # can stand there; any other noun ("my virtual desktop is on 1.33.4") owns the number.
             w = words[-1]
-            if any(ch.isupper() for ch in w[1:]) or (w[0].isupper() and len(words) > 1 and w != 'I') \
-                    or w.lower() in OTHER_OWNERS:
+            low = w.lower()
+            if any(ch.isupper() for ch in w[1:]) or low in OTHER_OWNERS:
+                return False
+            if low not in SUBJECTS and not (len(low) > 3 and re.search(r'(?:s|ed|ing)$', low)):
                 return False
     elif words and words[-1].lower() not in JOINERS:
         return False
@@ -469,7 +474,8 @@ class Store:
         target = '' if issue is None else ' AND target=?'
         args = (cid,) if issue is None else (cid, str(issue))
         for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind IN "
-                                 "('label','create-labels','label-gone')" + target + " ORDER BY at, rowid", args):
+                                 "('label','label-removed','create-labels','label-gone')" + target +
+                                 " ORDER BY at, rowid", args):
             for x in filter(None, r['detail'].split(',')):
                 if x.startswith('-'):
                     out.discard(x[1:])   # once triage took it off, a later one is a person's

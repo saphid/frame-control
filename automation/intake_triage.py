@@ -573,7 +573,9 @@ class Triage:
                 return
             self.ensure_labels(p['labels'], existing)
             self.github.add_labels(p['issue'], p['labels'], remove=p['remove'])
-            self.store.record_action(c['id'], 'label', str(p['issue']),
+            # A removal-only change gets its own kind: an earlier 'label' row for this verdict must
+            # not swallow it (the key includes the verdict hash), or ownership would never end.
+            self.store.record_action(c['id'], 'label' if p['labels'] else 'label-removed', str(p['issue']),
                                      ','.join(p['labels'] + ['-' + r for r in p['remove']]), c['triaged_hash'])
             if c['status'] == 'actionable':
                 self.store.update(c['id'], status='published')
@@ -710,6 +712,8 @@ def collect_all(cfg, github, run=subprocess.run):
         issues = github.issues('open')
     except src.SourceError as e:
         errors['github-issue'] = str(e)
+    except Exception as e:   # noqa: BLE001 - a timeout or cut-short JSON fails only this source
+        errors['github-issue'] = f'failed ({type(e).__name__})'
     steps = [
         ('posthog', lambda: src.collect_intake(cfg['intake_db'])),
         ('app-feedback', lambda: src.collect_app_feedback(src.posthog_query_with_key(
