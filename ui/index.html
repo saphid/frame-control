@@ -59,6 +59,12 @@
     <button class="action small" id="updateGo">Update and restart</button>
     <button class="small" id="updateLater">Later</button>
   </div>
+  <div class="notice" id="rollbackBar" role="alert" hidden>
+    <div class="grow" id="rollbackText"></div>
+    <div class="progress" id="rollbackProg" hidden><i></i></div>
+    <button class="action small" id="rollbackGo">Roll back</button>
+    <button class="small" id="rollbackLater">Later</button>
+  </div>
   <div class="notice" id="privacyNotice" hidden>
     <div class="grow">Frame Control sends anonymous usage statistics: that it was installed and opened, its version,
       your operating system, your country (from the computer's time zone setting), which tabs you use, whether installs on the Frame worked, and how many headsets you use
@@ -918,8 +924,8 @@
     <section class="panel" id="privacy">
       <div class="shelf-head"><h2>Privacy &amp; updates</h2><span class="spacer"></span><span class="sub" id="appVersion"></span></div>
       <label class="popt"><input type="checkbox" id="tUsage"><b>Anonymous usage statistics</b>
-        <span class="sub">Installs, opens, version, operating system, country (from the time zone setting, to see roughly where it's used), tabs used, and whether installs on the Frame
-          worked (with an error category, never the message). F-Droid package names only. Each headset's SteamOS
+        <span class="sub">Installs, opens, version, operating system, country (from the time zone setting, to see roughly where it's used), tabs used, whether installs on the Frame
+          worked (with an error category, never the message), and whether a new version started and kept working after an update. F-Droid package names only. Each headset's SteamOS
           build, a one-way hash of its machine ID (to count headsets, not just installs), and how many you've set up.</span></label>
       <label class="popt"><input type="checkbox" id="tCompat"><b>Share compatibility results</b>
         <span class="sub">Your APK reports and tests (package, version, result, your notes) go to the shared
@@ -942,7 +948,9 @@
       <details id="tSentBox"><summary>Show what's been sent</summary><div class="sentlog" id="tSent"></div></details>
       <div class="row" style="margin-top:14px"><button class="small action" data-report>Report a problem</button>
         <button class="small" id="updateCheck" hidden>Check for updates</button>
+        <button class="small" id="rollbackBtn" hidden title="Installs the previous published version, checked like an update">Roll back</button>
         <a class="sub" href="https://github.com/saphid/frame-control/blob/main/docs/privacy.md" target="_blank">What's collected, exactly</a>
+        <a class="sub" href="https://github.com/saphid/frame-control/blob/main/docs/rollback.md" target="_blank">Rolling back by hand</a>
         <a class="sub" data-discord target="_blank" rel="noopener noreferrer">Chat on Discord</a></div>
     </section>
   </div>
@@ -3578,13 +3586,14 @@ $("bugForm").onsubmit = async e => {
 if (window.frameApp && window.frameApp.onReportProblem) window.frameApp.onReportProblem(openBugReport);
 
 // ---- updates (the desktop app only: app/updater.js) ----
-const upd = { dismissed: false, offered: null };
+const upd = { dismissed: false, offered: null, rbDismissed: false };
 function renderUpdate(s) {
   if (!s) return;
   $("appVersion").textContent = `Version ${s.current}`;
   const r = s.latest;
+  const rolling = s.rollback && ["finding", "downloading", "ready"].includes(s.rollback.status);
   const show = r && ["available", "downloading", "ready", "error"].includes(s.status) && !upd.dismissed
-               && !(s.status === "error" && !r);
+               && !(s.status === "error" && !r) && !rolling;
   $("updateBar").hidden = !show;
   if (!show) return;
   if (s.status === "available" && upd.offered !== r.version) { upd.offered = r.version; pageEvent("update_offered", { to_version: r.version }); }
@@ -3599,16 +3608,43 @@ function renderUpdate(s) {
   $("updateGo").textContent = s.canInstall ? (s.status === "error" ? "Try again" : "Update and restart") : "Open release page";
   $("updateGo").disabled = busy; $("updateLater").hidden = busy;
 }
+// Rolling back (rollBack in app/main.js): the Settings button, and a banner when this
+// version was withdrawn or kept failing to start, or while a rollback runs.
+function renderRollback(s) {
+  const rb = s && s.rollback;
+  if (!rb) return;
+  const v = rb.version, busy = rb.status === "finding" || rb.status === "downloading" || rb.status === "ready";
+  $("rollbackBtn").hidden = !rb.available;
+  $("rollbackBtn").textContent = v ? `Roll back to ${v}` : "Roll back to an earlier version";
+  $("rollbackBtn").disabled = busy;
+  const offered = rb.reason === "withdrawn" || rb.reason === "crash-loop";
+  const show = rb.available && (busy || rb.status === "error" || (offered && !upd.rbDismissed));
+  $("rollbackBar").hidden = !show;
+  if (!show) return;
+  const to = v ? esc(v) : "the previous version";
+  $("rollbackText").innerHTML = rb.status === "error" ? `Rolling back didn't work: ${esc(rb.error || "unknown error")}`
+    : rb.status === "finding" ? "Finding the version to roll back to…"
+    : busy ? `Rolling back to ${to}… Frame Control restarts when it's ready.`
+    : (rb.reason === "withdrawn" ? `<b>Frame Control ${esc(s.current)} was withdrawn because of problems.</b>`
+                                 : `<b>Frame Control ${esc(s.current)} didn't start properly the last few times.</b>`)
+      + ` Roll back to ${to}; ${esc(s.current)} won't be offered again until a newer version is out.`;
+  $("rollbackProg").hidden = rb.status !== "downloading";
+  $("rollbackProg").firstElementChild.style.width = Math.round((s.progress || 0) * 100) + "%";
+  $("rollbackGo").hidden = busy;
+  $("rollbackGo").textContent = rb.status === "error" ? "Try again" : v ? `Roll back to ${v}` : "Roll back";
+  $("rollbackLater").hidden = busy;
+}
 if (window.frameApp && window.frameApp.update) {
-  window.frameApp.update.onState(renderUpdate);
-  window.frameApp.update.get().then(renderUpdate);
+  const renderAll = s => { renderUpdate(s); renderRollback(s); };
+  window.frameApp.update.onState(renderAll);
+  window.frameApp.update.get().then(renderAll);
   $("updateCheck").hidden = false;
   $("updateCheck").onclick = async () => {
     const btn = $("updateCheck");
     btn.disabled = true;
     let s;
     try { s = await window.frameApp.update.check(); } finally { btn.disabled = false; }
-    upd.dismissed = false; renderUpdate(s);
+    upd.dismissed = false; renderUpdate(s); renderRollback(s);
     if (s && s.status === "none") toast(`You have the newest version (${s.current})`);
     if (s && s.status === "check-failed") toast(`Couldn't check for updates: ${s.error}`, true);
   };
@@ -3617,6 +3653,10 @@ if (window.frameApp && window.frameApp.update) {
     window.frameApp.update.install();
   };
   $("updateLater").onclick = () => { upd.dismissed = true; $("updateBar").hidden = true; };
+  if (window.frameApp.update.rollback) {
+    $("rollbackBtn").onclick = $("rollbackGo").onclick = () => window.frameApp.update.rollback();
+    $("rollbackLater").onclick = () => { upd.rbDismissed = true; $("rollbackBar").hidden = true; };
+  }
   $("updateNotes").onclick = async () => {
     const s = await window.frameApp.update.get();
     if (s && s.latest) window.open(s.latest.page, "_blank");

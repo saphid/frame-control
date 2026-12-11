@@ -163,7 +163,8 @@ count. So a build reaches people only when you publish it, after testing it.
 
 To pull a bad release, mark the previous one as latest
 (`gh release edit v0.3.9 --latest`) or turn the bad one back into a draft.
-Copies that already updated stay on it. Nothing downgrades them.
+Copies that already updated stay on it until their users roll back; see
+[Rolling back](#rolling-back) and [Health after an update](#health-after-an-update).
 
 ## Unattended qualification on lxso2
 
@@ -298,6 +299,56 @@ digest is missing or doesn't match. Then:
 
 Version 0.3.1 and earlier have no updater, so people on them have to download
 the new version once by hand.
+
+Each update also keeps an installer for a later rollback, in `rollback/` in the
+app's data folder: the AppImage being replaced, or the Windows installer or
+macOS `.zip` just downloaded. Only the two newest versions stay.
+
+## Rolling back
+
+**Settings → Privacy & updates → Roll back to 0.4.x** (`rollBack` in
+`app/main.js`) installs an older published release through the same paths as
+an update. The target is, in this order:
+
+1. the `rollback_to` version that the withdrawn release's `update.json` names;
+2. the version this copy updated from (`app/update-health.js`);
+3. the newest published, non-withdrawn release older than the running one,
+   from one REST API request.
+
+The installer's digest must be the same in that release's `update.json` (or
+GitHub's asset record) and in its `SHA256SUMS`, and the downloaded bytes must
+match it. A release without `SHA256SUMS` (before v0.4.26) can't be rolled back to
+from the app. A kept installer is used when its bytes still match the digest
+that was checked when it was kept, and, when GitHub can be reached, the
+release's digest too. That way a rollback works offline. The version rolled back from is
+pinned: automatic checks don't offer it again, but a newer one is offered. A
+rollback by hand pins it too. Copies that can't replace themselves (`.deb`,
+Windows `.zip`, macOS from the disk image) open the target's release page.
+[rollback.md](rollback.md) is the user guide, including rolling back by hand.
+
+## Health after an update
+
+`app/update-health.js` leaves a marker at each start. The marker records
+whether the page loaded, whether it stayed up for 5 minutes, and whether the
+app quit cleanly. A start that neither stayed up nor quit cleanly after
+loading the page is bad. Two bad starts of the same version in a row are a
+crash loop: at the next start a dialog offers the rollback before the page has
+to work, and the page shows a banner. Nothing rolls back without a click.
+
+After an update the app passes a pending report to the server
+(`FRAME_CONTROL_UPDATE_HEALTH`). `ui/frame_update_health.py` adds whether a
+headset connected and whether installs failed about as often (within 25 points) as this computer
+saw on the version before. Then it sends the usage event `update_health` once.
+It sends it after the page has been up for 5 minutes, straight away after a
+crash loop, or from the older version after a rollback. Its fields are in
+[privacy.md](privacy.md#usage-events). Usage statistics are on by default
+after the first-run notice. So unlike crash reports, which are opt-in, most
+updated copies send this.
+
+A copy running a withdrawn release finds that out from its own release's
+`update.json` (`"withdrawn": true`, optional `"rollback_to": "x.y.z"`) at each
+update check, and shows the rollback banner. A withdrawn release is never
+offered as an update.
 
 ## Website (framecontrol.fun)
 

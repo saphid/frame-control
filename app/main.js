@@ -11,6 +11,7 @@ const os = require("os");
 const path = require("path");
 const { SCHEME, parseInstallLink, linkFromArgv } = require("./install-link");
 const updater = require("./updater");
+const { createHealth, SURVIVE_MS } = require("./update-health");
 const { preferenceStore, clampWindowBounds, MIN_WINDOW_BOUNDS } = require("./preferences");
 const { createPathResolver } = require("./shell-path");
 const { createLoginItem } = require("./login-item");
@@ -35,6 +36,10 @@ const FRAME = process.env.FRAME_ALIAS || "frame";
 const DISCORD_URL = "https://discord.gg/eq8VMhqGYw";  // permanent invite
 const preferences = preferenceStore(path.join(app.getPath("userData"), "client-preferences.json"));
 const loginItem = createLoginItem({ electronApp: app });
+// Whether this version starts and keeps running after an update (app/update-health.js).
+const health = createHealth({ file: path.join(app.getPath("userData"), "update-health.json"),
+                              version: app.getVersion(), isNewer: updater.isNewer });
+const rollbackCache = updater.rollbackCache(path.join(app.getPath("userData"), "rollback"));
 
 let server = null;
 let url = null;
@@ -114,8 +119,11 @@ function ping(target) {
 async function startServer() {
   // The version, the time zone and whether this is a built app go to ui/frame_telemetry.py,
   // which sends nothing from a source checkout.
+  // A pending update_health report (app/update-health.js) goes along for the server to send once.
+  const report = health.pendingReport();
   const buildEnv = (PATH) => ({
     ...process.env, PATH, FRAME_CONTROL_APP: "1",
+    ...(report ? { FRAME_CONTROL_UPDATE_HEALTH: JSON.stringify(report) } : {}),
     FRAME_CONTROL_VERSION: app.getVersion(), FRAME_CONTROL_LOG: LOG,
     FRAME_CONTROL_TIMEZONE: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
     ...(app.isPackaged ? { FRAME_CONTROL_PACKAGED: "1" } : {}),
@@ -193,8 +201,10 @@ function errorPage(message, title = "Frame Control couldn't start") {
     <div style="max-width:560px;padding:32px;line-height:1.5"><h2>${esc(title)}</h2>
     <p>${esc(message)}</p>
     <p><button onclick="this.disabled = true; frameApp.restartServer()" style="font:inherit;padding:6px 16px;
-      border-radius:6px;border:1px solid #30363d;background:#21262d;color:inherit;cursor:pointer">Try Again</button></p>
-    <p style="color:#8b98a8">Frame → Restart Server does the same.</p></div>`;
+      border-radius:6px;border:1px solid #30363d;background:#21262d;color:inherit;cursor:pointer">Try Again</button>
+    ${app.isPackaged ? `<button onclick="frameApp.update.rollback()" style="font:inherit;padding:6px 16px;margin-left:8px;
+      border-radius:6px;border:1px solid #30363d;background:transparent;color:inherit;cursor:pointer">Roll Back to an Earlier Version…</button>` : ""}</p>
+    <p style="color:#8b98a8">Frame → Restart Server does the same as Try Again.</p></div>`;
   return "data:text/html;charset=utf-8," + encodeURIComponent(html);
 }
 
@@ -240,7 +250,7 @@ async function load() {
   const gen = ++loadGen;
   try {
     if (!url) await (starting ||= startServer().finally(() => { starting = null; }));
-    if (gen === loadGen && win) { await win.loadURL(url); firstRunCheck(); }
+    if (gen === loadGen && win) { await win.loadURL(url); pageLoaded(); firstRunCheck(); }
   } catch (e) {
     if (gen === loadGen && win) await win.loadURL(errorPage(e.message));
   }
@@ -315,6 +325,11 @@ ipcMain.on("keys:capture", (e, on) => { if (fromUi(e)) win.webContents.setIgnore
 ipcMain.handle("update:get", (e) => fromUi(e) ? publicUpdate() : null);
 ipcMain.handle("update:check", (e) => fromUi(e) ? checkForUpdate({ manual: true }).then(publicUpdate) : null);
 ipcMain.handle("update:install", (e) => { if (fromUi(e)) installUpdate(); });
+// The Settings button, the bad-update banner, and the error page's Roll Back button.
+ipcMain.handle("update:rollback", (e) => {
+  const errorPageSender = win && e.sender === win.webContents && e.senderFrame && e.senderFrame.url.startsWith("data:");
+  if (fromUi(e) || errorPageSender) rollBack();
+});
 
 // The OBS source is local to this computer. Closing the Python relay's control
 // pipe lets it stop SSH on every platform, including Windows where SIGTERM
@@ -502,13 +517,31 @@ ipcMain.on("install-link:ready", (e) => {
 // Checked shortly after launch and every few hours; the page shows a banner and
 // the Update button calls installUpdate.
 const UPDATE_EVERY = 6 * 3600 * 1000;
-const update = { status: "idle", current: app.getVersion(), latest: null, error: null, progress: 0, how: null };
+const update = { status: "idle", current: app.getVersion(), latest: null, error: null, progress: 0, how: null,
+                 // Rolling back (rollBack): why it's offered (withdrawn, crash-loop, or null
+                 // for the Settings button), where to, and how it's going.
+                 rollback: { reason: null, to: null, status: "idle", target: null, error: null } };
 
 function publicUpdate() {
-  const r = update.latest;
+  const r = update.latest, rb = update.rollback;
   return { status: update.status, current: update.current, error: update.error, progress: update.progress,
            latest: r && { version: r.version, notes: r.notes, page: r.page },
-           canInstall: !!update.how && update.how.method !== "manual", why: update.how && update.how.why };
+           canInstall: !!update.how && update.how.method !== "manual", why: update.how && update.how.why,
+           rollback: { reason: rb.reason, status: rb.status, error: rb.error,
+                       // The version a rollback would most likely install, for the button's label.
+                       version: (rb.target && rb.target.version) || rb.to || health.previous(),
+                       available: app.isPackaged } };
+}
+
+function howToUpdate() {
+  return updater.updateMethod({ platform: process.platform, isPackaged: app.isPackaged,
+                                execPath: process.execPath, env: process.env,
+                                exists: fs.existsSync, writable: updater.writable });
+}
+
+function setRollback(fields) {
+  Object.assign(update.rollback, fields);
+  setUpdate({});
 }
 
 function setUpdate(fields) {
@@ -521,10 +554,13 @@ async function checkForUpdate({ manual = false } = {}) {
   setUpdate({ status: "checking", error: null });
   try {
     const latest = await updater.latestRelease();
-    const how = updater.updateMethod({ platform: process.platform, isPackaged: app.isPackaged,
-                                       execPath: process.execPath, env: process.env,
-                                       exists: fs.existsSync, writable: updater.writable });
-    if (updater.isNewer(latest.version, update.current)) {
+    const how = howToUpdate();
+    // A withdrawn release is never offered; one rolled back from waits for something newer,
+    // unless the user asks (Check for Updates…).
+    const offered = updater.isNewer(latest.version, update.current) && !latest.withdrawn
+      && (manual || !health.skipped().includes(latest.version));
+    await checkWithdrawn();
+    if (offered) {
       setUpdate({ status: "available", latest, how });
       if (manual) offerUpdateDialog();
     } else {
@@ -537,6 +573,92 @@ async function checkForUpdate({ manual = false } = {}) {
     setUpdate({ status: "check-failed", error: e.message, latest: null });
     if (manual) dialog.showMessageBox(win, { type: "warning", message: "Couldn't check for updates", detail: e.message });
   }
+}
+
+// A dialog over the window when there is one (it may be hidden in the tray, or not made yet).
+const ask = (opts) => (win && win.isVisible() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts));
+
+// Whether this version has been withdrawn (scripts/withdraw-release.py): then the banner
+// offers the rollback. A failed check changes nothing.
+async function checkWithdrawn() {
+  if (!app.isPackaged) return;
+  try {
+    const w = await updater.withdrawal(update.current);
+    // A crash loop keeps its reason, but the withdrawal's rollback_to still picks the target.
+    if (w) setRollback({ to: w.rollbackTo, ...(update.rollback.reason === "crash-loop" ? {} : { reason: "withdrawn" }) });
+  } catch {}
+}
+
+// Installs an older published release (app/updater.js rollbackTarget): the one a withdrawal
+// names, else the version this copy updated from, else the newest older one. Asks first,
+// unless the user already chose it in the crash-loop dialog.
+async function rollBack({ confirmed = false } = {}) {
+  const rb = update.rollback;
+  if (["finding", "downloading", "ready"].includes(rb.status) || ["downloading", "ready"].includes(update.status)) return;
+  const how = howToUpdate();
+  setRollback({ status: "finding", error: null });
+  // The crash-loop dialog comes before the first update check: ask now whether this version
+  // was withdrawn, so its rollback_to is the target.
+  if (!rb.to) await checkWithdrawn();
+  let target;
+  try {
+    const name = updater.assetName(process.platform, process.arch, how.method);
+    target = await updater.rollbackTarget({ current: update.current, rollbackTo: rb.to, previous: health.previous(),
+                                            cached: (v) => name && rollbackCache.entry(v, name) });
+  } catch (e) {
+    setRollback({ status: "error", error: e.message });
+    ask({ type: "warning", message: "Couldn't find a version to roll back to", detail: e.message });
+    return;
+  }
+  const manual = how.method === "manual";
+  if (!confirmed || manual) {
+    const { response } = await ask({
+      type: "question", message: `Roll back to Frame Control ${target.version}?`,
+      detail: `You have ${update.current}. ` + (manual
+        ? `This copy can't replace itself (${how.why}), so the release page opens: install ${target.version} from there.`
+        : `It's checked like an update, installed, and the app restarts. ${update.current} won't be offered again until a newer version is out.`),
+      buttons: [manual ? "Open Release Page" : "Roll Back and Restart", "Cancel"], defaultId: 0, cancelId: 1,
+    });
+    if (response !== 0) { setRollback({ status: "idle", target }); return; }
+  }
+  if (manual) { setRollback({ status: "idle", target }); shell.openExternal(target.page); return; }
+  setRollback({ status: "downloading", target });
+  setUpdate({ progress: 0 });
+  try {
+    const start = await updater.prepare(target, how, (done, total) => { if (total) setUpdate({ progress: done / total }); },
+                                        update.current, { rollback: true, cache: rollbackCache });
+    health.skip(update.current);
+    setRollback({ status: "ready" });
+    start();
+    quitting = true;
+    app.quit();
+  } catch (e) {
+    setRollback({ status: "error", error: e.message });
+    ask({ type: "warning", message: `Couldn't roll back to ${target.version}`,
+                                 detail: `${e.message}\n\nYou can install it by hand from ${target.page}` });
+  }
+}
+
+// The page loaded: this start reached the UI. Five minutes later it has survived.
+let survivalTimer = null;
+function pageLoaded() {
+  health.uiReached();
+  if (!survivalTimer) survivalTimer = setTimeout(() => health.survived(), SURVIVE_MS);
+  if (survivalTimer.unref) survivalTimer.unref();
+}
+
+// Two bad starts in a row of this version: offer the rollback before the page has to work.
+async function offerCrashLoopRollback(badLaunches) {
+  setRollback({ reason: "crash-loop" });
+  const previous = health.previous();
+  const { response } = await ask({
+    type: "warning", message: `Frame Control ${update.current} didn't start properly the last ${badLaunches} times`,
+    detail: `Roll back to an earlier version${previous ? ` (you had ${previous} before)` : ""}? `
+      + `The next step shows which version, and ${update.current} won't be offered again until a newer version is out.`,
+    buttons: ["Roll Back…", "Keep This Version"], defaultId: 0, cancelId: 1,
+  });
+  // The confirmation names the exact target: a withdrawal's rollback_to can differ from `previous`.
+  if (response === 0) rollBack();
 }
 
 async function offerUpdateDialog() {
@@ -552,12 +674,14 @@ async function offerUpdateDialog() {
 async function installUpdate() {
   // "error" here only ever means an install failed, so trying again is safe.
   if (update.status !== "available" && update.status !== "error") return;
+  // Never while a rollback is under way: both would replace the same install.
+  if (["finding", "downloading", "ready"].includes(update.rollback.status)) return;
   if (!update.latest || !updater.isNewer(update.latest.version, update.current)) return;
   if (!update.how || update.how.method === "manual") { shell.openExternal(update.latest.page); return; }
   setUpdate({ status: "downloading", progress: 0, error: null });
   try {
     const start = await updater.prepare(update.latest, update.how,
-      (done, total) => { if (total) setUpdate({ progress: done / total }); }, update.current);
+      (done, total) => { if (total) setUpdate({ progress: done / total }); }, update.current, { cache: rollbackCache });
     setUpdate({ status: "ready", progress: 1 });
     start();
     quitting = true;
@@ -795,12 +919,15 @@ if (!app.requestSingleInstanceLock()) {
   });
   const firstLink = IS_MAC ? null : linkFromArgv(process.argv);
   if (firstLink) openInstallLink(firstLink);
+  // Only the copy holding the lock counts as a start.
+  const launch = health.launched();
   app.whenReady().then(() => {
     registerScheme();
     if (loginItem.enabled()) ensureTray();
     buildMenu();
     createWindow();
     scheduleUpdateChecks();
+    if (launch.crashLoop && app.isPackaged) offerCrashLoopRollback(launch.badLaunches);
   });
   app.on("activate", showWindow);
   app.on("window-all-closed", () => app.quit());
@@ -808,6 +935,7 @@ if (!app.requestSingleInstanceLock()) {
   let obsQuitReady = false;
   app.on("before-quit", (event) => {
     quitting = true;
+    health.quitCleanly();
     stopServer();
     if (!obsSource.child || obsQuitReady) { stopObs(); return; }
     event.preventDefault();
