@@ -246,7 +246,11 @@ class ServerPanelErrors(unittest.TestCase):
             for script, words in (('echo "ssh: connect to host frame port 22: Connection timed out" >&2; exit 255',
                                    'Connection timed out'),
                                   ('echo \'{"error": "The headset switcher could not start."}\'; exit 1',
-                                   'The headset switcher could not start.')):
+                                   'The headset switcher could not start.'),
+                                  # the link dropped after the helper spoke: ssh's failure, mark kept
+                                  ('echo \'{"error": "The headset switcher could not start."}\'; '
+                                   'echo "client_loop: send disconnect: Broken pipe" >&2; exit 255',
+                                   'client_loop: send disconnect')):
                 fake = Path(home) / 'fake-ssh'
                 fake.write_text(f'#!/bin/bash\ncat >/dev/null\n{script}\n')
                 fake.chmod(0o755)

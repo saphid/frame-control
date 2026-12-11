@@ -2202,8 +2202,9 @@ def panels_action(body):
         out = ssh(remote, stdin=script, timeout=45, retry=action == "list")
     except Failure as e:
         # The helper prints its error as JSON and exits 1, so ssh() raises with that line as the
-        # message: read it back. ssh's own failures (no JSON from the helper) are raised as they are.
-        said = _panel_error(getattr(e, "stdout", ""))
+        # message: read it back. ssh's own failures (the link dropped, even after the helper spoke)
+        # are raised as they are, with their mark.
+        said = None if frame_telemetry.link_failed(e) else _panel_error(getattr(e, "stdout", ""))
         if said is None:
             raise
         raise said from None
