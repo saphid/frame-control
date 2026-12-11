@@ -3979,10 +3979,9 @@ const sharedState = {
 connUI = FrameConnectionUI.mount({
   document, window, location, history, $, esc, log, toast, api, act, failed,
   HOST, UI_KEY, scroller, scrollToY, closeDevPop, render, renderPerformance,
-  pageEvent, shared: sharedState,
-  // The headset connected (and its status read): the contact prompt and the what-next card can show.
-  checkContactPrompt: () => { checkContactPrompt(); window.frameWhatNext?.connected(); },
+  pageEvent, checkContactPrompt, shared: sharedState,
   hooks: {
+    onOnline: () => window.frameWhatNext?.connected(),  // the headset answers: maybe the first time ever
     getAndroidApps: () => storeUI?.androidApps || [],
     getGm: () => storeUI?.gm || null,
     getDisp: () => disp,

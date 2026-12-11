@@ -227,6 +227,8 @@
         log("Connected to the Frame again", "ok");
         reloadAll();
       }
+      // The headset answered after not answering (or for the first time in this visit).
+      if (ok && was !== true && hooks.onOnline) hooks.onOnline();
     }
 
     function reloadAll() {

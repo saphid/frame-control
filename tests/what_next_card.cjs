@@ -204,6 +204,19 @@ test("it waits for the first-run checks and for the Setup Wizard and privacy not
   assert.equal(run.el("whatNextNotice").hidden, false);
 });
 
+test("a connection that drops while it waits behind a notice keeps it for the next connection", async () => {
+  const blocker = makeBlocker(true);  // the privacy notice, still open
+  const run = launch({ saved: { whatNextCard: "pending" }, blocker });
+  const first = run.connect();
+  await tick();
+  run.link.online = false;  // the headset went away before the notice closed
+  blocker.set(false);
+  assert.equal(await first, false, "never says connected while it isn't");
+  assert.equal(run.el("whatNextNotice").hidden, true);
+  assert.equal(run.preferences.saved.whatNextCard, "pending", "not used up");
+  assert.equal(await run.connect(), true, "the next connection shows it");
+});
+
 test("a failed save means it never shows (so it can't repeat)", async () => {
   const run = launch({ saved: { whatNextCard: "pending" }, failWrite: true });
   assert.equal(await run.connect(), false);
@@ -317,7 +330,9 @@ test("the page wires it on the desktop app, after a connection, with one ask per
   assert.match(wiring, /askedElsewhere: \(\) => whatNext\.wanted\(\)/, "the community card stands back for a first connection");
   assert.match(html, /function claimAsk\(\) \{\n  if \(oneOffCardShown \|\| contactPromptShown\) return false;\n  return oneOffCardShown = true;\n\}/);
   assert.match(html, /if \(await window\.frameWhatNext\?\.wanted\(\)\) return;/, "the contact prompt stands back too");
-  assert.match(html, /checkContactPrompt: \(\) => \{ checkContactPrompt\(\); window\.frameWhatNext\?\.connected\(\); \}/);
+  assert.match(html, /onOnline: \(\) => window\.frameWhatNext\?\.connected\(\),/);
+  const conn = fs.readFileSync(path.join(ROOT, "ui", "connection-ui.js"), "utf8");
+  assert.match(conn, /if \(ok && was !== true && hooks\.onOnline\) hooks\.onOnline\(\);/, "every first successful status read");
   for (const fn of ["async function runJob(", "function sendFiles(", "function openBugReport("]) {
     const body = html.slice(html.indexOf(fn), html.indexOf("\n}", html.indexOf(fn)));
     assert.match(body, /window\.frameWhatNext\?\.acted\(\);/, `${fn} counts as having done something`);

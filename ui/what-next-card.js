@@ -99,7 +99,8 @@
       await ready;
       if (await askedElsewhere()) return false;  // a later launch's connection, never two asks in one
       await Community.whenClear(blocked, onChange);
-      if (state.shown || state.claimed || state.acted || !state.pending) return false;
+      // Still connected once the wizard or notice is out of the way: if not, it waits for the next connection.
+      if (state.shown || state.claimed || state.acted || !state.pending || !connected()) return false;
       if (await askedElsewhere()) return false;
       if (onClaim() === false) return false;  // checked and taken in one step: nothing else can slip in
       state.claimed = true;
@@ -110,7 +111,7 @@
       return true;
     }
 
-    // Call whenever the headset connects. Resolves true if that showed the card.
+    // Call whenever the headset starts answering. Resolves true if that showed the card.
     function connectedNow() {
       if (!state.checking) state.checking = check().catch(() => false).finally(() => { state.checking = null; });
       return state.checking;
