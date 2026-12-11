@@ -39,6 +39,11 @@ function client(path) {
       calls.push({ api: path, args: args[0] ?? null });
       if (path === 'rest.repos.getCollaboratorPermissionLevel') {
         const permission = setup.permissions[args[0].username];
+        if (permission === 'server-error') {
+          const error = new Error('Server Error');
+          error.status = 500;
+          throw error;
+        }
         if (!permission) {
           const error = new Error('Not Found');
           error.status = 404;
@@ -106,7 +111,7 @@ def pr_payload(author):
 
 @unittest.skipUnless(shutil.which("node"), "needs node to run the github-script bodies")
 class GateScripts(unittest.TestCase):
-    def run_script(self, workflow, payload, permissions=None, listed=None):
+    def run_script(self, workflow, payload, permissions=None, listed=None, fails=False):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         (d / "harness.js").write_text(HARNESS)
@@ -117,6 +122,9 @@ class GateScripts(unittest.TestCase):
         }))
         p = subprocess.run(["node", str(d / "harness.js"), str(d / "script.js"), str(d / "setup.json")],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        if fails:
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            return None
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
 
@@ -157,6 +165,12 @@ class GateScripts(unittest.TestCase):
             "stranger", action="reopened", labels=("untriaged", "no-action"), sender="saphid"))
         self.assertEqual([(c["api"], c["args"]["name"]) for c in self.writes(calls)],
                          [("rest.issues.removeLabel", "untriaged"), ("rest.issues.removeLabel", "no-action")])
+
+    def test_failed_permission_lookup_on_reopen_fails_the_run(self):
+        # A GitHub error must not pass for "can't triage" and quietly keep the labels.
+        self.run_script("issue-triage-labels.yml", issue_payload(
+            "stranger", action="reopened", labels=("untriaged",), sender="saphid"),
+            permissions={"saphid": "server-error"}, fails=True)
 
     def test_author_reopening_their_own_issue_keeps_the_review_label(self):
         # Nothing closes outside issues any more, so an author can close and reopen their own.

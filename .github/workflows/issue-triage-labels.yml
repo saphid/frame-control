@@ -57,8 +57,9 @@ jobs:
                   username: sender,
                 });
                 return ['admin', 'maintain', 'write'].includes(data.permission);
-              } catch {
-                return false;
+              } catch (error) {
+                if (error.status === 404) return false;  // not a collaborator
+                throw error;  // fail the run rather than quietly keep a maintainer's labels
               }
             }
 
