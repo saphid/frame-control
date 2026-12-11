@@ -1,0 +1,97 @@
+# Intake triage
+
+Intake triage puts every report about Frame Control into one private **case queue** on lxso2. It triages each case and produces the one thing the fix lane needs: a public, PII-free GitHub issue labelled `agent:fix` and one `route:*` label.
+
+Code: `automation/cases.py` (schema, store, route map, privacy guard), `automation/triage_sources.py` (one read-only adapter per source), `automation/intake_triage.py` (triage, output, CLI). Tests: `tests/test_intake_triage.py`.
+
+## Sources
+
+| Source (`source`) | Where it is read | Privacy | Notes |
+|---|---|---|---|
+| In-app error reports (`posthog`) | bug-intake ledger `~/.local/state/frame-control-intake/intake.sqlite`, opened read-only | private | One case per error fingerprint with a retained report. Carries the intake worker's statuses and PR links. The intake service, its model, webhook and dispatcher are not changed. |
+| Report a problem, bug (`app-feedback`) | the same ledger (`problem_report`, kind `bug`) | private | Dedupe key `report:<report id>`. |
+| Report a problem, idea/question, thank-you card (`app-feedback`) | PostHog HogQL `problem_report` with kind not `bug` | private | Needs a PostHog personal API key on lxso2 (`POSTHOG_PERSONAL_API_KEY` or `~/.config/frame-control-cases/posthog-personal.key`). Without it this source is listed as "not read" in every PM message. The bug intake never admits these kinds. |
+| Website feedback form (`feedback-form`) | GitHub issues whose body starts with the form's marker line | public | The form files issues with the owner's token, so the marker, not the author, identifies them. |
+| GitHub issues (`github-issue`) | open issues by anyone but the maintainer, including the gate's `untriaged` ones | public | The maintainer's own planning issues are not triaged. |
+| Outside PRs (`github-pr`) | open PRs by anyone but the maintainer, or from a fork | public | Classified and summarised by code (kind from the title, routes from changed paths, checks, mergeable). Never labelled, fixed or merged. |
+| Discord (`discord`) | the Discord monitor's `~/.local/state/frame-discord-monitor/monitor.sqlite3`, read-only | private | Items the monitor already classified. Its own reply drafts already reach the PM, so triage adds no Discord drafts. |
+| X (`x`) | `frame_wants` state on lxso1 through one fixed read-only query over SSH | private | One case per want cluster, with its count of distinct posters. |
+
+A source that fails is reported in the PM message; the other sources still run.
+
+## Case schema
+
+One row per source item in `~/.local/state/frame-control-cases/cases.sqlite` (directory 0700, file 0600). Never in the repo.
+
+| Field | Meaning |
+|---|---|
+| `id` | `c-` + 10 hex characters from a hash of source and source id. It shows nothing about the source. |
+| `source`, `source_id`, `privacy` | where it came from; `public` (already on GitHub) or `private` |
+| `kind` | `bug`, `idea`, `question`, `security`, `noise` |
+| `status` | `new`, `needs-info`, `duplicate`, `fixed-in-release`, `fixed-on-main`, `actionable`, `published`, `pm-review`, `held`, `closed` |
+| `area` | a key of the route map (below) |
+| `app_version`, `platform` | extracted by code from fields or text |
+| `evidence`, `severity` | from the judgement: `sufficient` or the biggest gap; `low`..`critical` |
+| `summary`, `public_title`, `repro` | the only text that may reach GitHub, model-written and guard-checked |
+| `dedupe_key`, `parent`, `reporters` | exact dedupe key; the case this one merged into; reporter count including merged duplicates |
+| `links`, `issue`, `fixed_by` | public links; the GitHub issue that carries the case; PR refs that fixed it |
+| `draft`, `note` | reply draft for the PM (never sent); why triage decided what it did |
+
+## Triage, in order
+
+1. **Collect and exact dedupe (code).** Same source item: same case. A new item whose dedupe key matches an open case (same error fingerprint, same report id, same idea cluster across Discord and X) becomes its duplicate and adds its reporters to it.
+2. **Rules (code).** Outside PRs go to the PM with a code summary. Noise closes. Text that looks like a security report goes to the PM only. Discord and X ideas below 2 distinct reporters, or ones the source says Frame Control already covers, go to the PM digest. A fingerprint the intake worker already marked fixed or released becomes `fixed-in-release` or `fixed-on-main` from where its PR landed.
+3. **Already fixed? (code, then Opus 5.5).** `ReleaseIndex` reads `origin/main` in a clean checkout: which merged PRs shipped in which *published* release (drafts do not count), and which are only on main. The judge sees only the PRs the reporter's version does not have, ranked by overlap with the report. It can cite only those refs. Code, not the model, decides `fixed-in-release` or `fixed-on-main` from where each cited PR landed. A bug seen only on versions older than the latest release, with no clear fix, becomes `needs-info` ("needs a report on the latest release").
+4. **Judgement (Opus 5.5).** One call per case for kind, scope, duplicate (only open issues and open private cases that code ranked as candidates), evidence, severity, area, a public title, summary, reproduction steps and a reply draft. The answer must match a strict JSON schema and cite only what it was given.
+5. **Decide (code).** Security: PM only. Noise or out of scope: closed. Duplicate: merged into the case or noted against the issue. Bug with missing evidence: `needs-info` (a public issue gets the `needs-info` label). Bug with enough evidence and no fix: `actionable`. Idea: `actionable` if it is already a public issue or has 2+ reporters, else PM digest. Question: PM digest. A public issue that carries a maintainer hold label (`needs-info`, `wontfix`, `invalid`, `duplicate`, `waiting-on-alex`, `hold`, `no-action`, `to-discuss`, `inprogress`) is left for the PM.
+
+Up to 30 judgements per run; the rest wait for the next run. A model outage (429, 5xx, transport) stops judging for the run and charges nothing. Three malformed answers hold the case for the PM.
+
+## Output: what the fix lane consumes
+
+| Case | GitHub write |
+|---|---|
+| actionable bug from a public issue | add `bug`, `agent:fix`, `route:<area>` to that issue |
+| actionable bug from a private source | open a new issue with `bug`, `agent:fix`, `route:<area>` |
+| actionable idea | `enhancement` and `route:<area>`, on the existing issue or a new one. Never `agent:fix`: product calls stay with Alex and the PM. |
+| needs-info on a public issue | add `needs-info` |
+| anything else | no GitHub write |
+
+**The fix-lane contract.** An open issue with `agent:fix` is a confirmed bug that is in scope, not fixed in the latest release or on main at triage time, and not a duplicate. It has exactly one `route:*` label. The body has a summary, numbered reproduction steps when known, the versions and platform seen, the report count by source type, severity, the already-fixed check (latest release and main commit), and `Case c-…`. Risky routes (`route:updater`, `route:release`, `route:automation`, `route:telemetry`) need Alex's yes before a fix lands; the consumer enforces that. An outsider's issue keeps the gate's `untriaged` label; triage does not remove it. Removing `agent:fix` takes an issue out of the lane, and triage does not add it again for the same content.
+
+Triage never comments, replies, closes, assigns or merges. `triage_sources.GitHub` has no method for any of these, and a test checks that. It never writes to Discord, X, email or PostHog.
+
+## Privacy guard
+
+Before any new issue is opened, `cases.pii_problems` checks its title and body for: email addresses, `@handles`, IP addresses, phone numbers, home paths with account names, chat account ids, street addresses, coordinates, hardware addresses, device identifiers, links outside `github.com/saphid/frame-control` and `framecontrol.fun`, every name and handle known from the sources (Discord member names, X handles and names, GitHub logins, feedback-form usernames), and any run of 8 words copied from the private report text. A failing case is `held` with the reason, and the PM sees it. Labels on an existing issue add no text.
+
+## The issue cap and the PM
+
+If one run plans more than **5** new public issues, it opens none, marks them `held`, and lists them for the PM. The PM approves single cases with `intake_triage.py approve CASE...`. Approved cases open on the next run, still behind the privacy guard. `dismiss` closes cases without output.
+
+Every run that has something new sends one message to the PM thread through the local T3 CLI (`t3 thread send`): new cases by source, GitHub writes, held cases, and each new case by status with its reply draft. Drafts are marked "not sent". Contact addresses are never in the message. A draft names its channel only, for example "in-app follow-up (address in the private intake ledger)".
+
+## Schedule and model
+
+A systemd user timer on lxso2 (`automation/systemd/frame-intake-triage.timer`) runs every 30 minutes. It is a timer and not a T3 workflow next to the shepherd because triage starts no agent threads and waits on nothing. It is a bounded code pass with at most 30 single-shot judgements. The PR shepherd is a T3 workflow because it runs agent repair runs. The two meet only at the `agent:fix` label.
+
+Judgements use Claude Opus 5.5 with high effort, through the fleet Model Hub Responses API: the same route and key file that the Discord and X monitors use. The response must come from the pinned model, or the run rejects it. Everything else is code.
+
+## Deploy and operate (lxso2)
+
+```sh
+git clone https://github.com/saphid/frame-control ~/Services/frame-intake-triage   # clean checkout, main
+install -d -m 700 ~/.config/frame-control-cases ~/.local/state/frame-control-cases
+printf '{"pm_thread": "PM_THREAD_ID"}\n' > ~/.config/frame-control-cases/config.json && chmod 600 ~/.config/frame-control-cases/config.json
+cp ~/Services/frame-intake-triage/automation/systemd/frame-intake-triage.* ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now frame-intake-triage.timer
+
+T=~/Services/frame-intake-triage/automation/intake_triage.py
+python3 $T run --dry-run      # triage and print the plan; no GitHub writes, no message
+python3 $T status             # counts by source, kind and status (also in status.md)
+python3 $T list --status held
+python3 $T show c-0123456789
+python3 $T approve c-0123456789
+```
+
+To update, `git -C ~/Services/frame-intake-triage pull --ff-only`. Each run fetches `origin` tags and `main` in that checkout for the release index. Config keys and defaults are in `DEFAULTS` in `automation/intake_triage.py`.

@@ -1,0 +1,329 @@
+"""The Frame Control case queue: one schema and one private store for every input source.
+
+Every intake source (in-app error reports, the website feedback form, Discord, GitHub
+issues, outside PRs, X) becomes a Case. Triage (automation/intake_triage.py) decides
+what each case needs; this module only holds the schema, the store, the route map and
+the guard that keeps private text out of anything written to GitHub.
+
+The store holds private report text, so it lives on lxso2 under
+~/.local/state/frame-control-cases/ (0700 directory, 0600 database), never in the repo.
+"""
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+
+REPO = 'saphid/frame-control'
+OWNER = 'saphid'
+STATE_DIR = Path.home() / '.local/state/frame-control-cases'
+
+SOURCES = ('posthog', 'app-feedback', 'feedback-form', 'discord', 'github-issue', 'github-pr', 'x')
+KINDS = ('bug', 'idea', 'question', 'security', 'noise')
+SEVERITIES = ('low', 'medium', 'high', 'critical')
+# public: the text is already public on GitHub. private: it came from a private channel and
+# may only reach GitHub as a model-written, guard-checked summary.
+PRIVACY = ('public', 'private')
+STATUSES = (
+    'new',               # waiting for triage
+    'needs-info',        # evidence is missing; an ask-for-info draft went to the PM
+    'duplicate',         # merged into another case or an existing issue
+    'fixed-in-release',  # a published release already contains the fix
+    'fixed-on-main',     # merged on main, not released yet
+    'actionable',        # confirmed bug or idea; output planned
+    'published',         # the public issue exists and carries its labels
+    'pm-review',         # ideas below the publish bar, questions, security, outside PRs
+    'held',              # output blocked: issue cap or privacy guard; the PM decides
+    'closed',            # noise or out of scope
+)
+OPEN_STATUSES = ('new', 'needs-info', 'actionable', 'published', 'pm-review', 'held')
+
+# Route map: area -> label and the paths it owns. The fix lane reads the label; risky
+# routes need Alex's yes before a fix lands (enforced by the consumer, not here).
+ROUTES = {
+    'ui': ('route:ui', False, ('ui/', 'mac/', 'desktop/'), 'desktop app screens, server, transfers, capture, input'),
+    'updater': ('route:updater', True, ('app/updater.js', 'ui/frame_update'), 'app self-update and update checks'),
+    'release': ('route:release', True, ('scripts/release', 'scripts/publish-release', 'docs/releases/',
+                                       '.github/workflows/release'), 'release builds, installers, publishing'),
+    'automation': ('route:automation', True, ('automation/', '.github/'), 'bots, intake, CI and gate workflows'),
+    'telemetry': ('route:telemetry', True, ('ui/frame_telemetry.py', 'ui/frame_report.py', 'ui/telemetry.json'),
+                  'error reporting, analytics, Report a problem'),
+    'electron': ('route:electron', False, ('app/',), 'Electron shell: windows, preferences, login item, OBS source'),
+    'headset': ('route:headset', False, ('frame/', 'apk-catalog/', 'compat-db/'),
+                'software that runs on the headset: Android apps, Decky, NxNative, compatibility data'),
+    'mobile': ('route:mobile', False, ('ios/', 'android/'), 'iPhone and Android companion apps'),
+    'site': ('route:site', False, ('site/',), 'framecontrol.fun website and feedback form'),
+    'docs': ('route:docs', False, ('docs/', 'README.md'), 'guides and documentation'),
+}
+AGENT_FIX = 'agent:fix'
+TRIAGE_LABELS = {
+    AGENT_FIX: ('0e8a16', 'Triage confirmed it; the fix lane may pick it up'),
+    **{label: ('c5def5', f'Route: {desc}') for label, _, _, desc in ROUTES.values()},
+}
+
+
+def route_for_paths(paths):
+    """The area whose prefix matches most changed paths (longest prefix wins per path)."""
+    votes = {}
+    for p in paths:
+        best = max(((len(pre), area) for area, (_, _, prefixes, _) in ROUTES.items()
+                    for pre in prefixes if p.startswith(pre)), default=None)
+        if best:
+            votes[best[1]] = votes.get(best[1], 0) + 1
+    return max(sorted(votes), key=votes.get) if votes else None
+
+
+def case_id(source, source_id):
+    """Stable, non-reversible id: shows nothing about the source item."""
+    return 'c-' + hashlib.sha256(f'{source}\0{source_id}'.encode()).hexdigest()[:10]
+
+
+def content_hash(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+VERSION = re.compile(r'(?<![\d.])v?(\d{1,2}\.\d{1,3}\.\d{1,3})(?![\d.])')
+PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bmacbook\b|\bmac\b|\bosx\b'),
+             ('Linux', r'\blinux\b|\bubuntu\b|\bfedora\b|\barch\b|\bmint\b'), ('iOS', r'\biphone\b|\bios\b'),
+             ('Android', r'\bandroid phone\b|\bandroid app\b'), ('SteamOS', r'\bsteam ?os\b|\bsteam deck\b'))
+
+
+def extract_version(text):
+    """The Frame Control version a report names, preferring a labelled one."""
+    text = text or ''
+    labelled = re.search(r'(?:frame control|version|app)[^\n\d]{0,30}' + VERSION.pattern, text, re.I)
+    if labelled:
+        return labelled.group(1)
+    found = VERSION.findall(text)
+    return found[0] if found else ''
+
+
+def extract_platform(text):
+    low = (text or '').lower()
+    for name, pattern in PLATFORMS:
+        if re.search(pattern, low):
+            return name
+    return ''
+
+
+def version_key(v):
+    try:
+        return tuple(int(x) for x in str(v).lstrip('v').split('-')[0].split('+')[0].split('.'))
+    except ValueError:
+        return ()
+
+
+# ---------------------------------------------------------------- privacy guard
+EMAIL = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+HANDLE = re.compile(r'(?<![\w`])@[A-Za-z0-9_][A-Za-z0-9_.-]{1,38}')
+URL = re.compile(r'https?://[^\s)>\]]+', re.I)
+ALLOWED_URL = re.compile(r'https://(?:github\.com/saphid/frame-control(?:[/#?][^\s]*)?|(?:www\.)?framecontrol\.fun(?:/[^\s]*)?)$')
+IPV4 = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+IPV6 = re.compile(r'\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b', re.I)
+PHONE = re.compile(r'(?<!\w)\+?\d[\d ()-]{8,}\d(?!\w)')
+HOME_PATH = re.compile(r'(?:/home/|/Users/|[A-Za-z]:\\\\?Users\\\\?)[^/\\\s]+', re.I)
+MATRIX_OR_DISCORD = re.compile(r'(?:<@!?\d{15,}>|@[a-z0-9._=-]+:[a-z0-9.-]+|\b\d{17,20}\b)', re.I)
+STREET = re.compile(r'\b\d{1,5}\s+(?:[A-Z][a-z]+\s){1,3}(?:St|Street|Rd|Road|Ave|Avenue|Lane|Ln|Drive|Dr|Blvd|Way|Court|Ct)\b')
+COORDS = re.compile(r'-?\d{1,3}\.\d{3,},\s*-?\d{1,3}\.\d{3,}')
+MAC_ADDR = re.compile(r'\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b', re.I)
+SERIAL = re.compile(r'\b(?:serial|s/n|device id|headset_id)\s*[:=#]?\s*[A-Za-z0-9-]{6,}', re.I)
+SHINGLE = 8
+
+
+def _words(text):
+    return re.findall(r"[a-z0-9']+", (text or '').lower())
+
+
+def shingles(text, n=SHINGLE):
+    w = _words(text)
+    return {' '.join(w[i:i + n]) for i in range(len(w) - n + 1)}
+
+
+def pii_problems(text, identities=(), private_texts=()):
+    """Reasons `text` must not be written to GitHub. Empty list means it passed.
+
+    identities: names, handles and account names known from the sources (matched as words).
+    private_texts: the private report texts the output was derived from; an 8-word run copied
+    from any of them counts as verbatim private text.
+    """
+    text = text or ''
+    found = []
+    checks = (('email address', EMAIL), ('@handle', HANDLE), ('IP address', IPV4), ('IP address', IPV6),
+              ('phone number', PHONE), ('home path with account name', HOME_PATH),
+              ('chat account id', MATRIX_OR_DISCORD), ('street address', STREET), ('coordinates', COORDS),
+              ('hardware address', MAC_ADDR), ('device identifier', SERIAL))
+    for reason, pattern in checks:
+        if pattern.search(text):
+            found.append(reason)
+    for url in URL.findall(text):
+        if not ALLOWED_URL.match(url.rstrip('.,;:')):
+            found.append('link outside the public repo and site')
+            break
+    low = text.lower()
+    for ident in identities:
+        ident = (ident or '').strip().lstrip('@')
+        if len(ident) >= 3 and re.search(r'(?<![a-z0-9])' + re.escape(ident.lower()) + r'(?![a-z0-9])', low):
+            found.append('known name or handle')
+            break
+    out = shingles(text)
+    if out and any(out & shingles(p) for p in private_texts if p):
+        found.append('verbatim private text')
+    return sorted(set(found))
+
+
+# ---------------------------------------------------------------- store
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cases(
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, source_id TEXT NOT NULL, privacy TEXT NOT NULL,
+  kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', title TEXT NOT NULL DEFAULT '',
+  public_title TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', repro TEXT NOT NULL DEFAULT '[]',
+  area TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '',
+  evidence TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL,
+  reporters INTEGER NOT NULL DEFAULT 1, links TEXT NOT NULL DEFAULT '[]', extra TEXT NOT NULL DEFAULT '{}',
+  content_hash TEXT NOT NULL, triaged_hash TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '',
+  issue INTEGER, fixed_by TEXT NOT NULL DEFAULT '[]', draft TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '', approved INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+  first_seen INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE(source, source_id));
+CREATE INDEX IF NOT EXISTS cases_dedupe ON cases(dedupe_key);
+CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
+CREATE TABLE IF NOT EXISTS actions(
+  case_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL,
+  content_hash TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(case_id, kind, target, content_hash));
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY, started INTEGER, finished INTEGER, outcome TEXT, counts TEXT, error TEXT);
+"""
+JSON_FIELDS = ('repro', 'links', 'extra', 'fixed_by')
+
+
+class Store:
+    def __init__(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path.parent, 0o700)
+        self.db = sqlite3.connect(path, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        os.chmod(path, 0o600)
+
+    def _row(self, r):
+        if r is None:
+            return None
+        d = dict(r)
+        for k in JSON_FIELDS:
+            d[k] = json.loads(d[k])
+        return d
+
+    def get(self, cid):
+        return self._row(self.db.execute('SELECT * FROM cases WHERE id=?', (cid,)).fetchone())
+
+    def cases(self, where='1', args=()):
+        return [self._row(r) for r in self.db.execute(f'SELECT * FROM cases WHERE {where} ORDER BY first_seen, id', args)]
+
+    def pending(self):
+        """Cases whose current content has not been triaged (new, or changed since)."""
+        return self.cases("parent='' AND status NOT IN ('closed','duplicate') AND triaged_hash<>content_hash")
+
+    def upsert(self, obs, now=None):
+        """Insert or refresh one observation. Returns (case_id, 'new'|'changed'|'same').
+
+        A changed content hash sends a case back to triage (unless it is closed or merged
+        into a parent). A new observation whose dedupe key matches an open case becomes a
+        duplicate of it straight away (code dedupe, before any model sees it).
+        """
+        now = int(time.time()) if now is None else now
+        cid = case_id(obs['source'], obs['source_id'])
+        h = content_hash(obs.get('kind'), obs.get('title'), obs.get('text'), obs.get('app_version'),
+                         obs.get('platform'), obs.get('extra', {}).get('hash_parts'))
+        prior = self.get(cid)
+        fields = {k: obs.get(k, '') for k in ('title', 'text', 'app_version', 'platform')}
+        if prior is None:
+            twin = self.db.execute(
+                f"SELECT id FROM cases WHERE dedupe_key=? AND id<>? AND parent='' AND status IN "
+                f"({','.join('?' * len(OPEN_STATUSES))}) ORDER BY first_seen LIMIT 1",
+                (obs['dedupe_key'], cid, *OPEN_STATUSES)).fetchone()
+            self.db.execute(
+                'INSERT INTO cases(id,source,source_id,privacy,kind,title,text,app_version,platform,dedupe_key,'
+                'reporters,links,extra,content_hash,first_seen,updated,status,parent) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (cid, obs['source'], obs['source_id'], obs['privacy'], obs.get('kind') or 'bug',
+                 fields['title'], fields['text'], fields['app_version'], fields['platform'], obs['dedupe_key'],
+                 int(obs.get('reporters', 1)), json.dumps(obs.get('links', [])), json.dumps(obs.get('extra', {})),
+                 h, now, now, 'duplicate' if twin else 'new', twin[0] if twin else ''))
+            if twin:
+                self._bump_parent(twin[0], int(obs.get('reporters', 1)), now)
+            self.db.commit()
+            return cid, 'new'
+        if prior['content_hash'] == h:
+            return cid, 'same'
+        # A changed hash is what sends it back to triage (see Store.pending); status stays.
+        self.db.execute(
+            'UPDATE cases SET kind=?,title=?,text=?,app_version=?,platform=?,links=?,extra=?,content_hash=?,'
+            'reporters=max(reporters,?),updated=? WHERE id=?',
+            (obs.get('kind') or prior['kind'], fields['title'], fields['text'], fields['app_version'],
+             fields['platform'], json.dumps(obs.get('links', [])), json.dumps(obs.get('extra', {})), h,
+             int(obs.get('reporters', 1)), now, cid))
+        self.db.commit()
+        return cid, 'changed'
+
+    def _bump_parent(self, parent, n, now):
+        # More reporters can lift an idea over the issue bar: triage it again.
+        self.db.execute("UPDATE cases SET reporters=reporters+?, updated=?, "
+                        "triaged_hash=CASE WHEN kind='idea' THEN '' ELSE triaged_hash END WHERE id=?", (n, now, parent))
+
+    def update(self, cid, **fields):
+        for k in JSON_FIELDS:
+            if k in fields:
+                fields[k] = json.dumps(fields[k])
+        bad = set(fields) - {'kind', 'status', 'public_title', 'summary', 'repro', 'area', 'app_version', 'platform', 'evidence',
+                             'severity', 'links', 'extra', 'triaged_hash', 'parent', 'issue', 'fixed_by', 'draft',
+                             'note', 'approved', 'attempts'}
+        if bad:
+            raise ValueError(f'unknown case fields: {sorted(bad)}')
+        if 'status' in fields and fields['status'] not in STATUSES:
+            raise ValueError('unknown status')
+        if 'kind' in fields and fields['kind'] not in KINDS:
+            raise ValueError('unknown kind')
+        fields['updated'] = int(time.time())
+        cols = ','.join(f'{k}=?' for k in fields)
+        self.db.execute(f'UPDATE cases SET {cols} WHERE id=?', (*fields.values(), cid))
+        self.db.commit()
+
+    def merge_into(self, child, parent):
+        """Mark `child` a duplicate of `parent` and count its reporters there."""
+        c = self.get(child)
+        if c is None or self.get(parent) is None or child == parent:
+            raise ValueError('unknown case')
+        self.update(child, status='duplicate', parent=parent)
+        self._bump_parent(parent, c['reporters'], int(time.time()))
+        self.db.commit()
+
+    def done(self, cid, kind, target, h):
+        return self.db.execute('SELECT 1 FROM actions WHERE case_id=? AND kind=? AND target=? AND content_hash=?',
+                               (cid, kind, target, h)).fetchone() is not None
+
+    def record_action(self, cid, kind, target, detail, h):
+        self.db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,?,?,?)',
+                        (cid, kind, target, detail, h, int(time.time())))
+        self.db.commit()
+
+    def actions(self, since=0):
+        return [dict(r) for r in self.db.execute('SELECT * FROM actions WHERE at>=? ORDER BY at', (since,))]
+
+    def start_run(self):
+        cur = self.db.execute('INSERT INTO runs(started) VALUES(?)', (int(time.time()),))
+        self.db.commit()
+        return cur.lastrowid
+
+    def finish_run(self, run, outcome, counts, error=''):
+        self.db.execute('UPDATE runs SET finished=?,outcome=?,counts=?,error=? WHERE id=?',
+                        (int(time.time()), outcome, json.dumps(counts), error, run))
+        self.db.commit()
+
+    def counts(self):
+        out = {}
+        for r in self.db.execute("SELECT source, kind, status, count(*) n FROM cases GROUP BY 1,2,3"):
+            out.setdefault(r['source'], {}).setdefault(r['kind'], {})[r['status']] = r['n']
+        return out

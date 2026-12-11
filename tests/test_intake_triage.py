@@ -1,0 +1,587 @@
+"""Intake triage: adapters, dedupe, the already-fixed check, the privacy guard and the issue cap.
+
+All data here is synthetic. Sources are built as temporary SQLite files with the real
+schemas (the bug-intake schema is imported from automation/bug_intake.py), GitHub is a
+fake with the same methods as triage_sources.GitHub, and the model is a scripted judge.
+"""
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'automation'))
+try:
+    import bug_intake
+    import cases
+    import intake_triage as tri
+    import triage_sources as src
+finally:
+    sys.path.pop(0)
+
+# Synthetic identities that must never reach GitHub.
+NAMES = ('Quentin Marlowe', 'zephyrcat', 'bluefin_rider', 'Ottoline')
+SECRET_LINE = 'my Frame named Ottoline in the garage keeps dropping the link whenever the kettle boils'
+
+
+def intake_db(path, reports):
+    db = sqlite3.connect(path)
+    db.executescript(bug_intake.SCHEMA)
+    for i, (name, props, status, prs) in enumerate(reports):
+        eid = str(uuid.UUID(int=i + 1))
+        evidence = props.get('$exception_message') or props.get('message')
+        fp = hashlib.sha256(json.dumps([name, props.get('$exception_type'), evidence]).encode()).hexdigest()
+        payload = {'repository': cases.REPO, 'project_id': 343535,
+                   'event': {'uuid': eid, 'event': name, 'properties': {'$lib': 'frame-control', **props}}}
+        db.execute('INSERT INTO reports(id,fingerprint,created,payload,state) VALUES(?,?,?,?,?)',
+                   (eid, fp, 1000 + i, json.dumps(payload), 'done'))
+        db.execute('INSERT INTO history_events VALUES(?,?,?,?,?)', (eid, fp, name, '2026-11-01T00:00:00Z', 'webhook'))
+        if status:
+            db.execute('INSERT INTO history_activity VALUES(?,?,?,?,?,?)', (f'a{i}', fp, 1, 'status', status, ''))
+        for j, pr in enumerate(prs):
+            db.execute('INSERT INTO history_activity VALUES(?,?,?,?,?,?)', (f'p{i}{j}', fp, 2, 'pr', pr, ''))
+    db.commit()
+    db.close()
+
+
+def exception(etype, message, version, osname='Windows', status=None, prs=(), **extra):
+    return ('$exception', {'$exception_type': etype, '$exception_message': message, 'app_version': version,
+                           'os': osname, '$exception_list': [{'type': etype, 'value': message}], **extra},
+            status, list(prs))
+
+
+def discord_db(path, items, names=NAMES):
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE names(name TEXT PRIMARY KEY);
+      CREATE TABLE items(id TEXT PRIMARY KEY, channel TEXT, message_ids TEXT, sender TEXT, first_sort INTEGER,
+        last_sort INTEGER, ts TEXT, text TEXT, has_media INTEGER, prompt_version TEXT, kind TEXT, summary TEXT,
+        need TEXT, answered INTEGER, cluster_key TEXT, cluster_title TEXT, existing_feature TEXT, coverage TEXT,
+        judged_at TEXT, attempts INTEGER DEFAULT 0, draft TEXT, draft_sources TEXT, draft_confidence TEXT,
+        drafted_at TEXT, draft_attempts INTEGER DEFAULT 0);""")
+    db.executemany('INSERT INTO names VALUES(?)', [(n,) for n in names])
+    for n, (kind, summary, text, cluster) in enumerate(items):
+        db.execute('INSERT INTO items(id,channel,message_ids,sender,first_sort,last_sort,ts,text,has_media,kind,'
+                   'summary,need,answered,cluster_key,cluster_title,existing_feature,coverage) '
+                   'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (f'd{n}', 'help', '[]', 'h', n, n, '2026-12-01', text, 0, kind, summary, summary, 0, cluster,
+                    cluster.replace('_', ' '), 'none', 'new'))
+    db.commit()
+    db.close()
+
+
+class FakeGitHub:
+    def __init__(self, issues=(), prs=(), releases=('v0.4.0', 'v0.5.0'), labels=('bug', 'enhancement', 'needs-info')):
+        self._issues, self._prs, self._releases = list(issues), list(prs), list(releases)
+        self._labels = set(labels)
+        self.writes = []      # every GitHub write: ('label'|'create'|'create_label', ...)
+        self.next = 900
+
+    def issues(self, state='open'):
+        return [dict(i) for i in self._issues]
+
+    def prs(self, state='open'):
+        return [dict(p) for p in self._prs]
+
+    def releases(self):
+        return list(self._releases)
+
+    def labels(self):
+        return set(self._labels)
+
+    def create_label(self, name, color, description):
+        self._labels.add(name)
+        self.writes.append(('create_label', name, description))
+
+    def add_labels(self, number, labels):
+        self.writes.append(('label', number, tuple(labels)))
+
+    def find_case_issue(self, cid):
+        return None
+
+    def create_issue(self, title, body, labels):
+        self.next += 1
+        self.writes.append(('create', self.next, title, body, tuple(labels)))
+        return self.next
+
+    def texts(self):
+        out = []
+        for w in self.writes:
+            out += [str(x) for x in w[1:]]
+        return out
+
+
+class FakeIndex:
+    latest = 'v0.5.0'
+    main_sha = 'f' * 40
+
+    def __init__(self, merges=None):
+        self.merges = merges or {'v0.5.0': [{'ref': '#40', 'title': 'fix(transfer): retry stalled upload'}],
+                                 'main': [{'ref': '#45', 'title': 'fix(input): restore remote keyboard on Windows'}]}
+        self.published = ['v0.4.0', 'v0.5.0']
+
+    candidates = tri.ReleaseIndex.candidates
+    where = tri.ReleaseIndex.where
+
+
+class ScriptedJudge:
+    """Answers by the first keyword in the case title; records every payload it saw."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def __call__(self, instructions, payload, schema, name):
+        self.calls.append(payload)
+        title = payload['case']['title'].lower()
+        for key, answer in self.answers.items():
+            if key in title:
+                if isinstance(answer, Exception):
+                    raise answer
+                base = {'kind': 'bug', 'in_scope': True, 'already_fixed': 'not-fixed', 'fixed_by': [],
+                        'duplicate_of': '', 'evidence': 'sufficient', 'severity': 'medium', 'area': 'ui',
+                        'title': 'Title', 'summary': 'Summary.', 'repro': [], 'draft': ''}
+                return {**base, **(answer(payload) if callable(answer) else answer)}
+        raise AssertionError(f'unexpected case {title}')
+
+
+def no_x(*a, **k):
+    return subprocess.CompletedProcess(a, 0, '[]', '')
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.cfg = {**tri.DEFAULTS, 'state_dir': str(self.dir / 'state'), 'intake_db': str(self.dir / 'intake.db'),
+                    'discord_db': str(self.dir / 'discord.db'), 'posthog_key_file': str(self.dir / 'none.key'),
+                    'pm_thread': 'pm'}
+        self.store = cases.Store(self.dir / 'state/cases.sqlite')
+        self.sent = []
+        os.environ.pop('POSTHOG_PERSONAL_API_KEY', None)
+
+    def run_triage(self, gh, judge, index=None, dry_run=False, x=no_x):
+        return tri.run_once(self.cfg, self.store, gh, judge, lambda: index or FakeIndex(), self.sent.append,
+                            dry_run=dry_run, log=lambda *a: None, run=x)
+
+    def by_title(self, fragment):
+        return next(c for c in self.store.cases() if fragment.lower() in c['title'].lower())
+
+
+# --------------------------------------------------------------- adapters
+class Adapters(Base):
+    def test_intake_is_read_only_and_groups_by_fingerprint(self):
+        intake_db(self.cfg['intake_db'], [
+            exception('Failure', 'upload stalled at 40%', '0.4.0'),
+            exception('Failure', 'upload stalled at 40%', '0.4.2', osname='macOS'),
+            exception('Failure', 'smoke', '0.4.2', deployment_smoke=True),
+            ('problem_report', {'kind': 'bug', 'title': 'Mirror freezes', 'message': SECRET_LINE,
+                                'app_version': '0.4.1', 'os': 'Linux', 'report_id': 'AB12CD34',
+                                'contact': 'someone@example.com', 'contact_followup': True}, 'released',
+             ['https://github.com/saphid/frame-control/pull/40']),
+        ])
+        before = hashlib.sha256(Path(self.cfg['intake_db']).read_bytes()).hexdigest()
+        obs, ids = src.collect_intake(self.cfg['intake_db'])
+        self.assertEqual(hashlib.sha256(Path(self.cfg['intake_db']).read_bytes()).hexdigest(), before)
+        self.assertEqual(len(obs), 2, 'smoke dropped, two reports of one fingerprint grouped')
+        exc = next(o for o in obs if o['source'] == 'posthog')
+        self.assertEqual((exc['reporters'], exc['app_version'], exc['extra']['versions']), (2, '0.4.2', ['0.4.0', '0.4.2']))
+        self.assertEqual(exc['privacy'], 'private')
+        rep = next(o for o in obs if o['source'] == 'app-feedback')
+        self.assertEqual(rep['dedupe_key'], 'report:AB12CD34')
+        self.assertEqual(rep['extra']['intake_status'], 'released')
+        self.assertIn('follow-up', rep['extra']['reply'])
+        self.assertNotIn('example.com', json.dumps(rep['extra']), 'the address stays in the intake ledger')
+
+    def test_app_feedback_without_key_is_reported_not_guessed(self):
+        with self.assertRaises(src.SourceError):
+            src.collect_app_feedback(src.posthog_query_with_key(self.dir / 'missing.key'))
+        rows = {'results': [['u1', 'R1', 'idea', 'Dark mode', 'please add dark mode', '0.5.0', 'macOS', 'false', ''],
+                            ['bad']]}
+        obs, _ = src.collect_app_feedback(lambda sql: rows)
+        self.assertEqual([(o['kind'], o['dedupe_key']) for o in obs], [('idea', 'report:R1')])
+
+    def test_discord_maps_kinds_and_returns_names_for_the_guard(self):
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'upload stalls on 0.4.0 windows', ''),
+                                            ('feature', 'Battery alerts', 'battery alert pls', 'battery_alerts'),
+                                            ('other', 'hello', 'hi all', '')])
+        obs, names = src.collect_discord(self.cfg['discord_db'])
+        self.assertEqual([o['kind'] for o in obs], ['bug', 'idea', 'noise'])
+        self.assertEqual((obs[0]['app_version'], obs[0]['platform']), ('0.4.0', 'Windows'))
+        self.assertEqual(obs[1]['dedupe_key'], 'idea:battery_alerts')
+        self.assertEqual(set(names), set(NAMES))
+
+    def test_x_reads_a_fixed_query_and_counts_distinct_posters(self):
+        seen = {}
+
+        def fake_ssh(cmd, input, **kw):
+            seen['cmd'], seen['input'] = cmd, input
+            rows = [['battery', 'Battery alerts', 'want', 'know idle drain', 'partly', 'none', 'a1', 'zephyrcat', 'Z', '1'],
+                    ['battery', 'Battery alerts', 'complaint', 'drains overnight', 'partly', 'none', 'a2', 'bluefin_rider', '', '2'],
+                    ['battery', 'Battery alerts', 'want', 'know idle drain', 'partly', 'none', 'a1', 'zephyrcat', 'Z', '3']]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), '')
+        obs, ids = src.collect_x(run=fake_ssh)
+        self.assertEqual(seen['cmd'][-2:], ['python3', '-'])
+        self.assertIn('mode=ro', seen['input'])
+        self.assertEqual((len(obs), obs[0]['reporters'], obs[0]['kind']), (1, 2, 'idea'))
+        self.assertIn('zephyrcat', ids)
+
+    def test_issue_adapter_keeps_outsiders_and_form_issues_only(self):
+        issues = [
+            {'number': 1, 'title': 'Roadmap', 'body': 'plans', 'labels': [], 'author': 'saphid', 'is_bot': False,
+             'url': 'u1', 'state': 'OPEN'},
+            {'number': 2, 'title': 'Cannot connect', 'body': 'Frame Control 0.4.0 on Windows 11', 'labels': ['untriaged'],
+             'author': 'bluefin_rider', 'is_bot': False, 'url': 'u2', 'state': 'OPEN'},
+            {'number': 3, 'title': 'Bug report: mirror', 'labels': ['feedback', 'bug'], 'author': 'saphid',
+             'is_bot': False, 'url': 'u3', 'state': 'OPEN',
+             'body': '> Sent from the website feedback form. Username supplied by the sender (not verified): '
+                     '`zephyrcat`.\n\n| | |\n|---|---|\n| Frame Control version | 0.4.1 |\n| Device and operating '
+                     'system | macOS 15 |\n\nIt froze'},
+            {'number': 4, 'title': 'bot', 'body': '', 'labels': [], 'author': 'dependabot', 'is_bot': True,
+             'url': 'u4', 'state': 'OPEN'},
+        ]
+        obs, ids = src.collect_issues(issues)
+        self.assertEqual([(o['source'], o['source_id']) for o in obs], [('github-issue', '2'), ('feedback-form', '3')])
+        self.assertTrue(obs[0]['extra']['untriaged'])
+        self.assertEqual((obs[1]['app_version'], obs[1]['platform']), ('0.4.1', 'macOS'))
+        self.assertEqual(set(ids), {'bluefin_rider', 'zephyrcat'})
+
+    def test_pr_adapter_summarises_outside_prs_by_code(self):
+        prs = [{'number': 7, 'title': 'fix: crash on start', 'author': 'bluefin_rider', 'url': 'p7', 'isDraft': False,
+                'isCrossRepository': True, 'labels': ['untriaged'], 'files': ['ui/server.py', 'app/updater.js'],
+                'additions': 5, 'deletions': 1, 'mergeable': 'MERGEABLE', 'headRefOid': 'abc',
+                'statusCheckRollup': [{'conclusion': 'SUCCESS'}, {'conclusion': 'FAILURE'}]},
+               {'number': 8, 'title': 'feat: mine', 'author': 'saphid', 'url': 'p8', 'isCrossRepository': False,
+                'labels': [], 'files': ['ui/x.py']}]
+        obs, ids = src.collect_prs(prs)
+        self.assertEqual(len(obs), 1)
+        x = obs[0]['extra']
+        self.assertEqual((obs[0]['kind'], x['checks'], x['routes'], x['risky']), ('bug', 'failing', ['ui', 'updater'], True))
+
+    def test_real_github_client_has_no_way_to_talk_to_people(self):
+        for name in dir(src.GitHub):
+            self.assertFalse(any(w in name.lower() for w in ('comment', 'close', 'assign', 'merge', 'review', 'reply')),
+                             name)
+        calls = []
+
+        def fake_gh(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, 'https://github.com/saphid/frame-control/issues/77\n', '')
+        gh = src.GitHub(run=fake_gh)
+        self.assertEqual(gh.create_issue('t', 'b', ['bug', 'agent:fix']), 77)
+        gh.add_labels(5, ['agent:fix', 'route:ui'])
+        flat = [' '.join(c) for c in calls]
+        self.assertTrue(all('--assignee' not in c and 'comment' not in c for c in flat))
+        self.assertIn('issue edit 5 --repo saphid/frame-control --add-label agent:fix,route:ui', flat[1])
+
+
+# ------------------------------------------------------------------ dedupe
+class Dedupe(Base):
+    def obs(self, sid, key, kind='bug', title='Upload stalls', **kw):
+        return {'source': 'discord', 'source_id': sid, 'privacy': 'private', 'kind': kind, 'title': title,
+                'text': 't', 'dedupe_key': key, **kw}
+
+    def test_same_item_twice_is_one_case(self):
+        self.assertEqual(self.store.upsert(self.obs('a', 'discord:a'))[1], 'new')
+        self.assertEqual(self.store.upsert(self.obs('a', 'discord:a'))[1], 'same')
+        self.assertEqual(len(self.store.cases()), 1)
+
+    def test_same_dedupe_key_merges_and_counts_reporters(self):
+        first, _ = self.store.upsert(self.obs('a', 'idea:battery', kind='idea'))
+        self.store.update(first, triaged_hash='x', status='pm-review')
+        second, _ = self.store.upsert(self.obs('b', 'idea:battery', kind='idea'))
+        x = {**self.obs('battery', 'idea:battery', kind='idea'), 'source': 'x', 'reporters': 2}
+        third, _ = self.store.upsert(x)
+        self.assertEqual([self.store.get(c)['parent'] for c in (second, third)], [first, first])
+        parent = self.store.get(first)
+        self.assertEqual(parent['reporters'], 4)
+        self.assertEqual(parent['triaged_hash'], '', 'more reporters send an idea back to triage')
+
+    def test_model_duplicate_must_be_a_candidate(self):
+        gh = FakeGitHub(issues=[{'number': 2, 'title': 'Upload stalls on Windows', 'body': 'Frame Control 0.5.0',
+                                 'labels': ['bug'], 'author': 'bluefin_rider', 'is_bot': False, 'url': 'u2',
+                                 'state': 'OPEN'}])
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls again', 'upload stalls 0.5.0 windows', '')])
+        judge = ScriptedJudge({'stalls again': {'duplicate_of': '#2'},
+                               'upload stalls on windows': {'area': 'ui'}})
+        self.run_triage(gh, judge)
+        child, parent = self.by_title('stalls again'), self.by_title('Upload stalls on Windows')
+        self.assertEqual((child['status'], child['parent']), ('duplicate', parent['id']))
+        self.assertEqual(parent['reporters'], 2)
+        bad = {'kind': 'bug', 'in_scope': True, 'already_fixed': 'not-fixed', 'fixed_by': [], 'duplicate_of': '#999',
+               'evidence': 'sufficient', 'severity': 'low', 'area': 'ui', 'title': '', 'summary': '', 'repro': [],
+               'draft': ''}
+        with self.assertRaises(tri.ModelError):
+            tri.validate_judgement(bad, [], ['#2'])
+        with self.assertRaises(tri.ModelError):
+            tri.validate_judgement({**bad, 'duplicate_of': '', 'fixed_by': ['#1234']}, ['#40'], [])
+
+
+# ------------------------------------------------------------ already fixed
+class AlreadyFixed(Base):
+    def git(self, repo, *args):
+        subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True,
+                       env={**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
+                            'GIT_COMMITTER_EMAIL': 't@t'})
+
+    def merge(self, repo, n, title):
+        self.git(repo, 'checkout', '-q', '-b', f'b{n}')
+        self.git(repo, 'commit', '-q', '--allow-empty', '-m', title)
+        self.git(repo, 'checkout', '-q', 'main')
+        self.git(repo, 'merge', '-q', '--no-ff', f'b{n}', '-m', f'Merge pull request #{n} from x/b{n}\n\n{title}')
+
+    def test_release_index_uses_published_tags_and_main(self):
+        repo = self.dir / 'repo'
+        repo.mkdir()
+        self.git(repo, 'init', '-q', '-b', 'main')
+        self.git(repo, 'commit', '-q', '--allow-empty', '-m', 'start')
+        self.git(repo, 'tag', 'v0.4.0')
+        self.merge(repo, 10, 'fix(transfer): retry stalled upload')
+        self.git(repo, 'tag', 'v0.4.1')   # a draft: never published
+        self.git(repo, 'commit', '-q', '--allow-empty', '-m', 'fix(mirror): freeze on resume (#11)')
+        self.git(repo, 'tag', 'v0.5.0')
+        self.merge(repo, 12, 'fix(input): restore remote keyboard on Windows')
+        self.git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        idx = tri.ReleaseIndex(repo, ['v0.4.0', 'v0.5.0'])
+        self.assertEqual(idx.latest, 'v0.5.0')
+        self.assertEqual(idx.where('#10'), 'v0.5.0', 'a draft tag does not count as released')
+        self.assertEqual(idx.where('#11'), 'v0.5.0', 'squash merges are found too')
+        self.assertEqual(idx.where('#12'), 'main')
+        refs = [c['ref'] for c in idx.candidates('0.4.0', 'upload stalled during transfer')]
+        self.assertEqual(refs, ['#10'])
+        self.assertEqual([c['ref'] for c in idx.candidates('0.5.0', 'stalled upload keyboard')], ['#12'],
+                         'fixes the reporter already has are not candidates')
+
+    def test_fixed_in_release_and_on_main_are_decided_by_code(self):
+        intake_db(self.cfg['intake_db'], [
+            exception('Failure', 'upload stalled', '0.4.0'),
+            exception('InputError', 'remote keyboard lost on windows', '0.5.0'),
+            exception('MetaError', 'login loops', '0.4.0'),
+        ])
+        judge = ScriptedJudge({
+            'upload stalled': lambda p: {'already_fixed': 'fixed-on-main', 'fixed_by': ['#40']},
+            'keyboard': lambda p: {'already_fixed': 'fixed-in-release', 'fixed_by': ['#45']},
+            'login loops': {'already_fixed': 'unclear'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge)
+        self.assertEqual(self.by_title('upload stalled')['status'], 'fixed-in-release', '#40 shipped in v0.5.0')
+        self.assertEqual(self.by_title('keyboard')['status'], 'fixed-on-main', '#45 is only on main')
+        login = self.by_title('login loops')
+        self.assertEqual(login['status'], 'needs-info', 'only seen before the latest release and no clear fix')
+        self.assertIn('v0.5.0', login['note'])
+        upload_call = next(c for c in judge.calls if 'upload' in c['case']['title'].lower())
+        self.assertEqual([f['ref'] for f in upload_call['candidate_fixes']], ['#40'])
+        self.assertEqual(gh.writes, [], 'nothing actionable, nothing written')
+
+    def test_intake_worker_verdict_needs_no_model(self):
+        intake_db(self.cfg['intake_db'], [
+            ('problem_report', {'kind': 'bug', 'title': 'Mirror freezes', 'message': 'freezes', 'app_version': '0.4.0',
+                                'os': 'Linux', 'report_id': 'R1'}, 'fixed',
+             ['https://github.com/saphid/frame-control/pull/40'])])
+        judge = ScriptedJudge({})
+        self.run_triage(FakeGitHub(), judge)
+        self.assertEqual(judge.calls, [])
+        case = self.by_title('Mirror freezes')
+        self.assertEqual((case['status'], case['fixed_by']), ('fixed-in-release', ['#40']))
+
+
+# --------------------------------------------------------------- output
+class Output(Base):
+    def outsider(self, number, title, labels=(), body='Frame Control 0.5.0 on Windows'):
+        return {'number': number, 'title': title, 'body': body, 'labels': list(labels), 'author': 'bluefin_rider',
+                'is_bot': False, 'url': f'https://github.com/saphid/frame-control/issues/{number}', 'state': 'OPEN'}
+
+    def test_public_issue_gets_fix_lane_labels_only(self):
+        gh = FakeGitHub(issues=[self.outsider(2, 'Keyboard input lost', ['untriaged']),
+                                self.outsider(3, 'Uninstall option', ['enhancement']),
+                                self.outsider(4, 'Mirror black screen', ['bug', 'waiting-on-alex']),
+                                self.outsider(5, 'Crash somewhere', [], body='it crashed')])
+        judge = ScriptedJudge({'keyboard': {'area': 'ui'}, 'uninstall': {'kind': 'idea', 'area': 'headset'},
+                               'mirror': {}, 'crash': {'evidence': 'missing-steps', 'draft': 'Which version?'}})
+        self.run_triage(gh, judge)
+        labels = {w[1]: set(w[2]) for w in gh.writes if w[0] == 'label'}
+        self.assertEqual(labels[2], {'bug', 'agent:fix', 'route:ui'})
+        self.assertEqual(labels[3], {'route:headset'}, 'ideas never get agent:fix')
+        self.assertNotIn(4, labels, 'a maintainer hold label wins')
+        self.assertEqual(labels[5], {'needs-info'})
+        self.assertFalse([w for w in gh.writes if w[0] == 'create'])
+        self.assertEqual(self.by_title('Keyboard')['status'], 'published')
+        msg = self.sent[-1]
+        self.assertIn('Which version?', msg)
+        self.assertIn('not sent', msg)
+        # Same content next run: nothing is written twice.
+        before = list(gh.writes)
+        self.run_triage(gh, judge)
+        self.assertEqual(gh.writes, before)
+
+    def test_private_bug_becomes_clean_public_issue(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', SECRET_LINE, '0.5.0')])
+        judge = ScriptedJudge({'transfererror': {
+            'title': 'Transfers drop when the connection briefly stalls', 'area': 'ui', 'severity': 'high',
+            'summary': 'File transfers to the headset fail after a short network stall instead of resuming.',
+            'repro': ['Start a large transfer', 'Interrupt Wi-Fi for 5 seconds', 'Transfer fails']}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge)
+        created = [w for w in gh.writes if w[0] == 'create']
+        self.assertEqual(len(created), 1)
+        _, number, title, body, labels = created[0]
+        self.assertEqual(set(labels), {'bug', 'agent:fix', 'route:ui'})
+        self.assertIn('v0.5.0', body)
+        self.assertIn('`c-', body)
+        self.assertIn(('create_label', 'agent:fix', cases.TRIAGE_LABELS['agent:fix'][1]), gh.writes)
+        self.assertEqual(self.by_title('TransferError')['issue'], number)
+        self.assert_clean(gh)
+
+    def test_privacy_guard_holds_leaky_output(self):
+        discord_db(self.cfg['discord_db'], [
+            ('bug', 'Leaky one', SECRET_LINE + ' 0.5.0 windows', ''),
+            ('bug', 'Handle one', 'wifi drops 0.5.0 windows', ''),
+            ('bug', 'Email one', 'wifi drops 0.5.0 windows again', '')])
+        judge = ScriptedJudge({
+            'leaky': {'summary': 'User says: ' + SECRET_LINE},
+            'handle': {'summary': 'Reported by zephyrcat after an update.'},
+            'email': {'summary': 'Contact them at person@example.org for logs.'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge)
+        self.assertEqual([w for w in gh.writes if w[0] == 'create'], [])
+        for title, reason in (('Leaky', 'verbatim private text'), ('Handle', 'known name or handle'),
+                              ('Email', 'email address')):
+            case = self.by_title(title)
+            self.assertEqual(case['status'], 'held')
+            self.assertIn(reason, case['note'])
+
+    def test_more_than_cap_new_issues_opens_none_until_approved(self):
+        intake_db(self.cfg['intake_db'], [exception(f'Err{i}', f'distinct failure number {i}', '0.5.0')
+                                          for i in range(6)])
+        judge = ScriptedJudge({'err': lambda p: {'title': 'Distinct failure ' + p['case']['title'][3],
+                                                 'summary': 'A distinct failure.'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge)
+        self.assertEqual([w for w in gh.writes if w[0] == 'create'], [])
+        held = self.store.cases("status='held'")
+        self.assertEqual(len(held), 6)
+        self.assertIn('Held 6 new public issues (cap 5)', self.sent[-1])
+        tri.main(['--config', str(self.write_cfg()), 'approve', held[0]['id']])
+        self.store = cases.Store(self.dir / 'state/cases.sqlite')
+        self.run_triage(gh, judge)
+        created = [w for w in gh.writes if w[0] == 'create']
+        self.assertEqual(len(created), 1, 'only the approved one opens; the rest stay held')
+        self.assert_clean(gh)
+
+    def test_security_questions_noise_and_outside_prs_stay_private(self):
+        discord_db(self.cfg['discord_db'], [('bug', 'Token leak', 'the app leaks token in logs 0.5.0', ''),
+                                            ('support', 'How to sideload', 'how do i sideload', ''),
+                                            ('other', 'gm', 'gm', '')])
+        gh = FakeGitHub(prs=[{'number': 7, 'title': 'feat: frametop capture', 'author': 'bluefin_rider',
+                              'url': 'https://github.com/saphid/frame-control/pull/7', 'isDraft': False,
+                              'isCrossRepository': True, 'labels': [], 'files': ['ui/capture.py'],
+                              'additions': 900, 'deletions': 3, 'mergeable': 'MERGEABLE', 'headRefOid': 'a',
+                              'statusCheckRollup': []}])
+        judge = ScriptedJudge({'sideload': {'kind': 'question', 'draft': 'See docs/sideloading.md'}})
+        self.run_triage(gh, judge)
+        self.assertEqual(gh.writes, [])
+        self.assertEqual(self.by_title('Token leak')['kind'], 'security')
+        self.assertEqual(self.by_title('Token leak')['status'], 'pm-review')
+        self.assertEqual(self.by_title('gm')['status'], 'closed')
+        self.assertEqual(self.by_title('frametop')['status'], 'pm-review')
+        self.assertEqual(self.by_title('sideload')['draft'], '', 'the Discord monitor drafts Discord replies')
+        self.assertIn('outside PRs, idea: idea PR, 1 files +900/-3', self.sent[-1])
+        self.assertEqual(len(judge.calls), 1, 'only the question needed the model')
+
+    def test_ideas_need_two_reporters_for_an_issue(self):
+        discord_db(self.cfg['discord_db'], [('feature', 'Battery alerts', 'alert me', 'battery_alerts')])
+        rows = [['battery_alerts', 'Battery alerts', 'want', 'know idle drain', 'new', 'none', 'a1', 'zephyrcat', '', '1']]
+
+        def x(cmd, input, **kw):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), '')
+        judge = ScriptedJudge({'battery': {'kind': 'idea', 'area': 'ui', 'title': 'Idle battery drain alerts',
+                                           'summary': 'Warn when the headset drains while idle.'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge, x=no_x)
+        self.assertEqual(self.by_title('Battery')['status'], 'pm-review')
+        self.assertEqual(judge.calls, [])
+        self.run_triage(gh, judge, x=x)
+        created = [w for w in gh.writes if w[0] == 'create']
+        self.assertEqual(len(created), 1)
+        self.assertEqual(set(created[0][4]), {'enhancement', 'route:ui'})
+        self.assertTrue(created[0][2].startswith('Idea: '))
+        self.assert_clean(gh)
+
+    def test_dry_run_writes_nothing_and_sends_nothing(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        gh = FakeGitHub()
+        msg, done, _ = self.run_triage(gh, ScriptedJudge({'transfer': {'summary': 'Transfers drop.'}}), dry_run=True)
+        self.assertEqual((gh.writes, self.sent), ([], []))
+        self.assertTrue(done[0].startswith('would open'))
+
+    def test_model_outage_charges_nothing_and_bad_answers_hold_after_three(self):
+        intake_db(self.cfg['intake_db'], [exception('A', 'alpha fails', '0.5.0')])
+        judge = ScriptedJudge({'a:': tri.ModelOutage('model HTTP 503')})
+        for _ in range(3):
+            self.run_triage(FakeGitHub(), judge)
+        self.assertEqual((self.by_title('A:')['attempts'], self.by_title('A:')['status']), (0, 'new'))
+        self.assertEqual(len(judge.calls), 3)
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('B', 'beta fails', '0.5.0')])
+        judge = ScriptedJudge({'a:': {'evidence': 'missing-steps'}, 'b:': tri.ModelError('malformed')})
+        for _ in range(3):
+            self.run_triage(FakeGitHub(), judge)
+        self.assertEqual(self.by_title('B:')['status'], 'held')
+        self.assertIn('triage model failed 3 times', self.by_title('B:')['note'])
+
+    def write_cfg(self):
+        p = self.dir / 'config.json'
+        p.write_text(json.dumps(self.cfg))
+        return p
+
+    def assert_clean(self, gh):
+        """The PII guard test: nothing written to GitHub carries a name, handle, email or private text."""
+        for text in gh.texts():
+            self.assertEqual(cases.pii_problems(text, NAMES, [SECRET_LINE]), [], text)
+            self.assertNotIn('@', text)
+            for n in NAMES:
+                self.assertNotIn(n.lower(), text.lower())
+
+
+class Guard(unittest.TestCase):
+    def test_each_kind_of_personal_data_is_caught(self):
+        cases_ = {
+            'email address': 'mail a.person+frame@example.co.uk',
+            '@handle': 'thanks @zephyrcat',
+            'IP address': 'headset at 192.168.1.44',
+            'phone number': 'call +61 412 345 678',
+            'home path with account name': r'C:\Users\quentin\AppData\Local',
+            'chat account id': 'from <@123456789012345678>',
+            'street address': 'lives at 12 Example Street',
+            'coordinates': 'at -33.8688, 151.2093',
+            'hardware address': 'wifi 3c:22:fb:12:34:56',
+            'device identifier': 'serial: FRM123456',
+            'link outside the public repo and site': 'see https://discord.com/channels/1/2',
+            'known name or handle': 'Quentin Marlowe says hi',
+            'verbatim private text': 'note: ' + SECRET_LINE,
+        }
+        for reason, text in cases_.items():
+            self.assertIn(reason, cases.pii_problems(text, NAMES, [SECRET_LINE]), text)
+
+    def test_clean_technical_text_passes(self):
+        text = ('Transfers fail after a short network stall on Frame Control 0.5.0 (Windows). See '
+                'https://github.com/saphid/frame-control/issues/12 and https://framecontrol.fun/docs.')
+        self.assertEqual(cases.pii_problems(text, NAMES, [SECRET_LINE]), [])
+
+    def test_route_map_and_extraction(self):
+        self.assertEqual(cases.route_for_paths(['app/updater.js']), 'updater')
+        self.assertEqual(cases.route_for_paths(['app/main.js', 'app/preload.js', 'ui/a.py']), 'electron')
+        self.assertIsNone(cases.route_for_paths(['nowhere.txt']))
+        self.assertEqual(cases.extract_version('Windows 11, Frame Control version 0.4.62, python 3.12.1'), '0.4.62')
+        self.assertEqual(cases.extract_platform('on my MacBook'), 'macOS')
+        self.assertLess(cases.version_key('0.4.9'), cases.version_key('v0.4.10'))
+
+
+if __name__ == '__main__':
+    unittest.main()
