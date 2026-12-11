@@ -110,10 +110,11 @@ def installs_ok(now, before):
     tried = now['installs_ok'] + now['installs_failed']
     if not tried:
         return None
-    rate = now['installs_failed'] / tried
     base_tried = before['installs_ok'] + before['installs_failed'] if before else 0
-    base = before['installs_failed'] / base_tried if base_tried else 0.0
-    return rate <= base + 0.25
+    base_failed = before['installs_failed'] if base_tried else 0
+    base_tried = base_tried or 1
+    # failed/tried <= base_failed/base_tried + 1/4, in whole numbers so exactly 25 points passes.
+    return 4 * now['installs_failed'] * base_tried <= 4 * base_failed * tried + tried * base_tried
 
 
 def connected_ok(connected, before):

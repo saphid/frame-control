@@ -130,6 +130,9 @@ class WhatItCarries(Base):
         self.assertFalse(uh.installs_ok({"installs_ok": 1, "installs_failed": 3}, before))
         self.assertFalse(uh.installs_ok({"installs_ok": 0, "installs_failed": 2}, None))
         self.assertTrue(uh.installs_ok({"installs_ok": 3, "installs_failed": 1}, None))
+        # Exactly 25 points worse still passes (1 of 3 before, 7 of 12 now).
+        self.assertTrue(uh.installs_ok({"installs_ok": 5, "installs_failed": 7}, {"installs_ok": 2, "installs_failed": 1}))
+        self.assertFalse(uh.installs_ok({"installs_ok": 4, "installs_failed": 8}, {"installs_ok": 2, "installs_failed": 1}))
 
     def test_expected_install_failures_dont_count(self):
         tm.install_finished("apk", False, error=RuntimeError("cancelled"))

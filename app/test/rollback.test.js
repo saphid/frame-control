@@ -158,6 +158,13 @@ test("the rollback target: a withdrawal's rollback_to, then the version updated 
   const pick = (o) => updater.rollbackTarget({ current: "0.4.68", fetchRelease, listPrevious, ...o });
   assert.strictEqual((await pick({ rollbackTo: "0.4.66", previous: "0.4.67" })).version, "0.4.66");
   assert.strictEqual((await pick({ previous: "0.4.67" })).version, "0.4.67");
+  // A release that fails its checks stops the rollback; it doesn't quietly pick another one.
+  const failing = async (v) => { if (v === "0.4.67") throw new Error("0.4.67 has no SHA256SUMS, so it can't be checked"); return { version: v }; };
+  await assert.rejects(updater.rollbackTarget({ current: "0.4.68", previous: "0.4.67", fetchRelease: failing, listPrevious }),
+                       /no SHA256SUMS/);
+  const http500 = async (v) => { if (v === "0.4.65") throw new Error("HTTP 500 from github.com"); return { version: v }; };
+  await assert.rejects(updater.rollbackTarget({ current: "0.4.68", rollbackTo: "0.4.65", previous: "0.4.67",
+                                                fetchRelease: http500, listPrevious }), /HTTP 500/);
   // Never a newer or equal version, never a withdrawn one; the list skips what was tried.
   fetched.length = 0;
   assert.strictEqual((await pick({ rollbackTo: "0.4.69", previous: "0.4.62" })).version, "0.4.61");

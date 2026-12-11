@@ -119,14 +119,20 @@ async function getBody(url, headers) {
   const res = await get(url, { headers });
   const chunks = [];
   let bytes = 0;
-  for await (const chunk of res) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buf.length;
-    if (bytes > MAX_JSON_BYTES) {
-      res.destroy();
-      throw new Error("update metadata response too large");
+  try {
+    for await (const chunk of res) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > MAX_JSON_BYTES) {
+        res.destroy();
+        throw new Error("update metadata response too large");
+      }
+      chunks.push(buf);
     }
-    chunks.push(buf);
+  } catch (e) {
+    // The connection dropped or stalled after the headers: GitHub couldn't be reached either.
+    if (e && typeof e === "object" && e.message !== "update metadata response too large") e.offline = true;
+    throw e;
   }
   return Buffer.concat(chunks).toString("utf8");
 }
@@ -288,7 +294,9 @@ async function rollbackTarget({ current, rollbackTo = null, previous = null, ski
                                 fetchRelease = releaseFor, listPrevious = previousPublished }) {
   const tried = new Set();
   const candidates = [rollbackTo, previous].filter((v) => v && parseVersion(v) && isNewer(current, v));
-  let offline = null;
+  // Only a withdrawn release is passed over. Any failure stops the rollback with its reason,
+  // rather than quietly installing another version: a kept copy stands in only when GitHub
+  // can't be reached, never when it answers and the release fails its checks.
   const attempt = async (v) => {
     if (tried.has(v) || skip.includes(v)) return null;
     tried.add(v);
@@ -296,12 +304,9 @@ async function rollbackTarget({ current, rollbackTo = null, previous = null, ski
       const r = await fetchRelease(v);
       return r.withdrawn ? null : r;
     } catch (e) {
-      // A kept copy stands in only when GitHub can't be reached. When it answers but the
-      // release fails its checks (no SHA256SUMS, an error, a malformed manifest), it doesn't.
       const c = e && e.offline ? cached(v) : null;
       if (c) return c;
-      offline = offline || e;
-      return null;
+      throw e;
     }
   };
   for (const v of candidates) {
@@ -311,17 +316,11 @@ async function rollbackTarget({ current, rollbackTo = null, previous = null, ski
   // The release list may name a release whose update.json says it was withdrawn: skip it
   // and ask for the next older one.
   for (let i = 0; i < 5; i++) {
-    let v;
-    try {
-      v = await listPrevious(current, [...skip, ...tried]);
-    } catch (e) {
-      throw offline || e;
-    }
+    const v = await listPrevious(current, [...skip, ...tried]);
     if (!v || tried.has(v)) break;
     const r = await attempt(v);
     if (r) return r;
   }
-  if (offline) throw offline;
   throw new Error(`there's no published release older than ${current} to roll back to`);
 }
 
