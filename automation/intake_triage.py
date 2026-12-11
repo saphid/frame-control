@@ -662,9 +662,12 @@ def pr_summary(c):
 
 # ------------------------------------------------------------------ PM report
 def needs_pm(c):
-    """A verdict the PM has to act on: a reply draft to review, a PM-review item, or a hold.
-    A case merged into another is not: the case it merged into carries the matter."""
-    return not c['parent'] and (bool(c['draft']) or c['status'] in ('pm-review', 'held'))
+    """A verdict the PM has to act on: a PM-review item, a hold, or a needs-info reply draft.
+    Closed, noise, duplicate, fixed and published cases need nothing, even with a draft; a
+    case merged into another is carried by that one."""
+    if c['parent']:
+        return False
+    return c['status'] in ('pm-review', 'held') or (c['status'] == 'needs-info' and bool(c['draft']))
 
 
 def reply_route(c):

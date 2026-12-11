@@ -1041,6 +1041,31 @@ class Output(Base):
             self.run_triage(FakeGitHub(), judge)
         self.assertEqual(len(self.sent), 1, 'never repeated, nothing new')
 
+    def test_closed_noise_duplicate_and_fixed_cases_never_message_the_pm(self):
+        intake_db(self.cfg['intake_db'], [])
+        discord_db(self.cfg['discord_db'], [])
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))       # the first run reports the unread sources once
+        n = len(self.sent)
+        os.remove(self.cfg['discord_db'])
+        intake_db(self.cfg['intake_db'], [
+            ('problem_report', {'kind': 'bug', 'title': 'Synthetic deployment check', 'message': 'automated test',
+                                'app_version': '0.5.0', 'os': 'Linux', 'report_id': 'S1'}, None, []),
+            ('problem_report', {'kind': 'bug', 'title': 'Mirror freezes', 'message': 'mirror freezes',
+                                'app_version': '0.4.0', 'os': 'Linux', 'report_id': 'R1', 'contact': 'x@example.com',
+                                'contact_followup': True}, 'fixed', ['https://github.com/saphid/frame-control/pull/40']),
+            ('problem_report', {'kind': 'bug', 'title': 'Upload stalled', 'message': 'transfer stalled upload',
+                                'app_version': '0.4.0', 'os': 'Linux', 'report_id': 'R2', 'contact': 'y@example.com',
+                                'contact_followup': True}, None, []),
+        ])
+        discord_db(self.cfg['discord_db'], [('other', 'gm', 'gm', '')])
+        judge = ScriptedJudge({'synthetic': {'kind': 'noise', 'draft': 'Thanks!'},
+                               'upload stalled': {'already_fixed': 'fixed-in-release', 'fixed_by': ['#40'],
+                                                  'draft': 'Please update to 0.5.0.'}})
+        self.run_triage(FakeGitHub(), judge)
+        self.assertEqual(self.by_title('Upload stalled')['status'], 'fixed-in-release')
+        self.assertEqual(self.sent[n:], [], 'noise, closed and fixed cases need nothing from the PM')
+        self.assertEqual(self.store.unreported(), [], 'and are never sent later')
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
