@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Anonymous usage statistics now count uses of the OBS source, copying a file
+  to the Frame, the keyboard and trackpad, computer windows as headset panels
+  and Decky store plugins (a `feature_used` event: which feature and whether
+  it worked, never names). `headset_id` now hashes a random id Frame Control
+  keeps on the headset instead of `/etc/machine-id`, which many Frames share.
+  See [privacy.md](docs/privacy.md).
+
 - The desktop app invites you to the Frame Control Discord and to star the
   project on GitHub, once per version: after first-run setup (never on top of
   the Setup Wizard or the privacy notice) and on the first launch after an

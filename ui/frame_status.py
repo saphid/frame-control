@@ -1,6 +1,7 @@
 """Runs ON the Steam Frame (piped over SSH as `python3 -`); prints one JSON object.
 
-Read-only. Every probe is best effort: a missing tool or file gives null, not an
+Read-only, except that the first run makes the headset's random id (headset_id).
+Every probe is best effort: a missing tool or file gives null, not an
 error. Sensor paths verified on SteamOS 0.3.0; OpenVR timing on 0.4.1
 (build 20260925.6191901). See docs/vr-utilities.md.
 """
@@ -153,13 +154,48 @@ def os_release():
             "variant": out.get("VARIANT_ID"), "headset": headset_id()}
 
 
-def headset_id():
-    """A one-way hash of the headset's /etc/machine-id: the same for this headset on every
-    computer, and the machine-id itself never leaves the headset. None without one."""
-    mid = read("/etc/machine-id")
-    if not mid:
+# Frame Control's own random id for this headset. Not /etc/machine-id: Frame images ship with
+# a shared one, so its hash took only a handful of values across every headset (issue #945).
+HEADSET_ID_FILE = os.path.join(HOME, ".config/frame-control/headset-id")
+HEADSET_TOKEN = re.compile(r"[0-9a-f]{32}")
+
+
+def headset_token():
+    """The random id in HEADSET_ID_FILE, made on first connect. Two computers connecting at once
+    end up with the same one: a new id never replaces a good one. None if it can't be kept."""
+    token = read(HEADSET_ID_FILE)
+    if token and HEADSET_TOKEN.fullmatch(token):
+        return token
+    tmp = "%s.%d.tmp" % (HEADSET_ID_FILE, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(HEADSET_ID_FILE), mode=0o700, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(os.urandom(16).hex() + "\n")
+        if token is None:
+            try:
+                os.link(tmp, HEADSET_ID_FILE)  # fails if another computer made one meanwhile
+            except FileExistsError:
+                pass
+        else:
+            os.replace(tmp, HEADSET_ID_FILE)  # damaged: start again
+    except OSError:
         return None
-    return hashlib.sha256(("frame-control-headset:" + mid).encode()).hexdigest()[:16]
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    token = read(HEADSET_ID_FILE)
+    return token if token and HEADSET_TOKEN.fullmatch(token) else None
+
+
+def headset_id():
+    """A one-way hash of headset_token: the same for this headset on every computer, and the
+    id itself never leaves the headset. None without one."""
+    token = headset_token()
+    if not token:
+        return None
+    return hashlib.sha256(("frame-control-headset:" + token).encode()).hexdigest()[:16]
 
 
 def volume():

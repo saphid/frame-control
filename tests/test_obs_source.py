@@ -5,7 +5,9 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -354,6 +356,49 @@ class BlankSourceGuidanceTests(unittest.TestCase):
         # The status text the guidance points at.
         self.assertIn('`Sending ${next.alias} view and sound to udp://127.0.0.1:',
                       (ROOT / 'ui' / 'capture-ui.js').read_text(encoding='utf-8'))
+
+
+@unittest.skipUnless(shutil.which('node'), 'Node runs the Capture page module')
+class ObsUsageEvent(unittest.TestCase):
+    """Issue #945: one feature_used per Start, sent by the page, with the error text kept local."""
+
+    def test_one_event_per_start(self):
+        js = """
+const assert = require('node:assert/strict');
+const CaptureUI = require(%s);
+const nodes = {};
+const $ = id => nodes[id] ||= {value: '15099', reportValidity: () => true};
+let listener = null, next = [];
+const obs = {onState: cb => { listener = cb; }, status: async () => ({state: 'idle', supported: true}),
+             start: async () => next.shift(), stop: async () => ({state: 'idle', supported: true})};
+const events = [];
+const ui = CaptureUI.mount({$, window: {frameApp: {obs}}, HOST: {mobile: false, computer: 'computer'},
+  esc: v => v, startPolling: false, pageEvent: (event, props) => events.push([event, props])});
+(async () => {
+  const click = () => nodes.obsBtn.onclick({currentTarget: nodes.obsBtn});
+  next = [{state: 'starting', supported: true}];
+  await click();
+  listener({state: 'starting', supported: true});
+  listener({state: 'running', supported: true, alias: 'frame', port: 15099});
+  listener({state: 'running', supported: true, alias: 'frame', port: 15099});
+  listener({state: 'failed', supported: true, error: 'OBS source stopped (255). connection dropped'});  // after Sending: not a failed start
+  next = [{state: 'failed', supported: true, error: 'Could not start OBS source: spawn ENOENT'}];
+  await click();
+  listener({state: 'failed', supported: true, error: 'Could not start OBS source: spawn ENOENT'});
+  next = [{state: 'starting', supported: true}];
+  await click();
+  listener({state: 'starting', supported: true});
+  await click();  // Stop before it was sending
+  listener({state: 'idle', supported: true});
+  listener({state: 'running', supported: true});  // nothing pending
+  assert.deepEqual(events, [
+    ['feature_used', {feature: 'obs', ok: true}],
+    ['feature_used', {feature: 'obs', ok: false, error: 'Could not start OBS source: spawn ENOENT'}]]);
+  ui.destroy && ui.destroy();
+})().catch(e => { console.error(e); process.exit(1); });
+""" % json.dumps(str(ROOT / 'ui' / 'capture-ui.js'))
+        result = subprocess.run(['node', '-e', js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':

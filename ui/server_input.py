@@ -285,7 +285,10 @@ class InputAgent:
     "starting" | "pairing" | "ready" | "error"}).
     """
 
+    FEATURE = None  # the usage event (frame_telemetry.feature_used) for a launch, if any
+
     def __init__(self, source=None, packages=None):
+        self._launch_pending = False
         resolved_source = (_get("HERE") / "frame_input_agent.py") if source is None else source
         self.source, self.proc, self.lock, self.write_lock = resolved_source, None, threading.Lock(), threading.Lock()
         self.packages = _get("kdeconnect_packages")() if packages is None else packages
@@ -294,6 +297,28 @@ class InputAgent:
         # Each launch thread retains its owner through delivery, retry and late
         # cleanup, even when a new generation starts concurrently.
         self._launch_local = threading.local()
+
+    @property
+    def status(self):
+        return self._status
+
+    @status.setter
+    def status(self, value):
+        """Every state change comes through here, so each launch is counted once: as working
+        when the agent first says it's ready, as failing if it errors first. A stop before
+        either (switching headsets, closing the page) isn't counted."""
+        self._status = value
+        state = value.get("state") if isinstance(value, dict) else None
+        if state == "starting":
+            self._launch_pending = True
+        elif state == "off":
+            self._launch_pending = False
+        elif state in ("ready", "error") and getattr(self, "_launch_pending", False):
+            self._launch_pending = False
+            if self.FEATURE:
+                _get("frame_telemetry").feature_used(
+                    self.FEATURE, state == "ready", str(value.get("message") or ""),
+                    "frame_unreachable" if value.get("offline") else None)
 
     def delivery_ssh(self, command, **kwargs):
         context = getattr(self._launch_local, "context", None)
@@ -904,6 +929,8 @@ def num_value(value, limit):
 class TouchAgent(InputAgent):
     """frame_touch.py on the Frame, fed events over one long-lived ssh. Nothing to install:
     it uses gamescope's own input socket and the libei that's on the image."""
+
+    FEATURE = "input"  # both controls use this agent; KDE Connect only adds Unicode typing
 
     def __init__(self):
         super().__init__(source=_get("HERE") / "frame_touch.py", packages=[])

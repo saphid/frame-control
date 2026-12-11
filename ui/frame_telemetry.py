@@ -4,8 +4,9 @@ Three levels, each chosen in the page's Privacy panel (docs/privacy.md lists
 every event and property):
 
 - usage (on by default, after the first-run notice has been shown): installs of
-  Frame Control, daily opens, updates, which tabs are used, and whether installs
-  on the Frame worked, with an error category from a fixed list. Never file
+  Frame Control, daily opens, updates, which tabs are used, whether installs
+  on the Frame worked, and uses of features from a fixed list (feature_used),
+  each with an error category from a fixed list. Never file
   names, paths, hostnames, IP addresses, window titles or account data.
 - compat (opt-in): Android compatibility reports, the same fields the Report
   dialog shows, so they reach the shared database (frame_compat_db.py). The
@@ -29,6 +30,7 @@ Events wait in an outbox file and are sent in batches from a background thread,
 so going offline loses nothing. The last SENT_KEEP sent events are kept on this
 computer so the page can show exactly what left it.
 """
+import contextlib
 import http.client
 import ipaddress
 import json
@@ -78,8 +80,13 @@ LEVELS = ('usage', 'compat', 'diagnostics')
 NOTICE_VERSION = 2  # raise when the notice lists something new: it's shown again (2: country)
 # Events the page may send through /api/telemetry, and the properties each may carry.
 PAGE_EVENTS = {'tab_viewed': {'tab'}, 'update_offered': {'to_version'},
-               'update_started': {'to_version'}, 'update_failed': {'to_version', 'error_category'}}
+               'update_started': {'to_version'}, 'update_failed': {'to_version', 'error_category'},
+               'feature_used': {'feature', 'ok', 'error'}}
 TABS = {'home', 'apps', 'games', 'tools', 'settings', 'capture', 'devices', 'control', 'android'}
+# Features with no event of their own (feature_used): the OBS source, copying a file to the Frame,
+# keyboard and pointer input, a computer's window or screen as a headset panel, and Decky plugins.
+FEATURES = ('obs', 'transfer', 'input', 'panel', 'plugin')
+PAGE_FEATURES = {'obs'}  # run by the desktop app, so the page reports them; the server does the rest
 
 _lock = threading.RLock()
 _send_lock = threading.Lock()  # held while sending; consent changes wait for it
@@ -422,10 +429,41 @@ def page_event(body):
     raw_props = body.get('properties')
     if raw_props is not None and not isinstance(raw_props, dict):
         raise ValueError('invalid properties')
+    if name == 'feature_used':
+        p = raw_props or {}
+        if p.get('feature') not in PAGE_FEATURES or not isinstance(p.get('ok'), bool):
+            raise ValueError('unknown feature')
+        # The page's error text stays here: only its category is sent.
+        error = p.get('error') if isinstance(p.get('error'), str) else None
+        return {'queued': feature_used(p['feature'], p['ok'], error)}
     props = {k: str(v)[:40] for k, v in (raw_props or {}).items() if k in allowed}
     if name == 'tab_viewed' and props.get('tab') not in TABS:
         raise ValueError('unknown tab')
     return {'queued': capture(name, props)}
+
+
+def feature_used(feature, ok, error=None, category=None):
+    """One use of a feature in FEATURES: whether it worked and, if not, the error's category
+    (category when the caller already knows it). Never a file, window, plugin or headset name."""
+    if feature not in FEATURES:
+        return False
+    p = {'feature': feature, 'ok': bool(ok)}
+    if not ok:
+        p['error_category'] = category or (categorize(error)[0] if error is not None else 'other')
+    return capture('feature_used', p)
+
+
+@contextlib.contextmanager
+def using(feature, cancelled=None):
+    """feature_used for the block inside: ok unless it raises. cancelled (a threading.Event or
+    a callable) says a failure was the person stopping it."""
+    try:
+        yield
+    except BaseException as e:
+        stopped = cancelled() if callable(cancelled) else bool(cancelled and cancelled.is_set())
+        feature_used(feature, False, e, 'cancelled' if stopped else None)
+        raise
+    feature_used(feature, True)
 
 
 def country():
