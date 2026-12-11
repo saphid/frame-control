@@ -90,21 +90,37 @@ PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bm
              ('Android', r'\bandroid phone\b|\bandroid app\b'), ('SteamOS', r'\bsteam ?os\b|\bsteam deck\b'))
 
 
-# A Frame Control version is taken only from a label, never guessed from free text (a wrong
-# version hides the releases the reporter is missing from the already-fixed check):
-#   "Frame Control 0.4.8", "frame-control v0.5.0", "FC 0.4.2", "Frame Control version: 0.4.8",
-#   the issue form's "### Frame Control version" and the website form's table row, and
-#   "Version: 0.4.8" / "App version 0.4.8" at the start of a line.
-LABELLED_VERSION = (
-    re.compile(r'(?:frame[ -]?control|\bfc\b)\W{0,4}(?:app\W{0,3})?(?:version\W{0,4})?' + VERSION.pattern, re.I),
-    re.compile(r'^[\s#*>|-]*(?:app(?:lication)?\s+)?version\b\W{0,4}' + VERSION.pattern, re.I | re.M),
-)
+# A Frame Control version is taken only from a structured field or a label, never guessed from
+# free text (a wrong version hides the releases the reporter is missing from the already-fixed
+# check). In order:
+#   1. the form's own field: the issue form's "### Frame Control version" block, the website
+#      form's "| Frame Control version | x |" row. A filled-in field wins over anything else;
+#   2. "Frame Control 0.4.8", "frame-control v0.5.0", "FC 0.4.2", "Frame Control version is
+#      0.5.0", "Frame Control is on 0.5.0": the highest one ("worked in 0.4.0, broke in 0.5.0");
+#   3. outside forms only, "Version: 0.4.8" / "App version 0.4.8" at the start of a line, unless
+#      another product follows ("Version 1.3.9 of Steam Link").
+FORM_FIELD = (re.compile(r'^#{1,6}\s*frame control version\s*$\n+^\s*(.*)$', re.I | re.M),
+              re.compile(r'^\|\s*frame control version\s*\|([^|\n]*)\|', re.I | re.M))
+FORM_MARK = re.compile(r'^(?:#{1,6}\s|\|.*\|\s*$)', re.M)
+APP_LABEL = re.compile(r'(?:frame[ -]?control|\bfc\b)\W{0,4}(?:app\W{0,3})?(?:version\W{0,4})?(?:is\W{1,3})?'
+                       r'(?:now\W{1,3})?(?:on\W{1,3})?' + VERSION.pattern, re.I)
+LINE_LABEL = re.compile(r'^[\s*>-]*(?:app(?:lication)?\s+)?version\b\W{0,4}' + VERSION.pattern +
+                        r'(?!\s+(?:of|for|from)\s)', re.I | re.M)
 
 
 def extract_version(text):
-    """The Frame Control version a report states with a label, or '' (unknown)."""
-    for pattern in LABELLED_VERSION:
-        m = pattern.search(text or '')
+    """The Frame Control version a report states with a field or a label, or '' (unknown)."""
+    text = text or ''
+    for field in FORM_FIELD:
+        m = field.search(text)
+        v = VERSION.search(m.group(1)) if m else None
+        if v:
+            return v.group(1)
+    labelled = [m.group(1) for m in APP_LABEL.finditer(text)]
+    if labelled:
+        return max(labelled, key=version_key)
+    if not FORM_MARK.search(text):
+        m = LINE_LABEL.search(text)
         if m:
             return m.group(1)
     return ''

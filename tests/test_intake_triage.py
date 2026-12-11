@@ -1118,6 +1118,44 @@ class Round11(Base):
             self.run_triage(gh, ScriptedJudge({'crash': tri.ModelError('bad answer')}))
         self.assertEqual(gh.writes[n:], [], 'no verdict on the new report: needs-info must stay')
 
+def issue_form(what, ver, os_):
+    """The repo's bug issue form (.github/ISSUE_TEMPLATE) as GitHub renders it."""
+    return (f"### What happened?\n\n{what}\n\n### Steps to reproduce\n\n_No response_\n\n### Expected behavior\n\n"
+            f"_No response_\n\n### Frame Control version\n\n{ver}\n\n### Computer and SteamOS build\n\n{os_}")
+
+
+class FinalRound(Base):
+    outsider = Output.outsider
+
+    def test_macos_version_in_the_os_field_is_not_ours(self):
+        body = issue_form('Upload stalls at 50%.', '_No response_', 'MacBook Pro M3\nmacOS Sequoia\nVersion 15.1.1')
+        gh = FakeGitHub(issues=[self.outsider(2, 'Upload stalls', ['bug'], body=body)])
+        self.run_triage(gh, ScriptedJudge({'upload': {'area': 'ui'}}))
+        c = self.by_title('Upload')
+        self.assertEqual((c['app_version'], c['status'], c['evidence']), ('', 'needs-info', 'missing-version'))
+        self.assertNotIn('agent:fix', str(gh.writes))
+
+    def test_the_form_field_beats_an_older_version_in_the_description(self):
+        body = issue_form('This worked in Frame Control 0.4.0 but uploads stall now.', 'v0.5.0', 'Windows 11')
+        gh = FakeGitHub(issues=[self.outsider(2, 'Upload stalls', ['bug'], body=body)])
+        self.run_triage(gh, ScriptedJudge({'upload': {}}))
+        self.assertEqual(self.by_title('Upload')['app_version'], '0.5.0')
+
+    def test_a_labelled_version_is_not_asked_for_again(self):
+        gh = FakeGitHub(issues=[self.outsider(2, 'Upload stalls', ['bug'],
+                                              body='Uploads stall at 50%. My Frame Control version is 0.5.0.')])
+        self.run_triage(gh, ScriptedJudge({'upload': {}}))
+        self.assertEqual(self.by_title('Upload')['status'], 'published')
+
+    def test_extraction_cases(self):
+        for text, want in (('Frame Control is on 0.5.0', '0.5.0'),
+                           ('Mirroring drops every minute.\nVersion 1.3.9 of Steam Link, Windows 11', ''),
+                           ('Bug report: since Frame Control 0.4.0\n\n| | |\n|---|---|\n'
+                            '| Frame Control version | 0.5.0 |\n\nIt froze', '0.5.0'),
+                           (issue_form('mirror stalls on Frame Control 0.5.0', '_No response_', 'Windows 11'), '0.5.0'),
+                           ('worked in Frame Control 0.4.0, broke in Frame Control 0.5.0', '0.5.0')):
+            self.assertEqual(cases.extract_version(text), want, text)
+
 
 class Guard(unittest.TestCase):
     def test_each_kind_of_personal_data_is_caught(self):
