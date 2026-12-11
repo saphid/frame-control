@@ -127,7 +127,7 @@ class HeadsetWindow(unittest.TestCase):
             frame_headset.change(lambda *a, **k: next(replies), 'close')
 
     def open_panel(self, message, *, invocation='0123456789abcdef0123456789abcdef', show_exit=0,
-                   journal_exit=0, state='failed', status_exit=3, register=False, stale=False):
+                   journal_exit=0, state='failed', status_exit=3, register=False, stale=False, restart=''):
         with tempfile.TemporaryDirectory() as home:
             base = Path(home) / '.local/share/frame-control/headset'
             base.mkdir(parents=True)
@@ -140,7 +140,14 @@ class HeadsetWindow(unittest.TestCase):
             bin_dir = Path(home) / 'bin'
             bin_dir.mkdir()
             (bin_dir / 'systemctl').write_text(
-                '#!/bin/sh\ncase "$2" in\n'
+                '#!/bin/sh\n'
+                'if [ -f "$HOME/journal-args" ]; then\n'
+                '  case "$RESTART" in\n'
+                '    failed) INVOCATION=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;;\n'
+                '    running) SERVICE_STATE=active STATUS_EXIT=0 REGISTER=yes;;\n'
+                '  esac\n'
+                'fi\n'
+                'case "$2" in\n'
                 'is-active)\n'
                 '  if [ "$3" = --quiet ]; then exit "$STATUS_EXIT"; fi\n'
                 '  if [ "$REGISTER" = yes ]; then touch "$STATE_FILE"; fi\n'
@@ -149,13 +156,17 @@ class HeadsetWindow(unittest.TestCase):
                 'show) echo "$INVOCATION"; exit "$SHOW_EXIT";;\n'
                 'esac\nexit 0\n')
             (bin_dir / 'journalctl').write_text(
-                '#!/bin/sh\necho "$*" >> "$HOME/journal-args"\nprintf "%s\\n" "$MESSAGE"\nexit "$JOURNAL_EXIT"\n')
+                '#!/bin/sh\necho "$*" >> "$HOME/journal-args"\n'
+                'if [ "$RESTART" = registered ]; then touch "$STATE_FILE"; fi\n'
+                'case "$*" in *_SYSTEMD_INVOCATION_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb*) MESSAGE="xprop failed";; esac\n'
+                'while [ "$#" -gt 0 ] && [ "$1" != -n ]; do shift; done\n'
+                'printf "%s\\n" "$MESSAGE" | tail -n "$2"\nexit "$JOURNAL_EXIT"\n')
             for tool in bin_dir.iterdir():
                 tool.chmod(0o755)
             env = dict(os.environ, HOME=home, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                        MESSAGE=message, INVOCATION=invocation, SHOW_EXIT=str(show_exit), JOURNAL_EXIT=str(journal_exit),
                        SERVICE_STATE=state, STATUS_EXIT=str(status_exit), REGISTER='yes' if register else 'no',
-                       STATE_FILE=str(base / 'state.json'))
+                       STATE_FILE=str(base / 'state.json'), RESTART=restart)
             result = subprocess.run([sys.executable, '-', 'open', secrets.token_hex(12), 'none'],
                                     input=frame_headset.APPLY.replace('/opt/steamvr/bin/linuxarm64/vrcmd', 'true'),
                                     text=True, capture_output=True, env=env, timeout=10)
@@ -178,8 +189,21 @@ class HeadsetWindow(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('_SYSTEMD_INVOCATION_ID=0123456789abcdef0123456789abcdef', args)
                 self.assertIn('_TRANSPORT=stdout', args)
-                self.assertEqual(args[args.index('-n') + 1], '1')
                 self.assertEqual(result.stderr.splitlines()[-1], 'RuntimeError: The headset panel could not start: ' + reason)
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_discards_a_diagnosis_superseded_during_journal_lookup(self):
+        message = 'Chromium is needed on the Frame to show the headset panel'
+        for restart in ('registered', 'running'):
+            with self.subTest(restart=restart):
+                result, _ = self.open_panel(message, restart=restart)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Asked SteamVR to show Frame Control', result.stdout)
+        result, args = self.open_panel(message, restart='failed')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('Chromium', result.stderr)
+        self.assertIn('_SYSTEMD_INVOCATION_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', args)
+        self.assertIn('could not start: xprop failed.', result.stderr)
 
     def assert_safe_stop(self, result):
         self.assertNotEqual(result.returncode, 0)

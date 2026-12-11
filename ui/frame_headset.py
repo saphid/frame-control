@@ -89,13 +89,17 @@ def stopped_reason():
         except (OSError, subprocess.TimeoutExpired):
             return None
         return result.stdout.removesuffix('\n') if result.returncode == expected else None
-    state = out('systemctl','--user','is-active',unit.name,expected=3)
-    if state not in ('failed','inactive'): return None
+    def is_stopped():
+        return out('systemctl','--user','is-active',unit.name,expected=3) in ('failed','inactive')
+    if not is_stopped(): return None
     stopped = 'the user service stopped. Check the headset panel service log and try again.'
-    invocation = out('systemctl','--user','show','-p','InvocationID','--value',unit.name)
-    if not re.fullmatch('[0-9a-f]{32}', invocation or '') or invocation == '0' * 32: return stopped
-    message = out('journalctl','--user','--no-pager','-o','cat','-n','1',
+    lookup = ('systemctl','--user','show','-p','InvocationID','--value',unit.name)
+    invocation = out(*lookup)
+    if not re.fullmatch('[0-9a-f]{32}', invocation or '') or invocation == '0' * 32:
+        return stopped if is_stopped() else None
+    message = out('journalctl','--user','--no-pager','-o','cat','-n','2',
                   '_SYSTEMD_INVOCATION_ID='+invocation,'_TRANSPORT=stdout')
+    if not is_stopped() or out(*lookup) != invocation: return None
     return {
         "xprop failed: [Errno 2] No such file or directory: 'xprop'": 'xprop failed. Check that xprop is installed on the Frame.',
         'xprop failed': 'xprop failed. Check that the Frame display session is running.',
@@ -122,7 +126,8 @@ def show():
         if time.monotonic() - checked >= 1 and not (base/'state.json').is_file():
             checked = time.monotonic()
             reason = stopped_reason()
-            if reason: raise RuntimeError('The headset panel could not start: ' + reason)
+            if reason and not (base/'state.json').is_file():
+                raise RuntimeError('The headset panel could not start: ' + reason)
         if (base/'state.json').is_file():
             try:
                 p = subprocess.run(['/opt/steamvr/bin/linuxarm64/vrcmd','--showdashboard',overlay],
