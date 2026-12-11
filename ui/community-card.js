@@ -72,9 +72,11 @@
     const state = { mode: null, version: null, shown: false };
 
     // Escape closes it from inside the card, or when nothing has focus (it never takes
-    // focus itself). Escape in a dialog or a text field keeps its usual meaning.
+    // focus itself). Escape in a text field, or while any dialog is open (even one that
+    // lost focus to the page), keeps its usual meaning.
     function onKey(e) {
       if (e.key !== 'Escape' || card.hidden || e.defaultPrevented) return;
+      if (document.querySelector('dialog[open]')) return;
       const t = e.target;
       if (!(card.contains(t) || t === document.body || t === document.documentElement || t === document)) return;
       e.preventDefault();

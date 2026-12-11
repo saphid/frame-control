@@ -16,6 +16,7 @@ function makeDom() {
   const inCard = new Set(ids.filter(id => id !== "communityNotice").map(id => elements.get(id)));
   elements.get("communityNotice").contains = node => node === elements.get("communityNotice") || inCard.has(node);
   const keydown = new Set();
+  let dialogOpen = false;
   const body = { tagName: "BODY" }, documentElement = { tagName: "HTML" };
   return {
     body, documentElement,
@@ -23,6 +24,8 @@ function makeDom() {
     addEventListener(type, fn) { if (type === "keydown") keydown.add(fn); },
     removeEventListener(type, fn) { if (type === "keydown") keydown.delete(fn); },
     listening: () => keydown.size,
+    querySelector: sel => (sel === "dialog[open]" && dialogOpen ? { tagName: "DIALOG" } : null),
+    setDialogOpen(on) { dialogOpen = on; },
     // A key press as the browser delivers it: to the focused element, bubbling to the document.
     key(key, target = body) {
       const event = { key, target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
@@ -190,6 +193,12 @@ test("buttons open the Discord invite and the repo; Not now and Escape close it"
   const field = { tagName: "INPUT" };  // focus in a text field or a dialog elsewhere: Escape is theirs
   assert.equal(doc.key("Escape", field).defaultPrevented, false);
   assert.equal(k.el("communityNotice").hidden, false);
+  // A modal dialog is open but its clicked button went away, leaving focus on the page:
+  // Escape still belongs to the dialog.
+  doc.setDialogOpen(true);
+  assert.equal(doc.key("Escape").defaultPrevented, false);
+  assert.equal(k.el("communityNotice").hidden, false);
+  doc.setDialogOpen(false);
   // Nothing focused (the card never takes focus): Escape closes it.
   assert.equal(doc.key("Escape").defaultPrevented, true);
   assert.equal(k.el("communityNotice").hidden, true);
