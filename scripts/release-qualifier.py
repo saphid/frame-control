@@ -189,6 +189,7 @@ class Qualifier:
         self.interrupted = False   # the smoke was sent its one SIGINT
         self.token = None   # the smoke's lock owner token, seen in its own ssh calls
         self.in_smoke = False   # from starting the smoke to releasing a lock it left; signals wait
+        self.interrupted_once = False   # a stop already raised Interrupted; later ones are ignored
         self.recovered = False   # the qualifier released a lock the smoke left
 
     def on_signal(self, signum, _frame):
@@ -199,6 +200,9 @@ class Qualifier:
         if self.in_smoke:
             self.stopping = self.stopping or signum
             return
+        if self.interrupted_once:
+            return   # the run is already stopping; a second ^C must not cut that short
+        self.interrupted_once = True
         raise Interrupted(f"signal {signum}")
 
     @staticmethod
@@ -496,6 +500,8 @@ class Qualifier:
             # Its own session: a terminal ^C or systemd's stop signal reaches only
             # this process, which turns it into one SIGINT for the smoke, sent only
             # while that SIGINT cannot strand the headset lock.
+            if self.stopping:   # stopped before the smoke exists: never start it
+                raise Interrupted(f"stop signal {self.stopping} received before the smoke started")
             self.child = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr,
                                           stdin=subprocess.DEVNULL, start_new_session=True)
             try:
@@ -687,12 +693,19 @@ def parse_args(argv):
     return args
 
 
-if __name__ == "__main__":
+def entry(argv):
     try:
-        sys.exit(Qualifier(parse_args(sys.argv[1:])).main())
+        sys.exit(Qualifier(parse_args(argv)).main())
     except Interrupted as stop:
+        # The run is over: a further stop signal must not cut this short.
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)
         log(f"stopped: {stop}; no status posted")
         sys.exit(130)
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         log(f"qualifier error: {error}")
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    entry(sys.argv[1:])

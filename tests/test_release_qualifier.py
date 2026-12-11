@@ -119,24 +119,31 @@ SIGNED_IN = ("[2026-12-11 11:43:33] [Logged On, 4, 407] [U:1:42] RecvMsgClientLo
 SIGNED_OUT = ("[2026-12-09 10:00:00] [Logged On, 4, 407] [U:1:42] RecvMsgClientLogOnResponse()\n"
               "[2026-12-10 15:36:34] [Logged Off, 4, 0] [U:1:42] ConnectionDisconnected('Disconnected "
               "By Remote Host') : 'Access Denied'\n")
-SIGNAL_AT_RELEASE = r'''"""Run the qualifier with one SIGTERM at the start of release_stranded."""
+SIGNAL_AT = r'''"""Run the qualifier's real entry() with a SIGTERM to itself at the start of one
+Qualifier method, and with SECOND_SIGNAL_AT_STOPPED_LOG=1 another during its "stopped" log."""
 import os, runpy, signal, sys
-qualifier = sys.argv.pop(1)
+qualifier, method = sys.argv.pop(1), sys.argv.pop(1)
 module = runpy.run_path(qualifier, run_name="release_qualifier")
-original = module["Qualifier"].release_stranded
+original = getattr(module["Qualifier"], method)
 
 
-def release_stranded(self, *args, **kwargs):
+def signalled(self, *args, **kwargs):
     os.kill(os.getpid(), signal.SIGTERM)
     return original(self, *args, **kwargs)
 
 
-module["Qualifier"].release_stranded = release_stranded
-try:
-    sys.exit(module["Qualifier"](module["parse_args"](sys.argv[1:])).main())
-except module["Interrupted"] as stop:
-    module["log"](f"stopped: {stop}; no status posted")
-    sys.exit(130)
+setattr(module["Qualifier"], method, signalled)
+if os.environ.get("SECOND_SIGNAL_AT_STOPPED_LOG") == "1":
+    names = module["entry"].__globals__
+    log = names["log"]
+
+    def log_with_second_signal(message):
+        if message.startswith("stopped:"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        log(message)
+
+    names["log"] = log_with_second_signal
+module["entry"](sys.argv[1:])
 '''
 
 STANDBY = {"activity": 3, "proximity": [2.3125], "battery": [88]}
@@ -580,14 +587,39 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertEqual(q.stopping, signal.SIGTERM)
         self.assertIn(b"releasing it", raw.written)
 
+    def signal_at(self, method):
+        wrapper = self.dir / "signal_at.py"
+        wrapper.write_text(SIGNAL_AT)
+        command = [sys.executable, str(wrapper), str(QUALIFIER), method] + self.command()[2:]
+        return subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=120)
+
+    def test_stop_signal_just_before_the_smoke_starts_never_starts_it(self):
+        result = self.signal_at("run_smoke")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stop signal 15 received before the smoke started", result.stdout)
+        self.assertFalse(self.smoke_started())
+        self.assertFalse(any("frame-test.lock" in " ".join(call) for call in self.calls("ssh.log")))
+        self.assertEqual(self.statuses(), [])
+
+    def test_second_stop_signal_while_logging_the_stop_still_exits_130(self):
+        self.extra_env = {"SECOND_SIGNAL_AT_STOPPED_LOG": "1"}
+        result = self.signal_at("run_smoke")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("stopped: stop signal 15 received before the smoke started", result.stdout)
+
+    def test_signal_handler_raises_only_once(self):
+        qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+        q = qualifier_module["Qualifier"](qualifier_module["parse_args"](["--state-dir", str(self.state)]))
+        with self.assertRaises(qualifier_module["Interrupted"]):
+            q.on_signal(signal.SIGINT, None)
+        self.assertIsNone(q.on_signal(signal.SIGINT, None))
+
     def test_stop_signal_after_the_smoke_exits_still_releases_its_lock(self):
         # The smoke has exited holding its lock; the signal lands as the qualifier
         # starts to release it, after self.child is reset.
-        wrapper = self.dir / "signal_at_release.py"
-        wrapper.write_text(SIGNAL_AT_RELEASE)
         self.extra_env = {"FAKE_SMOKE": "strand"}
-        command = [sys.executable, str(wrapper), str(QUALIFIER)] + self.command()[2:]
-        result = subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=120)
+        result = self.signal_at("release_stranded")
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.assertIn("the smoke left its own headset lock", result.stdout)
         self.assertIn("stop signal 15 received during the smoke", result.stdout)
