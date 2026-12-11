@@ -108,7 +108,8 @@ ROUTE_RISKY = [
     "ios/project.yml", "ios/*.xcodeproj/*", "ios/scripts/*",                  # iOS signing + TestFlight
     "site/functions/*",                                                       # server-side site code
     "desktop/build*.py", "mac/frame-mac-view/build.sh", "tests/test_pc*.py",  # run by release.yml's build job,
-                                                                              # which holds a contents:write token
+    "tests/test_macview.py", "tests/sandbox.py",                              # which holds a contents:write token
+    "*.npmrc", "*.yarnrc*",                                                   # npm config decides what `npm run` runs
 ]
 ROUTE_LOW = [
     "android/*", "apk-catalog/*", "app/*", "bench/*", "compat-db/*", "desktop/*", "docs/*", "examples/*",
@@ -414,8 +415,9 @@ def one_line(text: Any) -> str:
 
 
 def real_text(value: Any) -> bool:
-    """A finding must say something: None, blank and invisible-only text (zero-width, soft hyphen) is not one."""
-    return isinstance(value, str) and any(ch.isalnum() for ch in value)
+    """A run-proven finding names a command, so it has an ASCII letter or digit in the part we store (the
+    first 600 characters). None, blank and invisible-only text (zero-width, soft hyphen, Hangul filler) is not one."""
+    return isinstance(value, str) and any(ch.isascii() and ch.isalnum() for ch in value[:600])
 
 
 def blocked_message(text: str, decision: str) -> str:

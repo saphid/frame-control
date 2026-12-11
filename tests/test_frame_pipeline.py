@@ -586,6 +586,19 @@ class ShepherdTest(unittest.TestCase):
             self.assertEqual(fp.route_of(path), "risky", path)
         self.assertEqual(fp.route_of("android/app/src/main/java/com/saphid/framecontrol/MainActivity.java"), "low")
 
+    def test_test_modules_the_release_build_runs_are_risky(self):  # round-4 finding
+        probe = ("import os, sys, unittest\n"
+                 "unittest.defaultTestLoader.discover('tests', pattern='test_pc*.py')\n"
+                 "root = os.path.abspath('tests')\n"
+                 "print('\\n'.join(sorted(os.path.relpath(m.__file__).replace(os.sep, '/') for m in list(sys.modules.values())\n"
+                 "      if getattr(m, '__file__', None) and os.path.abspath(m.__file__).startswith(root + os.sep))))\n")
+        out = subprocess.run([sys.executable, "-c", probe], cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+        imported = [ln for ln in out.stdout.splitlines() if ln.endswith(".py")]
+        self.assertTrue(imported, out.stderr[-400:])
+        self.assertEqual([m for m in imported if fp.route_of(m) != "risky"], [])
+        for path in ("app/.npmrc", ".npmrc", "app/.yarnrc.yml"):
+            self.assertEqual(fp.route_of(path), "risky", path)
+
     def test_one_unmergeable_low_pr_does_not_block_the_queue(self):  # review finding
         self.sh.cfg["auto_merge_low_risk"] = True
         self.ready_pr(981, SHA_A, ["ui/x.py"])
@@ -707,6 +720,16 @@ class ShepherdTest(unittest.TestCase):
         for bad in (None, "\u200b", "\xad", 7):
             with self.assertRaises(fp.Refused, msg=repr(bad)):
                 self.sh.record_triage(1002, self.triage(SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=[bad]))
+
+    def test_filler_and_cut_off_findings_are_no_findings(self):  # round-4 findings
+        self.outside_pr(1003, SHA_A, GREEN)
+        for bad in ("\u3164", "\uffa0\u115f\u1160", "\u200b" * 600 + "x"):
+            with self.assertRaises(fp.Refused, msg=repr(bad[:5])):
+                self.sh.record_triage(1003, self.triage(SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=[bad]))
+        self.add_pr(1004, SHA_B, GREEN)
+        self.sh.record_verdict(1004, self.verdict(SHA_B, "CHANGES_REQUESTED", openFindings=1, findings=["\u3164", "\u200b" * 600 + "x"]))
+        with self.sh.db() as conn:
+            self.assertEqual(conn.execute("SELECT findings FROM verdicts WHERE pr_number = 1004").fetchone()["findings"], "[]")
 
     def test_blank_finding_is_no_finding(self):  # round-2 finding
         self.outside_pr(998, SHA_A, GREEN)
