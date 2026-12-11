@@ -136,6 +136,9 @@ class Queue:
         self.path = path
         with self.connect() as db:
             db.executescript(SCHEMA)
+            # Column adds and the backfill commit together, so an interrupted or concurrent
+            # upgrade can never leave pre-upgrade deliveries looking un-inspected.
+            db.execute('BEGIN IMMEDIATE')
             columns = {row[1] for row in db.execute('PRAGMA table_info(dispatches)')}
             for column, kind in (('route', "TEXT NOT NULL DEFAULT 'primary'"),
                                  ('inspected', 'INTEGER'), ('fallback_started', 'INTEGER')):

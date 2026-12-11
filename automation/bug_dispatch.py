@@ -47,8 +47,14 @@ def load_config(path):
         url = urlsplit(webhook)
         if url.scheme != 'https' or not url.hostname or url.username or url.password or url.fragment:
             raise ValueError('webhook must be a fixed HTTPS URL')
-    if config.get('fallback_webhook_url') == config['webhook_url']:
-        raise ValueError('fallback must be a different webhook')
+    if 'fallback_webhook_url' in config:
+        def endpoint(webhook):
+            url = urlsplit(webhook)
+            return url.hostname.lower(), url.port or 443, url.path.rstrip('/') or '/', url.query
+        if endpoint(config['fallback_webhook_url']) == endpoint(config['webhook_url']):
+            raise ValueError('fallback must be a different webhook')
+        if os.path.normpath(config['fallback_key_file']) == os.path.normpath(config['key_file']):
+            raise ValueError('fallback must have its own key')
     return config
 
 

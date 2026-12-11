@@ -574,6 +574,27 @@ class Intake(unittest.TestCase):
         self.assertIsNone(self.q.begin_fallback(self.now + 3600, dispatcher.FALLBACK_AFTER))
         self.assertEqual(self.q.inspect(job['id'], job['lease'], self.now + 3600)['route'], 'primary')
 
+    def test_interrupted_migration_rolls_back_so_old_deliveries_never_fall_back(self):
+        self.send(self.body())
+        job = self.q.claim(self.now)
+        with self.q.connect() as db:
+            db.execute('DROP TABLE dispatches')
+            db.execute('CREATE TABLE dispatches (report_id TEXT PRIMARY KEY, lease TEXT NOT NULL, '
+                       'started INTEGER NOT NULL, outcome TEXT NOT NULL, status INTEGER)')
+            db.execute('INSERT INTO dispatches VALUES(?,?,?,?,?)', (job['id'], job['lease'], self.now, 'accepted', 202))
+        from unittest.mock import patch
+        real = m.sqlite3.connect
+        class Interrupted(m.sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.startswith('UPDATE dispatches SET inspected=started'):
+                    raise m.sqlite3.OperationalError('database is locked')
+                return super().execute(sql, *args)
+        with patch.object(m.sqlite3, 'connect', lambda *a, **k: real(*a, factory=Interrupted, **k)):
+            with self.assertRaises(m.sqlite3.OperationalError):
+                m.Queue(self.path)
+        self.q = m.Queue(self.path)
+        self.assertIsNone(self.q.begin_fallback(self.now + 3600, dispatcher.FALLBACK_AFTER))
+
     def test_route_cli_rejects_unknown_route(self):
         self.send(self.body())
         job = self.q.claim(self.now)
@@ -829,6 +850,9 @@ class Intake(unittest.TestCase):
                 {'fallback_webhook_url': 'http://example.invalid/fallback', 'fallback_key_file': '/k'},
                 {'fallback_webhook_url': 'https://example.invalid/fallback', 'fallback_key_file': 'k'},
                 {'fallback_webhook_url': 'https://example.invalid/hook', 'fallback_key_file': '/k'},
+                {'fallback_webhook_url': 'https://EXAMPLE.invalid:443/hook/', 'fallback_key_file': '/k'},
+                {'fallback_webhook_url': 'https://example.invalid/fallback',
+                 'fallback_key_file': str(Path(self.tmp.name).resolve() / 'key')},
             ):
                 cfg_file.write_text(json.dumps({**base_cfg, **override}), encoding='utf-8')
                 with self.subTest(override=override), self.assertRaises(ValueError):
