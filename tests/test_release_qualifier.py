@@ -683,15 +683,27 @@ class ReleaseQualifier(unittest.TestCase):
         self.assert_one_status("success", "headset smoke 13/13")
 
     def test_lock_the_smoke_could_not_release_is_released_and_retried(self):
+        clock = ('import runpy, sys, time; sys.argv.pop(0); '
+                 'time.gmtime = lambda: time.struct_time((2026, 12, 11, 12, 0, 0, 4, 345, 0)); '
+                 'runpy.run_path(sys.argv[0], run_name="__main__")')
+        command = self.command()
+        self.command = lambda: [sys.executable, "-c", clock, *command[1:]]
         self.extra_env = {"FAKE_SMOKE": "release-fails"}
         out = self.run_failing()
         self.assertIn("headset smoke lock: retrying next run (1/8)", out)
         self.assertIn("the qualifier released it", out)
         self.assertFalse(self.lock.exists())
         self.assertEqual(self.statuses(), [])
+        folder = self.state / "runs" / self.commit
+        [failed] = folder.glob("smoke-20261211T120000Z*/result.json")
+        evidence = failed.read_bytes()
+        self.assertFalse((folder / "smoke-result.json").exists())
         self.extra_env = {}
         self.qualify()
         self.assert_one_status("success", "headset smoke 13/13")
+        self.assertEqual(failed.read_bytes(), evidence)
+        [passed] = set(folder.glob("smoke-20261211T120000Z*/result.json")) - {failed}
+        self.assertEqual((folder / "smoke-result.json").read_bytes(), passed.read_bytes())
 
     def start_qualifier(self, *args):
         child = subprocess.Popen(self.command(*args), env=self.environment(), stdout=subprocess.PIPE,

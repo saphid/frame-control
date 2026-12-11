@@ -37,6 +37,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -582,8 +583,8 @@ class Qualifier:
             log(f"reusing headset smoke result {saved}")
             return saved
         self.headset_ready()
-        out = folder / time.strftime("smoke-%Y%m%dT%H%M%SZ", time.gmtime())
-        out.mkdir()
+        prefix = time.strftime("smoke-%Y%m%dT%H%M%SZ-", time.gmtime())
+        out = Path(tempfile.mkdtemp(prefix=prefix, dir=folder))
         # Unbuffered, so its "Locked read-only preflight" and "==> N passed" lines reach
         # smoke.out as they happen (see interruptible).
         tap = self.state / "ssh-tap"
