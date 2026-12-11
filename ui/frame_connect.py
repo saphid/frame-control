@@ -275,11 +275,24 @@ def discover_devkit():
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:%-]*")
 
 
+def is_devkit(host):
+    """Whether a SteamOS devkit service answers at host, as it does on a Frame in Developer Mode:
+    its properties.json names a login. Anything else on that port (or a reply that can't be read,
+    nested past Python's limit included) is not one."""
+    try:
+        with _opener.open(devkit_url(host, DEVKIT_PORT, "/properties.json"), timeout=5) as r:
+            props = json.loads(_read_bounded(r))
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return False
+    return isinstance(props, dict) and isinstance(props.get("login"), str)
+
+
 def pick_host(arg):
     if arg and not HOST_RE.fullmatch(arg):
         say(f"  - {arg!r} isn't a host name or IP address")
         return None
-    candidates = [arg] if arg else list(dict.fromkeys([configured_host(), f"{FRAME_ALIAS}.local", FRAME_ALIAS]))
+    configured = None if arg else configured_host()
+    candidates = [arg] if arg else list(dict.fromkeys([configured, f"{FRAME_ALIAS}.local", FRAME_ALIAS]))
     for cand in candidates:
         if not cand:
             continue
@@ -289,6 +302,12 @@ def pick_host(arg):
             say(f"  - {cand}: {e}")
             continue
         if reachable(host, port):
+            # A guessed name can land on any SSH server: a network whose DNS answers every name
+            # (a wildcard record for a reverse proxy, say) sends "frame" there. Only the address
+            # typed or set up before is taken on SSH alone; a guess must be a SteamOS devkit.
+            if cand != arg and cand != configured and not is_devkit(host):
+                say(f"  - {cand}: answers SSH, but no SteamOS devkit service there: not a Frame")
+                continue
             return host, port
         say(f"  - {cand}: not resolvable, or ports {port} and {DEVKIT_PORT} closed")
     if arg:
