@@ -346,9 +346,16 @@ class Intake(unittest.TestCase):
         command = [sys.executable, str(Path(m.__file__)), '--db', self.path]
         def run(*args):
             return subprocess.run(command + list(args), capture_output=True, text=True, timeout=10)
-        inspected = run('inspect', job['id'], job['lease'])
+        self.assertEqual(run('inspect', job['id'], job['lease']).returncode, 2)
+        wrong = run('inspect', job['id'], job['lease'], '--model', 'gpt-6.2-sol', '--effort', 'high')
+        self.assertEqual(wrong.returncode, 1)
+        self.assertIn('no work authorized', wrong.stderr)
+        inspected = run('inspect', job['id'], job['lease'], '--model', 'gpt-6.1-sol',
+                        '--effort', 'low', '--service-tier', 'priority')
         self.assertEqual(inspected.returncode, 0, inspected.stderr)
         self.assertEqual(json.loads(inspected.stdout)['dispatch_outcome'], 'accepted')
+        self.assertEqual(json.loads(inspected.stdout)['worker'],
+                         {'model': 'gpt-6.1-sol', 'effort': 'low', 'service_tier': 'priority'})
         self.assertEqual(run('context', job['id'], job['lease']).returncode, 0)
         self.assertNotEqual(run('finish', job['id'], job['lease'], '--disposition', 'blocked').returncode, 0)
         evidence = Path(self.tmp.name) / 'investigation.json'
@@ -631,6 +638,52 @@ class Intake(unittest.TestCase):
         self.assertEqual(stop.exception.code, 1)
         self.assertFalse((root / 'dispatch.lock').exists())
         self.assertFalse((root / 'fresh.db').exists())
+
+    def test_low_effort_start_on_the_route_model_proceeds_and_is_recorded(self):
+        self.send(self.body())
+        wakes, sender = self.fallback_wakes()
+        fallback = ('https://fallback.invalid/hook', b'f'*32)
+        dispatcher.dispatch(self.q, 'unused', self.key, self.now, sender(202), fallback)
+        eid, lease = wakes[0][2]['id'], wakes[0][2]['lease']
+        result = self.q.inspect(eid, lease, self.now + 30, 'primary', 'gpt-6.1-sol', 'low', 'priority')
+        self.assertEqual(result['worker'], {'model': 'gpt-6.1-sol', 'effort': 'low', 'service_tier': 'priority'})
+        # Later inspects keep the first record, and the started worker suppresses the fallback.
+        self.q.inspect(eid, lease, self.now + 60, 'primary', 'gpt-6.1-sol', 'high')
+        with self.q.connect() as db:
+            row = db.execute('SELECT inspected,worker_model,worker_effort,worker_tier FROM dispatches').fetchone()
+        self.assertEqual(tuple(row), (self.now + 30, 'gpt-6.1-sol', 'low', 'priority'))
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now + 3600, sender(202), fallback), 'idle')
+        self.q.finish(eid, lease, self.now + 3600, 'duplicate: already fixed')
+
+    def test_wrong_model_stops_without_recording_so_the_fallback_still_runs(self):
+        self.send(self.body())
+        wakes, sender = self.fallback_wakes()
+        fallback = ('https://fallback.invalid/hook', b'f'*32)
+        dispatcher.dispatch(self.q, 'unused', self.key, self.now, sender(202), fallback)
+        eid, lease = wakes[0][2]['id'], wakes[0][2]['lease']
+        for model in ('gpt-6.2-sol', 'claude-opus-5-5', ''):
+            with self.assertRaises(ValueError):
+                self.q.inspect(eid, lease, self.now + 30, 'primary', model, 'high')
+        with self.q.connect() as db:
+            row = db.execute('SELECT inspected,worker_model,worker_effort FROM dispatches').fetchone()
+        self.assertEqual(tuple(row), (None, None, None))
+        after = self.now + dispatcher.FALLBACK_AFTER
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, after, sender(202), fallback),
+                         'fallback-accepted')
+        with self.assertRaises(ValueError):
+            self.q.inspect(eid, lease, after, 'fallback', 'gpt-6.1-sol', 'low')
+        result = self.q.inspect(eid, lease, after, 'fallback', 'claude-opus-5-5', 'medium')
+        self.assertEqual(result['worker'], {'model': 'claude-opus-5-5', 'effort': 'medium', 'service_tier': None})
+
+    def test_model_options_must_be_short_plain_tokens(self):
+        self.send(self.body())
+        job = self.q.claim(self.now)
+        self.journal(job)
+        for effort, tier in (('high; rm -rf', None), ('x'*33, None), (None, 'Priority'), (None, 7)):
+            with self.subTest(effort=effort, tier=tier), self.assertRaises(ValueError):
+                self.q.inspect(job['id'], job['lease'], self.now, 'primary', 'gpt-6.1-sol', effort, tier)
+        with self.q.connect() as db:
+            self.assertIsNone(db.execute('SELECT inspected FROM dispatches').fetchone()[0])
 
     def test_route_cli_rejects_unknown_route(self):
         self.send(self.body())
