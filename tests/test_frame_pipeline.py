@@ -771,10 +771,23 @@ class ShepherdTest(unittest.TestCase):
         self.tick()
         draft = self.messages()[-1]
         self.assertNotIn("@someone-else", draft)
-        self.assertNotIn("someone-else did", draft)
         self.assertNotIn("@other-dev", draft)
-        self.assertIn("Thank you for this. you did careful work", draft)
+        self.assertIn("Thank you for this. someone-else did careful work; cc.", draft)
         self.assertIn("`@property`", draft)  # code spans are left alone
+        self.assertIn("Note: the draft uses the contributor's login as a word", draft)  # flagged, not rewritten
+
+    def test_sanitizer_leaves_text_without_mentions_alone(self):  # review finding: it rewrote commands, paths, URLs
+        same = ["Run ./gradlew test and it printed FAIL.", "The file .github/workflows/ci.yml changed.",
+                "Findings:\n- a\n    - nested detail\n", "Use `x = [1,.5]` here.", "Then cd .. and retry.",
+                "Your commit email is octocat@users.noreply.github.com.", "Write to jane-doe@example.com for access.",
+                "See https://github.com/saphid/frame-control/compare/main...octocat:fix-x for the diff.",
+                "Open https://example.com/search?user=octocat to see it.", "See https://github.com/@octocat/repo.",
+                "Thanks! The test suite fails: 1 failure in the test for Stop."]
+        for text in same:
+            self.assertEqual(fp.no_handles(text), text)
+        self.assertEqual(fp.no_handles("Thanks @octocat, and cc @a-b!\n@octocat thanks"), "Thanks, and cc!\nthanks")
+        self.assertFalse(fp.names_login("Your email is octocat@x.com; see https://x.io/?u=octocat", "octocat"))
+        self.assertTrue(fp.names_login("Thanks octocat!", "octocat"))
 
     def test_owner_replies_on_the_head_go_to_the_triage(self):
         (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
