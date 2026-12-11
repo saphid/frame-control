@@ -87,6 +87,18 @@ test("the community card remembers the version it last showed for, and nothing e
   assert.deepEqual(store.read(), { padUsed: "1" });
 });
 
+test("the thank-you card's day count stays local, plain and bounded", t => {
+  const file = fixture(t), store = preferenceStore(file);
+  store.write("activeDays", "5");
+  store.write("lastActiveDay", "2026-12-11");
+  store.write("thanksCardShown", "1");
+  assert.deepEqual(preferenceStore(file).read(), { activeDays: "5", lastActiveDay: "2026-12-11", thanksCardShown: "1" });
+  for (const [key, bad] of [["activeDays", 5], ["activeDays", "-1"], ["activeDays", "123456"], ["activeDays", "5 days"],
+                            ["lastActiveDay", "11/12/2026"], ["lastActiveDay", "2026-12-11T00:00"], ["thanksCardShown", "yes"]]) {
+    assert.throws(() => store.write(key, bad), /Invalid preference/, `${key}=${bad}`);
+  }
+});
+
 test("window bounds persist alongside binary preferences without leaking to renderer read()", t => {
   const file = fixture(t), store = preferenceStore(file);
   assert.equal(store.readWindowBounds(), null);
