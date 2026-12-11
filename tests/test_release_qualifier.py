@@ -729,6 +729,17 @@ class ReleaseQualifier(unittest.TestCase):
         blocked = [row for row in rows if int(row.split()[0], 16) & ((1 << 0) | (1 << 1) | (1 << 14))]
         self.assertEqual(blocked, [])
 
+    def test_stop_signal_during_startup_exits_130(self):
+        # A stop that arrives while the script still loads: pending when it starts.
+        launcher = ("import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}); "
+                    "os.kill(os.getpid(), signal.SIGTERM); os.execv(sys.executable, [sys.executable] + sys.argv[1:])")
+        result = subprocess.run([sys.executable, "-c", launcher] + self.command()[1:], env=self.environment(),
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("stopped: stop signal 15", result.stdout)
+        self.assertEqual(self.statuses(), [])
+
     def test_signal_handler_raises_only_once(self):
         qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
         with self.assertRaises(qualifier_module["Interrupted"]):

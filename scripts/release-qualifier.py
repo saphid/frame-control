@@ -794,10 +794,12 @@ def parse_args(argv):
 def entry(argv):
     for signum in STOP_SIGNALS:
         signal.signal(signum, on_stop)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)   # held since the script started
     try:
         # The outer try also catches a stop that lands while an error is handled.
         try:
+            # Held since the script started: a stop that came during the imports
+            # is delivered here and handled like any other.
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
             code = Qualifier(parse_args(argv)).main()
             # Finished: from here a stop cannot cut the exit short; it still gives 130.
             signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
