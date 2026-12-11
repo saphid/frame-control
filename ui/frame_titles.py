@@ -767,16 +767,16 @@ def _install(plan, step, artwork=None):
     images, warnings = frame_android.frame_artwork.prepare(plan['name'], icon, artwork)
     step("Syncing Valve's devkit tools to the Frame", 0.02)
     ensure_utils()
-    existed = ssh(f'test -d {GAMES}/{gid} && test -n "$(find {GAMES}/{gid} -mindepth 1 -maxdepth 1 -print -quit)" && echo yes || true',
-                  timeout=30).strip() == 'yes'
+    existed = ssh(f'test -d {GAMES}/{gid} && test -n "$(find {GAMES}/{gid} -mindepth 1 -maxdepth 1 -print -quit)" '
+                  '&& echo yes || true', timeout=30).strip() == 'yes'
     step('Preparing the title folder', 0.05)
     ready = _json_out(ssh(devkit_script('prepare-upload', f'--gameid {gid}'), timeout=60),
                       'steamos-prepare-upload', expect=dict)
     directory = str(ready.get('directory') or '')
     if not DIR_RE.fullmatch(directory) or not directory.endswith(f'/{GAMES}/{gid}'):
         raise FrameError(f'steamos-prepare-upload returned an unexpected folder {directory!r}')
-    published = registered = False
-    library_ready, shortcut, steam_registered = False, None, False
+    published = library_ready = False
+    shortcut = None
     part = f"{directory.rsplit('/', 1)[0]}/.{gid}.{os.urandom(8).hex()}.upload"
     try:
         step(f"Copying {plan['size'] / 1e6:.0f} MB to the Frame", 0.1)
@@ -800,12 +800,10 @@ def _install(plan, step, artwork=None):
                 # Until art is applied: the only entries automatic backfill may touch.
                 'art_pending': True}
         ssh(f'cat > {GAMES}/{gid}-framecontrol.json', input=json.dumps(meta, indent=1), timeout=30)
-        registered = True                    # the files stay: Steam registers them once it's running
         if 'error' in reply:
             err = str(reply['error']).strip().rstrip('.')
             hint = ' With Steam running on the Frame, install it again.' if 'not running' in err else ''
             raise FrameError(f"Uploaded, but Steam didn't register it: {err}.{hint}")
-        steam_registered = True
         shortcut = _library_shortcut(gid, directory)
         if not shortcut:
             raise FrameError('Steam registered the title but its shortcut is not available for mandatory artwork; retry install')
@@ -823,21 +821,14 @@ def _install(plan, step, artwork=None):
             ssh(f'rm -rf {part}', timeout=120)
         except FrameError:
             pass
-        if steam_registered and not library_ready and not existed:
-            # A newly registered title must not remain as a blank library tile. Cleanup
-            # failures are swallowed so the error that got us here is the one reported.
+        if shortcut and not library_ready and not existed:
             try:
-                if shortcut:
-                    frame_android.shortcut_tool('remove', str(shortcut))
-                else:
-                    ssh(devkit_script('delete', f'--delete-title {gid}'), timeout=120)
+                frame_android.shortcut_tool('remove', str(shortcut))
             except FrameError:
                 pass
-            registered = False
-        if published and not registered and not existed:
-            # A first install that failed part-way: don't leave an orphan folder behind.
+        if not published and not existed:
             try:
-                ssh(f'rm -rf {GAMES}/{gid} {_json_files(gid)}', timeout=60)
+                ssh(f'rmdir -- {directory} 2>/dev/null || true', timeout=60)
             except FrameError:
                 pass
 

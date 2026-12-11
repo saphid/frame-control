@@ -391,10 +391,14 @@ class Zips(unittest.TestCase):
 class TitleTransfer(unittest.TestCase):
     def test_losing_first_install_keeps_winners_files_and_metadata(self):
         for placeholder in (False, True):
-            with self.subTest(placeholder=placeholder):
-                self.check_losing_install(placeholder)
+            for failure in ('publication', 'registration'):
+                with self.subTest(placeholder=placeholder, failure=failure):
+                    self.check_failed_install(placeholder, failure)
 
-    def check_losing_install(self, placeholder):
+    def test_interrupted_first_copy_leaves_no_empty_title(self):
+        self.check_failed_install(False, 'copy')
+
+    def check_failed_install(self, placeholder, failure):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             source = home / 'Game'
@@ -405,10 +409,21 @@ class TitleTransfer(unittest.TestCase):
             if placeholder:
                 live.mkdir(parents=True)
 
+            def install_winner():
+                (live / 'game.exe').write_bytes(b'winner')
+                (live / 'player.sav').write_bytes(b'personal save')
+                metadata.write_bytes(b'winner metadata')
+
             def remote(command, input=None, timeout=120):
                 if 'prepare-upload' in command:
                     live.mkdir(parents=True, exist_ok=True)
                     return json.dumps({'directory': str(live)})
+                if 'steam-client-create-shortcut' in command:
+                    self.assertEqual(failure, 'registration')
+                    live.rename(home / 'superseded')
+                    live.mkdir()
+                    install_winner()
+                    raise FrameError('registration failed')
                 result = subprocess.run(['sh', '-ec', command], cwd=home, input=input, text=True,
                                         capture_output=True, timeout=timeout)
                 if result.returncode:
@@ -416,9 +431,10 @@ class TitleTransfer(unittest.TestCase):
                 return result.stdout
 
             def competing_copy(src, dest, **kwargs):
-                (live / 'game.exe').write_bytes(b'winner')
-                (live / 'player.sav').write_bytes(b'personal save')
-                metadata.write_bytes(b'winner metadata')
+                if failure == 'copy':
+                    raise FrameError('transfer interrupted')
+                if failure == 'publication':
+                    install_winner()
                 shutil.copytree(src, dest)
 
             with mock.patch.object(frame_titles, 'ssh', remote), mock.patch.object(frame_titles, 'ensure_utils'), \
@@ -426,6 +442,9 @@ class TitleTransfer(unittest.TestCase):
                     mock.patch.object(frame_titles.frame_android.frame_artwork, 'prepare', return_value=({}, [])):
                 with self.assertRaises(FrameError):
                     frame_titles.install(source)
+            if failure == 'copy':
+                self.assertEqual(list(live.parent.iterdir()), [])
+                return
             self.assertEqual(set(live.parent.iterdir()), {live, metadata})
             self.assertEqual((live / 'game.exe').read_bytes(), b'winner')
             self.assertEqual((live / 'player.sav').read_bytes(), b'personal save')
