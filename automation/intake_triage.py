@@ -19,7 +19,6 @@ import argparse
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import time
@@ -499,9 +498,12 @@ class Triage:
             if not in_lane:
                 leaving |= {cases.AGENT_FIX}
             remove = sorted(have & own & leaving)
-            # One label change per issue per verdict: a label a person removes since is not put back.
-            acted = any(self.store.done(c['id'], k, str(c['issue']), c['triaged_hash']) for k in ('label', 'create-labels'))
-            if (add or remove) and not acted:
+            # At most one round of additions per issue per verdict: a label a person removes since
+            # is not put back. Taking off a label triage still owns, when the case leaves the
+            # lane (including a PM dismiss), is always allowed.
+            if any(self.store.done(c['id'], k, str(c['issue']), c['triaged_hash']) for k in ('label', 'create-labels')):
+                add = []
+            if add or remove:
                 plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
             elif public and c['status'] == 'actionable' and not add:
                 self.store.update(c['id'], status='published')
@@ -711,7 +713,7 @@ def collect_all(cfg, github, run=subprocess.run):
     steps = [
         ('posthog', lambda: src.collect_intake(cfg['intake_db'])),
         ('app-feedback', lambda: src.collect_app_feedback(src.posthog_query_with_key(
-            cfg['posthog_key_file'], key_source=cfg.get('posthog_op')))),
+            cfg['posthog_key_file'], key_source=cfg.get('posthog_op'), run=run))),
         ('discord', lambda: src.collect_discord(cfg['discord_db'])),
         ('x', lambda: src.collect_x(cfg['x_host'], run=run)),
         ('github-issue', lambda: src.collect_issues(issues) if 'github-issue' not in errors else ([], [])),
@@ -720,8 +722,12 @@ def collect_all(cfg, github, run=subprocess.run):
     for name, step in steps:
         try:
             obs, ids = step()
-        except (src.SourceError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as e:
+        except src.SourceError as e:
             errors[name] = str(e)[:200] or type(e).__name__
+            continue
+        except Exception as e:   # noqa: BLE001 - one failing source never stops the others
+            # Only the type: a foreign exception's text is not known to be free of secrets.
+            errors[name] = f'failed ({type(e).__name__})'
             continue
         observations += obs
         identities.update(ids)

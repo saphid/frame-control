@@ -122,8 +122,7 @@ def posthog_key_from_op(source, run=subprocess.run):
         key = base64.b64decode(obj['value_base64']).decode().strip()
     except SourceError:
         raise
-    except (OSError, subprocess.TimeoutExpired, tarfile.TarError, StopIteration, KeyError, ValueError,
-            TypeError) as e:
+    except Exception as e:   # noqa: BLE001 - a cut-short or odd document must only fail this source
         raise SourceError(f'PostHog key not readable from 1Password ({type(e).__name__})') from None
     if not key:
         raise SourceError('PostHog key in 1Password is empty')
@@ -152,7 +151,7 @@ def posthog_query_with_key(key_file, host='https://us.posthog.com', project='343
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             raise SourceError(f'PostHog HTTP {e.code}') from None
-        except (OSError, ValueError) as e:
+        except Exception as e:   # noqa: BLE001 - protocol errors (BadStatusLine, IncompleteRead...) too
             raise SourceError(f'PostHog unreachable: {type(e).__name__}') from None
     return query
 

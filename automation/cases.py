@@ -124,7 +124,13 @@ def _ours(text, m):
     if words and words[-1].lower() in PREPS:
         while words and words[-1].lower() in PREPS:
             words.pop()
-        if words:
+        if words and words[-1].lower() in LABEL_WORDS:
+            # "<X> version is N", "<X> app on N": X owns it, so X must be nothing or a joining word.
+            while words and words[-1].lower() in LABEL_WORDS:
+                words.pop()
+            if words and words[-1].lower() not in JOINERS:
+                return False
+        elif words:
             w = words[-1]
             if any(ch.isupper() for ch in w[1:]) or (w[0].isupper() and len(words) > 1 and w != 'I') \
                     or w.lower() in OTHER_OWNERS:

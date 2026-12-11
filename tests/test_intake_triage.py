@@ -932,6 +932,43 @@ class Output(Base):
         self.run_triage(gh, ScriptedJudge({'transfer': {'evidence': 'missing-steps'}}))
         self.assertIn(('label', 901, (), ('-', 'agent:fix')), gh.writes[n:])
 
+    def test_round6_pm_dismiss_takes_owned_agent_fix_off(self):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        gh._issues = [dict(issue, labels=['bug', 'agent:fix', 'route:ui'])]
+        tri.main(['--config', str(self.write_cfg()), 'dismiss', self.by_title('Keyboard')['id']])
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes[n:], [('label', 2, (), ('-', 'agent:fix'))])
+
+    def test_round6_a_broken_key_or_posthog_reply_only_fails_that_source(self):
+        import http.client
+        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
+        self.cfg['posthog_op'] = {'host': 'h', 'vault': 'v', 'document': 'd', 'member': 'keychain/x.json'}
+        seen = []
+
+        def cut_short(cmd, **kw):
+            seen.append(cmd)
+            if 'op-agent' in ' '.join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, b'\x1f\x8b\x08\x00' + b'\x00' * 20, b'')
+            return no_x(cmd, **kw)
+        self.run_triage(FakeGitHub(), ScriptedJudge({'wifi': {'evidence': 'missing-steps'}}), x=cut_short)
+        self.assertTrue(any('op-agent' in ' '.join(c) for c in seen), 'the op-agent read uses the injected run')
+        self.assertIn('in-app Report a problem (PostHog key not readable from 1Password', self.sent[-1])
+        self.assertEqual(self.by_title('Wifi')['status'], 'needs-info')
+
+        def bad_status(req, timeout):
+            raise http.client.BadStatusLine('x')
+        os.environ['POSTHOG_PERSONAL_API_KEY'] = 'phx_synthetic'
+        try:
+            q = src.posthog_query_with_key(None, opener=bad_status)
+        finally:
+            os.environ.pop('POSTHOG_PERSONAL_API_KEY')
+        with self.assertRaises(src.SourceError) as e:
+            q('SELECT 1')
+        self.assertNotIn('phx_synthetic', str(e.exception))
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -997,6 +1034,9 @@ class Guard(unittest.TestCase):
                            ('Error: unsupported manifest version 1.0.0', ''), ('| Steam Link | 1.3.9 |', ''),
                            ('### Steam Link version\n\n1.3.9', ''), ('Steam Link version\n1.3.9', ''),
                            ('Steam Link:\n1.3.9', ''), ('im on 0.4.8', '0.4.8'), ('running 0.5.0, steamvr 2.8', '0.5.0'),
+                           ('SteamVR version is 1.2.3', ''), ('Steam Link app on 1.3.9', ''),
+                           ('my Quest firmware version is 1.0.3, Windows 11', ''), ('the app is on 0.5.0', '0.5.0'),
+                           ('my current app version is 0.4.8', '0.4.8'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
