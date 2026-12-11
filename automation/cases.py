@@ -101,7 +101,13 @@ JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed',
 # "<subject> on/is N": the subject must be a person or the app itself, or a failure verb whose
 # own subject is not a product ("upload stalls on 0.4.0", not "Steam Link crashes on 1.3.9").
 SELF = {'i', 'we', 'fc', 'app', 'control'}
-ADVERBS = {'still', 'now', 'currently', 'also', 'just', 'stuck', 'and', 'but'}
+ADVERBS = {'still', 'now', 'currently', 'also', 'just', 'stuck', 'and', 'but', 'keeps', 'kept', 'always', 'often',
+           'sometimes', 'randomly', 'constantly'}
+# What may fail in a Frame Control report: the app or one of its own features.
+OPS = {'upload', 'uploads', 'transfer', 'transfers', 'install', 'installs', 'download', 'downloads',
+       'mirror', 'mirroring', 'pairing', 'connection', 'connecting', 'sync', 'backup', 'backups',
+       'setup', 'stream', 'streaming', 'capture', 'recording', 'keyboard', 'mouse', 'input',
+       'everything', 'update', 'updater', 'launch', 'import'}
 VERBS = {'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
          'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works', 'worked',
          'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'errors'}
@@ -144,11 +150,14 @@ def _ours(text, m):
                 if words[-1].lower() not in VERBS:
                     return False   # any other noun owns it: "my virtual desktop is on 1.33.4"
                 words.pop()
-                if words:   # the verb's own subject: "upload stalls" yes, "Steam Link crashes" no
-                    w = words[-1]
-                    if any(ch.isupper() for ch in w[1:]) or w.lower() in OTHER_OWNERS or \
-                            (w[0].isupper() and len(words) > 1 and w != 'I'):
-                        return False
+                while words and words[-1].lower() in ADVERBS:   # "keeps crashing", "still crashes"
+                    words.pop()
+                # The verb's own subject must be the app or one of its features: "upload stalls"
+                # yes; "Steam Link crashes", "Immersed crashes", "my virtual desktop crashes" no.
+                if words and words[-1].lower() not in SELF | OPS:
+                    return False
+                if len(words) > 1 and words[-2].lower() not in {'the', 'my', 'an', 'a', 'frame', 'fc'} | SELF:
+                    return False   # "Steam Link app crashes": the app belongs to Steam Link
     elif words and words[-1].lower() not in JOINERS:
         return False
     return not re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?[A-Z]', text[m.end():])

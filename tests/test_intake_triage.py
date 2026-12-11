@@ -1075,6 +1075,31 @@ class Round9b(Base):
         c = self.by_title('Keyboard')
         self.assertNotIn('agent:fix', self.store.labels_added(c['id'], 2))
 
+class Round10(Base):
+    outsider = Output.outsider
+
+    def run_case(self, second_verdict):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))                 # +bug,agent:fix,route:ui (owned)
+
+        class Failing(FakeGitHub):
+            def add_labels(self, *a, **k):
+                raise src.SourceError('gh failed')
+        fail = Failing(issues=[dict(issue, body='Frame Control 0.5.0 on Windows. v2',
+                                    labels=['bug', 'agent:fix', 'route:ui'])])
+        self.run_triage(fail, ScriptedJudge({'keyboard': second_verdict}))  # leaves the lane; write fails
+        gh._issues = [dict(issue, body='Frame Control 0.5.0 on Windows. v3', labels=['bug', 'agent:fix', 'route:ui'])]
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({'keyboard': tri.ModelOutage('down')}))   # changed again, model down
+        return gh.writes[n:]
+
+    def test_needs_info_case_loses_owned_agent_fix_after_its_report_changed(self):
+        self.assertEqual(self.run_case({'evidence': 'missing-steps'}), [('label', 2, (), ('-', 'agent:fix'))])
+
+    def test_pm_review_case_loses_owned_agent_fix_after_its_report_changed(self):
+        self.assertEqual(self.run_case({'kind': 'question'}), [('label', 2, (), ('-', 'agent:fix'))])
+
 
 class Guard(unittest.TestCase):
     def test_each_kind_of_personal_data_is_caught(self):
@@ -1135,6 +1160,9 @@ class Guard(unittest.TestCase):
                            ('Vive Trackers on 1.0.4', ''), ('my Trackers is on 1.0.4', ''), ('Immersed is on 1.0.4', ''),
                            ('my base stations on 1.0.2', ''), ('Index controllers on 1.0.3', ''),
                            ('Crashes on 0.5.0', '0.5.0'),
+                           ('Steam Link keeps crashing on 1.3.9', ''), ('SteamVR still crashes on 1.0.4', ''),
+                           ('Steam Link app crashes on 1.3.9', ''), ('Immersed crashes on 1.0.4', ''),
+                           ('my virtual desktop crashes on 1.33.4', ''), ('my upload keeps failing on 0.4.2', '0.4.2'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),

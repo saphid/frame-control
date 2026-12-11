@@ -467,9 +467,10 @@ class Triage:
         for c in self.store.cases("source<>'github-pr'"):
             public = c['source'] in ('github-issue', 'feedback-form')
             current = c['triaged_hash'] == c['content_hash'] and c['triaged_hash'] != ''
-            # Closed, held and merged cases are out of the lane whatever their report says now;
-            # any other case is planned only on a verdict for its current content.
-            out = bool(c['parent']) or c['status'] in ('closed', 'held', 'duplicate')
+            # A case out of the lane (any status but actionable/published, or merged) loses the
+            # agent:fix triage owns even if its report changed since; anything else waits for a
+            # verdict on its current content.
+            out = bool(c['parent']) or c['status'] not in ('actionable', 'published', 'new')
             if not current and not out:
                 continue
             if c['status'] == 'held':
@@ -491,7 +492,7 @@ class Triage:
             if gone:
                 self.store.labels_gone(c['id'], c['issue'], gone)
             in_lane = not out and c['status'] in ('actionable', 'published')
-            if out:
+            if out and not (current and c['status'] == 'needs-info' and public):
                 want = []
             elif public:
                 want = issue_labels(c) if c['status'] in ('actionable', 'published', 'needs-info') else []
@@ -501,7 +502,7 @@ class Triage:
             if cases.AGENT_FIX in want and (have & MAINTAINER_HOLDS) - own:
                 continue
             add = sorted(set(want) - have)
-            leaving = {'needs-info'} - set(want)
+            leaving = ({'needs-info'} - set(want)) if current else set()
             if not in_lane:
                 leaving |= {cases.AGENT_FIX}
             remove = sorted(have & own & leaving)
