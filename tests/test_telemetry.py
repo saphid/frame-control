@@ -4,13 +4,16 @@ what's scrubbed, and that nothing is sent without a key, the notice, or consent.
 Run: python3 -m unittest discover -s tests
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -1409,106 +1412,183 @@ class FeatureUsedFromTheServer(Base):
                 self.server.macview_action({"action": "show", "src": "window:1", "w": "wide"})
         self.assertEqual(self.events(), [("panel", True, None), ("panel", False, "other")])
 
+    # ---- input: counted per launch of the input helper on the headset ----
+
+    def wait_for(self, pred):
+        for _ in range(1000):
+            if pred():
+                return
+            time.sleep(0.005)
+        self.fail("timed out")
+
+    def launch(self, agent, procs, ensure=None):
+        """Run the real launch code with these fake helper processes, in order."""
+        queue_ = list(procs)
+
+        def popen(*args, **kwargs):
+            p = queue_.pop(0)
+            p.started.set()
+            p.connects.wait(5)
+            return p
+        for target, name, kw in ((self.server, "subprocess", {"new": types.SimpleNamespace(Popen=popen, PIPE=-1)}),
+                                 (self.server, "ensure_master", {"side_effect": ensure}),
+                                 (self.server, "_touch", {"new": agent})):
+            p = mock.patch.object(target, name, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def expect_events(self, expected):
+        """A failure is counted just after its status shows, so wait for the count first."""
+        self.wait_for(lambda: len(self.events()) >= len(expected))
+        time.sleep(0.05)  # and nothing more follows
+        self.assertEqual(self.events(), expected)
+
+    def touch(self, events=()):
+        return self.server.remote_touch({"events": list(events)})
+
     def test_input_counts_each_launch_once(self):
         agent = self.input.TouchAgent()
-        asleep = {"state": "error", "message": "Frame is asleep", "offline": True}
-        for status in ({"state": "starting"}, {"state": "ready"}, {"state": "ready", "focus": 7},
-                       {"state": "error", "message": "The connection to the Frame ended"},
-                       {"state": "starting"}, asleep, {"state": "starting"}, asleep,  # the page retrying
-                       {"state": "starting"}, {"state": "ready"},
-                       {"state": "starting"}, asleep, {"state": "off"}, {"state": "starting"}, asleep,
-                       {"state": "starting"}, {"state": "off"}, {"state": "ready"}):
-            agent.status = status
-        self.assertEqual(agent.status, {"state": "ready"})
-        # KDE Connect only adds Unicode typing to a use the gamescope agent already counted.
-        kde = self.input.InputAgent(packages=[])
-        kde.status = {"state": "starting"}
-        kde.status = {"state": "ready"}
-        self.assertEqual(self.events(), [("input", True, None), ("input", False, "frame_unreachable"),
-                                         ("input", True, None), ("input", False, "frame_unreachable"),
-                                         ("input", False, "frame_unreachable")])
+        ok1, dropped, ok2 = Helper(), Helper(), Helper()
+        self.launch(agent, [ok1, dropped, ok2])
+        self.touch()
+        ok1.say("ready")
+        ok1.say("ready")  # said twice: still one use
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        ok1.end()  # a drop after it worked isn't a failure
+        self.wait_for(lambda: agent.status.get("state") == "error")
+        self.touch()
+        dropped.say("error", message="gamescope closed its input socket")
+        dropped.end()
+        self.wait_for(lambda: len(self.events()) == 2)
+        self.touch()  # the page retries: works this time
+        ok2.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready" and agent.proc is ok2)
+        stopped = Helper()
+        self.launch(agent, [stopped])
+        ok2.end()
+        self.wait_for(lambda: agent.status.get("state") == "error")
+        self.touch()
+        self.wait_for(stopped.started.is_set)
+        agent.stop()  # switching headsets before it said anything: not a use
+        stopped.connects.set()
+        stopped.end()
+        time.sleep(0.05)
+        self.expect_events([("input", True, None), ("input", False, "other"), ("input", True, None)])
 
     def test_input_unreachable_while_the_page_retries_counts_once(self):
         # Review round 1: the page re-sends a held button release every 2 s; each relaunched the agent.
         agent = self.input.TouchAgent()
         err = self.server.Failure("ssh: connect to host frame.local port 22: No route to host")
-        with mock.patch.object(self.server, "ensure_master", side_effect=err), \
-                mock.patch.object(self.server, "_touch", agent):
-            for _ in range(10):
-                self.server.remote_touch({"events": [{"button": "left", "down": False}]})
-                for _ in range(500):
-                    if agent.status.get("state") == "error" and agent.launching is None:
-                        break
-                    time.sleep(0.01)
-        self.assertEqual(self.events(), [("input", False, "frame_unreachable")])
+        self.launch(agent, [], ensure=err)
+        for _ in range(10):
+            self.touch([{"button": "left", "down": False}])
+            self.wait_for(lambda: agent.status.get("state") == "error" and agent.launching is None)
+        agent.stop()  # another headset: its failures count afresh
+        self.touch()
+        self.wait_for(lambda: len(self.events()) == 2)  # counted just after the status changes
+        self.expect_events([("input", False, "frame_unreachable")] * 2)
 
+    def race(self, agent, a, b):
+        """a exits; the page's next send starts b's launch before a's watcher has seen a end."""
+        a.exited = True
+        self.touch([{"dx": 1, "dy": 0}])
+        self.assertEqual(agent.status.get("state"), "starting")
+        a.end()
+        self.wait_for(lambda: a not in self.server._live_tunnels)
+        self.assertEqual(agent.status.get("state"), "starting")  # b's launch, never a's end
+        b.connects.set()
+        self.wait_for(lambda: agent.proc is b)
 
     def test_a_drop_racing_the_pages_next_send_counts_the_new_launch(self):
-        # Review round 2: the old helper's end was taken as the new launch's outcome, and the new
-        # launch's success went uncounted, hiding the next failure streak.
-        import io
-        import queue
-        import types
-
-        class Proc:
-            def __init__(self):
-                self.lines, self.exited, self.waited = queue.Queue(), False, threading.Event()
-                self.stdin, self.release = io.BytesIO(), threading.Event()
-                self.stdout = iter(self.lines.get, None)
-
-            def poll(self):
-                return 0 if self.exited else None
-
-            def wait(self, timeout=None):
-                self.waited.set()
-                self.release.wait(5)  # _watch is between EOF and taking the lock
-                return 0
-
-            def terminate(self):
-                pass
-
-        def wait_for(pred):
-            for _ in range(1000):
-                if pred():
-                    return
-                time.sleep(0.005)
-            self.fail("timed out")
-        agent, a, b, b_connects = self.input.TouchAgent(), Proc(), Proc(), threading.Event()
-        b.release.set()
-        procs = [a, b]
-
-        def popen(*args, **kwargs):
-            p = procs.pop(0)
-            if p is b:
-                b_connects.wait(5)
-            return p
-        with mock.patch.object(self.server, "subprocess", types.SimpleNamespace(Popen=popen, PIPE=-1)), \
-                mock.patch.object(self.server, "ensure_master"), mock.patch.object(self.server, "_touch", agent):
-            self.server.remote_touch({"events": []})
-            a.lines.put(b'{"state": "ready"}\n')
-            wait_for(lambda: agent.status.get("state") == "ready")
-            a.exited = True  # the link drops, and the page's next move arrives before _watch(a) sees it
-            a.lines.put(None)
-            a.waited.wait(5)
-            self.server.remote_touch({"events": [{"dx": 1, "dy": 0}]})
-            a.release.set()
-            wait_for(lambda: a not in self.server._live_tunnels)
-            self.assertEqual(agent.status.get("state"), "starting")  # b's launch, not a's end
-            b_connects.set()
-            wait_for(lambda: agent.proc is b)
-            b.lines.put(b'{"state": "ready"}\n')
-            wait_for(lambda: agent.status.get("state") == "ready")
-            b.exited = True
-            b.lines.put(None)
-            wait_for(lambda: agent.status.get("state") == "error")
+        # Review round 2: a's end was taken as b's outcome, and b's success went uncounted.
+        agent, a, b = self.input.TouchAgent(), Helper(), Helper(hold=True)
+        self.launch(agent, [a, b])
+        self.touch()
+        a.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        self.race(agent, a, b)
+        b.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        b.end()
+        self.wait_for(lambda: agent.status.get("state") == "error")
         err = self.server.Failure("ssh: connect to host frame.local port 22: No route to host")
-        with mock.patch.object(self.server, "ensure_master", side_effect=err), \
-                mock.patch.object(self.server, "_touch", agent):
+        with mock.patch.object(self.server, "ensure_master", side_effect=err):
             for _ in range(5):
-                self.server.remote_touch({"events": [{"button": "left", "down": False}]})
-                wait_for(lambda: agent.status.get("state") == "error" and agent.launching is None)
-        self.assertEqual(self.events(), [("input", True, None), ("input", True, None),
+                self.touch([{"button": "left", "down": False}])
+                self.wait_for(lambda: agent.status.get("state") == "error" and agent.launching is None)
+        self.expect_events([("input", True, None), ("input", True, None),
                                          ("input", False, "frame_unreachable")])
+
+    def test_a_helper_error_line_racing_the_pages_next_send(self):
+        # Review round 3: frame_touch.py prints its error and exits; that line, read after the
+        # page's next send started b, replaced b's "starting" and was counted as b failing.
+        agent, a, b = self.input.TouchAgent(), Helper(), Helper(hold=True)
+        self.launch(agent, [a, b])
+        self.touch()
+        a.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        a.say("error", message="gamescope closed its input socket")
+        a.pause()  # a's watcher hasn't read that line yet
+        self.race(agent, a, b)
+        b.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        self.expect_events([("input", True, None), ("input", True, None)])
+
+    def test_a_launch_dying_before_ready_racing_the_pages_next_send(self):
+        # Review round 3: a never worked, so its launch failed, even though b started before
+        # a's watcher saw it end; b working is a second use.
+        agent, a, b = self.input.TouchAgent(), Helper(), Helper(hold=True)
+        self.launch(agent, [a, b])
+        self.touch()
+        self.wait_for(lambda: agent.proc is a)
+        self.race(agent, a, b)
+        b.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        self.expect_events([("input", False, "other"), ("input", True, None)])
+
+
+class Helper:
+    """A fake input helper process on the headset: its status lines, its exit, and when its
+    ssh connects (hold: not until connects is set)."""
+
+    def __init__(self, hold=False):
+        self.lines, self.exited, self.stdin = queue.Queue(), False, io.BytesIO()
+        self.started, self.connects, self.gate = threading.Event(), threading.Event(), threading.Event()
+        self.gate.set()
+        if not hold:
+            self.connects.set()
+        self.stdout = self._read()
+
+    def _read(self):
+        while True:
+            line = self.lines.get()
+            if line is None:
+                return
+            self.gate.wait(5)
+            yield line
+
+    def say(self, state, **more):
+        self.lines.put((json.dumps({"state": state, **more}) + "\n").encode())
+
+    def pause(self):
+        self.gate.clear()
+
+    def end(self):
+        self.exited = True
+        self.gate.set()
+        self.lines.put(None)
+
+    def alive(self):
+        return not self.exited
+
+    def poll(self):
+        return 0 if self.exited else None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def terminate(self):
+        self.end()
 
 # Every property each usage event may carry, besides the common ones. docs/privacy.md lists them;
 # test_every_usage_event_carries_only_its_listed_fields checks both against what is really sent.
