@@ -466,6 +466,10 @@ class Qualifier:
         self.in_smoke = True
         try:
             code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
+        except Outcome:
+            if self.stopping:   # a stop that came while the outcome was being raised
+                raise Interrupted(f"stop signal {self.stopping} received during the smoke") from None
+            raise
         finally:
             self.in_smoke = False
         if self.stopping:
@@ -513,8 +517,13 @@ class Qualifier:
                         timed_out = True
                         deadline = time.monotonic() + self.args.smoke_stop_grace
                     elif time.monotonic() > deadline:
-                        self.child.kill()
+                        # Its whole session: an ssh call still in flight must not
+                        # outlive it and take the lock after release_stranded looked.
+                        os.killpg(self.child.pid, signal.SIGKILL)
                         self.child.wait()
+                        deadline = time.monotonic() + 30
+                        while self.lock_calls(out) and time.monotonic() < deadline:
+                            time.sleep(0.1)
                         killed = True
                         break
                     if self.stopping and not self.stop_logged:

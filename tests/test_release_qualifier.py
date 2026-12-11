@@ -120,19 +120,29 @@ SIGNED_OUT = ("[2026-12-09 10:00:00] [Logged On, 4, 407] [U:1:42] RecvMsgClientL
               "[2026-12-10 15:36:34] [Logged Off, 4, 0] [U:1:42] ConnectionDisconnected('Disconnected "
               "By Remote Host') : 'Access Denied'\n")
 SIGNAL_AT = r'''"""Run the qualifier's real entry() with a SIGTERM to itself at the start of one
-Qualifier method, and with SECOND_SIGNAL_AT_STOPPED_LOG=1 another during its "stopped" log."""
+Qualifier method ("-" for none), with SECOND_SIGNAL_AT_STOPPED_LOG=1 another during its
+"stopped" log, and with SIGNAL_AT_FAILURE=<text> one while a failure naming that text is raised."""
 import os, runpy, signal, sys
 qualifier, method = sys.argv.pop(1), sys.argv.pop(1)
 module = runpy.run_path(qualifier, run_name="release_qualifier")
-original = getattr(module["Qualifier"], method)
+if method != "-":
+    original = getattr(module["Qualifier"], method)
 
+    def signalled(self, *args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return original(self, *args, **kwargs)
 
-def signalled(self, *args, **kwargs):
-    os.kill(os.getpid(), signal.SIGTERM)
-    return original(self, *args, **kwargs)
+    setattr(module["Qualifier"], method, signalled)
+if os.environ.get("SIGNAL_AT_FAILURE"):
+    names = module["entry"].__globals__
+    failure = names["failure"]
 
+    def failure_with_signal(description):
+        if os.environ["SIGNAL_AT_FAILURE"] in description:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return failure(description)
 
-setattr(module["Qualifier"], method, signalled)
+    names["failure"] = failure_with_signal
 if os.environ.get("SECOND_SIGNAL_AT_STOPPED_LOG") == "1":
     names = module["entry"].__globals__
     log = names["log"]
@@ -587,10 +597,10 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertEqual(q.stopping, signal.SIGTERM)
         self.assertIn(b"releasing it", raw.written)
 
-    def signal_at(self, method):
+    def signal_at(self, method, *args):
         wrapper = self.dir / "signal_at.py"
         wrapper.write_text(SIGNAL_AT)
-        command = [sys.executable, str(wrapper), str(QUALIFIER), method] + self.command()[2:]
+        command = [sys.executable, str(wrapper), str(QUALIFIER), method] + self.command(*args)[2:]
         return subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=120)
 
     def test_stop_signal_just_before_the_smoke_starts_never_starts_it(self):
@@ -607,6 +617,23 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("stopped: stop signal 15 received before the smoke started", result.stdout)
+
+    def test_stop_signal_while_a_smoke_failure_is_raised_posts_nothing(self):
+        self.extra_env = {"FAKE_SMOKE": "deaf", "SIGNAL_AT_FAILURE": "did not stop and was killed"}
+        result = self.signal_at("-", "--smoke-timeout", "8", "--smoke-stop-grace", "1")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stop signal 15 received during the smoke", result.stdout)
+        self.assertEqual(self.statuses(), [])
+        self.assertFalse(self.lock.exists())
+
+    def test_killed_smoke_leaves_no_ssh_call_to_take_the_lock_later(self):
+        # The smoke is killed while its lock mkdir is still connecting; an
+        # orphaned ssh would create the lock after the qualifier looked.
+        self.extra_env = {"FAKESSH_LOCK_CONNECT_DELAY": "4"}
+        self.qualify("--smoke-timeout", "1", "--smoke-stop-grace", "1")
+        self.assert_one_status("failure", "headset smoke did not stop and was killed")
+        time.sleep(6)   # past the 4 s an orphaned ssh would take to reach the headset
+        self.assertFalse(self.lock.exists())
 
     def test_signal_handler_raises_only_once(self):
         qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
@@ -628,7 +655,8 @@ class ReleaseQualifier(unittest.TestCase):
 
     def test_smoke_killed_after_the_grace_still_has_its_lock_released(self):
         self.extra_env = {"FAKE_SMOKE": "deaf"}
-        self.qualify("--smoke-timeout", "1", "--smoke-stop-grace", "1")
+        # Long enough for the smoke to hold its lock before it times out, even on a loaded runner.
+        self.qualify("--smoke-timeout", "8", "--smoke-stop-grace", "1")
         self.assert_one_status("failure", "headset smoke did not stop and was killed; the qualifier released its lock")
         self.assertFalse(self.lock.exists())
 
