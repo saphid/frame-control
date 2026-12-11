@@ -75,6 +75,7 @@ import frame_report  # noqa: E402
 import frame_setup  # noqa: E402
 import frame_store  # noqa: E402
 import frame_telemetry  # noqa: E402
+import frame_update_health  # noqa: E402
 import frame_titles  # noqa: E402
 import frame_touch  # noqa: E402
 import frame_webinstall  # noqa: E402
@@ -2797,6 +2798,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path
         try:
             if path in ("/", "/index.html"):
+                frame_update_health.note_page()  # this start reached the page (update_health)
                 self.send_bytes((HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif path == "/headset":
                 # Dedicated, large-control UI for the opt-in SteamVR panel.

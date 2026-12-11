@@ -467,6 +467,8 @@ def frame_seen(build, version, headset=None, saved=None):
     """The Frame's SteamOS build (public build numbers), once per build for each headset.
     headset: the anonymous hash from frame_status.headset_id; saved: how many headsets
     this copy of the app has set up."""
+    if build:
+        _update_health().note_connected()
     headset = headset if isinstance(headset, str) and re.fullmatch(r'[0-9a-f]{16}', headset) else None
     key = f'{build}/{version}' + (f'/{headset}' if headset else '')
     with _lock:
@@ -495,6 +497,8 @@ def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props)
             p['installer_code'] = code
     elif not ok:
         p['error_category'] = 'other'
+    category = p.get('error_category')
+    _update_health().note_install(ok, category in NON_EXCEPTION_CATEGORIES or category in EXPECTED_CATEGORIES)
     capture('install_finished', p)
     if error is not None and not ok and diagnose:
         diagnostic(f'{kind} install failed', error)
@@ -699,6 +703,18 @@ def flush(timeout=20):
         return len(batch)
 
 
+def _update_health():
+    import frame_update_health  # it imports this module
+    return frame_update_health
+
+
+def _health_tick():
+    try:
+        _update_health().tick()
+    except Exception:
+        pass
+
+
 def start():
     """Record this start and send in the background from now on."""
     global _flusher
@@ -706,12 +722,14 @@ def start():
         app_started()
     except Exception:
         pass
+    _health_tick()
     with _lock:
         if _flusher:
             return
 
         def loop():
             while True:
+                _health_tick()
                 try:
                     while flush() == 100:  # a full batch: there may be more
                         pass
