@@ -210,6 +210,52 @@ class ServerPanelErrors(unittest.TestCase):
                 s.panels_action({'action': 'open'})
             self.assertEqual(caught.exception.status, 502)
 
+    def post_open(self, ssh_argv):
+        s = self.server
+        body = b'{"action": "open"}'
+        handler = s.Handler.__new__(s.Handler)
+        handler.path, handler.rfile = '/api/panels', io.BytesIO(body)
+        handler.headers = {'Content-Length': str(len(body)), 'Content-Type': 'application/json'}
+        sent = []
+        with patch.object(s, 'SSH', ssh_argv), patch.object(s, 'ensure_master', lambda: None), \
+                patch.object(s.Handler, 'local_request', return_value=True), \
+                patch.object(s.frame_telemetry, 'diagnostic') as diagnostic, \
+                patch.object(s.Handler, 'send_error_json', lambda self, msg, status, *a: sent.append((status, msg))), \
+                patch.object(s.Handler, 'send_json', lambda self, data, *a: sent.append((200, data))):
+            handler.do_POST()
+        return sent[0], diagnostic.called
+
+    @unittest.skipIf(sys.platform == 'win32', 'the helper runs on the Frame (Linux)')
+    def test_missing_chromium_through_real_ssh_is_409_plain_text_and_not_reported(self):
+        if Path('/usr/bin/chromium').is_file() or shutil.which('flatpak'):
+            self.skipTest('this machine could start a real Chromium')
+        # The helper prints its JSON and exits 1, so ssh() raises before panels_action parses it: run
+        # the real remote command (ssh replaced by a stand-in that runs it in a HOME with no Chromium).
+        with tempfile.TemporaryDirectory() as home:
+            fake = Path(home) / 'fake-ssh'
+            fake.write_text('#!/bin/bash\n# argv: <host> <remote command>; stdin is the helper\n'
+                            f'export HOME={home} PATH=/nonexistent:$PATH\nexec bash -c "$2"\n')
+            fake.chmod(0o755)
+            (status, message), reported = self.post_open([str(fake)])
+        self.assertEqual(status, 409, message)
+        self.assertTrue(message.startswith('The headset switcher needs Chromium on the headset'), message)
+        self.assertFalse(reported)
+
+    def test_ssh_failures_and_other_helper_errors_stay_502(self):
+        with tempfile.TemporaryDirectory() as home:
+            for script, words in (('echo "ssh: connect to host frame port 22: Connection timed out" >&2; exit 255',
+                                   'Connection timed out'),
+                                  ('echo \'{"error": "The headset switcher could not start."}\'; exit 1',
+                                   'The headset switcher could not start.')):
+                fake = Path(home) / 'fake-ssh'
+                fake.write_text(f'#!/bin/bash\ncat >/dev/null\n{script}\n')
+                fake.chmod(0o755)
+                with self.subTest(script=script):
+                    (status, message), reported = self.post_open([str(fake)])
+                    self.assertIn(status, (502, 503), message)
+                    self.assertIn(words, message)
+                    self.assertNotIn('{"error"', message)
+
     def test_missing_chromium_is_not_sent_as_a_diagnostic(self):
         s = self.server
         needs = json.dumps({'error': 'The headset switcher needs Chromium on the headset.', 'needs': 'chromium'})

@@ -2199,17 +2199,37 @@ def panels_action(body):
     else:
         raise Failure("Unknown panel action", 400)
     try:
-        result = json.loads(ssh(remote, stdin=script, timeout=45, retry=action == "list"))
+        out = ssh(remote, stdin=script, timeout=45, retry=action == "list")
+    except Failure as e:
+        # The helper prints its error as JSON and exits 1, so ssh() raises with that line as the
+        # message: read it back. ssh's own failures (no JSON from the helper) are raised as they are.
+        said = _panel_error(getattr(e, "stdout", ""))
+        if said is None:
+            raise
+        raise said from None
+    try:
+        result = json.loads(out)
     except ValueError:
         raise Failure("Unexpected response from Frame", 502) from None
     if not isinstance(result, dict):
         raise Failure("Unexpected response from Frame", 502)
     if "error" in result:
-        # A missing prerequisite (no Chromium on the headset) is something to install, not a
-        # fault: 409, so it isn't sent as an error report.
-        raise Failure(str(result["error"]), 409 if result.get("needs") in frame_panels.MissingPrerequisite.NEEDS
-                      else 502)
+        raise _panel_error(out)
     return result
+
+
+def _panel_error(stdout):
+    """The Failure for the panel helper's {"error": ...} line, or None if it printed none. A
+    missing prerequisite (no Chromium on the headset) is something to install, not a fault: 409,
+    so it isn't sent as an error report."""
+    lines = [line for line in (stdout or "").splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(said, dict) or "error" not in said:
+        return None
+    return Failure(str(said["error"]), 409 if said.get("needs") in frame_panels.MissingPrerequisite.NEEDS else 502)
 
 
 # ---- Backup and recovery kit (frame_backup.py) ------------------------------
