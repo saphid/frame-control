@@ -77,12 +77,16 @@ def ssh(cmd, input=None, timeout=120):
     except subprocess.TimeoutExpired:
         raise frame_host.link_failure(FrameError(f'timed out talking to {FRAME}'))
     except OSError as e:
+        e.ssh_exit_class = 'none'
         raise FrameError(f'could not run ssh to {FRAME}: {e}') from e
     if p.returncode != 0:
         # Bytes input gives bytes output: decode it, so the message isn't "b'...'".
         stderr, stdout = (v if isinstance(v, str) else (v or b'').decode(errors='replace')
                           for v in (p.stderr, p.stdout))
         error = FrameError((stderr or stdout or frame_host.ssh_exit_message(p.returncode)).strip()[-600:])
+        error.ssh_exit_class = frame_host.ssh_exit_class(p.returncode)
+        error.ssh_has_stderr = bool(stderr)
+        error.rm_denied = bool(re.search(r'^rm: .*Permission denied\s*$', stderr, re.M))
         raise frame_host.link_failure(error) if frame_host.ssh_link_failed(p.returncode, stderr, stdout) else error
     return p.stdout
 
@@ -1393,12 +1397,16 @@ def _int(v):
         return None
 
 
-def read_meta(pkg):
+def read_meta(pkg, *, require_link=False):
     if not _valid_pkg(pkg):
         return None
     try:
         m = json.loads(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true') or 'null')
-    except (ValueError, FrameError):
+    except FrameError as error:
+        if require_link and (getattr(error, 'frame_link_failed', False) or isinstance(error.__cause__, OSError)):
+            raise
+        return None
+    except ValueError:
         return None
     return _clean_meta(m)
 
@@ -1457,7 +1465,7 @@ def list_apps():
 def _meta_or_fail(pkg):
     if not _valid_pkg(pkg):
         raise FrameError(f'bad package name {pkg!r}')
-    m = read_meta(pkg)
+    m = read_meta(pkg, require_link=True)
     if not m:
         raise FrameError(f'{pkg} is not installed')
     return m
@@ -1488,8 +1496,14 @@ def remove(pkg, keep_data=False):
 
 
 def _remove(pkg, keep_data):
-    m = _meta_or_fail(pkg)
-    stop(pkg)
+    stage = 'lookup'
+    try:
+        m = _meta_or_fail(pkg)
+        stage = 'stop'
+        stop(pkg)
+    except FrameError as error:
+        error.remove_stage = stage
+        raise
     if m['shortcut']:
         # Best effort: Steam may not be running, and the files must still go.
         try:
@@ -1500,14 +1514,19 @@ def _remove(pkg, keep_data):
             m['library_warnings'] = [f'Steam shortcut not removed: {e}']
     iid = int(m['instance'])
     if keep_data:
-        ssh(f'rm -rf {APPS_DIR}/{pkg}')
+        command = f'rm -rf {APPS_DIR}/{pkg}'
     else:
         # Lepton's data overlay leaves a mode-000 work/ dir (overlayfs makes it so); left non-empty
         # by an unclean stop, plain rm can't read it ("cannot remove .../data_workdir/work:
         # Permission denied"), and anything a container wrote is owned by a subordinate uid.
         # podman unshare is root over both in the user's own namespace, and nothing outside it.
         paths = f'{APPS_DIR}/{pkg} {COMPAT}/{iid} {SHADERS}/{iid}'
-        ssh(f'rm -rf {paths} 2>/dev/null || podman unshare rm -rf {paths}')
+        command = f'rm -rf {paths} 2>/dev/null || podman unshare rm -rf {paths}'
+    try:
+        ssh(command)
+    except FrameError as error:
+        error.remove_stage = 'app_files' if keep_data else 'app_and_data'
+        raise
     return m
 
 

@@ -61,6 +61,12 @@ def ssh_failed_exit(returncode):
     return returncode in (255, -1, 0xFFFFFFFF)
 
 
+def ssh_exit_class(returncode):
+    if returncode == 255:
+        return '255'
+    return 'windows_minus_one' if returncode in (-1, 0xFFFFFFFF) else 'other'
+
+
 def ssh_link_failed(returncode, stderr, stdout=""):
     """Whether ssh failed to reach the headset: ssh's failure exit plus its own words, or no remote output.
 

@@ -295,6 +295,14 @@ def scrub(text, limit=2000, *, _sub=re.sub):
     return t[:limit]
 
 
+INSTALLER_CODES = frozenset((
+    'INSTALL_FAILED_INSUFFICIENT_STORAGE', 'INSTALL_FAILED_INVALID_APK', 'INSTALL_FAILED_MISSING_SHARED_LIBRARY',
+    'INSTALL_FAILED_NO_MATCHING_ABIS', 'INSTALL_FAILED_OLDER_SDK', 'INSTALL_FAILED_UPDATE_INCOMPATIBLE',
+    'INSTALL_FAILED_VERSION_DOWNGRADE', 'INSTALL_FAILED_ALREADY_EXISTS', 'INSTALL_PARSE_FAILED_NO_CERTIFICATES',
+    'INSTALL_PARSE_FAILED_BAD_MANIFEST', 'INSTALL_PARSE_FAILED_NOT_APK',
+))
+
+
 # From the most to the least specific; the first match wins.
 CATEGORIES = [
     # A web-link download (frame_webinstall) that broke or didn't check out: not the headset,
@@ -362,6 +370,10 @@ def categorize(message):
     if isinstance(message, BUG_ERRORS):
         return 'internal_error', None
     text = str(message or '')
+    if getattr(message, 'frame_link_failed', False) and getattr(message, 'ssh_has_stderr', None) is False:
+        return 'frame_unreachable', None
+    if isinstance(message, PermissionError) and getattr(message, 'ssh_exit_class', None) == 'none':
+        return 'ssh_start_failed', None
     for name, pattern in CATEGORIES:
         m = pattern.search(text)
         if m:
@@ -485,6 +497,15 @@ def frame_seen(build, version, headset=None, saved=None):
     capture('frame_connected', p)
 
 
+def _flatpak_fields(arch, stage):
+    fields = {}
+    if arch in ('aarch64', 'x86_64_only', 'unknown', 'not_run'):
+        fields['arch_check'] = arch
+    if stage in ('remote_add', 'probe', 'install', 'done'):
+        fields['flatpak_stage'] = stage
+    return fields
+
+
 def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props):
     """kind: apk, flatpak, steam, title or web. props must already be public (no file names).
     diagnose=False when the error is reported as a diagnostic elsewhere."""
@@ -493,27 +514,126 @@ def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props)
         p['seconds'] = round(seconds, 1)
     if error is not None:
         p['error_category'], code = categorize(error)
-        if code:
+        if kind == 'apk' and code in INSTALLER_CODES:
             p['installer_code'] = code
     elif not ok:
         p['error_category'] = 'other'
     category = p.get('error_category')
+    if kind == 'flatpak':
+        p = {key: p[key] for key in ('kind', 'ok', 'seconds', 'error_category') if key in p}
+        p.update(_flatpak_fields(props.get('arch_check'), props.get('flatpak_stage')))
+        if ok and props.get('flatpak_id') is not None:
+            p['flatpak_id'] = props['flatpak_id']
     _update_health().note_install(ok, category in NON_EXCEPTION_CATEGORIES or category in EXPECTED_CATEGORIES)
     capture('install_finished', p)
     if error is not None and not ok and diagnose:
         diagnostic(f'{kind} install failed', error)
 
 
-def link_failed(error):
-    """Whether an ssh helper marked this error (frame_host.link_failure) as ssh failing to reach the
-    headset: the error itself, or one it was re-raised from (`raise Failure(...) from e`)."""
-    for _ in range(10):  # a cause chain is short; never loop on a cycle
+def _causes(error):
+    for _ in range(10):
         if error is None:
-            return False
-        if getattr(error, 'frame_link_failed', False):
-            return True
+            break
+        yield error
         error = getattr(error, '__cause__', None)
-    return False
+
+
+def link_failed(error):
+    """Whether an ssh helper marked this error or a cause as a lost link."""
+    return any(getattr(cause, 'frame_link_failed', False) for cause in _causes(error))
+
+
+def _ssh_fields(cause):
+    exit_class = getattr(cause, 'ssh_exit_class', 'none')
+    if exit_class not in ('255', 'windows_minus_one', 'other', 'none'):
+        exit_class = 'none'
+    marked = getattr(cause, 'frame_link_failed', False)
+    text = str(cause) if marked and getattr(cause, 'ssh_has_stderr', True) else ''
+    stage, peer, kind = 'unknown', 'unknown', 'other'
+    if not marked:
+        return {'ssh_exit_class': exit_class, 'ssh_stage': stage, 'closed_by': peer}
+    if 'Could not resolve hostname' in text:
+        stage, kind = 'resolve', 'dns'
+    elif re.search(r'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|host key is known for', text):
+        stage, kind = 'verify_host', 'host_key'
+    elif re.search(r'@\S+: Permission denied \(', text):
+        stage, kind = 'authenticate', 'key_refused'
+    elif re.search(r'^Received disconnect from \S+ port \d+:\d+: ', text, re.M):
+        stage = 'authenticate' if 'Too many authentication failures' in text else 'session'
+        kind, peer = 'sshd_disconnect', 'remote'
+    elif re.search(r'^Connection to \S+ closed by remote host\.', text, re.M):
+        stage, kind, peer = 'session', 'closed_by_remote', 'remote'
+    elif 'IO is still pending on closed socket' in text:
+        kind = 'io_pending'
+    elif 'ssh_dispatch_run_fatal:' in text:
+        kind = 'transport_fatal'
+    elif not text and exit_class in ('255', 'windows_minus_one'):
+        kind = 'silent_exit'
+    else:
+        if re.search(r'^ssh: connect to host |banner exchange|kex_exchange_identification:', text, re.M):
+            stage = 'connect'
+        elif re.search(r'^(?:client_loop:|mux_client_|Disconnected from )', text, re.M):
+            stage = 'session'
+        if 'timed out' in text.lower():
+            kind = 'timeout'
+        elif 'Connection refused' in text:
+            kind = 'refused'
+        elif 'Connection reset' in text:
+            kind = 'reset'
+    return {'ssh_exit_class': exit_class, 'ssh_stage': stage, 'closed_by': peer, 'drop_kind': kind}
+
+
+def _flatpak_reason(text, stage, marked):
+    if marked:
+        return 'link_failed'
+    if re.search(r'(?i)timed out|timeout', text):
+        return 'timeout'
+    if re.search(r'(?i)unable to load summary|failed to fetch|no remote named|remote .+ not found|'
+                 r'could not resolve host|temporary failure in name resolution', text):
+        return 'remote_unavailable'
+    if stage == 'install' and re.search(r'(?i)Nothing matches .+ in remote|No remote refs found', text):
+        return 'no_match'
+    return 'other'
+
+
+def _failure_context(where, error, category):
+    marked = link_failed(error)
+    fields = {}
+    ssh = next((cause for cause in _causes(error) if getattr(cause, 'frame_link_failed', False)
+                or (not marked and getattr(cause, 'ssh_exit_class', None) in ('255', 'windows_minus_one', 'other', 'none'))), None)
+    if ssh is not None:
+        fields.update(_ssh_fields(ssh))
+        if isinstance(ssh, PermissionError) and fields['ssh_exit_class'] == 'none':
+            category = 'ssh_start_failed'
+        elif category == 'frame_unreachable' and fields['ssh_stage'] in ('authenticate', 'verify_host'):
+            category = 'frame_auth'
+        elif category == 'frame_unreachable' and fields['ssh_stage'] == 'resolve':
+            category = 'frame_not_set_up'
+    stage = getattr(error, 'flatpak_stage', None)
+    if where == 'flatpak install failed' or stage in ('remote_add', 'probe', 'install'):
+        where = 'flatpak install failed'
+        fields.update(_flatpak_fields(getattr(error, 'arch_check', None), stage))
+        fields['flatpak_reason'] = _flatpak_reason(str(error), stage, marked)
+    if where in ('POST /api/android remove', 'POST /api/titles remove'):
+        for cause in _causes(error):
+            stage = getattr(cause, 'remove_stage', None)
+            if stage in ('lookup', 'stop', 'shortcut', 'app_files', 'app_and_data'):
+                fields['remove_stage'] = stage
+                break
+        denied = any(getattr(cause, 'rm_denied', False) for cause in _causes(error)) or re.search(
+            r'^rm: .*Permission denied\s*$', str(error), re.M)
+        fields['link_failed'] = marked
+        if marked:
+            fields['cleanup_result'] = 'link_failed'
+        elif denied:
+            category = 'frame_fs_permission'
+            fields['cleanup_result'] = 'denied'
+        elif fields.get('remove_stage') in ('app_files', 'app_and_data'):
+            fields['cleanup_result'] = ('unshare_unavailable' if re.search(
+                r'podman: (?:command )?not found|unshare: (?:operation not permitted|not found)', str(error), re.I) else 'other')
+    if fields:
+        fields['link_failed'] = marked
+    return where, category, fields
 
 
 def diagnostic(where, error, tb=None):
@@ -521,6 +641,7 @@ def diagnostic(where, error, tb=None):
     if not enabled('diagnostics'):
         return
     category = categorize(error)[0]
+    where, category, fields = _failure_context(where, error, category)
     if category in NON_EXCEPTION_CATEGORIES or (category == 'tool_missing'
                                                  and NAMED_TOOL_MISSING.search(str(error or ''))):
         return
@@ -540,6 +661,8 @@ def diagnostic(where, error, tb=None):
                       if not k.startswith('expected|') and now - ts >= REPEAT_WINDOW]:
                 _seen_errors.pop(k, None)
         _seen_errors[fingerprint] = now
+    if fields:
+        message = ('ssh: ' if 'ssh_stage' in fields else '') + category
     exc_type = type(error).__name__ if isinstance(error, BaseException) else 'Error'
     frames = []
     if tb is None and isinstance(error, BaseException):
@@ -551,7 +674,7 @@ def diagnostic(where, error, tb=None):
                                                 'mechanism': {'handled': True, 'type': 'generic'},
                                                 'stacktrace': {'type': 'raw', 'frames': frames[-30:]}}],
                            '$exception_type': exc_type, '$exception_message': message,
-                           'where': scrub(where, 200), 'error_category': category},
+                           'where': scrub(where, 200), 'error_category': category, **fields},
             level='diagnostics')
 
 

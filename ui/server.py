@@ -993,7 +993,7 @@ def steam(body):
     try:
         res = steam_frame(action, appid)
     except Failure as e:
-        frame_telemetry.install_finished("steam", False, error=e, steam_appid=appid)
+        frame_telemetry.install_finished("steam", False, error=e)
         raise
     frame_telemetry.install_finished("steam", True, steam_appid=appid)
     return res
@@ -1159,6 +1159,7 @@ def _flatpak_check_arm64(app):
     # Bound each remote-info probe on the headset so slow Flathub metadata never looks like an SSH timeout.
     cmd = (
         f"flatpak remote-add --user --if-not-exists flathub {shlex.quote(FLATHUB_REPO_URL)} && "
+        "printf 'FRAME_FLATPAK_PROBING\\n' && "
         f"if timeout 15 flatpak remote-info --user --arch=aarch64 flathub {q} >/dev/null 2>&1; then "
         "printf 'FRAME_FLATPAK_CHECK=aarch64\\n'; "
         f"elif timeout 15 flatpak remote-info --user --arch=x86_64 flathub {q} >/dev/null 2>&1; then "
@@ -1184,22 +1185,38 @@ def flatpak(body):
     if action == "install":
         def work():
             start = time.time()
+            arch_status, stage = "not_run", "remote_add"
             try:
                 arch_status = _flatpak_check_arm64(app)
+                stage = "probe"
                 if arch_status == "x86_64_only":
                     raise Failure(flatpak_arm64_unsupported_message(app), 400)
+                stage = "install"
                 try:
                     ssh(f"flatpak install --user -y --noninteractive flathub {shlex.quote(app)}", timeout=1800)
                 except Failure as install_err:
-                    if (arch_status == "unknown"
+                    if (not frame_telemetry.link_failed(install_err) and arch_status == "unknown"
                             and app in FLATPAK_KNOWN_X86_64_ONLY
                             and FLATPAK_NO_MATCH.search(str(install_err))):
                         raise Failure(flatpak_arm64_unsupported_message(app), 400) from None
                     raise
-            except Failure as e:
-                frame_telemetry.install_finished("flatpak", False, time.time() - start, e, flatpak_id=app)
+            except (Failure, OSError) as e:
+                if stage == "remote_add":
+                    output = getattr(e, "stdout", None) or getattr(e.__cause__, "output", None) or ""
+                    if isinstance(output, bytes):
+                        output = output.decode(errors="replace")
+                    lines = output.splitlines()
+                    if "FRAME_FLATPAK_PROBING" in lines:
+                        arch_status, stage = "unknown", "probe"
+                    if (lines == ["FRAME_FLATPAK_PROBING"] and getattr(e, 'ssh_has_stderr', None) is False
+                            and getattr(e, 'ssh_exit_class', None) in ('255', 'windows_minus_one')):
+                        frame_host.link_failure(e)
+                e.flatpak_stage, e.arch_check = stage, arch_status
+                frame_telemetry.install_finished("flatpak", False, time.time() - start, e, diagnose=False,
+                                                 arch_check=arch_status, flatpak_stage=stage)
                 raise
-            frame_telemetry.install_finished("flatpak", True, time.time() - start, flatpak_id=app)
+            frame_telemetry.install_finished("flatpak", True, time.time() - start, flatpak_id=app,
+                                             arch_check=arch_status, flatpak_stage="done")
             return {"message": f"Installed {app}"}
         return start_job(f"Install {app}", work)
     if action == "uninstall":
