@@ -185,7 +185,9 @@
   }
 
   // The worker that runs Whisper, started on first use and kept for the visit.
-  function workerTranscriber(WorkerClass, url = '/voice-worker.js') {
+  // language: the app's language ("fr-CA" → "fr"), a hint for which language is spoken.
+  function workerTranscriber(WorkerClass, url = '/voice-worker.js', language = typeof navigator === 'object' ? navigator.language : '') {
+    const lang = /^[a-z]{2,3}(?:-|$)/i.test(language || '') ? language.split('-')[0].toLowerCase() : null;
     let worker = null, next = 0;
     const waiting = new Map();
     return audio => {
@@ -206,7 +208,7 @@
       const id = ++next;
       return new Promise((resolve, reject) => {
         waiting.set(id, { resolve, reject });
-        worker.postMessage({ id, audio }, [audio.buffer]);
+        worker.postMessage({ id, audio, language: lang }, [audio.buffer]);
       });
     };
   }

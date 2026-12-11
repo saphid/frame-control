@@ -38,7 +38,6 @@ async function api(port, pathname, body) {
 
 test("voice input turns speech into text on this computer, with the downloaded model", { skip, timeout: 600000 }, async t => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), "frame-voice-e2e-"));
-  t.after(() => fs.rmSync(data, { recursive: true, force: true }));
   const port = await freePort();
   const env = { ...process.env, FRAME_CONTROL_DATA_DIR: data, FRAME_UI_KEY: KEY, FRAME_ALIAS: "frame-voice-e2e.invalid",
                 FRAME_CONTROL_TELEMETRY: "0", FRAME_CONTROL_NO_UPDATE_CHECK: "1", FRAME_COMPAT_DB_URL: "http://127.0.0.1:9",
@@ -53,6 +52,10 @@ test("voice input turns speech into text on this computer, with the downloaded m
     server.stdout.destroy(); server.stderr.destroy();
     if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
     else server.kill();
+    // After the server is gone (Windows won't delete files it still has open); a leftover temp
+    // folder isn't a test failure.
+    try { fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+    catch (e) { console.log(`left ${data}: ${e.code}`); }
   });
 
   let up = false;

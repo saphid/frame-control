@@ -212,13 +212,19 @@ test("the worker bridge starts one module worker, matches answers to requests, a
     constructor(url, opts) { this.url = url; this.opts = opts; this.posted = []; made.push(this); }
     postMessage(msg, transfer) { this.posted.push([msg, transfer]); }
   }
-  const transcribe = Voice.workerTranscriber(FakeWorker);
+  const transcribe = Voice.workerTranscriber(FakeWorker, "/voice-worker.js", "fr-CA");
   const a = new Float32Array(10), b = new Float32Array(10);
   const pa = transcribe(a), pb = transcribe(b);
   assert.equal(made.length, 1);
   assert.deepEqual([made[0].url, made[0].opts], ["/voice-worker.js", { type: "module" }]);
   const [[m1, t1], [m2]] = made[0].posted;
   assert.equal(t1[0], a.buffer, "the audio is moved, not copied");
+  assert.equal(m1.language, "fr", "the app's language is the hint for what's spoken");
+  const plain = [];
+  class W2 { constructor() { made2.push(this); } postMessage(m) { plain.push(m); } }
+  const made2 = [];
+  Voice.workerTranscriber(W2, "/voice-worker.js", "")(new Float32Array(1));
+  assert.equal(plain[0].language, null, "no hint without a language");
   made[0].onmessage({ data: { id: m2.id, text: "second" } });
   made[0].onmessage({ data: { id: m1.id, error: "bad model" } });
   assert.equal(await pb, "second");
