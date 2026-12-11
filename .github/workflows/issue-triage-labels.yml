@@ -47,7 +47,28 @@ jobs:
               }
             }
 
+            async function senderCanTriage() {
+              const sender = context.payload.sender?.login;
+              if (!sender || sender.endsWith('[bot]')) return false;
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  username: sender,
+                });
+                return ['admin', 'maintain', 'write'].includes(data.permission);
+              } catch {
+                return false;
+              }
+            }
+
             if (context.payload.action === 'reopened') {
+              // Authors can close and reopen their own issues now that the gate leaves them open,
+              // so only a maintainer's reopen counts as reviewed.
+              if (!(await senderCanTriage())) {
+                console.log(`Reopened by ${context.payload.sender?.login}, who can't triage; labels kept`);
+                return;
+              }
               await removeLabelIfPresent(context.issue.number, context.payload.issue, UNTRIAGED_LABEL);
               await removeLabelIfPresent(context.issue.number, context.payload.issue, NO_ACTION_LABEL);
               return;

@@ -84,9 +84,10 @@ def github_script(workflow):
     return textwrap.dedent("\n".join(body)).strip() + "\n"
 
 
-def issue_payload(author, action="opened", label=None, labels=()):
+def issue_payload(author, action="opened", label=None, labels=(), sender=None):
     payload = {
         "action": action,
+        "sender": {"login": sender or author},
         "issue": {"number": 77, "user": {"login": author}, "labels": [{"name": n} for n in labels]},
         "repository": {"default_branch": "main"},
     }
@@ -150,12 +151,18 @@ class GateScripts(unittest.TestCase):
 
     def test_no_action_label_and_reopen_only_clear_review_labels(self):
         calls = self.run_script("issue-triage-labels.yml", issue_payload(
-            "stranger", action="labeled", label="no-action", labels=("untriaged", "no-action")))
+            "stranger", action="labeled", label="no-action", labels=("untriaged", "no-action"), sender="saphid"))
         self.assertEqual([(c["api"], c["args"]["name"]) for c in calls], [("rest.issues.removeLabel", "untriaged")])
         calls = self.run_script("issue-triage-labels.yml", issue_payload(
-            "stranger", action="reopened", labels=("untriaged", "no-action")))
-        self.assertEqual([(c["api"], c["args"]["name"]) for c in calls],
+            "stranger", action="reopened", labels=("untriaged", "no-action"), sender="saphid"))
+        self.assertEqual([(c["api"], c["args"]["name"]) for c in self.writes(calls)],
                          [("rest.issues.removeLabel", "untriaged"), ("rest.issues.removeLabel", "no-action")])
+
+    def test_author_reopening_their_own_issue_keeps_the_review_label(self):
+        # Nothing closes outside issues any more, so an author can close and reopen their own.
+        calls = self.run_script("issue-triage-labels.yml", issue_payload(
+            "stranger", action="reopened", labels=("untriaged",)))
+        self.assertEqual(self.writes(calls), [])
 
 
 class GateWorkflowText(unittest.TestCase):
