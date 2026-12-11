@@ -44,6 +44,9 @@ CONTEXT = "frame-control/release-qualified"
 SCRIPTS = Path(__file__).resolve().parent
 GATES = runpy.run_path(str(SCRIPTS / "verify-release-gates.py"))
 CHECKSUMS = runpy.run_path(str(SCRIPTS / "release-checksums.py"))
+# The publisher refuses unless the newest status names the draft and its
+# SHA256SUMS digest exactly as this module's describe() writes them.
+QUALIFIED = runpy.run_path(str(SCRIPTS / "verify-release-qualified.py"))
 # Path-filtered workflows that a version-only release commit never triggers;
 # docs/releasing.md runs them by hand with `gh workflow run X --ref main`.
 DISPATCHABLE = ("syncthing-candidate.yml", "syncthing-flatpak-package.yml",
@@ -184,17 +187,18 @@ class Qualifier:
         self.args = args
         self.state = Path(args.state_dir)
         self.child = None
-        self.stopping = False   # a stop signal arrived while the smoke ran
+        self.stopping = 0   # the stop signal that arrived while the smoke ran
+        self.stop_logged = False
         self.interrupted = False   # the smoke was sent its one SIGINT
         self.token = None   # the smoke's lock owner token, seen in its own ssh calls
         self.recovering = False   # releasing a lock the smoke left; signals wait
         self.recovered = False   # the qualifier released a lock the smoke left
 
     def on_signal(self, signum, _frame):
-        if self.recovering or (self.child is not None and self.child.poll() is None):
-            if not self.stopping:
-                log(f"signal {signum}: the smoke will be asked to stop once that cannot strand its lock")
-                self.stopping = True
+        # No I/O here: a print interrupted by this handler and repeated in it
+        # raises "reentrant call", which could abort a lock release.
+        if self.recovering or self.child is not None:
+            self.stopping = self.stopping or signum
             return
         raise Interrupted(f"signal {signum}")
 
@@ -503,6 +507,9 @@ class Qualifier:
                         self.child.wait()
                         killed = True
                         break
+                    if self.stopping and not self.stop_logged:
+                        log(f"signal {self.stopping}: the smoke will be asked to stop once that cannot strand its lock")
+                        self.stop_logged = True
                     if ((timed_out or self.stopping) and not self.interrupted
                             and self.interruptible(out, self.lock_calls(out))):
                         log("asking the smoke to stop and release the headset lock")
@@ -519,7 +526,7 @@ class Qualifier:
         if self.stopping:
             if released == "failed":
                 log(f"the smoke's headset lock {LOCK} is still held and could not be released")
-            raise Interrupted("stop signal received during the smoke")
+            raise Interrupted(f"stop signal {self.stopping} received during the smoke")
         if released == "failed":
             raise failure(f"smoke left its headset lock {LOCK} and it could not be released")
         if killed:
@@ -594,6 +601,28 @@ class Qualifier:
         self.transient(sha, "publisher dry run", result.stdout + result.stderr)
         raise failure("publisher dry run refused: " + (tail(result.stderr) or tail(result.stdout)))
 
+    @staticmethod
+    def qualified(release, audit, smoke):
+        """The success description: the exact draft and SHA256SUMS digest the publisher will require."""
+        try:
+            words = QUALIFIED["describe"](release)
+        except ValueError as error:
+            raise failure(f"cannot name the qualified artifacts: {error}")
+        if json.loads(audit.read_text()).get("sha256sumsSha256") != QUALIFIED["sums_digest"](release):
+            raise failure("installer audit saw a different SHA256SUMS than the release has")
+        passed = json.loads(smoke.read_text()).get("passed")
+        detail = f" ({'published; ' if not release.get('draft') else 'headset '}smoke {passed}/{passed})"
+        return words + detail if len(words + detail) <= 140 else words
+
+    def still_qualified(self, tag, status):
+        """Whether a success status still names the release's current id and SHA256SUMS."""
+        try:
+            release = CHECKSUMS["find_release"]((json.dumps(r) for r in releases()), tag)
+            words = QUALIFIED["describe"](release)
+        except ValueError:
+            return False
+        return (status.get("description") or "").startswith(words)
+
     def env(self, **extra):
         return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GH_NO_UPDATE_NOTIFIER="1", **extra)
 
@@ -606,8 +635,10 @@ class Qualifier:
             return None
         previous = latest_status(sha)
         if previous and previous.get("state") in ("success", "failure") and not self.args.force:
-            log(f"{tag} at {sha}: already {previous['state']}: {previous.get('description')}")
-            return previous.get("state")
+            if previous["state"] == "failure" or self.still_qualified(tag, previous):
+                log(f"{tag} at {sha}: already {previous['state']}: {previous.get('description')}")
+                return previous.get("state")
+            log(f"{tag} at {sha}: its success names other artifacts than the release has now; qualifying again")
         log(f"qualifying {tag} at {sha}")
         started = time.time()
         steps = {}
@@ -629,9 +660,7 @@ class Qualifier:
                 steps["dry_run"] = self.dry_run(tag, sha, release, smoke, audit, work)
             except GhError as error:
                 self.transient(sha, "GitHub", str(error), always=True)
-            passed = json.loads(smoke.read_text()).get("passed")
-            outcome = Outcome("success", f"qualified: CI, installer audit, headset smoke {passed}/{passed}, "
-                                         f"gates; {steps['dry_run']}")
+            outcome = Outcome("success", self.qualified(release, audit, smoke))
         except Outcome as result:
             outcome = result
         record = {"tag": tag, "commit": sha, "state": outcome.state,

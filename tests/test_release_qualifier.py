@@ -10,8 +10,10 @@ canned result, chosen with FAKE_SMOKE. Its installer audit copies a prepared
 report, since tests/test_audit_release_assets.py covers the real audit.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import hashlib
 import json
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -20,6 +22,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_publish_release import asset_audit, draft
 
@@ -27,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 QUALIFIER = ROOT / "scripts" / "release-qualifier.py"
 COPIED = ("publish-release.sh", "verify-release-gates.py", "verify-frame-smoke-result.py",
           "release-checksums.py", "verify-release-asset-audit.py", "release-safety-note.md",
-          "frame-smoke.sh")
+          "frame-smoke.sh", "verify-release-qualified.py")
 
 SMOKE_SHIM = r'''"""Test stand-in: the real frame_smoke.main() with canned title steps.
 
@@ -228,7 +231,8 @@ class ReleaseQualifier(unittest.TestCase):
     def test_success_posts_qualified_status_with_an_accepted_smoke_result(self):
         result = self.qualify()
         status = self.assert_one_status("success", "headset smoke 13/13")
-        self.assertIn("publisher dry run passed", status["description"])
+        self.assertEqual(status["description"],
+                         f"qualified release 42 SHA256SUMS {self.sums()} (headset smoke 13/13)")
         self.assertFalse(self.lock.exists())
         saved = self.state / "runs" / self.commit / "smoke-result.json"
         check = subprocess.run([sys.executable, str(ROOT / "scripts" / "verify-frame-smoke-result.py"),
@@ -255,6 +259,51 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertIn("reusing headset smoke result", result.stdout)
         self.assertFalse(self.smoke_started())
         self.assertEqual(len(self.statuses()), 1)   # same state and description: not re-posted
+
+    def sums(self, rid=42):
+        release = next(r for r in self.releases if r["id"] == rid)
+        return next(a["digest"][7:] for a in release["assets"] if a["name"] == "SHA256SUMS")
+
+    def rebuild_draft(self):
+        """New installer bytes on the same draft: new digests, so a new SHA256SUMS."""
+        release = next(r for r in self.releases if r["id"] == 42)
+        for asset in release["assets"]:
+            if asset["name"] != "SHA256SUMS":
+                asset["digest"] = "sha256:" + hashlib.sha256(asset["digest"].encode()).hexdigest()
+        body = "".join(f"{a['digest'][7:]}  {a['name']}\n" for a in release["assets"] if a["name"] != "SHA256SUMS")
+        sums = next(a for a in release["assets"] if a["name"] == "SHA256SUMS")
+        sums.update(size=len(body), digest="sha256:" + hashlib.sha256(body.encode()).hexdigest())
+
+    def test_rebuilt_draft_is_qualified_again_with_its_new_sha256sums(self):
+        self.qualify()
+        first = self.sums()
+        self.rebuild_draft()
+        result = self.qualify()
+        self.assertIn("names other artifacts", result.stdout)
+        self.assertIn("reusing headset smoke result", result.stdout)
+        statuses = self.statuses()
+        self.assertEqual(len(statuses), 2, statuses)
+        self.assertEqual(statuses[0]["description"],
+                         f"qualified release 42 SHA256SUMS {self.sums()} (headset smoke 13/13)")
+        self.assertNotEqual(self.sums(), first)
+
+    def test_publisher_publishes_what_was_qualified_and_refuses_changed_artifacts(self):
+        self.qualify()
+        runs = self.state / "runs" / self.commit
+        env = dict(self.environment(), FRAME_SMOKE_RESULT=str(runs / "smoke-result.json"),
+                   RELEASE_ASSET_AUDIT=str(runs / "asset-audit.json"))
+        publish = [ "sh", str(self.state / "checkout" / "scripts" / "publish-release.sh"), "v9.8.7"]
+        done = subprocess.run(publish, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"qualified: release 42 with SHA256SUMS {self.sums()}", done.stdout)
+        self.assertIn("published v9.8.7", done.stdout)
+
+        self.rebuild_draft()
+        env = dict(self.environment(), FRAME_SMOKE_RESULT=str(runs / "smoke-result.json"),
+                   RELEASE_ASSET_AUDIT=str(self.dir / "audit.json"))
+        refused = subprocess.run(publish, env=env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("re-run scripts/release-qualifier.py", refused.stderr)
 
     # --- pending: what the headset needs
 
@@ -522,6 +571,23 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertFalse(self.lock.exists(), output)
         self.assertEqual(self.statuses(), [])
 
+    def test_signal_handler_does_no_io(self):
+        # A print interrupted by the handler and repeated inside it raises
+        # "reentrant call" and could abort a lock release.
+        qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+        q = qualifier_module["Qualifier"](qualifier_module["parse_args"](["--state-dir", str(self.state)]))
+
+        class NoWrites:
+            def write(self, _text):
+                raise AssertionError("the signal handler wrote output")
+            flush = write
+
+        for busy in ("recovering", "child"):
+            with self.subTest(busy=busy), mock.patch.object(sys, "stdout", NoWrites()):
+                q.stopping, q.recovering, q.child = 0, busy == "recovering", object() if busy == "child" else None
+                q.on_signal(signal.SIGTERM, None)
+                self.assertEqual(q.stopping, signal.SIGTERM)
+
     def test_smoke_killed_after_the_grace_still_has_its_lock_released(self):
         self.extra_env = {"FAKE_SMOKE": "deaf"}
         self.qualify("--smoke-timeout", "1", "--smoke-stop-grace", "1")
@@ -569,7 +635,7 @@ class ReleaseQualifier(unittest.TestCase):
         candidate["assets"].append(manifest)
         self.releases = [published(), candidate]
         result = self.qualify("--tag", "v9.8.7")
-        self.assert_one_status("success", "already published: dry run passed its gates")
+        self.assert_one_status("success", f"qualified release 42 SHA256SUMS {self.sums()} (published; smoke 13/13)")
         self.assertIn("is already published", result.stdout)
         self.assert_no_release_change()
 

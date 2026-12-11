@@ -153,6 +153,13 @@ old=$(python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
 print(" ".join(str(a["id"]) for a in d["assets"] if a["name"]=="update.json"))' "$tmp/release.json")
 
+# Publishing needs the release qualifier's success status for exactly this draft
+# and SHA256SUMS digest (scripts/verify-release-qualified.py). The qualifier runs
+# this dry run itself before posting that status, so only a publish checks it.
+if [ -z "$dry" ]; then
+  python3 "$(dirname "$0")/verify-release-qualified.py" "$release_commit" "$tmp/release.json"
+fi
+
 if [ -n "$dry" ]; then
   echo "dry run: would replace update.json (old asset ids: ${old:-none}) with:"
   cat "$tmp/update.json"

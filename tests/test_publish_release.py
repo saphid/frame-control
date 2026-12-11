@@ -67,7 +67,7 @@ def asset_audit(release, tag="v9.8.7"):
 class PublishRelease(unittest.TestCase):
     def run_script(self, releases, *args, tags="v9.8.7", gates=None,
                    corrupt_manifest_readback=False, smoke=None, audit=None,
-                   local_head=None, local_dirty=False, local_status_fail=False,
+                   local_head=None, local_dirty=False, local_status_fail=False, qualified=None,
                    local_version="9.8.7"):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
@@ -76,7 +76,8 @@ class PublishRelease(unittest.TestCase):
         scripts.mkdir(parents=True)
         for name in ("publish-release.sh", "verify-release-gates.py",
                      "verify-frame-smoke-result.py", "release-checksums.py",
-                     "verify-release-asset-audit.py", "release-safety-note.md"):
+                     "verify-release-asset-audit.py", "release-safety-note.md",
+                     "verify-release-qualified.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         app = checkout / "app"
         app.mkdir()
@@ -112,13 +113,22 @@ class PublishRelease(unittest.TestCase):
                 clean_smoke if smoke is None or isinstance(smoke, str) else smoke))
         matching = next((r for r in releases if r.get('tag_name') == tags), None)
         matching = matching or next((r for r in releases if r.get('name', '').startswith('Frame Control 9.8.7')), None)
+        if qualified is None and matching:
+            # What scripts/release-qualifier.py posts for exactly this draft.
+            sums = next((a["digest"] for a in matching["assets"] if a["name"] == "SHA256SUMS"), None)
+            qualified = [{"state": "success", "description":
+                          f"qualified release {matching['id']} SHA256SUMS {sums[7:]} (headset smoke 13/13)"}
+                         ] if sums else []
+        (d / "statuses.json").write_text(json.dumps(
+            [dict(item, sha=tag_commit, context=item.get("context", "frame-control/release-qualified"))
+             for item in (qualified or [])]))
         if audit is not False and matching:
             (d / 'asset-audit.json').write_text(json.dumps(
                 asset_audit(matching, tags) if audit is None else audit))
         env = dict(os.environ, PATH="%s:%s" % (FAKEGH, os.environ["PATH"]),
                    FAKEGH_RELEASES=str(d / "releases.json"), FAKEGH_TAGS=tags,
                    FAKEGH_LOG=str(d / "log"), FAKEGH_UPLOAD=str(d / "upload.json"),
-                   FAKEGH_GATES=str(d / "gates.json"),
+                   FAKEGH_GATES=str(d / "gates.json"), FAKEGH_STATUSES=str(d / "statuses.json"),
                    FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0")
         env.pop("FRAME_SMOKE_RESULT", None)
         if smoke is not False:
@@ -157,6 +167,56 @@ class PublishRelease(unittest.TestCase):
         self.assertIn("downloaded update.json differs", p.stderr)
         self.assertIsNotNone(upload)
         self.assertFalse(any("PATCH" in call for call in log))
+
+    def qualified_status(self, release, state="success", sums=None, rid=None):
+        sums = sums or next(a["digest"][7:] for a in release["assets"] if a["name"] == "SHA256SUMS")
+        return {"state": state, "description":
+                f"qualified release {rid or release['id']} SHA256SUMS {sums} (headset smoke 13/13)"}
+
+    def assert_refused_before_any_change(self, p, log, upload, text):
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn(text, p.stderr)
+        self.assertIsNone(upload)
+        self.assertFalse(any("-X" in call for call in log), log)
+
+    def test_publishes_only_the_qualified_draft_and_sha256sums(self):
+        rel = draft()
+        p, log, upload = self.run_script([rel], "v9.8.7", qualified=[self.qualified_status(rel)])
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        sums = rel["assets"][-1]["digest"][7:]
+        self.assertIn(f"qualified: release 42 with SHA256SUMS {sums}", p.stdout)
+        self.assertTrue(any("PATCH" in call for call in log))
+
+    def test_refuses_installers_changed_since_qualification(self):
+        # The qualifier saw other installer bytes: its SHA256SUMS digest differs.
+        p, log, upload = self.run_script([draft()], "v9.8.7",
+                                         qualified=[self.qualified_status(draft(), sums="f" * 64)])
+        self.assert_refused_before_any_change(p, log, upload, "re-run scripts/release-qualifier.py")
+        self.assertIn("SHA256SUMS " + "f" * 64, p.stderr)
+
+    def test_refuses_without_a_qualifying_status(self):
+        p, log, upload = self.run_script([draft()], "v9.8.7", qualified=[])
+        self.assert_refused_before_any_change(p, log, upload, "no frame-control/release-qualified status")
+
+    def test_refuses_when_the_newest_qualification_is_not_success(self):
+        rel = draft()
+        for state in ("pending", "failure"):
+            with self.subTest(state=state):
+                newest = {"state": state, "description": "headset unreachable over SSH (frame)"}
+                p, log, upload = self.run_script([rel], "v9.8.7",
+                                                 qualified=[newest, self.qualified_status(rel)])
+                self.assert_refused_before_any_change(p, log, upload, f"is {state}: headset unreachable")
+
+    def test_refuses_a_qualification_of_another_draft(self):
+        p, log, upload = self.run_script([draft()], "v9.8.7",
+                                         qualified=[self.qualified_status(draft(), rid=41)])
+        self.assert_refused_before_any_change(p, log, upload, "qualified release 41")
+
+    def test_dry_run_needs_no_qualification(self):
+        # The qualifier runs the dry run before it posts its status.
+        p, log, upload = self.run_script([draft()], "--dry-run", "v9.8.7", qualified=[])
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertNotIn("qualified", p.stdout + p.stderr)
 
     def test_an_untagged_draft_may_carry_a_subtitle(self):
         p, log, upload = self.run_script([draft(name="Frame Control 9.8.7: faster")], "v9.8.7")

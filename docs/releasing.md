@@ -127,6 +127,14 @@ count. So a build reaches people only when you publish it, after testing it.
    scripts/publish-release.sh v0.4.0
    ```
 
+   Publishing (not the dry run) also requires the release qualifier's success
+   for these exact artifacts: the newest `frame-control/release-qualified`
+   status on the release commit must be `success` and name this draft's
+   release id and the SHA-256 of its current `SHA256SUMS` asset
+   (`scripts/verify-release-qualified.py`). `SHA256SUMS` lists every
+   installer's digest, so installers rebuilt or replaced after qualification
+   are refused until the qualifier runs again (see below).
+
    The script checks that the tag is on GitHub, that exact-commit main CI
    (including e2e), native amd64/ARM64 Decky runtime and ownership/watchdog checks, signed Syncthing
    AMD64/ARM64 base and browser HTTP, plus AMD64 production-parent HTTP
@@ -194,8 +202,12 @@ commit's own scripts, it:
 It posts the commit status `frame-control/release-qualified` on the tag commit:
 `success`, `failure` with the cause, or `pending` with what is needed, for
 example `headset unreachable over SSH (frame)`, `Steam signed out on headset`,
-`headset battery 14%; smoke needs 20%` or `waiting for CI: …`. A commit that
-already has `success` or `failure` is left alone; `--force` re-qualifies it. A
+`headset battery 14%; smoke needs 20%` or `waiting for CI: …`. A success reads
+`qualified release <id> SHA256SUMS <sha-256> (headset smoke 13/13)`: the draft
+and the `SHA256SUMS` digest it qualified, which the publisher requires. A commit
+that already has `failure`, or a `success` that still names the draft's current
+id and `SHA256SUMS`, is left alone; `--force` re-qualifies it. A success for
+other artifacts, after a rebuild, is qualified again. A
 `pending` status is re-posted only when its cause changes. Passing audit
 reports and smoke results are kept per commit in
 `~/.local/state/frame-control-qualifier/runs/<commit>/` and reused when the
