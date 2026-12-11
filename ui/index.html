@@ -80,6 +80,13 @@
     <button type="button" class="small" id="cpNo">No thanks</button>
     <button type="submit" class="action small" id="cpSave">Save</button>
   </form>
+  <div class="notice" id="communityNotice" role="region" aria-label="Frame Control community" hidden>
+    <div class="grow" id="communityText"></div>
+    <button class="small" id="communityNotes" hidden>What's new</button>
+    <button class="action small" id="communityDiscord">Join the Discord</button>
+    <button class="small" id="communityStar">Star on GitHub</button>
+    <button class="small" id="communityLater">Not now</button>
+  </div>
   <div class="banner" id="offline" role="alert" hidden>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 8.5a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/><path d="M3 3l18 18"/></svg>
     <div class="grow"><div class="t" id="offMsg">Can't reach the Frame</div>
@@ -3434,10 +3441,14 @@ async function loadContact() {
   try { renderContact(await api("/api/contact")); } catch { return; }
   checkContactPrompt();
 }
+// Settled once the community card (end of this page) knows whether it shows in this visit.
+let resolveCommunityShown;
+const communityShown = new Promise(resolve => { resolveCommunityShown = resolve; });
 // One time only, only once the Frame has connected, and never in a visit that showed the privacy
 // notice (two asks in a row is nagging): checked at load and whenever the Frame connects.
 async function checkContactPrompt() {
   await telemetryLoaded;
+  if (await communityShown) return;  // the community card had this visit's ask
   if (privacyNoticeShown || !$("contactNotice").hidden) return;
   let s;
   try { s = await api("/api/contact"); } catch { return; }
@@ -4060,7 +4071,31 @@ if (window.frameApp && window.frameApp.onSetupOpen) {
     else window.frameSetupWizard.open(opts || {});
   });
 }
-window.frameSetupWizard.checkFirstRun();
+const setupFirstRun = window.frameSetupWizard.checkFirstRun();
+</script>
+<script src="/community-card.js"></script>
+<script>
+// ---- community card (ui/community-card.js): Discord and GitHub star, once per version ----
+// Desktop app only (the phone apps have no updater), and only once the Setup Wizard
+// and the privacy notice are out of the way.
+try {
+  if (!window.frameApp?.update || !window.frameApp?.preferences) throw new Error("not the desktop app");
+  const blockers = [$("setupWizardDlg"), $("privacyNotice")];
+  const card = FrameCommunityCard.mount({
+    document,
+    preferences: window.frameApp.preferences,
+    version: async () => (await window.frameApp.update.get())?.current,
+    ready: Promise.all([setupFirstRun, telemetryLoaded]),
+    blocked: () => blockers.some(el => el.tagName === "DIALOG" ? el.open : !el.hidden),
+    onChange: fn => {
+      const watch = new MutationObserver(fn);
+      for (const el of blockers) watch.observe(el, { attributes: true, attributeFilter: ["open", "hidden"] });
+      return () => watch.disconnect();
+    },
+    openExternal: url => window.open(url, "_blank"),
+  });
+  resolveCommunityShown(card.decided);
+} catch { resolveCommunityShown(false); }
 </script>
 </body>
 </html>

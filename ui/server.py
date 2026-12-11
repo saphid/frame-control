@@ -2894,6 +2894,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'nxnative.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/setup-wizard.js":
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/community-card.js":
+                self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/control-center.css":
                 self.send_bytes((HERE / 'control-center.css').read_bytes(), 'text/css; charset=utf-8')
             elif path == "/assistant":

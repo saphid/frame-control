@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The desktop app invites you to the Frame Control Discord and to star the
+  project on GitHub, once per version: after first-run setup (never on top of
+  the Setup Wizard or the privacy notice) and on the first launch after an
+  update, with a What's new link. Not now closes it for that version.
+
 - Link the new [Frame Control Discord](https://discord.gg/eq8VMhqGYw) for questions,
   help and chat: **Help → Join the Discord** in the desktop app, Settings →
   Privacy & updates and the Report a problem dialog in the app (desktop, iPhone

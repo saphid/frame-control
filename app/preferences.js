@@ -2,8 +2,12 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const KEYS = ["mvSeparate", "padUsed", "pcView"];
-const valid = value => value === "0" || value === "1";
+const binary = value => value === "0" || value === "1";
+// The app version the community card (ui/community-card.js) last showed for.
+const version = value => typeof value === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,32})?$/.test(value);
+const VALIDATORS = { mvSeparate: binary, padUsed: binary, pcView: binary, communityCardSeen: version };
+const KEYS = Object.keys(VALIDATORS);
+const valid = (key, value) => Object.hasOwn(VALIDATORS, key) && VALIDATORS[key](value);
 
 const DEFAULT_WINDOW_BOUNDS = Object.freeze({ width: 1400, height: 950 });
 const MIN_WINDOW_BOUNDS = Object.freeze({ width: 760, height: 560 });
@@ -120,7 +124,7 @@ function preferenceStore(file) {
     } catch { return {}; }
   }
   function sanitize(raw) {
-    const out = Object.fromEntries(KEYS.filter(key => valid(raw[key])).map(key => [key, raw[key]]));
+    const out = Object.fromEntries(KEYS.filter(key => valid(key, raw[key])).map(key => [key, raw[key]]));
     const bounds = parseWindowBounds(raw.windowBounds);
     if (bounds) out.windowBounds = bounds;
     return out;
@@ -137,10 +141,10 @@ function preferenceStore(file) {
   }
   function read() {
     const raw = readRaw();
-    return Object.fromEntries(KEYS.filter(key => valid(raw[key])).map(key => [key, raw[key]]));
+    return Object.fromEntries(KEYS.filter(key => valid(key, raw[key])).map(key => [key, raw[key]]));
   }
   function write(key, value) {
-    if (!KEYS.includes(key) || !valid(value)) throw new Error("Invalid preference");
+    if (!valid(key, value)) throw new Error("Invalid preference");
     const saved = { ...sanitize(readRaw()), [key]: value };
     writeAtomically(saved);
     return true;
