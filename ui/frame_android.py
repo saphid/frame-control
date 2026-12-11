@@ -254,8 +254,9 @@ def check_headset_space(apk_bytes=0, obb_bytes=0, label=None, target=APPS_DIR, h
 
 
 def newer_android_message(label, min_sdk):
-    return (f'{label} needs Android API {min_sdk}; Lepton is Android {LEPTON_ANDROID} (API {LEPTON_API}). '
-            "This version cannot run on the Frame, and this isn't a setting you can change.")
+    return (f'{label} needs Android API {min_sdk}. Frame Control targets Android {LEPTON_ANDROID} '
+            f"(API {LEPTON_API}) on Lepton and can't switch runtimes. "
+            f'Try again with an APK that has a minimum API of {LEPTON_API} or lower.')
 
 
 def check_installable(info, has_splits=False):
