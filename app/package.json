@@ -16,7 +16,7 @@
     "dist:mac:x64": "FRAME_MAC_ARCH=x86_64 sh ../mac/frame-mac-view/build.sh && node build/fetch-deps.js mac x64 && electron-builder --mac --x64 --publish never"
   },
   "devDependencies": {
-    "electron": "^44.4.5",
+    "electron": "^44.12.2",
     "electron-builder": "^26.15.3"
   },
   "build": {
@@ -38,6 +38,7 @@
     "files": [
       "main.js",
       "obs-source.js",
+      "clipboard-image.js",
       "preload.js",
       "install-link.js",
       "updater.js",
