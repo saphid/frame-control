@@ -37,11 +37,15 @@ def load_config(path):
     if config['repository'] != REPO:
         raise ValueError('wrong repository')
     for field in ('checkout', 'database', 'lock', 'key_file', 'fallback_key_file'):
-        value = config.get(field, '/')
+        if field not in config:
+            continue
+        value = config[field]
         if not isinstance(value, str) or not Path(value).is_absolute():
             raise ValueError('paths must be absolute')
     for field in ('webhook_url', 'fallback_webhook_url'):
-        webhook = config.get(field, 'https://unused')
+        if field not in config:
+            continue
+        webhook = config[field]
         if not isinstance(webhook, str) or any(ord(c) < 32 or ord(c) == 127 for c in webhook):
             raise ValueError('webhook must be a fixed HTTPS URL')
         url = urlsplit(webhook)

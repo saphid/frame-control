@@ -870,6 +870,7 @@ class Intake(unittest.TestCase):
             cfg_file.write_text(json.dumps(['repository', 'checkout', 'database', 'lock', 'webhook_url', 'key_file']), encoding='utf-8')
             with self.assertRaises(ValueError):
                 dispatcher.load_config(cfg_file)
+            other_key = str(Path(self.tmp.name).resolve() / 'other.key')
             base_cfg = {
                 'repository': m.REPO,
                 'checkout': str(Path(self.tmp.name).resolve()),
@@ -884,10 +885,10 @@ class Intake(unittest.TestCase):
                 {'webhook_url': 'https://example.invalid/hook\r\nX-Injected: 1'},
                 {'fallback_webhook_url': 'https://example.invalid/fallback'},
                 {'fallback_key_file': str(Path(self.tmp.name).resolve() / 'fallback.key')},
-                {'fallback_webhook_url': 'http://example.invalid/fallback', 'fallback_key_file': '/k'},
+                {'fallback_webhook_url': 'http://example.invalid/fallback', 'fallback_key_file': other_key},
                 {'fallback_webhook_url': 'https://example.invalid/fallback', 'fallback_key_file': 'k'},
-                {'fallback_webhook_url': 'https://example.invalid/hook', 'fallback_key_file': '/k'},
-                {'fallback_webhook_url': 'https://EXAMPLE.invalid:443/hook/', 'fallback_key_file': '/k'},
+                {'fallback_webhook_url': 'https://example.invalid/hook', 'fallback_key_file': other_key},
+                {'fallback_webhook_url': 'https://EXAMPLE.invalid:443/hook/', 'fallback_key_file': other_key},
             ):
                 cfg_file.write_text(json.dumps({**base_cfg, **override}), encoding='utf-8')
                 with self.subTest(override=override), self.assertRaises(ValueError):
