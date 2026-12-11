@@ -1200,9 +1200,17 @@ def flatpak(body):
                             and FLATPAK_NO_MATCH.search(str(install_err))):
                         raise Failure(flatpak_arm64_unsupported_message(app), 400) from None
                     raise
-            except Failure as e:
-                if stage == "remote_add" and "FRAME_FLATPAK_PROBING" in getattr(e, "stdout", "").splitlines():
-                    arch_status, stage = "unknown", "probe"
+            except (Failure, OSError) as e:
+                if stage == "remote_add":
+                    output = getattr(e, "stdout", None) or getattr(e.__cause__, "output", None) or ""
+                    if isinstance(output, bytes):
+                        output = output.decode(errors="replace")
+                    lines = output.splitlines()
+                    if "FRAME_FLATPAK_PROBING" in lines:
+                        arch_status, stage = "unknown", "probe"
+                    if (lines == ["FRAME_FLATPAK_PROBING"] and getattr(e, 'ssh_has_stderr', None) is False
+                            and getattr(e, 'ssh_exit_class', None) in ('255', 'windows_minus_one')):
+                        frame_host.link_failure(e)
                 e.flatpak_stage, e.arch_check = stage, arch_status
                 frame_telemetry.install_finished("flatpak", False, time.time() - start, e, diagnose=False,
                                                  arch_check=arch_status, flatpak_stage=stage)

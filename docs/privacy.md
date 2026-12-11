@@ -69,7 +69,7 @@ error becomes one category from this fixed list, plus Android's own
 `steam_not_responding`, `steam_js_error`, `artwork_failed`, `copy_timeout`,
 `frame_not_set_up`, `frame_auth`, `frame_unreachable`, `frame_disk_full`,
 `copy_failed`, `download_failed`, `flatpak`, `cancelled`, `desktop_closed`,
-`ssh_crashed`, `lepton`, `internal_error` (a mistake in Frame Control's own code)
+`ssh_crashed`, `ssh_start_failed`, `lepton`, `internal_error` (a mistake in Frame Control's own code)
 or `other`. A VR
 APK that installed without Frame Control's OpenXR compatibility layer,
 because this copy of the app is missing it, carries `xr_layer_missing: true`;
@@ -152,7 +152,8 @@ an existing error report, not new background events:
 
 - `link_failed` says whether the SSH helper marked a lost link. `ssh_exit_class`
   groups exits as `255`, `windows_minus_one`, `other` or `none`. An exit code
-  alone does not prove a link failure. `ssh_stage` is `resolve`, `connect`,
+  alone does not prove a link failure. A local permission failure starting
+  SSH is `ssh_start_failed`, not a refused login. `ssh_stage` is `resolve`, `connect`,
   `verify_host`, `authenticate`, `session` or `unknown`. `closed_by` is
   `remote` only for an explicit remote close or disconnect, otherwise
   `unknown`. A reset, timeout or pending Windows I/O doesn't identify a peer.

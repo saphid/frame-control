@@ -120,6 +120,60 @@ class DiagnosticCodes(test_telemetry.Base):
         self.assertEqual(self.details(self.queued()[0]), dict(kind='flatpak', ok=False, error_category='other',
                          flatpak_stage='install', arch_check='unknown'))
 
+    def test_probe_marker_survives_timeout_without_masking_a_silent_drop(self):
+        marker = 'FRAME_FLATPAK_PROBING\n'
+        cases = ((subprocess.TimeoutExpired(['ssh'], 45, output=marker.encode()), True, 'timeout'),
+                 (subprocess.CompletedProcess([], 255, marker, ''), True, 'silent_exit'),
+                 (subprocess.CompletedProcess([], 255, marker + 'private\n', ''), False, None))
+        for result, marked, kind in cases:
+            with self.subTest(kind=kind), mock.patch.object(server, 'LINK', None), \
+                    mock.patch.object(server, 'repair_ssh_config', return_value=False), \
+                    mock.patch.object(server.frame_host, 'run_ssh', side_effect=[result]):
+                tm._seen_errors.clear()
+                job = server.flatpak({'id': 'org.private.App', 'action': 'install'})
+                self.assertTrue(test_flatpak.wait_job(job['job'])['error'])
+                usage, failure = map(self.details, self.queued()[-2:])
+                for props in (usage, failure):
+                    self.assertEqual((props['flatpak_stage'], props['arch_check']), ('probe', 'unknown'))
+                self.assertIs(failure['link_failed'], marked)
+                self.assertEqual(failure.get('drop_kind'), kind)
+                if marked:
+                    self.assertEqual(failure['error_category'], 'frame_unreachable')
+
+    def test_local_ssh_launch_errors_do_not_include_paths(self):
+        with mock.patch.object(server, 'LINK', None), mock.patch.object(server.frame_host, 'run_ssh',
+                side_effect=PermissionError(13, 'Permission denied', r'D:\private\Temp\private.tmp')):
+            with self.assertRaises(OSError) as caught:
+                server.panels_action({'action': 'open'})
+            tm.diagnostic('POST /api/panels open', caught.exception)
+            job = server.flatpak({'id': 'org.private.App', 'action': 'install'})
+            self.assertTrue(test_flatpak.wait_job(job['job'])['error'])
+        panel, usage, flatpak = map(self.details, self.queued())
+        self.assertEqual(usage['flatpak_stage'], 'remote_add')
+        self.assertEqual(usage['error_category'], 'ssh_start_failed')
+        for props in (panel, flatpak):
+            self.assertEqual(props['ssh_exit_class'], 'none')
+            self.assertIs(props['link_failed'], False)
+            self.assertNotEqual(props['error_category'], 'frame_auth')
+
+    def test_removal_preserves_marked_lookup_and_truncated_stderr_evidence(self):
+        with mock.patch.object(server, 'LINK', None), mock.patch.object(server.frame_host, 'run_ssh', side_effect=[
+                subprocess.CompletedProcess([], 4294967295, '', 'Connection to private closed by remote host.'),
+                subprocess.CompletedProcess([], 1, '', "rm: cannot remove 'private': Permission denied\n" +
+                                            'private' * 110 + ' Permission denied')]):
+            with self.assertRaises(server.Failure) as caught:
+                server.android({'package': 'org.private.App', 'action': 'remove'})
+            tm.diagnostic('POST /api/android remove', caught.exception)
+            with self.assertRaises(frame_android.FrameError) as caught:
+                server.frame_titles.ssh('delete')
+            self.assertNotIn('rm:', str(caught.exception))
+            tm.diagnostic('POST /api/titles remove', caught.exception)
+        lookup, denied = map(self.details, self.queued())
+        self.assertEqual((lookup['remove_stage'], lookup['cleanup_result'], lookup['closed_by'], lookup['ssh_exit_class']),
+                         ('lookup', 'link_failed', 'remote', 'windows_minus_one'))
+        self.assertEqual((denied['error_category'], denied['cleanup_result'], denied['ssh_exit_class']),
+                         ('frame_fs_permission', 'denied', 'other'))
+
     def test_cleanup_failure_is_classified_only_on_removal(self):
         error = frame_android.FrameError('sh: podman: command not found: private')
         error.remove_stage = 'app_and_data'

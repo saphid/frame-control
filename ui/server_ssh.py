@@ -686,8 +686,7 @@ def openssh_failure(tool, result, text=True):
     failure = Failure(strip(stderr or stdout).strip() or fallback)
     failure.stdout = stdout
     if tool == 'ssh':
-        failure.ssh_exit_class = ('255' if result.returncode == 255 else 'windows_minus_one'
-                                  if result.returncode in (-1, 4294967295) else 'other')
+        failure.ssh_exit_class = fh.ssh_exit_class(result.returncode)
         failure.ssh_has_stderr = bool(stderr)
     if fh.ssh_link_failed(result.returncode, strip(stderr), stdout):
         fh.link_failure(failure)
@@ -750,8 +749,11 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False):
             r = _get("_run_retryable_ssh")(lambda: [*_get("SSH"), _get("FRAME"), remote], **run)
         else:
             r = fh.run_ssh([*(route if route is not None else [*_get("SSH"), _get("FRAME")]), remote], **run)
-    except sub.TimeoutExpired:
-        raise fh.link_failure(Failure(f"Timed out talking to {alias}"))
+    except sub.TimeoutExpired as error:
+        raise fh.link_failure(Failure(f"Timed out talking to {alias}")) from error
+    except OSError as error:
+        error.ssh_exit_class = 'none'
+        raise
     if r.returncode != 0:
         err = (r.stderr or r.stdout) if text else (r.stderr or r.stdout).decode(errors="replace")
         if r.returncode == 255 and _get("repair_ssh_config")(err):

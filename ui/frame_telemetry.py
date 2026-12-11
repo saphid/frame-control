@@ -362,6 +362,10 @@ def categorize(message):
     if isinstance(message, BUG_ERRORS):
         return 'internal_error', None
     text = str(message or '')
+    if getattr(message, 'frame_link_failed', False) and getattr(message, 'ssh_has_stderr', None) is False:
+        return 'frame_unreachable', None
+    if isinstance(message, PermissionError) and getattr(message, 'ssh_exit_class', None) == 'none':
+        return 'ssh_start_failed', None
     for name, pattern in CATEGORIES:
         m = pattern.search(text)
         if m:
@@ -497,21 +501,21 @@ def _flatpak_fields(arch, stage):
 def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props):
     """kind: apk, flatpak, steam, title or web. props must already be public (no file names).
     diagnose=False when the error is reported as a diagnostic elsewhere."""
-    if kind == 'flatpak':
-        fields = _flatpak_fields(props.get('arch_check'), props.get('flatpak_stage'))
-        if ok:
-            fields['flatpak_id'] = props.get('flatpak_id')
-        props = fields
     p = {'kind': kind, 'ok': bool(ok), **{k: v for k, v in props.items() if v is not None}}
     if seconds is not None:
         p['seconds'] = round(seconds, 1)
     if error is not None:
         p['error_category'], code = categorize(error)
-        if code and kind == 'apk':
+        if code:
             p['installer_code'] = code
     elif not ok:
         p['error_category'] = 'other'
     category = p.get('error_category')
+    if kind == 'flatpak':
+        p = {key: p[key] for key in ('kind', 'ok', 'seconds', 'error_category') if key in p}
+        p.update(_flatpak_fields(props.get('arch_check'), props.get('flatpak_stage')))
+        if ok and props.get('flatpak_id') is not None:
+            p['flatpak_id'] = props['flatpak_id']
     _update_health().note_install(ok, category in NON_EXCEPTION_CATEGORIES or category in EXPECTED_CATEGORIES)
     capture('install_finished', p)
     if error is not None and not ok and diagnose:
@@ -588,10 +592,12 @@ def _failure_context(where, error, category):
     marked = link_failed(error)
     fields = {}
     ssh = next((cause for cause in _causes(error) if getattr(cause, 'frame_link_failed', False)
-                or (not marked and getattr(cause, 'ssh_exit_class', None) in ('255', 'windows_minus_one', 'other'))), None)
+                or (not marked and getattr(cause, 'ssh_exit_class', None) in ('255', 'windows_minus_one', 'other', 'none'))), None)
     if ssh is not None:
         fields.update(_ssh_fields(ssh))
-        if category == 'frame_unreachable' and fields['ssh_stage'] in ('authenticate', 'verify_host'):
+        if isinstance(ssh, PermissionError) and category == 'frame_auth':
+            category = 'ssh_start_failed'
+        elif category == 'frame_unreachable' and fields['ssh_stage'] in ('authenticate', 'verify_host'):
             category = 'frame_auth'
         elif category == 'frame_unreachable' and fields['ssh_stage'] == 'resolve':
             category = 'frame_not_set_up'
@@ -606,7 +612,8 @@ def _failure_context(where, error, category):
             if stage in ('lookup', 'stop', 'shortcut', 'app_files', 'app_and_data'):
                 fields['remove_stage'] = stage
                 break
-        denied = re.search(r'^rm: .*Permission denied\s*$', str(error), re.M)
+        denied = any(getattr(cause, 'rm_denied', False) for cause in _causes(error)) or re.search(
+            r'^rm: .*Permission denied\s*$', str(error), re.M)
         fields['link_failed'] = marked
         if marked:
             fields['cleanup_result'] = 'link_failed'
