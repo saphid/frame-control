@@ -59,6 +59,15 @@ class FakeGh:
             r['assets'] = [a for a in r['assets'] if a['id'] != asset_id]
         self.blobs.pop(asset_id)
 
+    def rename_asset(self, asset_id, name):
+        self.calls.append(('rename', asset_id, name))
+        for r in self.rels:
+            for a in r['assets']:
+                if a['id'] == asset_id:
+                    a['name'] = name
+                    return dict(a)
+        raise SystemExit('no such asset')
+
     def upload_asset(self, release_id, name, body):
         self.calls.append(('upload', release_id, name))
         new_id = 9000 + len(self.calls)
@@ -125,6 +134,15 @@ class DryRun(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'no update.json'):
             wr.plan(gh, 'v0.4.68')
 
+    def test_targets_whose_update_json_the_app_would_refuse_are_skipped(self):
+        for change in ({'withdrawn': True, 'rollback_to': '0.4.62'}, {'version': '0.4.63'}):
+            gh = world()
+            mid = next(a['id'] for a in next(r for r in gh.rels if r['id'] == 4)['assets'] if a['name'] == 'update.json')
+            gh.blobs[mid] = json.dumps(dict(json.loads(gh.blobs[mid]), **change)).encode()
+            self.assertEqual(wr.plan(gh, 'v0.4.68')['rollback_to'], '0.4.62', change)
+            with self.assertRaises(SystemExit):
+                wr.plan(gh, 'v0.4.68', 'v0.4.64')
+
     def test_the_rollback_release_must_be_installable_by_the_app(self):
         gh = FakeGh([release(8, '0.4.68'), release(4, '0.4.64', assets=('update.json',))], 'v0.4.68')
         with self.assertRaisesRegex(SystemExit, 'no SHA256SUMS'):
@@ -151,7 +169,8 @@ class Execute(unittest.TestCase):
         gh = world()
         code, out = run(gh, 'v0.4.68', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
         self.assertEqual(code, 0)
-        self.assertEqual([c[0] for c in gh.calls], ['patch', 'delete', 'upload', 'patch'])
+        self.assertEqual([c[0] for c in gh.calls], ['patch', 'upload', 'delete', 'rename', 'patch'])
+        self.assertEqual(gh.calls[1][2], 'update-withdrawn.json', 'uploaded under a staging name first')
         self.assertEqual(gh.calls[0], ('patch', 4, {'make_latest': 'true'}))
         self.assertEqual(gh.latest, 'v0.4.64')
         bad = next(r for r in gh.rels if r['id'] == 8)
@@ -166,6 +185,28 @@ class Execute(unittest.TestCase):
         # A second run finds it already withdrawn.
         with self.assertRaisesRegex(SystemExit, 'already withdrawn'):
             wr.plan(gh, 'v0.4.68')
+
+    def test_a_failed_upload_or_rename_is_finished_by_running_it_again(self):
+        for fail in ('upload', 'rename'):
+            gh = world()
+            original = getattr(gh, f'{fail}_asset')
+
+            def broken(*a, **k):
+                raise SystemExit('gh api failed: HTTP 502')
+            setattr(gh, f'{fail}_asset', broken)
+            with self.assertRaises(SystemExit):
+                run(gh, 'v0.4.68', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+            names = [a['name'] for a in next(r for r in gh.rels if r['id'] == 8)['assets']]
+            self.assertTrue({'update.json', 'update-withdrawn.json'} & set(names), (fail, names))
+            setattr(gh, f'{fail}_asset', original)
+            run(gh, 'v0.4.68', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+            bad = next(r for r in gh.rels if r['id'] == 8)
+            names = [a['name'] for a in bad['assets']]
+            self.assertEqual(names.count('update.json'), 1, (fail, names))
+            self.assertNotIn('update-withdrawn.json', names)
+            m = json.loads(gh.blobs[next(a['id'] for a in bad['assets'] if a['name'] == 'update.json')])
+            self.assertEqual((m['withdrawn'], m['rollback_to']), (True, '0.4.64'), fail)
+            self.assertTrue(bad['body'].startswith('> **WITHDRAWN'))
 
     @unittest.skipUnless(shutil.which('node'), 'needs node')
     def test_the_desktop_app_reads_the_new_manifest_as_withdrawn(self):

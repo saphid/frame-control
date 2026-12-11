@@ -397,16 +397,17 @@ scripts/withdraw-release.py v0.4.68 --rollback-to v0.4.67 --execute --confirm v0
 
 The dry run shows the whole plan (`--json` for the release train). The rollback
 target defaults to the newest published release that is older and not
-withdrawn, and it must have `update.json` and `SHA256SUMS`, so the app can roll
-back to it. `--execute` saves the original `update.json` and notes in
+withdrawn, and whose `update.json` (for that version, not marked withdrawn)
+and `SHA256SUMS` let the app roll back to it. `--execute` saves the original `update.json` and notes in
 `--backup-dir`, then:
 
 1. makes the rollback release GitHub's latest, if the bad one is latest. Copies
    on older versions read `latest/download/update.json`, so they stop being
    offered it, even 0.4.67 and earlier;
 2. replaces the bad release's `update.json` with the same manifest plus
-   `"withdrawn": true` and `"rollback_to"`, verifies the upload and reads it
-   back. Copies running the bad release show the rollback banner at their
+   `"withdrawn": true` and `"rollback_to"`. It uploads it as
+   `update-withdrawn.json`, reads it back, then deletes the old manifest and
+   renames the new one. If a step fails, run the same command again to finish. Copies running the bad release show the rollback banner at their
    next update check (within 6 hours, or at the next start). They roll back
    only when the user clicks;
 3. puts a `> **WITHDRAWN` notice first in its notes. The app's release list

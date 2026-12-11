@@ -12,7 +12,9 @@ and changes nothing. With --execute (and --confirm repeating the tag) it:
    copies on older versions stop being offered it (they read latest/download/update.json);
 2. replaces the withdrawn release's update.json with the same manifest plus
    "withdrawn": true and "rollback_to": "<version>", which copies running it read at
-   each update check (app/updater.js withdrawal()) to show the rollback banner;
+   each update check (app/updater.js withdrawal()) to show the rollback banner. The new
+   one is uploaded as update-withdrawn.json and checked, then swapped in; running this
+   again after a failure finishes the job;
 3. puts a "> **WITHDRAWN" notice first in its release notes, which the app's release
    list and scripts/publish-release.sh both recognise.
 
@@ -33,6 +35,9 @@ import time
 REPO = 'saphid/frame-control'
 VERSION_RE = re.compile(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?')
 NOTICE = '> **WITHDRAWN'
+# The new update.json is uploaded under this name first, then the old one is deleted and this
+# renamed, so a failure part-way never leaves the release without a manifest to finish from.
+STAGED = 'update-withdrawn.json'
 
 
 def version_key(v):
@@ -75,6 +80,9 @@ class Gh:
     def delete_asset(self, asset_id):
         self._api('-X', 'DELETE', f'repos/{self.repo}/releases/assets/{asset_id}')
 
+    def rename_asset(self, asset_id, name):
+        return json.loads(self._api('-X', 'PATCH', f'repos/{self.repo}/releases/assets/{asset_id}', '-f', f'name={name}'))
+
     def upload_asset(self, release_id, name, body):
         return json.loads(self._api('-X', 'POST', '-H', 'Content-Type: application/json', '--input', '-',
                                     f'https://uploads.github.com/repos/{self.repo}/releases/{release_id}/assets?name={name}',
@@ -102,32 +110,59 @@ def plan(gh, tag, rollback_to=None, reason=None):
     bad = by_tag.get(f'v{version}')
     if not bad or bad.get('draft') or bad.get('prerelease'):
         raise SystemExit(f'v{version} is not a published release; nothing to withdraw')
-    if not asset(bad, 'update.json'):
+    current, staged = asset(bad, 'update.json'), asset(bad, STAGED)
+    if not current and not staged:
         raise SystemExit(f'v{version} has no update.json to mark withdrawn')
-    manifest = json.loads(gh.asset_bytes(asset(bad, 'update.json')['id']))
+    # A run that stopped after deleting update.json left the staged one: finish from it.
+    manifest = json.loads(gh.asset_bytes((current or staged)['id']))
     if not isinstance(manifest, dict) or tag_version(manifest.get('version')) != version:
         raise SystemExit(f"v{version}'s update.json is for {manifest.get('version') if isinstance(manifest, dict) else '?'}")
-    if manifest.get('withdrawn') is True and withdrawn(bad):
+    if current and not staged and manifest.get('withdrawn') is True and withdrawn(bad):
         raise SystemExit(f'v{version} is already withdrawn')
 
     def usable(r):
         v = tag_version(r.get('tag_name'))
         return (v and not r.get('draft') and not r.get('prerelease') and not withdrawn(r)
                 and version_key(v) < version_key(version))
+
+    def installable(r):
+        """Why the app couldn't roll back to r (app/updater.js releaseFor), or None."""
+        v = tag_version(r['tag_name'])
+        for name in ('update.json', 'SHA256SUMS'):
+            if not asset(r, name):
+                return f'v{v} has no {name}'
+        try:
+            m = json.loads(gh.asset_bytes(asset(r, 'update.json')['id']))
+        except ValueError:
+            return f"v{v}'s update.json isn't JSON"
+        if not isinstance(m, dict) or tag_version(m.get('version')) != v:
+            return f"v{v}'s update.json is for another version"
+        if m.get('withdrawn') is True:
+            return f"v{v}'s update.json says it was withdrawn"
+        return None
     if rollback_to:
         target = tag_version(rollback_to)
         good = by_tag.get(f'v{target}') if target else None
         if not good or not usable(good):
             raise SystemExit(f'{rollback_to} must be a published, not withdrawn release older than v{version}')
+        why = installable(good)
+        if why:
+            raise SystemExit(f'{why}, so the app could not roll back to it')
     else:
         older = sorted((r for r in releases if usable(r)), key=lambda r: version_key(tag_version(r['tag_name'])))
-        if not older:
-            raise SystemExit(f'no published release older than v{version} to roll back to')
-        good = older[-1]
+        good, skipped = None, []
+        for r in reversed(older):  # newest first; skip ones the app couldn't install
+            why = installable(r)
+            if not why:
+                good = r
+                break
+            skipped.append(why)
+        if not good:
+            raise SystemExit(f'no release older than v{version} the app could roll back to'
+                             + (f" ({'; '.join(skipped)})" if skipped else ''))
         target = tag_version(good['tag_name'])
-    for name in ('update.json', 'SHA256SUMS'):
-        if not asset(good, name):
-            raise SystemExit(f'v{target} has no {name}, so the app could not roll back to it')
+        for why in skipped:
+            print(f'skipped: {why}', file=sys.stderr)
 
     new_manifest = dict(manifest, withdrawn=True, rollback_to=target)
     why = f': {reason.strip()}' if reason and reason.strip() else ''
@@ -139,7 +174,11 @@ def plan(gh, tag, rollback_to=None, reason=None):
     return {
         'version': version, 'rollback_to': target, 'release_id': bad['id'], 'rollback_release_id': good['id'],
         'latest_now': latest, 'make_rollback_latest': latest == f'v{version}',
-        'manifest_asset_id': asset(bad, 'update.json')['id'],
+        'manifest_asset_id': current['id'] if current else None,
+        'staged_asset_id': staged['id'] if staged else None,
+        # The staged manifest is already the withdrawn one: only the rename is left.
+        'staged_ready': bool(staged and not current and manifest.get('withdrawn') is True
+                             and manifest.get('rollback_to') == target),
         'manifest_before': manifest, 'manifest_after': new_manifest,
         'notes_before': body, 'notes_after': body if withdrawn(bad) else f'{notice}\n\n{body}'.rstrip() + '\n',
     }
@@ -155,7 +194,10 @@ def describe(p):
         lines.append(f"  1. make v{p['rollback_to']} GitHub's latest release (now {p['latest_now']})")
     else:
         lines.append(f"  1. leave latest as {p['latest_now']} (v{p['version']} isn't latest)")
-    lines.append(f"  2. replace v{p['version']}'s update.json (asset {p['manifest_asset_id']}) with:")
+    if p['staged_ready']:
+        lines.append(f"  2. finish an earlier run: rename {STAGED} (asset {p['staged_asset_id']}) to update.json:")
+    else:
+        lines.append(f"  2. replace v{p['version']}'s update.json (asset {p['manifest_asset_id']}) with:")
     lines += ['     ' + line for line in manifest_bytes(p['manifest_after']).decode().splitlines()]
     if p['notes_after'] != p['notes_before']:
         lines.append(f"  3. put this first in v{p['version']}'s notes:")
@@ -178,13 +220,23 @@ def execute(gh, p, backup_dir):
         gh.patch_release(p['rollback_release_id'], make_latest='true')
         print(f"made v{p['rollback_to']} the latest release")
     body = manifest_bytes(p['manifest_after'])
-    gh.delete_asset(p['manifest_asset_id'])
-    up = gh.upload_asset(p['release_id'], 'update.json', body)
-    digest = 'sha256:' + hashlib.sha256(body).hexdigest()
-    if up.get('name') != 'update.json' or up.get('size') != len(body) or up.get('digest') not in (None, digest):
-        raise SystemExit('the uploaded update.json differs from what was sent; check the release by hand')
-    if gh.asset_bytes(up['id']) != body:
-        raise SystemExit('reading update.json back gave other bytes; check the release by hand')
+    if p['staged_ready']:
+        staged_id = p['staged_asset_id']
+    else:
+        if p['staged_asset_id']:  # left by an earlier run that stopped before deleting update.json
+            gh.delete_asset(p['staged_asset_id'])
+        up = gh.upload_asset(p['release_id'], STAGED, body)
+        digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+        if up.get('name') != STAGED or up.get('size') != len(body) or up.get('digest') not in (None, digest):
+            raise SystemExit(f'the uploaded {STAGED} differs from what was sent; run this again to retry')
+        staged_id = up['id']
+    if gh.asset_bytes(staged_id) != body:
+        raise SystemExit(f'reading {STAGED} back gave other bytes; run this again to retry')
+    if p['manifest_asset_id']:
+        gh.delete_asset(p['manifest_asset_id'])
+    renamed = gh.rename_asset(staged_id, 'update.json')
+    if renamed.get('name') != 'update.json':
+        raise SystemExit(f'renaming {STAGED} to update.json failed; run this again to finish')
     print(f"marked v{p['version']}'s update.json withdrawn, rollback_to {p['rollback_to']}")
     if p['notes_after'] != p['notes_before']:
         gh.patch_release(p['release_id'], body=p['notes_after'])
