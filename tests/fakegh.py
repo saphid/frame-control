@@ -4,7 +4,9 @@
     python fakegh.py t3 LOG.jsonl thread send <thread> -    (message on stdin)
 
 STATE.json holds the fake GitHub: {"prs": {num: raw PR}, "checks": {sha: [check runs]},
-"statuses": {sha: [statuses]}, "main_sha": str, "compare": [commits], "calls": [argv...]}.
+"statuses": {sha: [statuses]}, "main_sha": str, "compare": [commits], "release_runs": [workflow runs],
+"issues": [issues], "calls": [argv...]}. "fail_all": true fails every call; "fail_compare": N fails the
+next N compare calls.
 """
 import json
 import sys
@@ -42,7 +44,15 @@ def gh(state_path: Path, args: list) -> int:
         elif parts[3] == "branches":
             out = {"commit": {"sha": state["main_sha"]}}
         elif parts[3] == "compare":
-            out = {"commits": state.get("compare", [])}
+            if state.get("fail_compare", 0) > 0:
+                state["fail_compare"] -= 1
+                code, out = 1, "HTTP 502: Bad Gateway"
+            else:
+                out = {"commits": state.get("compare", [])}
+        elif parts[3] == "actions":
+            out = {"workflow_runs": state.get("release_runs", [])}
+        elif parts[3] == "issues":
+            out = state.get("issues", [])
         else:
             code, out = 1, f"fakegh: no route for {path}"
     elif args[:2] == ["pr", "merge"]:

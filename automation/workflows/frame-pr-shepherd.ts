@@ -2,6 +2,8 @@
 // Installed at ~/.t3/workflows/frame-pr-shepherd.ts by automation/install-pr-shepherd.sh.
 // Forked from PR Hunter's t3-pr-hunter.ts (dispatcher, run cleanup, pause notice, guarded babysit).
 // Every decision and side effect goes through the controller ~/.local/share/frame-pr-shepherd/frame_pipeline.py.
+// The dispatcher is the only thing that waits on CI, and it starts the follow-up itself: repair on a failure,
+// an independent review on a green head with no verdict, then the PM's "Ready to land" batch.
 // It never merges: landing is `frame_pipeline.py land`, run by the PM after a yes.
 
 import { execFile } from "node:child_process";
@@ -42,7 +44,7 @@ const RepairOutput = Schema.Struct({
   reason: Schema.String,
 });
 
-const VerifyOutput = Schema.Struct({
+const ReviewOutput = Schema.Struct({
   verdict: Schema.Literals(["APPROVED", "CHANGES_REQUESTED"]),
   inspectedSha: Schema.String,
   openFindings: Schema.Number,
@@ -50,7 +52,7 @@ const VerifyOutput = Schema.Struct({
   summary: Schema.String,
 });
 
-const PauseNoticePayload = Schema.Struct({ reason: Schema.String, detectedAt: Schema.String });
+const PauseNoticePayload = Schema.Struct({ reason: Schema.String, detectedAt: Schema.String, pauseKey: Schema.String });
 
 const Guard = Schema.Struct({ held: Schema.Boolean, retryable: Schema.Boolean, reason: Schema.String });
 
@@ -197,7 +199,15 @@ const shepherdPauseNotice = workflow(
       timeout: "24 hours",
     });
     if (Option.isNone(answer) || answer.value.choice !== "resume") return yield* stop("kept paused");
-    yield* step("resume-controller", { returns: Schema.Void }, runShepherd(["resume"]).pipe(Effect.asVoid));
+    // Keyed: answering an old question never clears a newer, different pause.
+    const res = yield* step(
+      "resume-controller",
+      { returns: Schema.Struct({ paused: Schema.Boolean, refused: Schema.String }) },
+      runShepherd<{ paused?: boolean; refused?: string }>(["resume", "--pause-key", payload.pauseKey]).pipe(
+        Effect.map((r) => ({ paused: Boolean(r.paused), refused: String(r.refused ?? "") })),
+      ),
+    );
+    if (res.paused) return yield* stop(`not resumed: ${res.refused.slice(0, 140)}`);
     return { resumed: true };
   }),
 );
@@ -259,15 +269,15 @@ const shepherdRepair = workflow(
   }),
 );
 
-// ---------------- Re-verify after an automated repair ----------------
+// ---------------- Independent review (review-loop rules, one round per run) ----------------
 
-const shepherdVerify = workflow(
-  "frame-shepherd-verify",
+const shepherdReview = workflow(
+  "frame-shepherd-review",
   { version: 1, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
   Effect.fn(function* (payload) {
     if (payload.prUrl) yield* subject(payload.prUrl);
-    yield* title(`Shepherd re-verify #${payload.prNumber} @ ${payload.headSha.slice(0, 10)}`);
-    yield* tags(["frame-shepherd", "verify", `pr-${payload.prNumber}`]);
+    yield* title(`Shepherd review #${payload.prNumber} @ ${payload.headSha.slice(0, 10)}`);
+    yield* tags(["frame-shepherd", "review", `pr-${payload.prNumber}`]);
 
     const brief = yield* step("read-brief", { returns: Schema.String }, Effect.sync(() => readFileSync(payload.promptPath, "utf8")));
     const guard = yield* guardStep(payload);
@@ -277,14 +287,15 @@ const shepherdVerify = workflow(
         { returns: Schema.Void },
         runShepherd(["complete-run", "--run", payload.runId, "--status", "cancelled", "--verdict", "HELD", "--reason", guard.reason]).pipe(Effect.asVoid),
       );
-      return yield* stop(`verify skipped: ${guard.reason.slice(0, 140)}`);
+      return yield* stop(`review skipped: ${guard.reason.slice(0, 140)}`);
     }
 
-    const { res, providerFailure } = yield* runAgent("verify", payload, {
-      title: `Shepherd re-verify #${payload.prNumber}: ${payload.prTitle.slice(0, 56)}`,
+    // A fresh thread on every call, so the reviewer never shares a thread with the author or a repair.
+    const { res, providerFailure } = yield* runAgent("review", payload, {
+      title: `Shepherd review #${payload.prNumber}: ${payload.prTitle.slice(0, 56)}`,
       brief,
       timeout: "40 minutes",
-      returns: VerifyOutput,
+      returns: ReviewOutput,
     });
     if (res.outcome === "failed") {
       yield* step(
@@ -295,7 +306,7 @@ const shepherdVerify = workflow(
           ...(providerFailure ? ["--provider-failure"] : []),
         ]).pipe(Effect.asVoid),
       );
-      return yield* stop(`verify failed: ${res.reason.slice(0, 140)}`);
+      return yield* stop(`review failed: ${res.reason.slice(0, 140)}`);
     }
     const out = res.value;
     // The controller, not the agent, posts frame-control/verified, and only for the head the agent inspected.
@@ -305,7 +316,7 @@ const shepherdVerify = workflow(
       Effect.gen(function* () {
         yield* runShepherd(["record-provider-success"]).pipe(Effect.ignore);
         const r = yield* runShepherd<{ ok?: boolean; refused?: string; status?: string }>(
-          ["record-verdict", "--pr", String(payload.prNumber), "--json", "-", "--source", "shepherd-verify"],
+          ["record-verdict", "--pr", String(payload.prNumber), "--json", "-", "--source", "shepherd-review"],
           60_000,
           JSON.stringify({
             headSha: out.inspectedSha,
@@ -313,18 +324,19 @@ const shepherdVerify = workflow(
             rounds: 1,
             models: [payload.model],
             openFindings: out.verdict === "APPROVED" ? out.openFindings : Math.max(1, out.openFindings),
+            findings: out.findings,
             summary: out.summary,
           }),
         );
         const ok = r.ok !== false;
         yield* runShepherd([
-          "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed", "--verdict", out.verdict,
+          "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed", "--verdict", ok ? out.verdict : "HELD",
           "--thread-id", res.thread.threadId, "--reason", (ok ? out.summary : `record-verdict refused: ${r.refused}`).slice(0, 300),
         ]);
         return { ok, detail: String(r.refused ?? r.status ?? "") };
       }),
     );
-    yield* title(`Shepherd re-verify #${payload.prNumber} (${out.verdict}): ${recorded.detail.slice(0, 100)}`);
+    yield* title(`Shepherd review #${payload.prNumber} (${out.verdict}): ${recorded.detail.slice(0, 100)}`);
     return out;
   }),
 );
@@ -406,7 +418,7 @@ const shepherdDispatch = workflow(
         { returns: Schema.Void },
         start(
           shepherdPauseNotice,
-          { reason: plan.pause_reason || "paused", detectedAt: plan.tick_at },
+          { reason: plan.pause_reason || "paused", detectedAt: plan.tick_at, pauseKey: plan.pause_key },
           { key: `frame-shepherd-pause:${plan.pause_key || "manual"}` },
         ).pipe(Effect.asVoid),
       );
@@ -429,8 +441,12 @@ const shepherdDispatch = workflow(
             done.push(`cancel:${act.run_id}`);
             continue;
           }
-          const target = act.action === "dispatch_repair" ? shepherdRepair : act.action === "dispatch_verify" ? shepherdVerify : null;
-          if (!target) continue;
+          const target = act.action === "dispatch_repair" ? shepherdRepair : act.action === "dispatch_review" ? shepherdReview : null;
+          if (!target) {
+            // e.g. dispatch_fix before the stage-4 workflow exists: release the reservation, start nothing.
+            yield* runShepherd(["complete-run", "--run", act.run_id, "--status", "cancelled", "--verdict", "HELD", "--reason", `no workflow for ${act.action}`]).pipe(Effect.ignore);
+            continue;
+          }
           // A person may have stepped in since the tick planned this; never start it then.
           const guard = yield* runShepherd<{ held?: boolean; reason?: string }>(["guard", "--pr", String(act.pr_number), "--head", act.head_sha]).pipe(
             Effect.catch((err) => Effect.succeed({ held: true, reason: `guard_unavailable: ${String(err)}` })),
@@ -468,4 +484,4 @@ const shepherdDispatch = workflow(
   }),
 );
 
-export default [shepherdDispatch, shepherdRepair, shepherdVerify, shepherdPauseNotice];
+export default [shepherdDispatch, shepherdRepair, shepherdReview, shepherdPauseNotice];

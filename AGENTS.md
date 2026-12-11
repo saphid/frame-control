@@ -12,7 +12,7 @@ From another authorized fleet host use SSH to lxso2 and the same command. Do not
 
 # Pull requests and the PR shepherd
 
-Open the PR and stop: do not wait on CI. The PR shepherd on lxso2 reads the checks every 2 minutes, starts a short repair run if they fail, and tells the PM when the PR is ready to land. It never merges by itself. After your `review-loop` approves the final head, record the verdict so the shepherd can see it (see `docs/pr-shepherd.md`):
+Open the PR and stop: do not wait on CI. The PR shepherd on lxso2 reads the checks every 2 minutes. When they fail, it starts a short repair run. When they pass, it starts an independent Opus 5.5 review of the head, then tells the PM the PR is ready to land. It never merges by itself. If your own `review-loop` already approved the final head, record that verdict, and the shepherd skips its review (see `docs/pr-shepherd.md`):
 
 ```sh
 echo '{"headSha":"<full head SHA>","verdict":"APPROVED","rounds":3,"models":["claude-opus-5-5"],"openFindings":0,"summary":"<one line>"}' \

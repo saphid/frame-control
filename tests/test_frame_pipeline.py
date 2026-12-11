@@ -1,9 +1,12 @@
 """PR shepherd controller (automation/frame_pipeline.py) decisions, driven through a fake gh and t3."""
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,13 +46,15 @@ class ShepherdTest(unittest.TestCase):
         self.save()
         prompts = self.tmp / "prompts"
         prompts.mkdir()
-        for kind in ("repair", "verify"):
-            (prompts / f"{kind}.md").write_text(f"{kind} #{{pr_number}} @ {{head_sha}} attempt {{attempt}}", encoding="utf-8")
+        (prompts / "repair.md").write_text("repair #{pr_number} @ {head_sha} attempt {attempt}\n{findings}", encoding="utf-8")
+        (prompts / "review.md").write_text("review #{pr_number} @ {head_sha} round {round}", encoding="utf-8")
         cfg = fp.load_config(None)
         cfg.update({"state_dir": str(self.tmp / "state"), "prompts_dir": str(prompts),
                     "gh_cmd": [sys.executable, FAKE, "gh", str(self.state)],
                     "t3_cmd": [sys.executable, FAKE, "t3", str(self.t3log)], "controller_path": "/x/frame_pipeline.py"})
-        cfg["limits"] = {**cfg["limits"], "repair_grace_minutes": 0}
+        cfg["limits"] = {**cfg["limits"], "repair_grace_minutes": 0, "review_grace_minutes": 0}
+        cfg["release"] = {**cfg["release"], "handoff_cmd": [sys.executable, "-c",
+                          f"open({str(self.tmp / 'handoff.log')!r}, 'a').write('qualify\\n')"]}
         self.sh = fp.Shepherd(cfg)
 
     def tearDown(self):
@@ -105,7 +110,7 @@ class ShepherdTest(unittest.TestCase):
         act = plan["actions"][0]
         self.assertEqual((act["model"], act["provider"], act["head_sha"]), ("claude-opus-5-5", "claudeAgent", SHA_A))
         self.assertIn("ci_failed: checks", act["reason"])
-        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"repair #902 @ {SHA_A} attempt 1")
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"repair #902 @ {SHA_A} attempt 1\n(none)")
         self.sh.record_dispatch(act["run_id"], "wf-1")
         plan2 = self.tick()
         self.assertEqual(self.decision(plan2, 902), "run_active")
@@ -169,8 +174,8 @@ class ShepherdTest(unittest.TestCase):
         self.add_pr(906, SHA_B, GREEN, verified=True)
         self.tick()
         self.assertEqual(len(self.messages()), 2)
-        self.assertIn("#905", self.messages()[1])
-        self.assertIn("#906", self.messages()[1])
+        self.assertIn("Ready to land: #906 (bbbbbbbbbbbb)", self.messages()[1])
+        self.assertNotIn("#905", self.messages()[1])  # never announced twice for the same head
         self.assertEqual(self.merge_calls(), [])  # ask-to-land: never merges by itself
 
     def test_failed_send_is_retried_next_tick(self):
@@ -181,11 +186,19 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(self.tick()["notified"], [905])
         self.assertEqual(len(self.messages()), 1)
 
-    def test_green_without_verdict_waits(self):
+    def test_green_without_verdict_waits_for_the_worker_then_starts_a_review(self):
+        self.sh.cfg["limits"]["review_grace_minutes"] = 10
         self.add_pr(907, SHA_A, GREEN)
         plan = self.tick()
         self.assertEqual(self.decision(plan, 907), "awaiting_verdict")
+        self.assertEqual(plan["actions"], [])
         self.assertEqual(self.messages(), [])
+        self.sh.cfg["limits"]["review_grace_minutes"] = 0  # the grace time has passed
+        plan = self.tick()
+        self.assertEqual(self.decision(plan, 907), "review")
+        act = plan["actions"][0]
+        self.assertEqual((act["action"], act["model"], act["head_sha"]), ("dispatch_review", "claude-opus-5-5", SHA_A))
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"review #907 @ {SHA_A} round 1")
 
     def test_hold_label_keeps_automation_away(self):
         self.add_pr(908, SHA_A, FAILED, labels=["hold"])
@@ -269,7 +282,7 @@ class ShepherdTest(unittest.TestCase):
         plan = self.tick()
         self.assertEqual(sorted(d["decision"] for d in plan["decisions"].values()), ["queued", "repair"])
 
-    # ---- verdicts and re-verify ----
+    # ---- verdicts and the independent review lane ----
     def verdict(self, head, verdict="APPROVED", **kw):
         return {"headSha": head, "verdict": verdict, "rounds": 3, "models": ["claude-opus-5-5"], "openFindings": 0,
                 "summary": "ok", **kw}
@@ -285,60 +298,143 @@ class ShepherdTest(unittest.TestCase):
             with self.assertRaises(fp.Refused):
                 self.sh.record_verdict(920, bad)
 
-    def test_repair_push_then_reverify_then_ready(self):
+    def finish_review(self, plan, num, head, verdict, findings=()):
+        act = plan["actions"][0]
+        self.assertEqual(act["action"], "dispatch_review")
+        self.sh.record_dispatch(act["run_id"], "wf-r")
+        self.sh.record_verdict(num, self.verdict(head, verdict, rounds=1, openFindings=len(findings), findings=list(findings)),
+                               source="shepherd-review")
+        self.sh.complete_run(act["run_id"], "completed", verdict)
+
+    def test_review_findings_go_to_a_repair_then_a_new_round_then_ready(self):
         self.add_pr(921, SHA_A, GREEN)
-        self.sh.record_verdict(921, self.verdict(SHA_A))
-        self.add_pr(921, SHA_B, FAILED)  # the worker pushed again and CI failed
         plan = self.tick()
-        self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "PUSHED", "fixed; checks pending on new head", SHA_C)
+        self.finish_review(plan, 921, SHA_A, "CHANGES_REQUESTED", ["python3 repro.py printed 3, intent needs 2"])
+        plan = self.tick()
+        self.assertEqual(self.decision(plan, 921), "repair")
+        act = plan["actions"][0]
+        self.assertEqual(act["reason"], "review_findings")
+        self.assertIn("python3 repro.py printed 3", Path(act["prompt_path"]).read_text(encoding="utf-8"))
+        self.sh.complete_run(act["run_id"], "completed", "PUSHED", "fixed; checks pending on new head", SHA_C)
         self.add_pr(921, SHA_C, PENDING)
         self.assertEqual(self.decision(self.tick(), 921), "pending")
+        self.sh.cfg["limits"]["review_grace_minutes"] = 60  # no worker grace on a head our own repair pushed
         self.add_pr(921, SHA_C, GREEN)
         plan = self.tick()
-        self.assertEqual(self.decision(plan, 921), "verify")
-        act = plan["actions"][0]
-        self.assertEqual(act["action"], "dispatch_verify")
-        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"verify #921 @ {SHA_C} attempt 1")
-        self.sh.record_verdict(921, self.verdict(SHA_C, rounds=1), source="shepherd-verify")
-        self.sh.complete_run(act["run_id"], "completed", "APPROVED")
+        self.assertEqual(self.decision(plan, 921), "review")
+        self.assertTrue(Path(plan["actions"][0]["prompt_path"]).read_text(encoding="utf-8").endswith("round 2"))
+        self.finish_review(plan, 921, SHA_C, "APPROVED")
         self.assertEqual(self.decision(self.tick(), 921), "ready")
+        self.assertEqual(self.sh.status()["prs"][0]["repairs"], 0)  # review fixes don't use CI repair attempts
 
-    def test_reverify_rejection_stops_and_asks(self):
-        self.add_pr(922, SHA_A, FAILED)
+    def test_three_review_rounds_with_open_findings_stop_and_ask(self):
+        heads = [SHA_A, SHA_B, SHA_C]
+        self.add_pr(922, heads[0], GREEN)
+        for i, head in enumerate(heads):
+            plan = self.tick()
+            self.assertEqual(self.decision(plan, 922), "review", i)
+            self.finish_review(plan, 922, head, "CHANGES_REQUESTED", ["cmd failed"])
+            if i < 2:
+                plan = self.tick()
+                self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "PUSHED", "fixed", heads[i + 1])
+                self.add_pr(922, heads[i + 1], GREEN)
         plan = self.tick()
-        self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "PUSHED", "fixed", SHA_C)
-        self.add_pr(922, SHA_C, GREEN)
-        plan = self.tick()
-        self.sh.record_verdict(922, self.verdict(SHA_C, "CHANGES_REQUESTED", openFindings=1))
-        self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "CHANGES_REQUESTED")
-        self.assertEqual(self.decision(self.tick(), 922), "stop_ask")
-        self.tick()
+        self.assertEqual(self.decision(plan, 922), "stop_ask")
+        self.assertEqual(plan["actions"], [])
+        self.assertEqual(self.decision(self.tick(), 922), "stopped")
         self.assertEqual(len([m for m in self.messages() if "needs a person" in m]), 1)
+
+    def test_review_without_verdict_stops_and_asks(self):
+        self.add_pr(923, SHA_A, GREEN)
+        plan = self.tick()
+        self.sh.complete_run(plan["actions"][0]["run_id"], "failed", reason="agent gave up")
+        self.assertEqual(self.decision(self.tick(), 923), "stop_ask")
+
+    def test_new_push_invalidates_the_verdict(self):
+        self.add_pr(924, SHA_A, GREEN, verified=True)
+        self.assertEqual(self.decision(self.tick(), 924), "ready")
+        self.add_pr(924, SHA_B, GREEN)
+        self.assertEqual(self.decision(self.tick(), 924), "review")
+        with self.assertRaises(fp.Refused):
+            self.sh.land(924, SHA_A)
+
+    # ---- release tags ----
+    def release_run(self, run_id, tag, status="completed", conclusion="success"):
+        return {"id": run_id, "run_attempt": 1, "head_branch": tag, "head_sha": "9" * 40, "status": status,
+                "conclusion": conclusion, "html_url": f"https://github.com/{REPO}/actions/runs/{run_id}"}
+
+    def handoffs(self):
+        p = self.tmp / "handoff.log"
+        return p.read_text(encoding="utf-8").count("qualify") if p.exists() else 0
+
+    def test_release_tag_ci_hands_off_to_the_qualifier_once(self):
+        self.load()
+        self.gh_state["release_runs"] = [self.release_run(1, "v0.9.0"), self.release_run(2, "main-branch-build")]
+        self.save()
+        self.assertEqual(self.tick()["releases"], {"v0.9.0": "baseline"})  # built before the shepherd started
+        self.load()
+        self.gh_state["release_runs"].insert(0, self.release_run(3, "v0.9.1", status="in_progress"))
+        self.save()
+        self.assertEqual(self.tick()["releases"]["v0.9.1"], "ci_running")
+        self.assertEqual(self.handoffs(), 0)
+        self.load()
+        self.gh_state["release_runs"][0] = self.release_run(3, "v0.9.1")
+        self.save()
+        self.assertEqual(self.tick()["releases"]["v0.9.1"], "handed_off")
+        self.tick()
+        self.assertEqual(self.handoffs(), 1)
+
+    def test_failed_release_tag_ci_tells_the_pm_once(self):
+        self.tick()
+        self.load()
+        self.gh_state["release_runs"] = [self.release_run(4, "v1.0.0", conclusion="failure")]
+        self.save()
+        self.tick()
+        self.tick()
+        self.assertEqual(self.handoffs(), 0)
+        self.assertEqual(len([m for m in self.messages() if "Release tag v1.0.0" in m]), 1)
+
+    def test_fix_lane_is_off(self):
+        self.load()
+        self.gh_state["issues"] = [{"number": 77, "title": "bug", "labels": [{"name": "agent:fix"}, {"name": "route:app"}]}]
+        self.save()
+        self.assertEqual(self.tick()["actions"], [])
+        self.assertFalse(any(c[1].startswith(f"repos/{REPO}/issues") for c in self.load()["calls"] if c[0] == "api"))
 
     # ---- auto-pause ----
     def test_red_main_after_automated_merge_pauses(self):
-        self.add_pr(923, SHA_A, GREEN, verified=True)
-        self.sh.land(923, SHA_A)
+        self.add_pr(925, SHA_A, GREEN, verified=True)
+        self.sh.land(925, SHA_A)
         self.load()
         self.gh_state["checks"]["m" * 40] = [run("checks", conclusion="failure")]
         self.save()
         plan = self.tick()
         self.assertTrue(plan["paused"])
-        self.assertIn("main is red after the automated merge of #923", plan["pause_reason"])
+        self.assertIn("main is red after the automated merge of #925", plan["pause_reason"])
+        self.tick()
         self.assertEqual(len([m for m in self.messages() if "paused" in m]), 1)
 
-    def test_revert_of_automated_merge_pauses(self):
-        self.add_pr(924, SHA_A, GREEN, verified=True)
+    def land_and_revert(self, num, fail_compare=0):
+        self.add_pr(num, SHA_A, GREEN, verified=True)
         self.tick()
-        self.sh.land(924, SHA_A)
+        self.sh.land(num, SHA_A)
         self.load()
         self.gh_state["checks"]["m" * 40] = GREEN
         self.gh_state["main_sha"] = "e" * 40
-        self.gh_state["compare"] = [{"sha": "e" * 40, "commit": {"message": 'Revert "feat: x (#924)"\n\nThis reverts commit ' + "m" * 40 + "."}}]
+        self.gh_state["fail_compare"] = fail_compare
+        self.gh_state["compare"] = [{"sha": "e" * 40, "commit": {"message": f'Revert "feat: x (#{num})"\n\nThis reverts commit ' + "m" * 40 + "."}}]
         self.save()
+
+    def test_revert_of_automated_merge_pauses(self):
+        self.land_and_revert(926)
         plan = self.tick()
         self.assertTrue(plan["paused"])
         self.assertIn("reverts", plan["pause_reason"])
+
+    def test_revert_seen_after_a_failed_compare(self):  # review finding: the range was skipped for good
+        self.land_and_revert(927, fail_compare=1)
+        self.assertFalse(self.tick()["paused"])
+        self.assertTrue(self.tick()["paused"])
 
     def test_repeated_repair_failures_across_prs_pause(self):
         for i, sha in enumerate((SHA_A, SHA_B)):
@@ -348,6 +444,82 @@ class ShepherdTest(unittest.TestCase):
             for act in plan["actions"]:
                 self.sh.complete_run(act["run_id"], "failed", "FAILED", "no")
         self.assertTrue(self.sh.status()["paused"])
+
+    def test_guard_refusals_spend_no_attempt_and_never_pause(self):  # review finding
+        for i, sha in enumerate((SHA_A, SHA_B)):
+            self.add_pr(932 + i, sha, FAILED)
+        for _ in range(3):
+            for act in self.tick()["actions"]:
+                self.sh.complete_run(act["run_id"], "completed", "NO_ACTION", "guarded-push refused: 'hold' label")
+        st = self.sh.status()
+        self.assertFalse(st["paused"])
+        self.assertEqual(st["repair_failure_streak"], 0)
+        self.assertEqual([p["repairs"] for p in st["prs"]], [0, 0])
+
+    def test_deadline_cancel_spends_the_attempt(self):  # review finding: repairs never stopped
+        self.add_pr(934, SHA_A, FAILED)
+        for _ in range(3):
+            plan = self.tick()
+            self.assertEqual(self.decision(plan, 934), "repair")
+            run_id = plan["actions"][-1]["run_id"]
+            self.sh.complete_run(run_id, "cancelled", reason="workflow_cancelled:deadline_exceeded")
+        self.assertEqual(self.decision(self.tick(), 934), "stop_ask")
+
+    def test_deadline_plans_a_cancel(self):
+        self.add_pr(935, SHA_A, FAILED)
+        run_id = self.tick()["actions"][0]["run_id"]
+        self.sh.cfg["limits"]["run_deadline_minutes"] = -1
+        acts = [a for a in self.tick()["actions"] if a["action"] == "cancel_run"]
+        self.assertEqual([(a["run_id"], a["reason"]) for a in acts], [(run_id, "deadline_exceeded")])
+
+    def test_refund_during_a_tick_is_not_lost(self):  # review finding: the tick wrote back stale values
+        self.add_pr(936, SHA_A, FAILED)
+        run_id = self.tick()["actions"][0]["run_id"]
+        self.sh.record_dispatch(run_id, "wf-1")
+        real, flag, wrapper = self.sh.gh_cmd, self.tmp / "race.done", self.tmp / "race.py"
+        wrapper.write_text(
+            "import json, os, subprocess, sys\n"
+            f"sys.path.insert(0, {str(ROOT / 'automation')!r})\n"
+            "import frame_pipeline as fp\n"
+            f"if any('/check-runs' in a for a in sys.argv[1:]) and not os.path.exists({str(flag)!r}):\n"
+            f"    open({str(flag)!r}, 'w').close()\n"
+            f"    fp.Shepherd(json.loads({json.dumps(self.sh.cfg)!r})).complete_run({run_id!r}, 'failed', reason='usage limit reached', provider_failure=True)\n"
+            f"sys.exit(subprocess.call({real!r} + sys.argv[1:]))\n", encoding="utf-8")
+        self.sh.gh_cmd = [sys.executable, str(wrapper)]
+        self.sh.cfg["limits"]["max_concurrent_runs"] = 0
+        self.tick()
+        self.sh.gh_cmd = real
+        self.assertTrue(flag.exists())
+        self.assertEqual(self.sh.status()["prs"][0]["repairs"], 0)
+
+    def test_stale_pause_answer_does_not_clear_a_newer_pause(self):  # review finding
+        self.sh.manual_pause("first")
+        first_key = self.tick()["pause_key"]
+        self.sh.resume()
+        self.add_pr(937, SHA_A, GREEN, verified=True)
+        self.tick()
+        self.sh.land(937, SHA_A)
+        self.load()
+        self.gh_state["checks"]["m" * 40] = [run("checks", conclusion="failure")]
+        self.save()
+        second_key = self.tick()["pause_key"]
+        self.assertNotEqual(first_key, second_key)
+        self.assertTrue(self.sh.resume(first_key)["paused"])
+        self.assertTrue(self.sh.status()["paused"])
+        self.assertFalse(self.sh.resume(second_key)["paused"])
+
+    def test_stop_message_is_retried_after_a_failed_send(self):  # review finding
+        self.add_pr(938, SHA_A, FAILED)
+        for _ in range(3):
+            plan = self.tick()
+            self.sh.complete_run(plan["actions"][0]["run_id"], "failed", "FAILED", "no")
+        self.sh.cfg["t3_cmd"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        self.tick()
+        self.sh.cfg["t3_cmd"] = [sys.executable, FAKE, "t3", str(self.t3log)]
+        self.tick()
+        self.tick()
+        self.assertEqual(len([m for m in self.messages() if "needs a person" in m]), 1)
+        self.assertEqual(self.decision(self.tick(), 938), "stopped")
 
     def test_github_outage_blocks_without_crashing(self):
         self.load()
@@ -359,14 +531,45 @@ class ShepherdTest(unittest.TestCase):
 
     # ---- guarded push ----
     def test_guarded_push_refuses_if_head_moved_or_held(self):
-        self.add_pr(925, SHA_B, FAILED)
-        out = self.sh.guarded_push(925, str(self.tmp), "feat/925", SHA_A)
+        self.add_pr(939, SHA_B, FAILED)
+        out = self.sh.guarded_push(939, str(self.tmp), "feat/939", SHA_A)
         self.assertFalse(out["pushed"])
         self.assertIn("head_moved", out["refused"])
-        self.assertFalse(self.sh.guarded_push(925, str(self.tmp), "main", SHA_B)["pushed"])
-        self.assertFalse(self.sh.guarded_push(925, str(self.tmp), "feat/925", "abc")["pushed"])
-        self.add_pr(925, SHA_B, FAILED, labels=["hold"])
-        self.assertIn("hold", self.sh.guarded_push(925, str(self.tmp), "feat/925", SHA_B)["refused"])
+        self.assertFalse(self.sh.guarded_push(939, str(self.tmp), "main", SHA_B)["pushed"])
+        self.assertFalse(self.sh.guarded_push(939, str(self.tmp), "feat/939", "abc")["pushed"])
+        self.add_pr(939, SHA_B, FAILED, labels=["hold"])
+        self.assertIn("hold", self.sh.guarded_push(939, str(self.tmp), "feat/939", SHA_B)["refused"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_guarded_push_never_drops_the_branch_history(self):  # review finding
+        def git(*a, cwd=None):
+            return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+        bare, wt = self.tmp / "remote.git", self.tmp / "wt"
+        git("init", "--bare", "-q", str(bare))
+        git("init", "-q", str(wt))
+        for k, v in (("user.name", "t"), ("user.email", "t@t")):
+            git("config", k, v, cwd=wt)
+        (wt / "f").write_text("worker\n")
+        git("add", "f", cwd=wt)
+        git("commit", "-qm", "worker", cwd=wt)
+        expected = git("rev-parse", "HEAD", cwd=wt)
+        git("push", "-q", str(bare), "HEAD:refs/heads/feat/940", cwd=wt)
+        self.add_pr(940, expected, FAILED)
+        env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{bare}.insteadOf",
+               "GIT_CONFIG_VALUE_0": f"https://github.com/{REPO}.git"}
+        with unittest.mock.patch.dict(os.environ, env):
+            git("checkout", "-q", "--orphan", "other", cwd=wt)
+            (wt / "f").write_text("unrelated\n")
+            git("commit", "-qam", "unrelated", cwd=wt)
+            out = self.sh.guarded_push(940, str(wt), "feat/940", expected)
+            self.assertFalse(out["pushed"])
+            self.assertIn("does not contain the expected head", out["refused"])
+            git("checkout", "-q", "-B", "fix", expected, cwd=wt)
+            (wt / "f").write_text("fixed\n")
+            git("commit", "-qam", "fix", cwd=wt)
+            out = self.sh.guarded_push(940, str(wt), "feat/940", expected)
+        self.assertTrue(out["pushed"], out)
+        self.assertEqual(git("rev-parse", "feat/940", cwd=bare), out["head_sha"])
 
 
 class PureLogicTest(unittest.TestCase):

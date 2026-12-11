@@ -6,7 +6,9 @@ TITLE: {pr_title}
 BRANCH: {branch}
 HEAD THIS RUN WAS STARTED FOR: {head_sha}
 TRIGGER: {reason}
-ATTEMPT: {attempt} of {max_attempts}
+CI REPAIR ATTEMPTS USED: {attempt} of {max_attempts}
+REVIEW FINDINGS TO FIX (only when TRIGGER is review_findings):
+{findings}
 
 RULES (all of them, always):
 - NEVER call `watch_pull_request`, sleep, poll, or wait for checks. Push and end.
@@ -29,6 +31,7 @@ STEPS
 3. Find the cause.
    - CI failed: read the failed logs with `ci_logs` (repository `{repo}`, number {pr_number}) or `gh run view <run-id> -R {repo} --log-failed`. Reproduce the failing step locally first (the commands are in `.github/workflows/`; most Python checks are `python3 -m unittest discover -s tests`, app checks are `node --test app/test/*.test.js`).
    - If every failure is a cancelled run or a clear runner/infrastructure flake (no code error in the log), rerun the failed jobs with `ci_rerun` or `gh run rerun <run-id> -R {repo} --failed`, change nothing, and submit `verdict: "RERUN"`.
+   - TRIGGER `review_findings`: an independent reviewer proved each finding above with a command. Rerun each command first and confirm it fails. Fix every one, then rerun each command and show it passes. Do not argue with a finding whose command you saw fail.
    - Merge conflict with `{base_branch}`: `git merge origin/{base_branch}` (this repo uses merge commits; do not rebase), and resolve every conflict faithfully, keeping both the PR's change and main's.
 
 4. Fix and prove. Make the smallest fix at the root cause. Run the failing check, and the tests for every file you touched, twice. Both runs must pass. Commit with a short message that says what CI failure or conflict it fixes.
