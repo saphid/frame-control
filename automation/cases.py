@@ -90,26 +90,45 @@ PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bm
              ('Android', r'\bandroid phone\b|\bandroid app\b'), ('SteamOS', r'\bsteam ?os\b|\bsteam deck\b'))
 
 
-APP_MAJORS = (0, 1)   # Frame Control is 0.x; other products in reports (macOS, Node, SteamOS...) are not
+APP_MAJORS = (0, 1)   # Frame Control is 0.x; macOS, Node, SteamOS, Electron... are not
+APP_NAME = r'(?:frame[ -]?control|\bfc\b)'
+# Words that may stand right before a version number that belongs to Frame Control. A number
+# after any other word ("WiVRn 0.22.1", "Steam Link 1.3.9", "runtime 1.0.34") is someone else's.
+NEUTRAL = {'', 'on', 'is', 'am', 'using', 'running', 'with', 'version', 'ver', 'v', 'app', 'release', 'at', 'of'}
+
+
+def _prev_word(text, pos):
+    m = re.search(r'([A-Za-z]+)\W*$', text[max(0, pos - 30):pos])
+    return m.group(1).lower() if m else ''
 
 
 def extract_version(text):
-    """The Frame Control version a report names, or ''.
+    """The Frame Control version a report names, or ''. A wrong version is worse than none:
+    it hides the releases the reporter is missing from the already-fixed check.
 
-    In order: a number labelled "Frame Control" (any form); the target of "updated ... to X";
-    a number labelled "app version" or "version"; then the first bare number. Unlabelled
-    numbers count only when they look like a Frame Control version (major 0 or 1), which
-    keeps out "macOS Sequoia 15.1.1", "Node.js v20.11.1", "SteamVR 2.8.3" and the like."""
+    In order: a number labelled "Frame Control" (or "frame-control", "FC"), optionally with
+    "app"/"version" between; "updated (Frame Control|the app|it) [from X] to Y"; then a bare
+    number with major 0 or 1 whose preceding word is neutral ("on", "version", "(I am on X)")."""
     text = text or ''
-    m = re.search(r'frame ?control\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?' + VERSION.pattern, text, re.I)
+    m = re.search(APP_NAME + r'\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?(?:is\W{1,3}|on\W{1,3})?' + VERSION.pattern,
+                  text, re.I)
     if m:
         return m.group(1)
-    patterns = (r'\b(?:updat|upgrad)\w*\b[^\n]{0,40}?\bto\W{0,3}', r'\bapp(?:lication)? version\W{0,3}',
-                r'\bversion\W{0,3}', '')
-    for label in patterns:
-        for m in re.finditer(label + VERSION.pattern, text, re.I):
-            if version_key(m.group(1))[:1] in [(v,) for v in APP_MAJORS]:
-                return m.group(1)
+    m = re.search(r'\b(?:updat|upgrad)\w*\s+(?:(?:' + APP_NAME + r'|the app|it|app)\s+)?(?:from\s+v?[\d.]+\s+)?to\s+'
+                  + VERSION.pattern, text, re.I)
+    if m:
+        return m.group(1)
+    for m in VERSION.finditer(text):
+        if version_key(m.group(1))[:1] not in [(v,) for v in APP_MAJORS]:
+            continue
+        word = _prev_word(text, m.start())
+        if word in ('version', 'ver', 'v'):   # whose version? "SteamVR version 1.2.3" is not ours
+            before = re.search(r'([A-Za-z]+)\W*' + word + r'\W*$', text[max(0, m.start() - 40):m.start()], re.I)
+            word = before.group(1).lower() if before else ''
+            if word in ('the', 'my', 'current', 'latest', 'newest'):
+                word = ''
+        if word in NEUTRAL:
+            return m.group(1)
     return ''
 
 
@@ -221,10 +240,21 @@ class Store:
         self.db = sqlite3.connect(path, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._migrate()
         os.chmod(path, 0o600)
 
     def close(self):
         self.db.close()
+
+    ADDED_COLUMNS = {'public_title': "TEXT NOT NULL DEFAULT ''", 'reported_hash': "TEXT NOT NULL DEFAULT ''"}
+
+    def _migrate(self):
+        """Add columns that later versions introduced to a store an earlier version created."""
+        have = {r['name'] for r in self.db.execute('PRAGMA table_info(cases)')}
+        for name, decl in self.ADDED_COLUMNS.items():
+            if name not in have:
+                self.db.execute(f'ALTER TABLE cases ADD COLUMN {name} {decl}')
+        self.db.commit()
 
     def scratch_copy(self):
         """An in-memory copy for a dry run: it triages and plans, and nothing is kept."""
@@ -365,6 +395,8 @@ class Store:
         if self.get(child) is None or parent is None or parent == child:
             raise ValueError('unknown case or a merge into itself')
         self.update(child, status='duplicate', parent=parent)
+        # The PM hears about the merge, even when the child's own verdict was reported before.
+        self.db.execute("UPDATE cases SET reported_hash='' WHERE id=?", (child,))
         self._touch(parent, int(time.time()))
         self.db.commit()
         return parent
@@ -390,8 +422,8 @@ class Store:
         """Labels triage itself put on this case's issue (so they are not mistaken for a
         maintainer's hold)."""
         out = set()
-        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind='label' ORDER BY at, rowid",
-                                 (cid,)):
+        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind IN ('label','create-labels') "
+                                 "ORDER BY at, rowid", (cid,)):
             for x in filter(None, r['detail'].split(',')):
                 if x.startswith('-'):
                     out.discard(x[1:])   # once triage took it off, a later one is a person's

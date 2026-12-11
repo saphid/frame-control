@@ -284,7 +284,9 @@ class Triage:
     def run_pending(self):
         outage = False
         for case in self.store.pending():
-            if case['parent']:
+            case = self.store.get(case['id'])   # an earlier case this run may have merged or absorbed it
+            if case['parent'] or case['status'] in ('closed', 'duplicate', 'held') or \
+                    case['triaged_hash'] == case['content_hash']:
                 continue
             try:
                 if not outage or not self.needs_model(case):
@@ -404,8 +406,12 @@ class Triage:
         if public_source and dup_case:
             root = self.store.get(dup_case)
             if root['privacy'] == 'private' and not root['issue']:
-                # The reporter's own public issue becomes the case's issue; nothing new is opened.
-                absorb, dup_case, dup = dup_case, None, ''
+                # A public issue never merges into a private case that has no issue: either it
+                # absorbs the case (when it stays in a working lane, decided below) or keeps its
+                # own verdict. The reporter's own issue then carries the labels.
+                if a['kind'] in ('bug', 'idea') and a['in_scope']:
+                    absorb = dup_case
+                dup_case, dup = None, ''
         if a['kind'] == 'security':
             d.update(status='pm-review', severity='critical', note='security: PM only, never public', draft='')
         elif a['kind'] == 'noise' or not a['in_scope']:
@@ -435,8 +441,8 @@ class Triage:
         held_by = sorted(self.maintainer_holds(case))
         if public_source and d['status'] == 'actionable' and held_by:
             d.update(status='pm-review', note=f"maintainer label {', '.join(held_by)}: left for the PM")
-        if absorb:
-            d['absorb'] = absorb
+        if absorb and d['status'] in ('actionable', 'needs-info', 'published'):
+            d['absorb'] = absorb   # only into an issue that stays in a working lane
         if public_source:
             d['issue'] = case['extra']['number']
         elif case['issue'] and d['status'] == 'actionable':
@@ -451,37 +457,43 @@ class Triage:
 
     # -- output -------------------------------------------------------------
     def plan(self):
-        """GitHub writes for every case whose current triage asks for one and that is not done yet."""
+        """GitHub writes for every case whose current triage asks for one and that is not done yet.
+
+        Adds what the verdict asks for, and takes off the labels triage itself added once a
+        case leaves the fix lane (fixed, duplicate, closed, needs-info, PM review)."""
         plan = []
-        for c in self.store.cases("parent='' AND status IN ('actionable','needs-info','held') "
-                                  "AND triaged_hash=content_hash"):
+        open_labels = {i['number']: set(i['labels']) for i in self.issues}
+        for c in self.store.cases("triaged_hash=content_hash AND source<>'github-pr'"):
             public = c['source'] in ('github-issue', 'feedback-form')
             if c['status'] == 'held':
                 # Only the issue cap holds for approval, and only new private-source issues.
-                if public or not c['approved'] or not c['note'].startswith(CAP_NOTE):
-                    continue
-            labels = issue_labels(c)
-            if public:
-                have = set(c['extra'].get('labels', []))
-                if not c['issue'] or (self.maintainer_holds(c) and cases.AGENT_FIX in labels):
-                    continue
-                add = sorted(set(labels) - have)
-                # needs-info that triage itself added comes off once the evidence is there.
-                remove = sorted(have & self.store.labels_added(c['id']) & {'needs-info'} - set(labels))
-                if (add or remove) and not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
-                    plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
-                elif c['status'] == 'actionable':
-                    self.store.update(c['id'], status='published')
-            elif c['status'] in ('actionable', 'held') and not c['issue']:
-                plan.append({'case': c, 'kind': 'create', 'labels': labels})
-        # A public issue triage put in the fix lane and later found to be a duplicate leaves it.
-        for c in self.store.cases("status='duplicate' AND source IN ('github-issue','feedback-form') "
-                                  "AND triaged_hash=content_hash AND issue IS NOT NULL"):
-            have = set(c['extra'].get('labels', []))
-            if cases.AGENT_FIX in have & self.store.labels_added(c['id']) and \
-                    not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
-                plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': [],
-                             'remove': [cases.AGENT_FIX]})
+                if not public and not c['parent'] and c['approved'] and c['note'].startswith(CAP_NOTE):
+                    plan.append({'case': c, 'kind': 'create', 'labels': issue_labels(c)})
+                continue
+            if not public and not c['parent'] and c['status'] == 'actionable' and not c['issue']:
+                plan.append({'case': c, 'kind': 'create', 'labels': issue_labels(c)})
+                continue
+            if not c['issue']:
+                continue
+            # Labels now on the issue: the outsider's issue as read this run, or the open issue we opened.
+            have = set(c['extra'].get('labels', [])) if public else open_labels.get(c['issue'])
+            if have is None:
+                continue
+            in_lane = not c['parent'] and c['status'] in ('actionable', 'published')
+            want = issue_labels(c) if public and not c['parent'] and \
+                c['status'] in ('actionable', 'published', 'needs-info') else []
+            if cases.AGENT_FIX in want and self.maintainer_holds(c):
+                continue
+            own = self.store.labels_added(c['id'])
+            add = sorted(set(want) - have)
+            leaving = {'needs-info'} - set(want)
+            if not in_lane:
+                leaving |= {cases.AGENT_FIX}
+            remove = sorted(have & own & leaving)
+            if (add or remove) and not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
+                plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
+            elif public and c['status'] == 'actionable' and not add:
+                self.store.update(c['id'], status='published')
         return plan
 
     def guard(self, case, text):
@@ -537,6 +549,7 @@ class Triage:
             self.ensure_labels(p['labels'], existing)
             number = self.github.find_case_issue(c['id']) or self.github.create_issue(title, body, p['labels'])
             self.store.record_action(c['id'], 'create', str(number), title, c['triaged_hash'])
+            self.store.record_action(c['id'], 'create-labels', str(number), ','.join(p['labels']), c['triaged_hash'])
             self.store.update(c['id'], issue=number, status='published', approved=0)
             done.append(f"opened #{number} [{','.join(p['labels'])}] {title}")
         else:
@@ -632,7 +645,8 @@ def pm_message(store, triage, done, counts, errors, errors_before=None):
     groups = {}
     for c in fresh:
         groups.setdefault(c['status'], []).append(c)
-    order = ('needs-info', 'fixed-in-release', 'fixed-on-main', 'pm-review', 'duplicate', 'held', 'closed')
+    order = ('published', 'actionable', 'needs-info', 'fixed-in-release', 'fixed-on-main', 'pm-review', 'duplicate',
+             'held', 'closed')
     for status in order:
         items = groups.get(status, [])
         if not items:
@@ -645,7 +659,7 @@ def pm_message(store, triage, done, counts, errors, errors_before=None):
                 extra = f" fixed by {', '.join(c['fixed_by'])}"
             if c['parent']:
                 extra = f" → {c['parent']}"
-            elif c['issue'] and status == 'duplicate':
+            elif c['issue'] and status in ('duplicate', 'published'):
                 extra = f" → #{c['issue']}"
             if c['note']:
                 extra += f" — {c['note']}"

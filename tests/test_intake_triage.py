@@ -650,8 +650,8 @@ class Output(Base):
         judge = ScriptedJudge({'stalls too': {'duplicate_of': '#2'}, 'stalls here': {'duplicate_of': '#3'},
                                'upload stalls': {}})
         self.run_triage(gh, judge)
-        root = self.by_title('Upload stalls')
-        self.assertEqual(self.by_title('stalls here')['parent'], root['id'])
+        root = self.store.cases("source='github-issue' AND source_id='2'")[0]
+        self.assertEqual(self.store.root(self.by_title('stalls here')['id']), root['id'])
         self.assertEqual(self.store.total_reporters(root['id']), 3)
 
     def test_a_failed_github_write_is_reported_and_the_run_finishes(self):
@@ -752,6 +752,59 @@ class Output(Base):
             self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
         self.assertEqual(len(self.sent), 1)
 
+    def test_an_opened_issue_reaches_the_pm_after_a_failed_send(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        judge = ScriptedJudge({'transfer': {'title': 'Transfers drop', 'summary': 'Transfers drop.'}})
+
+        def broken(msg):
+            raise RuntimeError('t3 thread send exited 1')
+        with self.assertRaises(RuntimeError):
+            tri.run_once(self.cfg, self.store, FakeGitHub(), judge, lambda: FakeIndex(), broken,
+                         log=lambda *a: None, run=no_x)
+        self.run_triage(FakeGitHub(), judge)
+        self.assertIn('#901', self.sent[-1])
+
+    def test_triage_takes_its_agent_fix_off_when_a_case_leaves_the_lane(self):
+        issues = [self.outsider(n, t) for n, t in ((2, 'Mirror freezes'), (3, 'Mirror lags'), (4, 'Mirror flickers'))]
+        gh = FakeGitHub(issues=issues)
+        self.run_triage(gh, ScriptedJudge({'mirror': {}}))
+        gh._issues = [dict(i, labels=['agent:fix', 'bug', 'route:ui'], body=i['body'] + '!') for i in issues]
+        self.run_triage(gh, ScriptedJudge({'freezes': {'already_fixed': 'fixed-on-main', 'fixed_by': ['#45']},
+                                           'lags': {'in_scope': False},
+                                           'flickers': {'evidence': 'missing-steps'}}, ))
+        removed = {w[1]: w for w in gh.writes[-3:]}
+        self.assertEqual(removed[2], ('label', 2, (), ('-', 'agent:fix')))
+        self.assertEqual(removed[3], ('label', 3, (), ('-', 'agent:fix')))
+        self.assertEqual(removed[4], ('label', 4, ('needs-info',), ('-', 'agent:fix')))
+
+    def test_a_store_from_an_older_version_is_migrated(self):
+        path = self.dir / 'old.sqlite'
+        db = sqlite3.connect(path)
+        db.executescript(cases.SCHEMA.replace("  public_title TEXT NOT NULL DEFAULT '',\n", '')
+                         .replace("  reported_hash TEXT NOT NULL DEFAULT '',\n", ''))
+        db.close()
+        old = cases.Store(path)
+        self.addCleanup(old.close)
+        self.assertEqual(old.unreported(), [])
+
+    def test_no_absorb_into_an_issue_that_leaves_the_lane_and_no_stale_retriage(self):
+        issue = self.outsider(2, 'Upload stalls at 40%')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'at 40': {'kind': 'question'}}))           # issue seen first
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls sometimes', 'upload stalls', '')])
+        self.run_triage(gh, ScriptedJudge({'sometimes': {'evidence': 'missing-version'}}))
+        private = self.by_title('sometimes')
+        gh._issues = [dict(issue, body='still out of scope?')]
+        self.run_triage(gh, ScriptedJudge({'at 40': {'duplicate_of': private['id'], 'kind': 'question'}}))
+        self.assertEqual(self.store.get(private['id'])['parent'], '', 'no absorb into an issue outside the lanes')
+        # Both change in one run, issue first: it absorbs the case, which is not re-triaged from a stale copy.
+        gh._issues = [dict(issue, body='Frame Control 0.5.0 Windows!')]
+        os.remove(self.cfg['discord_db'])
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls sometimes', 'upload stalls on 0.5.0', '')])
+        self.run_triage(gh, ScriptedJudge({'at 40': {'duplicate_of': private['id']}, 'sometimes': {}}))
+        after = self.store.get(private['id'])
+        self.assertEqual((after['status'], after['parent']), ('duplicate', self.by_title('at 40')['id']))
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -800,7 +853,12 @@ class Guard(unittest.TestCase):
         self.assertLess(cases.version_key('0.4.9'), cases.version_key('v0.4.10'))
         for text, want in (('Frame Control 0.4.10.', '0.4.10'), ('Crashes on version 0.4.9.', '0.4.9'),
                            ('The app crashes on SteamOS 3.7.13 every launch, Frame Control 0.4.0', '0.4.0'),
-                           ('python 3.12.1 and then 0.4.2', '0.4.2'),
+                           ('python 3.12.1 and then 0.4.2', ''),
+                           ('I updated Virtual Desktop to 1.34.2 and now Frame Control fails (I am on 0.9.2).', '0.9.2'),
+                           ('Bazzite, WiVRn 0.22.1, Frame Control keeps losing the stream', ''),
+                           ('Steam Link 1.3.9 on the Frame; frame control app is the latest', ''),
+                           ('OpenXR runtime 1.0.34, frame-control v0.5.0', '0.5.0'),
+                           ('SteamVR version 1.2.3 and the latest version 0.5.0', '0.5.0'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
