@@ -501,7 +501,8 @@ class Triage:
             # At most one round of additions per issue per verdict: a label a person removes since
             # is not put back. Taking off a label triage still owns, when the case leaves the
             # lane (including a PM dismiss), is always allowed.
-            if any(self.store.done(c['id'], k, str(c['issue']), c['triaged_hash']) for k in ('label', 'create-labels')):
+            if any(self.store.done(c['id'], k, str(c['issue']), c['triaged_hash'])
+                   for k in ('label-verdict', 'label', 'create-labels')):
                 add = []
             if add or remove:
                 plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
@@ -575,8 +576,7 @@ class Triage:
             self.github.add_labels(p['issue'], p['labels'], remove=p['remove'])
             # A removal-only change gets its own kind: an earlier 'label' row for this verdict must
             # not swallow it (the key includes the verdict hash), or ownership would never end.
-            self.store.record_action(c['id'], 'label' if p['labels'] else 'label-removed', str(p['issue']),
-                                     ','.join(p['labels'] + ['-' + r for r in p['remove']]), c['triaged_hash'])
+            self.store.record_label_change(c['id'], p['issue'], p['labels'], p['remove'], c['triaged_hash'])
             if c['status'] == 'actionable':
                 self.store.update(c['id'], status='published')
             done.append(f"labelled #{p['issue']} {change}")
@@ -752,8 +752,13 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
     index = index_factory()
     identities = store.remember_identities(identities)
     triage = Triage(store, github, judge, index, cfg, identities, issues, log=log)
-    triage.run_pending()
-    done = triage.execute(triage.plan(), dry_run=dry_run)
+    if 'github-issue' in errors:
+        # Without the open issues the duplicate check is blind and labels can't be read: judge
+        # nothing and write nothing this run; the cases wait for the next one.
+        done = []
+    else:
+        triage.run_pending()
+        done = triage.execute(triage.plan(), dry_run=dry_run)
     message = pm_message(store, triage, done, counts, errors, errors_before)
     if message and notify and not dry_run:
         notify(message)   # raises on failure: the verdicts stay unreported for the next run

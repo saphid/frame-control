@@ -17,7 +17,7 @@ Code: `automation/cases.py` (schema, store, route map, privacy guard), `automati
 | Discord (`discord`) | the Discord monitor's `~/.local/state/frame-discord-monitor/monitor.sqlite3`, read-only | private | Items the monitor already classified. Its own reply drafts already reach the PM, so triage adds no Discord drafts. |
 | X (`x`) | `frame_wants` state on lxso1 through one fixed read-only query over SSH | private | One case per want cluster, with its count of distinct posters. |
 
-A source that fails is reported in the PM message; the other sources still run.
+A source that fails is reported in the PM message; the other sources still run. If the open-issue list can't be read, triage judges nothing and writes nothing that run, because the duplicate check would be blind. The cases wait for the next run.
 
 ## Case schema
 

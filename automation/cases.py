@@ -98,7 +98,11 @@ LABEL_WORDS = {'version', 'ver', 'v', 'app', 'release', 'the', 'my', 'current', 
 PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
 # What may come before "version N" when the version is ours: nothing, or a joining word.
 JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
-SUBJECTS = {'i', 'we', 'fc', 'app', 'control', 'still', 'now', 'currently', 'and', 'but', 'also'}
+SUBJECTS = {'i', 'we', 'fc', 'app', 'control', 'still', 'now', 'currently', 'and', 'but', 'also',
+            # failure verbs: "crashes on 0.4.9", "upload stalls on 0.4.0"
+            'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
+            'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works',
+            'worked', 'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'stuck', 'errors'}
 # Lower-case subjects that are never Frame Control ("headset firmware on 1.0.3").
 OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'bios', 'os', 'sdk', 'api', 'plugin',
                 'mod', 'game', 'client', 'proton', 'mesa', 'link', 'headset', 'steam', 'steamvr', 'python', 'node',
@@ -138,7 +142,7 @@ def _ours(text, m):
             low = w.lower()
             if any(ch.isupper() for ch in w[1:]) or low in OTHER_OWNERS:
                 return False
-            if low not in SUBJECTS and not (len(low) > 3 and re.search(r'(?:s|ed|ing)$', low)):
+            if low not in SUBJECTS or (w[0].isupper() and len(words) > 1 and w != 'I'):
                 return False
     elif words and words[-1].lower() not in JOINERS:
         return False
@@ -456,6 +460,18 @@ class Store:
     def record_action(self, cid, kind, target, detail, h):
         self.db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,?,?,?)',
                         (cid, kind, target, detail, h, int(time.time())))
+        self.db.commit()
+
+    def record_label_change(self, cid, issue, added, removed, h):
+        """One label change on an issue: a history row that is never dropped (its key carries a
+        unique suffix) for ownership, plus a once-per-verdict 'label-verdict' marker that stops
+        further additions for the same verdict."""
+        detail = ','.join(list(added) + ['-' + r for r in removed])
+        self.db.execute('INSERT INTO actions VALUES(?,?,?,?,?,?)',
+                        (cid, 'label' if added else 'label-removed', str(issue), detail, f'{h}:{time.time_ns()}',
+                         int(time.time())))
+        self.db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,?,?,?)',
+                        (cid, 'label-verdict', str(issue), detail, h, int(time.time())))
         self.db.commit()
 
     def unreported(self):

@@ -986,9 +986,29 @@ class Output(Base):
             def issues(self, state='open'):
                 raise subprocess.TimeoutExpired('gh', 180)
         discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
-        self.run_triage(Broken(), ScriptedJudge({'wifi': {'evidence': 'missing-steps'}}))
+        gh = Broken()
+        judge = ScriptedJudge({'wifi': {'evidence': 'missing-steps'}})
+        self.run_triage(gh, judge)
         self.assertIn('GitHub issues (failed (TimeoutExpired))', self.sent[-1])
-        self.assertEqual(self.by_title('Wifi')['status'], 'needs-info')
+        self.assertIn('Discord 1', self.sent[-1], 'the other sources are still read')
+        # Without the open issues the duplicate check is blind: nothing is judged or written.
+        self.assertEqual((self.by_title('Wifi')['status'], judge.calls, gh.writes), ('new', [], []))
+
+    def test_round8_label_history_is_kept_and_one_change_per_verdict(self):
+        issue = self.outsider(2, 'Keyboard input lost', body='it fails')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {'evidence': 'missing-steps'}}))      # +needs-info
+        gh._issues = [dict(issue, labels=['needs-info'], body='Frame Control 0.5.0 Windows fails')]
+        self.run_triage(gh, ScriptedJudge({'keyboard': {'kind': 'question'}}))              # -needs-info only
+        n = len(gh.writes)
+        gh._issues = [dict(gh._issues[0], labels=[])]
+        self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes[n:], [], 'no second change for the same verdict')
+        gh._issues = [dict(gh._issues[0], labels=['needs-info'])]                           # a person adds it
+        tri.main(['--config', str(self.write_cfg()), 'dismiss', self.by_title('Keyboard')['id']])
+        for _ in range(2):
+            self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes[n:], [], "the needs-info a person put back is theirs")
 
     def write_cfg(self):
         p = self.dir / 'config.json'
@@ -1060,6 +1080,9 @@ class Guard(unittest.TestCase):
                            ('my current app version is 0.4.8', '0.4.8'),
                            ('SteamVR, version 1.2.3', ''), ('Using Steam Link, version is 1.3.9', ''),
                            ('my virtual desktop is on 1.33.4', ''), ('I updated SteamVR and now it is on 1.0.3', ''),
+                           ('Vive Trackers on 1.0.4', ''), ('my Trackers is on 1.0.4', ''), ('Immersed is on 1.0.4', ''),
+                           ('my base stations on 1.0.2', ''), ('Index controllers on 1.0.3', ''),
+                           ('Crashes on 0.5.0', '0.5.0'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
