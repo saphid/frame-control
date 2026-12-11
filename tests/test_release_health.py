@@ -72,6 +72,27 @@ class Verdicts(unittest.TestCase):
         r = verdict(cohort(c_ok=110, c_bad=50), cohort())
         self.assertEqual(r['signals']['not_connected']['status'], 'bad')
 
+    def test_installs_getting_worse_after_updating(self):
+        new = cohort()
+        new['update_health'].update(installs_ok=100, installs_bad=100)
+        base = cohort()
+        base['update_health'].update(installs_ok=190, installs_bad=10)
+        r = verdict(new, base)
+        self.assertEqual(r['signals']['install_regressed']['status'], 'bad')
+        self.assertEqual(r['verdict'], 'bad')
+
+    def test_a_rise_exactly_at_the_limit_counts(self):
+        # 18% vs 10% not returning: 0.18 - 0.10 is just under 0.08 in floating point.
+        r = verdict(cohort(eligible=1000, returned=820), cohort(eligible=1000, returned=900))
+        self.assertEqual(r['signals']['not_returning']['status'], 'degraded')
+
+    def test_downgrades_alone_on_day_one_are_not_enough_for_healthy(self):
+        day_one = {'adopters': 200, 'downgraded': 0,
+                   'update_health': {'n': 15, 'started_ok': 10, 'crash_loop': 5, 'rolled_back': 0}}
+        r = verdict(day_one, cohort())
+        self.assertEqual(r['signals']['downgraded']['status'], 'ok')
+        self.assertEqual(r['verdict'], 'unknown')
+
     def test_small_samples_are_unknown_not_healthy(self):
         tiny = cohort(n=5, started=2, loops=2, c_ok=1, c_bad=1, adopters=14, downgraded=1,
                       eligible=0, returned=0, installs=9, failed=4, ids=3)
@@ -127,6 +148,10 @@ class CommandLine(unittest.TestCase):
             self.run_main('0.4.68', '--metrics', self.saved(cohort(), cohort()), '--baseline', '0.4.69')
         with self.assertRaises(SystemExit):
             self.run_main('latest', '--metrics', self.saved(cohort(), cohort()))
+        for args in ([], ['v0.4.68', '--bogus']):  # usage errors exit 1, like every other error
+            with self.assertRaises(SystemExit) as e, redirect_stderr(io.StringIO()):
+                rh.main(args)
+            self.assertEqual(e.exception.code, 1, args)
 
 
 class Queries(unittest.TestCase):

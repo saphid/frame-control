@@ -368,7 +368,7 @@ It compares these signals. Each one needs a minimum sample before it counts:
 
 | Signal | From | Minimum |
 |---|---|---|
-| Crash loops, updates that didn't stay up, rollbacks, headsets that stopped connecting | `update_health` for the version | 20 reports (20 with `connected_ok`) |
+| Crash loops, updates that didn't stay up, rollbacks, headsets that stopped connecting, installs that got worse | `update_health` for the version | 20 reports (20 with `connected_ok` or `installs_ok`) |
 | Copies that went back to an older version | `app_updated` from this version to an older one | 30 copies on the version |
 | Copies not opened again within 3 days of first running the version | `app_opened` (any version) | 30 copies first seen 3+ days ago, on both versions |
 | Installs that failed, except expected causes (headset asleep or not set up, cancelled, too-old Android) | `install_finished` | 50 installs from 10 copies, on both versions |
@@ -379,8 +379,10 @@ it. Crash loops, failed starts, rollbacks and downgrades also have fixed limits,
 because the baseline may be too old to send `update_health`. `frame_connected`
 isn't used: it is sent once per headset and SteamOS build, not per app version.
 
-The verdict is `healthy`, `degraded`, `bad` or `unknown` (no signal has enough
-data yet). It is printed with reasons on stderr. The JSON result goes to stdout or
+The verdict is `healthy`, `degraded`, `bad` or `unknown`. `healthy` needs the
+crash and start counts from `update_health`, or both retention and install
+failures; with less data the verdict is `unknown`, even if what is known looks
+fine. It is printed with reasons on stderr. The JSON result goes to stdout or
 `--json`: `schema`, `version`, `baseline`, `verdict`, `reasons`, `signals` (status,
 rate, sample size and baseline for each), `action`, and for `degraded` or `bad`
 the `withdraw_dry_run` command. Exit status: 0 healthy, 10 unknown, 11

@@ -13,6 +13,9 @@ signals, each needing a minimum sample before it counts:
   version stayed up (started_ok), crash-looped, were rolled back, connected a headset,
   and installed as well as before. Fixed limits, and the baseline's rates when it has
   enough reports too.
+
+healthy needs crash/start counts from update_health, or else both retention and install
+failures; with less, the verdict is unknown even if what is known looks fine.
 - Downgrades: copies that sent app_updated from this version to an older one.
 - Retention: of the copies first seen on the version at least RETURN_DAYS ago, the share
   that opened Frame Control again (any version) on a later day within RETURN_DAYS.
@@ -196,9 +199,10 @@ def judge_rate(name, label, k, n, base_k, base_n, *, minimum, bad_at, degraded_a
         z = worse(p, n, b, base_n)
         facts['z'] = round(z, 2) if math.isfinite(z) else 'inf'
     text = f'{label} {p:.1%} of {n}' + (f' (baseline {b:.1%} of {base_n})' if has_base else '')
-    if p >= bad_at or (has_base and p - b >= bad_delta and z >= 2):
+    eps = 1e-9  # 0.18 - 0.10 is 0.0799999... in floating point
+    if p >= bad_at - eps or (has_base and p - b >= bad_delta - eps and z >= 2):
         return signal('bad', text, **facts)
-    if p >= degraded_at or (has_base and p - b >= degraded_delta and z >= 2):
+    if p >= degraded_at - eps or (has_base and p - b >= degraded_delta - eps and z >= 2):
         return signal('degraded', text, **facts)
     return signal('ok', text, **facts)
 
@@ -223,6 +227,12 @@ def judge(version, baseline, metrics):
     s['not_connected'] = judge_rate('not_connected', 'headsets that stopped connecting', uh.get('connected_bad', 0), cn,
                                     buh.get('connected_bad', 0), bcn, minimum=MIN['connected'],
                                     bad_at=0.6, degraded_at=0.4, bad_delta=0.15, degraded_delta=0.07)
+    icn = uh.get('installs_ok', 0) + uh.get('installs_bad', 0)
+    bicn = buh.get('installs_ok', 0) + buh.get('installs_bad', 0)
+    s['install_regressed'] = judge_rate('install_regressed', 'copies whose installs got worse after updating',
+                                        uh.get('installs_bad', 0), icn, buh.get('installs_bad', 0), bicn,
+                                        minimum=MIN['connected'], bad_at=0.5, degraded_at=0.3,
+                                        bad_delta=0.15, degraded_delta=0.07)
     s['downgraded'] = judge_rate('downgraded', 'copies that went back to an older version',
                                  new.get('downgraded', 0), new.get('adopters', 0),
                                  base.get('downgraded', 0), base.get('adopters', 0), minimum=MIN['adopters'],
@@ -255,10 +265,13 @@ def judge(version, baseline, metrics):
         verdict = 'bad'
     elif 'degraded' in statuses:
         verdict = 'degraded'
-    elif all(x == 'unknown' for x in statuses):
-        verdict = 'unknown'
     else:
-        verdict = 'healthy'
+        # Healthy needs the signals that catch a broken release: update_health's crash and
+        # start counts, or, without them, both retention and install failures. Downgrades
+        # alone on day one aren't enough.
+        known = {k for k, x in s.items() if x['status'] != 'unknown'}
+        enough = known & {'crash_loop', 'not_started'} or {'not_returning', 'install_failures'} <= known
+        verdict = 'healthy' if enough else 'unknown'
     order = {'bad': 0, 'degraded': 1, 'unknown': 2, 'ok': 3}
     reasons = [f"{x['status']}: {x['reason']}" for x in sorted(s.values(), key=lambda x: order[x['status']])]
     action = {'bad': 'ask-maintainer-to-withdraw', 'degraded': 'watch-and-ask-maintainer',
@@ -272,8 +285,15 @@ def judge(version, baseline, metrics):
     return result
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):  # exit 1 like every other error, not argparse's 2
+        self.print_usage(sys.stderr)
+        print(f'{self.prog}: error: {message}', file=sys.stderr)
+        sys.exit(1)
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = Parser(description=__doc__.splitlines()[0])
     ap.add_argument('version')
     ap.add_argument('--baseline', help='the version to compare with (default: the previous published release)')
     ap.add_argument('--metrics', help='judge counts saved by --save-metrics instead of asking PostHog')
