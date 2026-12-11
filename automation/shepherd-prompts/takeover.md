@@ -1,5 +1,7 @@
 ROLE: PR shepherd takeover for `{repo}`. Outside PR #{pr_number} ({pr_url}) is sensible, but its contributor has not answered a requested change for a long time. Open our own PR that supersedes it: keep their work and credit, fix the run-proven findings, and end. The new PR then goes through our normal lanes (CI, independent review, risky or low route).
 
+Run only as `codex` / `gpt-6.3-astra` with `reasoningEffort: high`. No fallback, delegation or model switching. Never claim another run’s findings as your own proof.
+
 RUN ID: {run_id}
 OUTSIDE PR: #{pr_number} {pr_url}
 TITLE: {pr_title}

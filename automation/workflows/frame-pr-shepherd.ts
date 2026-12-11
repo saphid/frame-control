@@ -19,9 +19,17 @@ const SHEPHERD_CONFIG = join(SHEPHERD_DIR, "config.json");
 
 // ---------------- Schemas ----------------
 
-const ModelOptions = Schema.Array(
-  Schema.Struct({ id: Schema.String, value: Schema.Union([Schema.String, Schema.Boolean, Schema.Number]) }),
-);
+const astra = {
+  instanceId: "codex",
+  model: "gpt-6.3-astra",
+  options: [{ id: "reasoningEffort", value: "high" }],
+} as const;
+const reviewIdentity = {
+  provider: astra.instanceId,
+  models: [astra.model],
+  options: { reasoningEffort: astra.options[0].value },
+};
+const ModelOptions = Schema.Array(Schema.Struct({ id: Schema.String, value: Schema.String }));
 
 const RunPayload = Schema.Struct({
   runId: Schema.String,
@@ -32,8 +40,8 @@ const RunPayload = Schema.Struct({
   branch: Schema.String,
   headSha: Schema.String,
   reason: Schema.String,
-  provider: Schema.String,
-  model: Schema.String,
+  provider: Schema.Literal(astra.instanceId),
+  model: Schema.Literal(astra.model),
   options: ModelOptions,
   promptPath: Schema.String,
 });
@@ -58,19 +66,15 @@ const Guard = Schema.Struct({ held: Schema.Boolean, retryable: Schema.Boolean, r
 
 // ---------------- Deterministic helpers (inside step / onEnd only) ----------------
 
-type ModelOptionsList = ReadonlyArray<{ readonly id: string; readonly value: string | boolean | number }>;
-
-function toModelOptions(raw: unknown): ModelOptionsList {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
-  const out: Array<{ readonly id: string; readonly value: string | boolean | number }> = [];
-  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof value === "string" || typeof value === "boolean" || typeof value === "number") out.push({ id, value });
+function dispatchOptions(action: Record<string, unknown>) {
+  if (action.action === "cancel_run") return [];
+  const options = action.options;
+  if (action.provider !== astra.instanceId || action.model !== astra.model || !options ||
+      typeof options !== "object" || Object.keys(options).length !== 1 ||
+      !("reasoningEffort" in options) || options.reasoningEffort !== astra.options[0].value) {
+    throw new Error("Refusing dispatch outside the Astra high policy");
   }
-  return out;
-}
-
-function modelSpec(instanceId: string, model: string, options: ModelOptionsList) {
-  return options.length > 0 ? { instanceId, model, options } : { instanceId, model };
+  return astra.options;
 }
 
 function runShepherd<T = Record<string, unknown>>(args: ReadonlyArray<string>, timeoutMs = 150_000, input?: string) {
@@ -145,11 +149,15 @@ function runAgent<A>(
   opts: { title: string; brief: string; timeout: string; returns: Schema.Schema<A> },
 ) {
   return Effect.gen(function* () {
+    if (payload.provider !== astra.instanceId || payload.model !== astra.model || payload.options.length !== 1 ||
+        payload.options[0]?.id !== astra.options[0].id || payload.options[0].value !== astra.options[0].value) {
+      return yield* stop("Refusing run outside the Astra high policy");
+    }
     const spec = {
       project: payload.project,
       title: opts.title,
       brief: opts.brief,
-      model: modelSpec(payload.provider, payload.model, payload.options),
+      model: astra,
       workspace: { type: "worktree" as const, baseRef: "origin/main", startFromOrigin: true },
       runtimeMode: "full-access" as const,
       timeout: opts.timeout,
@@ -217,7 +225,7 @@ const shepherdPauseNotice = workflow(
 
 const shepherdRepair = workflow(
   "frame-shepherd-repair",
-  { version: 1, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  { version: 2, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
   Effect.fn(function* (payload) {
     if (payload.prUrl) yield* subject(payload.prUrl);
     yield* title(`Shepherd repair #${payload.prNumber}: ${payload.reason.slice(0, 100)}`);
@@ -274,7 +282,7 @@ const shepherdRepair = workflow(
 
 const shepherdReview = workflow(
   "frame-shepherd-review",
-  { version: 1, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  { version: 2, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
   Effect.fn(function* (payload) {
     if (payload.prUrl) yield* subject(payload.prUrl);
     yield* title(`Shepherd review #${payload.prNumber} @ ${payload.headSha.slice(0, 10)}`);
@@ -310,6 +318,7 @@ const shepherdReview = workflow(
       return yield* stop(`review failed: ${res.reason.slice(0, 140)}`);
     }
     const out = res.value;
+    if (out.inspectedSha !== payload.headSha) return yield* stop("Review inspected a different head");
     // The controller, not the agent, posts frame-control/verified, and only for the head the agent inspected.
     const recorded = yield* step(
       "record-verdict",
@@ -323,13 +332,13 @@ const shepherdReview = workflow(
             headSha: out.inspectedSha,
             verdict: out.verdict,
             rounds: 1,
-            models: [payload.model],
+            ...reviewIdentity,
             openFindings: out.verdict === "APPROVED" ? out.openFindings : Math.max(1, out.openFindings),
             findings: out.findings,
             summary: out.summary,
           }),
         );
-        const ok = r.ok !== false;
+        const ok = r.ok === true;
         // Only a head that moved under the review is free (the next head gets its own review). Any other
         // refusal (bad SHA, open findings on an approval) is a review that ended without a verdict.
         const moved = String(r.refused ?? "").startsWith("head_moved");
@@ -370,7 +379,7 @@ const TakeoverOutput = Schema.Struct({
 
 const shepherdTriage = workflow(
   "frame-shepherd-triage",
-  { version: 2, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  { version: 3, payload: RunPayload, concurrency: 2, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
   Effect.fn(function* (payload) {
     if (payload.prUrl) yield* subject(payload.prUrl);
     yield* title(`Shepherd triage (outside) #${payload.prNumber} @ ${payload.headSha.slice(0, 10)}`);
@@ -403,15 +412,16 @@ const shepherdTriage = workflow(
       return yield* stop(`triage failed: ${res.reason.slice(0, 140)}`);
     }
     const out = res.value;
+    if (out.inspectedSha !== payload.headSha) return yield* stop("Triage inspected a different head");
     const recorded = yield* step(
       "record-triage",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
       Effect.gen(function* () {
         yield* runShepherd(["record-provider-success"]).pipe(Effect.ignore);
         const r = yield* runShepherd<{ ok?: boolean; refused?: string }>(
-          ["record-triage", "--pr", String(payload.prNumber), "--json", "-"], 60_000, JSON.stringify(out),
+          ["record-triage", "--pr", String(payload.prNumber), "--json", "-"], 60_000, JSON.stringify({ ...out, ...reviewIdentity }),
         );
-        const ok = r.ok !== false;
+        const ok = r.ok === true;
         const moved = String(r.refused ?? "").startsWith("head_moved");
         yield* runShepherd([
           "complete-run", "--run", payload.runId, "--status", ok ? "completed" : "failed",
@@ -428,7 +438,7 @@ const shepherdTriage = workflow(
 
 const shepherdTakeover = workflow(
   "frame-shepherd-takeover",
-  { version: 1, payload: RunPayload, concurrency: 1, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
+  { version: 2, payload: RunPayload, concurrency: 1, onEnd: (payload, end) => cleanupRun(payload.runId, end) },
   Effect.fn(function* (payload) {
     if (payload.prUrl) yield* subject(payload.prUrl);
     yield* title(`Shepherd takeover of #${payload.prNumber}`);
@@ -477,8 +487,6 @@ const TickAction = Schema.Struct({
   branch: Schema.String,
   head_sha: Schema.String,
   project: Schema.String,
-  provider: Schema.String,
-  model: Schema.String,
   options: ModelOptions,
   prompt_path: Schema.String,
 });
@@ -495,7 +503,7 @@ const TickPlan = Schema.Struct({
 
 const shepherdDispatch = workflow(
   "frame-shepherd-dispatch",
-  { version: 1, payload: Tick, triggers: [every("2 minutes")], concurrency: 1 },
+  { version: 2, payload: Tick, triggers: [every("2 minutes")], concurrency: 1 },
   Effect.fn(function* (tick) {
     yield* tags(["frame-shepherd", "dispatch"]);
 
@@ -516,9 +524,7 @@ const shepherdDispatch = workflow(
             branch: String(a.branch ?? ""),
             head_sha: String(a.head_sha ?? ""),
             project: String(a.project ?? ""),
-            provider: String(a.provider ?? "claudeAgent"),
-            model: String(a.model ?? "claude-opus-5-5"),
-            options: toModelOptions(a.options),
+            options: dispatchOptions(a),
             prompt_path: String(a.prompt_path ?? ""),
           }));
           return {
@@ -596,8 +602,8 @@ const shepherdDispatch = workflow(
               branch: act.branch,
               headSha: act.head_sha,
               reason: act.reason,
-              provider: act.provider,
-              model: act.model,
+              provider: astra.instanceId,
+              model: astra.model,
               options: act.options,
               promptPath: act.prompt_path,
             },
