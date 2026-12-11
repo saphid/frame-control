@@ -766,6 +766,15 @@ class Shepherd:
 
     def complete_run(self, run_id: str, status: str, verdict: str = "", reason: str = "", new_head: str = "",
                      thread_id: str = "", provider_failure: bool = False) -> Dict[str, Any]:
+        if verdict == "HELD":
+            # The agent's word is not enough: a HELD is free only if the guard, read live now, still holds
+            # the PR for a reason outside the run (hold label, pause, PR closed, or a head that really moved
+            # from the dispatched one). A wrong inspectedSha or a push the run broke itself is not that.
+            with self.db() as conn:
+                run0 = conn.execute("SELECT pr_number, head_sha FROM runs WHERE id = ?", (run_id,)).fetchone()
+            g = self.guard(run0["pr_number"], run0["head_sha"]) if run0 else {"held": True}
+            if not g["held"]:
+                verdict, reason = "HELD_UNCONFIRMED", f"guard does not hold the PR now; {reason}"
         with self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -778,8 +787,8 @@ class Shepherd:
                           new_head if (new_head and new_head != run["head_sha"] and SHA_RE.match(new_head)) else None,
                           now_ts(), run_id))
             deadline = "deadline_exceeded" in reason
-            # Not the run's fault: a model failure, a cancel by a person or a crash, or a guard refusal
-            # (hold, moved head, pause: verdict HELD). No attempt spent, no streak. Anything else, including
+            # Not the run's fault: a model failure, a cancel by a person or a crash, or a guard refusal the
+            # live guard confirmed (verdict HELD). No attempt spent, no streak. Anything else, including
             # NO_ACTION ("nothing to do" while the PR is still red), spends the attempt.
             if provider_failure or verdict == "HELD" or (status == "cancelled" and not deadline):
                 self._refund(conn, run)

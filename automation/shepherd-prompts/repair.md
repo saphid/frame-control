@@ -38,7 +38,7 @@ STEPS
 
 5. Push only with the guarded push:
    `python3 {controller} guarded-push --pr {pr_number} --worktree "$WORKTREE_PATH" --branch {branch} --expected-head {head_sha}`
-   It refuses if the PR head moved, the PR got a `hold` label, or automation is paused. If it refuses, do not retry or work around it. If its output has `"retryable": true`, submit `verdict: "FAILED"`; otherwise submit `verdict: "HELD"`. Put the refusal in `reason`.
+   It refuses if the PR head moved, the PR got a `hold` label, or automation is paused. If it refuses, do not retry or work around it. If its output has `"retryable": true`, or it refused because of your commit (`does not contain the expected head`, `pr_head_mismatch`), submit `verdict: "FAILED"`. If it refused because of the PR (a `hold` label, a moved head, a pause, the PR closed), submit `verdict: "HELD"`. Put the refusal in `reason`. The controller checks a HELD against the PR itself.
 
 6. If you cannot fix it inside this run (the failure needs a headset, a secret, a product decision, or a bigger change), push nothing and submit `verdict: "FAILED"` with the exact blocker. A person will be asked.
 

@@ -476,8 +476,13 @@ class ShepherdTest(unittest.TestCase):
         for i, sha in enumerate((SHA_A, SHA_B)):
             self.add_pr(932 + i, sha, FAILED)
         for _ in range(3):
-            for act in self.tick()["actions"]:
+            acts = self.tick()["actions"]
+            for i, sha in enumerate((SHA_A, SHA_B)):  # a person adds hold while the repairs run
+                self.add_pr(932 + i, sha, FAILED, labels=["hold"])
+            for act in acts:
                 self.sh.complete_run(act["run_id"], "completed", "HELD", "guarded-push refused: 'hold' label")
+            for i, sha in enumerate((SHA_A, SHA_B)):
+                self.add_pr(932 + i, sha, FAILED)
         st = self.sh.status()
         self.assertFalse(st["paused"])
         self.assertEqual(st["repair_failure_streak"], 0)
@@ -510,9 +515,26 @@ class ShepherdTest(unittest.TestCase):
     def test_review_of_a_moved_head_is_free(self):
         self.add_pr(944, SHA_A, GREEN)
         act = self.tick()["actions"][0]
+        self.add_pr(944, SHA_B, GREEN)  # the head really moved during the review
         self.sh.complete_run(act["run_id"], "failed", "HELD", "record-verdict refused: head_moved")
-        self.add_pr(944, SHA_B, GREEN)
         self.assertEqual(self.decision(self.tick(), 944), "review")
+        self.assertEqual(self.sh.status()["recent_runs"][-1]["verdict"], "HELD")
+
+    def test_unconfirmed_held_review_stops_and_asks(self):  # round-3 finding: wrong inspectedSha looped
+        self.add_pr(946, SHA_A, GREEN)
+        act = self.tick()["actions"][0]
+        with self.assertRaises(fp.Refused):  # the agent reported main's SHA; the PR head never moved
+            self.sh.record_verdict(946, self.verdict("f" * 40, rounds=1))
+        self.sh.complete_run(act["run_id"], "failed", "HELD", "record-verdict refused: head_moved")
+        self.assertEqual(self.decision(self.tick(), 946), "stop_ask")
+
+    def test_unconfirmed_held_repair_spends_the_attempt(self):  # round-3 finding: self-made refusals were free
+        self.add_pr(947, SHA_A, FAILED)
+        for _ in range(3):
+            plan = self.tick()
+            self.assertEqual(self.decision(plan, 947), "repair")
+            self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "HELD", "refusing to rewrite the branch")
+        self.assertEqual(self.decision(self.tick(), 947), "stop_ask")
 
     def test_deadline_cancel_spends_the_attempt(self):  # review finding: repairs never stopped
         self.add_pr(934, SHA_A, FAILED)
