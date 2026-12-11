@@ -597,12 +597,13 @@ class Shepherd:
 
     def owner_replies(self, number: int, head: str) -> List[str]:
         """What we (the owner account) already posted on this head: submitted reviews and review comments on
-        it, and conversation comments made after the head was pushed. The push time is the head's earliest
-        workflow run (every push to a PR creates one, even a fork run waiting for approval); a commit date is
-        the contributor's to set, so with no run, conversation comments do not count."""
+        it, and conversation comments after a workflow run tied to both this PR and this head."""
         runs = (self.gh_json(f"repos/{self.repo}/actions/runs?head_sha={head}&per_page=100") or {}).get("workflow_runs") or []
-        pushed = [t for t in (parse_iso(r.get("created_at") or "") for r in runs) if t]
+        pushed = [parse_iso(run.get("created_at")) for run in runs
+                  if any(pr.get("number") == number for pr in run.get("pull_requests") or [])]
+        pushed = [timestamp for timestamp in pushed if timestamp]
         since = min(pushed) if pushed else None
+        submitted = set()
         out: List[str] = []
         for path, field, on_head in ((f"pulls/{number}/reviews", "submitted_at", True),
                                      (f"pulls/{number}/comments", "created_at", True),
@@ -615,6 +616,10 @@ class Shepherd:
                     if c.get("state") == "PENDING" or not when:
                         continue  # an unsubmitted review: nobody has seen it
                     fresh = c.get("commit_id") == head if on_head else (since is not None and (parse_iso(when) or 0) >= since)
+                    if mine and fresh and field == "submitted_at" and c.get("id"):
+                        submitted.add(c["id"])
+                    if on_head and field == "created_at":
+                        fresh = fresh and c.get("original_commit_id") == head and c.get("pull_request_review_id") in submitted
                     if mine and fresh and (c.get("body") or "").strip():
                         out.append(f"({when[:10]}) " + " ".join(str(c["body"]).split())[:1500])
                 if len(batch) < 100:
@@ -1031,7 +1036,7 @@ class Shepherd:
             lines += ["Reply draft for the contributor (post it yourself after review):", tri["reply_draft"] or "(none)"]
             names = names_in(tri["reply_draft"] or "", pr["author"])
             if names:
-                lines.append(f"Note: before posting, remove the names in the draft ({', '.join(names[:8])}) and say "
+                lines.append(f"Note: before posting, remove the names in the draft ({', '.join(names)}) and say "
                              f"\"you\": nothing we post on GitHub names people. (Code such as `@Override` may be a false alarm.)")
         if gate == "pr:ready":
             lines.append(f"HANDBACK: ready-to-land — {pr['url']}, head {head} (outside PR: merge by a person with "
@@ -1339,6 +1344,7 @@ class Shepherd:
             raise Refused("not an open outside PR")
         if pr["head_sha"] != head:
             raise Refused(f"head_moved: triage is for {head[:12]}, PR head is {pr['head_sha'][:12]}")
+        answered = data.get("alreadyAnswered") is True and bool(self.owner_replies(pr_number, head))
         with self.db() as conn:
             draft = str(data.get("replyDraft") or "")[:4000]
             conn.execute("INSERT OR REPLACE INTO triage(pr_number, head_sha, classification, verdict, open_findings, findings, "
@@ -1347,7 +1353,7 @@ class Shepherd:
                          (pr_number, head, cls, verdict, max(len(findings), int(data.get("openFindings") or 0)),
                           json.dumps(findings), int(bool(data.get("needsDevice"))), int(bool(data.get("productCall"))),
                           int(bool(data.get("safeToRunCi"))), draft, str(data.get("summary") or "")[:1000],
-                          now_ts(), int(bool(data.get("alreadyAnswered")))))
+                          now_ts(), int(answered)))
         self.audit("triage", pr=pr_number, head=head, verdict=verdict, classification=cls)
         return {"ok": True, "pr": pr_number, "head": head}
 

@@ -765,7 +765,7 @@ class ShepherdTest(unittest.TestCase):
             self.sh.gh_json = real
 
     def test_reply_drafts_are_kept_byte_for_byte_and_names_are_flagged(self):  # PM: no-names rule; reviews: never rewrite
-        draft = "Thank you for this, @someone-else. Someone-Else did careful work; cc @other-dev. Keep `@property`."
+        draft = "Keep `@a @b @c @d @e @f @g @h`. Thank you for this, @someone-else. Someone-Else did careful work; cc @other-dev."
         self.outside_pr(1010, SHA_A, GREEN)
         self.run_triage(1010, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"], replyDraft=draft)
         self.tick()
@@ -801,7 +801,7 @@ class ShepherdTest(unittest.TestCase):
         (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
         self.outside_pr(1011, SHA_A, GREEN)
         self.load()
-        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 9, "created_at": "2026-12-11T09:00:00Z"}]}  # the push
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 9, "created_at": "2026-12-11T09:00:00Z", "pull_requests": [{"number": 1011}]}]}
         self.gh_state["issue_comments"] = {"1011": [
             {"user": {"login": "saphid"}, "created_at": "2026-12-11T09:30:00Z", "body": "Stop returns 409\nafter a recording."},
             {"user": {"login": "someone-else"}, "created_at": "2026-12-11T09:31:00Z", "body": "thanks"},
@@ -815,8 +815,40 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"),
                          "ours:\n- (2026-12-11) Review on this head\n- (2026-12-11) Stop returns 409 after a recording.")
 
+    def owner_review(self, num):
+        self.load()
+        self.gh_state["reviews"] = {str(num): [{"user": {"login": "saphid"}, "commit_id": SHA_A,
+                                             "submitted_at": "2026-12-11T09:32:00Z", "body": "cmd failed; please check on device"}]}
+        self.save()
+
+    def test_answered_requires_a_posted_reply_on_this_pr_and_head(self):
+        self.outside_pr(1016, SHA_A, GREEN)
+        owner = {"user": {"login": "saphid"}, "commit_id": SHA_A}
+        old, new = "2026-12-10T12:00:00Z", "2026-12-11T12:00:00Z"
+        self.gh_state.update(waiting_runs={SHA_A: [{"id": 1, "created_at": old, "pull_requests": [{"number": 1}]},
+                                                   {"id": 2, "created_at": new, "pull_requests": [{"number": 1016}]}]},
+                             issue_comments={"1016": [{**owner, "created_at": old, "body": "wrong PR run"}]},
+                             reviews={"1016": [{**owner, "id": 5, "state": "PENDING", "submitted_at": None},
+                                               {**owner, "id": 6, "submitted_at": new}]},
+                             comments={"1016": [{**owner, "pull_request_review_id": 5, "original_commit_id": SHA_A,
+                                                 "created_at": new, "body": "pending inline"},
+                                                {**owner, "pull_request_review_id": 6, "original_commit_id": SHA_B,
+                                                 "created_at": old, "body": "old inline"}]})
+        self.save()
+        self.assertEqual(self.sh.owner_replies(1016, SHA_A), [])
+        self.run_triage(1016, SHA_A, verdict="CHANGES_REQUESTED", findings=["cmd failed"], alreadyAnswered=True, replyDraft="")
+        self.tick()
+        self.assertIn("HANDBACK: blocked", self.messages()[0])
+        self.assertNotIn("already answered", self.messages()[0])
+        self.load()
+        self.gh_state["comments"]["1016"].append({**owner, "pull_request_review_id": 6, "original_commit_id": SHA_A,
+                                                   "created_at": new, "body": "published"})
+        self.save()
+        self.assertEqual(self.sh.owner_replies(1016, SHA_A), ["(2026-12-11) published"])
+
     def test_already_answered_sends_a_one_line_note(self):  # PM: no second draft
         self.outside_pr(1012, SHA_A, GREEN)
+        self.owner_review(1012)
         self.run_triage(1012, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"],
                         alreadyAnswered=True, replyDraft="")
         self.tick()
@@ -828,6 +860,7 @@ class ShepherdTest(unittest.TestCase):
 
     def test_already_answered_note_is_sent_once_per_head(self):  # round-3 finding
         self.outside_pr(1013, SHA_A, GREEN)
+        self.owner_review(1013)
         self.run_triage(1013, SHA_A, needsDevice=True, alreadyAnswered=True, replyDraft="")
         self.tick()
         self.outside_pr(1013, SHA_A, FAILED)  # CI reruns and fails on the same head: the gate changes
