@@ -101,12 +101,14 @@ ROUTE_RISKY = [
     "*telemetry*", "*privacy*",                                               # telemetry and privacy, any file
     "app/package.json", "app/package-lock.json", "app/build/*",               # desktop installer build + signing
     "scripts/check-mac-installer-payload.sh", "scripts/check-appimage-launch.py", "ui/frame_apk_sign.py",
-    "android/build.gradle", "android/app/build.gradle", "android/settings.gradle", "android/gradle.properties",
-    "android/gradle/*", "android/gradlew*", "android/scripts/*",              # Android signing + upload (gradlew
-                                                                              # runs with the keystore secrets)
+    "android/*gradle*", "android/*.kts", "android/buildSrc/*", "android/scripts/*",  # Android build logic, signing
+                                                                              # and upload: all of it runs with the
+                                                                              # keystore secrets in android-beta.yml
     "frame/kdeconnect/*",                 # imported by ios/scripts/make_frame_bundle.py inside the signed Android build
     "ios/project.yml", "ios/*.xcodeproj/*", "ios/scripts/*",                  # iOS signing + TestFlight
     "site/functions/*",                                                       # server-side site code
+    "desktop/build*.py", "mac/frame-mac-view/build.sh", "tests/test_pc*.py",  # run by release.yml's build job,
+                                                                              # which holds a contents:write token
 ]
 ROUTE_LOW = [
     "android/*", "apk-catalog/*", "app/*", "bench/*", "compat-db/*", "desktop/*", "docs/*", "examples/*",
@@ -401,13 +403,23 @@ def ready_message(ready: List[Dict[str, Any]], controller: str) -> str:
     prs = "; ".join(f"{p['url']}, head {p['head_sha']}" + (" (route:automation, needs your explicit yes)" if route(p) else
                                                            f" ({'low' if p.get('route') == 'low' else 'risky'})")
                     for p in ready)
-    lines.append(f"HANDBACK: ready-to-land — {prs} — proof: every check green with no cancelled attempt and a "
+    lines.append(f"HANDBACK: ready-to-land — {one_line(prs)} — proof: every check green with no cancelled attempt and a "
                  f"frame-control/verified success status on each exact head (python3 {controller} status)")
     return "\n".join(lines)
 
 
+def one_line(text: Any) -> str:
+    """Collapse every line break and run of whitespace, so text can sit inside a HANDBACK line."""
+    return " ".join(str(text).split())
+
+
+def real_text(value: Any) -> bool:
+    """A finding must say something: None, blank and invisible-only text (zero-width, soft hyphen) is not one."""
+    return isinstance(value, str) and any(ch.isalnum() for ch in value)
+
+
 def blocked_message(text: str, decision: str) -> str:
-    return f"{text}\nHANDBACK: blocked — {decision}"
+    return f"{text}\nHANDBACK: blocked — {one_line(decision)}"
 
 
 # ---------------- Controller ----------------
@@ -954,7 +966,7 @@ class Shepherd:
                          f"gh pr merge {num} --match-head-commit {head}) — proof: CI green on the head and the "
                          f"independent review approved (python3 {self.cfg['controller_path']} status)")
         else:
-            lines.append(f"HANDBACK: blocked — review and post the reply draft for {pr['url']} ({gate}: {why})")
+            lines.append(f"HANDBACK: blocked — review and post the reply draft for {pr['url']} ({gate}: {one_line(why)})")
         self.notify(conn, f"outside:{num}:{head}:{gate}", "outside", "\n".join(lines))
 
     def _maybe_takeover(self, conn: sqlite3.Connection, plan: Dict[str, Any], pr: Dict[str, Any], tri: Dict[str, Any], now: int) -> None:
@@ -1225,7 +1237,7 @@ class Shepherd:
             desc = f"review-loop requests changes: {open_findings} open verified finding(s)"
         self.post_status(head, "success" if verdict == "APPROVED" else "failure", desc)
         with self.db() as conn:
-            findings = [str(f)[:600] for f in data.get("findings") or []][:20]
+            findings = [f[:600] for f in data.get("findings") or [] if real_text(f)][:20]
             conn.execute("INSERT OR REPLACE INTO verdicts(pr_number, head_sha, verdict, rounds, models, open_findings, "
                          "summary, findings, source, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (pr_number, head, verdict, rounds, json.dumps(models), open_findings,
@@ -1239,7 +1251,7 @@ class Shepherd:
         head = str(data.get("inspectedSha") or "")
         verdict = str(data.get("verdict") or "")
         cls = str(data.get("classification") or "")
-        findings = [str(f)[:600] for f in data.get("findings") or [] if str(f).strip()][:20]
+        findings = [f[:600] for f in data.get("findings") or [] if real_text(f)][:20]
         if not SHA_RE.match(head):
             raise Refused("inspectedSha must be a full 40-character SHA")
         if verdict not in ("APPROVED", "CHANGES_REQUESTED") or cls not in ("bug_fix", "feature", "docs", "spam"):

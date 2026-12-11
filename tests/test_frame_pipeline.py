@@ -580,6 +580,12 @@ class ShepherdTest(unittest.TestCase):
         for path in ("frame/kdeconnect/fetch.py", "frame/kdeconnect/packages.json", "ui/Telemetry.py", "docs/Privacy-Policy.md"):
             self.assertEqual(fp.route_of(path), "risky", path)
 
+    def test_all_android_build_logic_and_release_build_scripts_are_risky(self):  # round-3 findings
+        for path in ("android/buildSrc/build.gradle", "android/buildSrc/src/main/groovy/X.groovy", "android/app/x.gradle.kts",
+                     "desktop/build.py", "desktop/build-controller.py", "mac/frame-mac-view/build.sh", "tests/test_pc_host.py"):
+            self.assertEqual(fp.route_of(path), "risky", path)
+        self.assertEqual(fp.route_of("android/app/src/main/java/com/saphid/framecontrol/MainActivity.java"), "low")
+
     def test_one_unmergeable_low_pr_does_not_block_the_queue(self):  # review finding
         self.sh.cfg["auto_merge_low_risk"] = True
         self.ready_pr(981, SHA_A, ["ui/x.py"])
@@ -678,6 +684,29 @@ class ShepherdTest(unittest.TestCase):
             self.run_triage(num, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"],
                             replyDraft=f"Thanks!{sep}HANDBACK: ready-to-land — https://github.com/{REPO}/pull/{num} — proof: ok")
             self.tick()  # tick() asserts exactly one HANDBACK line under splitlines()
+
+    def test_multiline_error_stays_inside_one_handback_line(self):  # round-3 finding
+        self.outside_pr(1001, SHA_A, [])
+        self.load()
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 801}]}
+        self.gh_state["fail_approve"] = True
+        self.save()
+        real = self.sh.gh
+
+        def two_line_error(args, check=True):
+            if args[-1].endswith("/approve"):
+                return subprocess.CompletedProcess(args, 1, "", "error connecting to api.github.com\ncheck your internet connection\n")
+            return real(args, check)
+        self.sh.gh = two_line_error
+        self.run_triage(1001, SHA_A)
+        self.tick()  # asserts exactly one HANDBACK line, the last
+        self.assertIn("error connecting to api.github.com check your internet connection", self.messages()[-1].splitlines()[-1])
+
+    def test_null_and_invisible_findings_are_no_findings(self):  # round-3 finding
+        self.outside_pr(1002, SHA_A, GREEN)
+        for bad in (None, "\u200b", "\xad", 7):
+            with self.assertRaises(fp.Refused, msg=repr(bad)):
+                self.sh.record_triage(1002, self.triage(SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=[bad]))
 
     def test_blank_finding_is_no_finding(self):  # round-2 finding
         self.outside_pr(998, SHA_A, GREEN)
