@@ -1,7 +1,7 @@
 """The speech model for on-device voice input (ui/voice-input.js). Python stdlib only.
 
 Voice input turns speech into text on this computer with OpenAI's Whisper (tiny,
-multilingual, 8-bit ONNX), run in the page by transformers.js (bundled in
+8-bit ONNX; it writes English), run in the page by transformers.js (bundled in
 ui/vendor/transformers-4.3.2). The model is about 44 MB, so it isn't in the
 installer: the first press of a microphone button downloads it once from Hugging
 Face, at a pinned revision, and every file is checked against its SHA-256 here
