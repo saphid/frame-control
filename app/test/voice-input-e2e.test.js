@@ -1,0 +1,85 @@
+// Voice input end to end, on the computer it runs on: the real local server downloads
+// and verifies the speech model (ui/frame_voice.py), and real Electron turns a short
+// recording, played through Chromium's fake microphone, into text with the page's own
+// voice input. CI runs it on Windows (.github/workflows/checks.yml, voice-windows).
+// It downloads 44 MB from Hugging Face, so it only runs with FRAME_VOICE_E2E=1.
+//   FRAME_VOICE_E2E=1 node --test app/test/voice-input-e2e.test.js   (Linux: under xvfb-run)
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { spawn, execFile } = require("node:child_process");
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+
+const ROOT = path.resolve(__dirname, "..", "..");
+const KEY = "voice-e2e";
+
+function electronBinary() {
+  try { return require("electron"); } catch { return null; }
+}
+const binary = electronBinary();
+const hasDisplay = process.platform !== "linux" || !!process.env.DISPLAY || !!process.env.WAYLAND_DISPLAY;
+const skip = process.env.FRAME_VOICE_E2E !== "1" ? "set FRAME_VOICE_E2E=1 (downloads the 44 MB speech model)"
+  : !binary ? "electron is not installed" : !hasDisplay ? "no display (try xvfb-run)" : false;
+
+const freePort = () => new Promise((resolve, reject) => {
+  const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  s.on("error", reject);
+});
+
+async function api(port, pathname, body) {
+  const res = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+    method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
+    headers: { "X-Frame-UI": KEY, "Content-Type": "application/json" },
+  });
+  return res.json();
+}
+
+test("voice input turns speech into text on this computer, with the downloaded model", { skip, timeout: 600000 }, async t => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), "frame-voice-e2e-"));
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }));
+  const port = await freePort();
+  const env = { ...process.env, FRAME_CONTROL_DATA_DIR: data, FRAME_UI_KEY: KEY, FRAME_ALIAS: "frame-voice-e2e.invalid",
+                FRAME_CONTROL_TELEMETRY: "0", FRAME_CONTROL_NO_UPDATE_CHECK: "1", FRAME_COMPAT_DB_URL: "http://127.0.0.1:9",
+                FRAME_COMPAT_SEARCH_REPORTS: "0", PYTHONDONTWRITEBYTECODE: "1" };
+  const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const server = spawn(python, [path.join(ROOT, "ui", "server.py"), "--port", String(port)], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  server.stdout.on("data", d => { log += d; });
+  server.stderr.on("data", d => { log += d; });
+  t.after(() => server.kill());
+
+  let up = false;
+  for (let i = 0; i < 200 && !up; i++) {
+    try { up = (await fetch(`http://127.0.0.1:${port}/`)).ok; } catch { await new Promise(r => setTimeout(r, 100)); }
+  }
+  assert.ok(up, "server didn't start:\n" + log);
+
+  // The one-time download, exactly as the page's first press of Speak asks for it.
+  let s = await api(port, "/api/voice", { action: "download" });
+  const started = Date.now();
+  while (s.status === "downloading" && Date.now() - started < 300000) {
+    await new Promise(r => setTimeout(r, 1000));
+    s = await api(port, "/api/voice");
+  }
+  assert.equal(s.status, "ready", JSON.stringify(s));
+  console.log(`model downloaded and verified in ${Math.round((Date.now() - started) / 1000)} s`);
+
+  const wav = path.join(ROOT, "tests", "fixtures", "voice", "ask-not.wav");
+  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []),
+                path.join(__dirname, "electron", "voice-input-e2e.js"), `http://127.0.0.1:${port}/`, wav, KEY];
+  const out = await new Promise((resolve, reject) => {
+    const electronEnv = { ...process.env };
+    delete electronEnv.ELECTRON_RUN_AS_NODE;
+    execFile(binary, args, { env: electronEnv, timeout: 300000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+      const line = stdout.trim().split("\n").filter(l => l.startsWith("{")).pop();
+      if (!line) return reject(new Error(`no result from Electron: ${err ? err.message : ""}\n${stderr}`));
+      resolve(JSON.parse(line));
+    });
+  });
+  console.log(JSON.stringify(out));
+  assert.equal(out.error, undefined, out.error);
+  assert.match(out.text, /fellow american/i, "the recording's words are in the field");
+  assert.equal(out.status, "Added. Check it, then send.");
+});
