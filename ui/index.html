@@ -109,6 +109,14 @@
     <button type="button" class="small" id="thanksLater">Not now</button>
     <button type="submit" class="action small" id="thanksSend">Send</button>
   </form>
+  <div class="notice" id="whatNextNotice" role="region" aria-labelledby="whatNextTitle" hidden>
+    <div class="grow"><b id="whatNextTitle">Your Frame is connected!</b> What would you like to do first?
+      <div class="sub">Something not working? <button type="button" class="linkish" id="whatNextReport" data-report>Report a problem</button></div></div>
+    <button class="action small" id="whatNextInstall">Install a game or app</button>
+    <button class="small" id="whatNextSend">Send a file</button>
+    <button class="small" id="whatNextHelp">Get help on Discord</button>
+    <button class="small" id="whatNextClose">Close</button>
+  </div>
   <div class="banner" id="offline" role="alert" hidden>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 8.5a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/><path d="M3 3l18 18"/></svg>
     <div class="grow"><div class="t" id="offMsg">Can't reach the Frame</div>
@@ -1972,6 +1980,7 @@ function showJobs() {
 }
 async function runJob(label, key, start, onProgress = () => {}, onError = () => {}, onStart = () => {}) {
   installing.add(key); jobsRunning++; showJobs();
+  window.frameWhatNext?.acted();  // installed something: no need to suggest it
   try {
     const started = await start();
     const { job } = started;
@@ -2336,6 +2345,7 @@ const TITLE_EXT = /\.(zip|exe)$/i;
 let fileSendQueue = Promise.resolve();
 function sendFiles(files, dirs = new Set()) {
   const dev = window.connDevice;
+  window.frameWhatNext?.acted();
   const run = fileSendQueue.then(() => sendFilesOne(files, dirs, dev));
   fileSendQueue = run.catch(e => toast(e.message, true));
   return fileSendQueue;
@@ -3469,12 +3479,18 @@ async function loadContact() {
 let resolveCommunityShown;
 const communityShown = new Promise(resolve => { resolveCommunityShown = resolve; });
 let contactPromptShown = false;  // this visit: then the thank-you card waits for another one
-let oneOffCardShown = false;  // the thank-you card took this visit's ask (even later in it, on a new day)
+let oneOffCardShown = false;  // a one-off card took this visit's ask (the thank-you card even later in it, on a new day)
+// At most one one-off card or prompt per visit: checked and taken in one step, just before one shows.
+function claimAsk() {
+  if (oneOffCardShown || contactPromptShown) return false;
+  return oneOffCardShown = true;
+}
 // One time only, only once the Frame has connected, and never in a visit that showed the privacy
 // notice (two asks in a row is nagging): checked at load and whenever the Frame connects.
 async function checkContactPrompt() {
   await telemetryLoaded;
   if (await communityShown || oneOffCardShown) return;  // a one-off card had this visit's ask
+  if (await window.frameWhatNext?.wanted()) return;  // a first connection: the what-next card has it
   if (privacyNoticeShown || !$("contactNotice").hidden) return;
   let s;
   try { s = await api("/api/contact"); } catch { return; }
@@ -3557,6 +3573,7 @@ function openBugReport() {
   bugReplaces();
   $("bugDlg").showModal();
   loadBugPreview();
+  window.frameWhatNext?.acted();
 }
 document.body.addEventListener("click", e => { if (e.target.closest("[data-report]")) openBugReport(); });
 const DISCORD_URL = "https://discord.gg/eq8VMhqGYw";  // permanent invite; opens in the system browser
@@ -3962,7 +3979,9 @@ const sharedState = {
 connUI = FrameConnectionUI.mount({
   document, window, location, history, $, esc, log, toast, api, act, failed,
   HOST, UI_KEY, scroller, scrollToY, closeDevPop, render, renderPerformance,
-  pageEvent, checkContactPrompt, shared: sharedState,
+  pageEvent, shared: sharedState,
+  // The headset connected (and its status read): the contact prompt and the what-next card can show.
+  checkContactPrompt: () => { checkContactPrompt(); window.frameWhatNext?.connected(); },
   hooks: {
     getAndroidApps: () => storeUI?.androidApps || [],
     getGm: () => storeUI?.gm || null,
@@ -4135,10 +4154,12 @@ const setupFirstRun = window.frameSetupWizard.checkFirstRun();
 <script src="/community-card.js"></script>
 <script src="/voice-input.js"></script>
 <script src="/thanks-card.js"></script>
+<script src="/what-next-card.js"></script>
 <script>
-// ---- one-off cards: community (Discord, GitHub star; once per version) and the day-5 thank-you ----
+// ---- one-off cards: community (Discord, GitHub star; once per version), the day-5 thank-you,
+// and what next after the first headset connection ----
 // Desktop app only (the phone apps have no updater), and only once the Setup Wizard
-// and the privacy notice are out of the way. At most one ask per visit.
+// and the privacy notice are out of the way. At most one ask per visit (claimAsk).
 try {
   if (!window.frameApp?.update || !window.frameApp?.preferences) throw new Error("not the desktop app");
   const watching = els => fn => {
@@ -4148,6 +4169,21 @@ try {
   };
   const isOpen = el => el.tagName === "DIALOG" ? el.open : !el.hidden;
   const blockers = [$("setupWizardDlg"), $("privacyNotice")];
+  const whatNext = window.frameWhatNext = FrameWhatNextCard.mount({
+    document,
+    preferences: window.frameApp.preferences,
+    setupStatus: () => api("/api/setup/status"),
+    connected: () => online === true,
+    paired: () => !!window.frameSetupWizard?.state.paired,
+    ready: Promise.all([setupFirstRun, telemetryLoaded]),
+    askedElsewhere: async () => oneOffCardShown || contactPromptShown,
+    blocked: () => blockers.some(isOpen),
+    onChange: watching(blockers),
+    onClaim: claimAsk,
+    openInstall: () => { location.hash = "#apps"; openInstallChooser(); },
+    openTransfer: () => { location.hash = "#transfer"; },
+    openExternal: url => window.open(url, "_blank"),
+  });
   const card = FrameCommunityCard.mount({
     document,
     preferences: window.frameApp.preferences,
@@ -4155,6 +4191,8 @@ try {
     ready: Promise.all([setupFirstRun, telemetryLoaded]),
     blocked: () => blockers.some(isOpen),
     onChange: watching(blockers),
+    askedElsewhere: () => whatNext.wanted(),  // a first connection is the what-next card's; this waits a launch
+    onClaim: claimAsk,
     openExternal: url => window.open(url, "_blank"),
   });
   const thanksBlockers = [...blockers, $("communityNotice"), $("contactNotice")];
@@ -4170,7 +4208,7 @@ try {
     // backgroundThrottling off (app/main.js) the page never becomes hidden.
     onVisible: fn => window.addEventListener("focus", fn),
     send: text => FrameThanksCard.sendReport(api, text),
-    onClaim: () => { oneOffCardShown = true; },
+    onClaim: claimAsk,
     onShow: () => {
       if (voice || !window.frameApp.voice || typeof AudioWorkletNode === "undefined" || typeof WebAssembly === "undefined") return;
       $("thanksMic").hidden = $("thanksMicNote").hidden = false;

@@ -125,6 +125,7 @@ class ServerGuards(unittest.TestCase):
             ('/store-ui.js', 'text/javascript', b'FrameStoreUI'),
             ('/input-pad.js', 'text/javascript', b'FrameInputPad'),
             ('/community-card.js', 'text/javascript', b'FrameCommunityCard'),
+            ('/what-next-card.js', 'text/javascript', b'FrameWhatNextCard'),
         ):
             with self.subTest(path=path):
                 status, headers, payload = self.request('GET', path)

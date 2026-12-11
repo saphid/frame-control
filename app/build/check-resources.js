@@ -51,6 +51,7 @@ const REQUIRED = [
   "ui/setup-wizard.js",
   "ui/community-card.js",
   "ui/thanks-card.js",
+  "ui/what-next-card.js",
   "ui/voice-input.js",
   "ui/voice-worker.js",
   "ui/frame_voice.py",
