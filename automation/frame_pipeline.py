@@ -439,7 +439,7 @@ def real_text(value: Any) -> bool:
     return isinstance(value, str) and any(ch.isascii() and ch.isalnum() for ch in value[:600])
 
 
-_ANY_MENTION_RE = re.compile(r"(?<![\w.+-])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
+_ANY_MENTION_RE = re.compile(r"(?<![A-Za-z0-9])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
 
 
 def names_in(text: str, login: str) -> List[str]:
@@ -448,7 +448,7 @@ def names_in(text: str, login: str) -> List[str]:
     is too irregular to edit safely); the PM message names what to remove before posting."""
     found = {m.group(0) for m in _ANY_MENTION_RE.finditer(text)}
     if login:
-        found |= {m.group(0) for m in re.finditer(rf"(?<![A-Za-z0-9@-]){re.escape(login)}(?![A-Za-z0-9-])", text, re.I)}
+        found |= {m.group(0) for m in re.finditer(rf"(?<![A-Za-z0-9@]){re.escape(login)}(?![A-Za-z0-9])", text, re.I)}
     return sorted(found)
 
 
@@ -596,10 +596,13 @@ class Shepherd:
         return [" ".join(lead.split())[:600] for lead in leads][:15]
 
     def owner_replies(self, number: int, head: str) -> List[str]:
-        """What we (the owner account) already posted on this head: reviews and review comments on it, and
-        conversation comments since its commit. The triage uses them to avoid drafting a reply twice."""
-        commit = self.gh_json(f"repos/{self.repo}/commits/{head}") or {}
-        since = parse_iso(((commit.get("commit") or {}).get("committer") or {}).get("date") or "") or 0
+        """What we (the owner account) already posted on this head: submitted reviews and review comments on
+        it, and conversation comments made after the head was pushed. The push time is the head's earliest
+        workflow run (every push to a PR creates one, even a fork run waiting for approval); a commit date is
+        the contributor's to set, so with no run, conversation comments do not count."""
+        runs = (self.gh_json(f"repos/{self.repo}/actions/runs?head_sha={head}&per_page=100") or {}).get("workflow_runs") or []
+        pushed = [t for t in (parse_iso(r.get("created_at") or "") for r in runs) if t]
+        since = min(pushed) if pushed else None
         out: List[str] = []
         for path, field, on_head in ((f"pulls/{number}/reviews", "submitted_at", True),
                                      (f"pulls/{number}/comments", "created_at", True),
@@ -608,9 +611,12 @@ class Shepherd:
                 batch = self.gh_json(f"repos/{self.repo}/{path}?per_page=100&page={page}") or []
                 for c in batch:
                     mine = (c.get("user") or {}).get("login") == self.cfg["author"]
-                    fresh = c.get("commit_id") == head if on_head else (parse_iso(c.get(field) or "") or 0) >= since
+                    when = str(c.get(field) or "")
+                    if c.get("state") == "PENDING" or not when:
+                        continue  # an unsubmitted review: nobody has seen it
+                    fresh = c.get("commit_id") == head if on_head else (since is not None and (parse_iso(when) or 0) >= since)
                     if mine and fresh and (c.get("body") or "").strip():
-                        out.append(f"({c.get(field, '')[:10]}) " + " ".join(str(c["body"]).split())[:1500])
+                        out.append(f"({when[:10]}) " + " ".join(str(c["body"]).split())[:1500])
                 if len(batch) < 100:
                     break
         return out[-10:]
@@ -1014,9 +1020,9 @@ class Shepherd:
         """One message per (PR, head, gate) with the reply draft. The PM posts it; the shepherd never comments."""
         num, head = pr["number"], pr["head_sha"]
         if tri and tri.get("already_answered") and gate != "pr:ready":
-            self.notify(conn, f"outside:{num}:{head}:{gate}", "outside",
+            self.notify(conn, f"outside:{num}:{head}:answered", "outside",  # once per head, whatever the gate
                         f"HANDBACK: done — {pr['url']} already answered: our reply on head {head[:12]} covers the "
-                        f"triage findings ({gate}: {one_line(why)}); no new draft")
+                        f"review findings; no new draft (gate now {gate})")
             return
         lines = [f"Outside PR #{num} {pr['title'][:80]} (head {head}): {gate}, because {why}."]
         if tri:
@@ -1038,8 +1044,9 @@ class Shepherd:
     def _maybe_takeover(self, conn: sqlite3.Connection, plan: Dict[str, Any], pr: Dict[str, Any], tri: Dict[str, Any], now: int) -> None:
         """Supersede a sensible PR whose contributor has not answered a requested change for N days."""
         num, head = pr["number"], pr["head_sha"]
-        asked = conn.execute("SELECT sent_at FROM notifications WHERE key = ? AND state = 'sent'",
-                             (f"outside:{num}:{head}:pr:gate-failed",)).fetchone()
+        asked = conn.execute("SELECT MIN(sent_at) AS sent_at FROM notifications WHERE key IN (?, ?) AND state = 'sent'",
+                             (f"outside:{num}:{head}:pr:gate-failed", f"outside:{num}:{head}:answered")).fetchone()
+        asked = asked if asked and asked["sent_at"] else None
         if not asked or conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND kind = 'takeover' AND counted = 1", (num,)).fetchone():
             return
         author = pr["author"]

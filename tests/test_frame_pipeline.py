@@ -786,6 +786,9 @@ class ShepherdTest(unittest.TestCase):
             "Thanks [octocat](https://github.com/octocat) for this.": ["octocat"],
             "Your commit email is octocat@users.noreply.github.com.": ["octocat"],
             "Thanks jd for this.": ["jd"],
+            "Thanks _@octocat_ for the fix.": ["@octocat"],                 # round 3: GitHub renders these as mentions
+            "Thanks __@octocat__. Nice.@octocat and x-@octocat": ["@octocat"],
+            "Please rebase your branch `octocat-patch-1` on main.": ["octocat"],  # the web editor's branch name
             "Run ./gradlew test and it printed FAIL. Then cd .. and retry.": [],
             "Write to jane-doe@example.com for access.": [],
         }
@@ -798,6 +801,7 @@ class ShepherdTest(unittest.TestCase):
         (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
         self.outside_pr(1011, SHA_A, GREEN)
         self.load()
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 9, "created_at": "2026-12-11T09:00:00Z"}]}  # the push
         self.gh_state["issue_comments"] = {"1011": [
             {"user": {"login": "saphid"}, "created_at": "2026-12-11T09:30:00Z", "body": "Stop returns 409\nafter a recording."},
             {"user": {"login": "someone-else"}, "created_at": "2026-12-11T09:31:00Z", "body": "thanks"},
@@ -821,6 +825,40 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(len(msg.strip().splitlines()), 1)
         self.assertTrue(msg.startswith(f"HANDBACK: done — https://github.com/{REPO}/pull/1012 already answered"), msg)
         self.assertIn("pr:gate-failed", self.labels_of(1012))  # the gate label is still set
+
+    def test_already_answered_note_is_sent_once_per_head(self):  # round-3 finding
+        self.outside_pr(1013, SHA_A, GREEN)
+        self.run_triage(1013, SHA_A, needsDevice=True, alreadyAnswered=True, replyDraft="")
+        self.tick()
+        self.outside_pr(1013, SHA_A, FAILED)  # CI reruns and fails on the same head: the gate changes
+        self.tick()
+        notes = [m for m in self.messages() if "already answered" in m]
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("triage findings", notes[0])
+
+    def test_owner_replies_exclude_comments_from_before_the_push_and_pending_reviews(self):  # round-3 findings
+        (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
+        self.outside_pr(1014, SHA_A, GREEN)
+        self.load()
+        self.gh_state["commit_dates"] = {SHA_A: "2026-12-09T08:00:00Z"}  # the contributor's date, before our reply
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 9, "created_at": "2026-12-11T08:00:00Z"}]}  # pushed 11 Dec
+        self.gh_state["issue_comments"] = {"1014": [
+            {"user": {"login": "saphid"}, "created_at": "2026-12-10T09:30:00Z", "body": "Reply to the PREVIOUS head"}]}
+        self.gh_state["reviews"] = {"1014": [
+            {"user": {"login": "saphid"}, "commit_id": SHA_A, "state": "PENDING", "submitted_at": None, "body": "unsent draft"},
+            {"user": {"login": "saphid"}, "commit_id": SHA_A, "state": "PENDING", "body": "unsent, no key"}]}
+        self.save()
+        act = [a for a in self.tick()["actions"] if a["action"] == "dispatch_triage"][0]  # and the tick does not crash
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), "ours:\n(none on this head)")
+
+    def test_no_push_time_means_conversation_comments_do_not_count(self):
+        (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
+        self.outside_pr(1015, SHA_A, GREEN)
+        self.load()
+        self.gh_state["issue_comments"] = {"1015": [{"user": {"login": "saphid"}, "created_at": "2026-12-11T09:30:00Z", "body": "x"}]}
+        self.save()
+        act = [a for a in self.tick()["actions"] if a["action"] == "dispatch_triage"][0]
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), "ours:\n(none on this head)")
 
     def test_existing_triage_table_gets_the_new_column(self):
         import sqlite3
