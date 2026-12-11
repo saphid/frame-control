@@ -50,6 +50,13 @@ DOWNLOADS = [
 ]
 DOWNLOAD_BASE = "https://github.com/saphid/frame-control/releases/latest/download/"
 UA = "frame-control-site-check/1"
+# Tags that separate words as a browser renders them; inline tags don't.
+BREAKS = {
+    "address", "article", "aside", "blockquote", "br", "dd", "details", "div",
+    "dl", "dt", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre",
+    "section", "summary", "table", "td", "th", "tr", "ul",
+}
 CF_EMAIL_LINK = "/cdn-cgi/l/email-protection#"
 # Scripts Cloudflare injects in production: the email decoder and the
 # Web Analytics beacon.
@@ -84,6 +91,8 @@ class Page(html.parser.HTMLParser):
             if not url.startswith(CF_INJECTED):
                 self.links.add(url)
         self._in_title = tag == "title"
+        if tag in BREAKS:
+            self.text.append(" ")
         if tag in ("script", "style"):
             self._skip += 1
         if a.get("data-cfemail"):  # an obfuscated address shown as text
@@ -94,6 +103,8 @@ class Page(html.parser.HTMLParser):
     def handle_endtag(self, tag):
         if tag == "title":
             self._in_title = False
+        if tag in BREAKS:
+            self.text.append(" ")
         if tag in ("script", "style") and self._skip:
             self._skip -= 1
         if self._cf_email and self._cf_email[-1] == tag:
