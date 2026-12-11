@@ -2205,7 +2205,10 @@ def panels_action(body):
     if not isinstance(result, dict):
         raise Failure("Unexpected response from Frame", 502)
     if "error" in result:
-        raise Failure(str(result["error"]), 502)
+        # A missing prerequisite (no Chromium on the headset) is something to install, not a
+        # fault: 409, so it isn't sent as an error report.
+        raise Failure(str(result["error"]), 409 if result.get("needs") in frame_panels.MissingPrerequisite.NEEDS
+                      else 502)
     return result
 
 
