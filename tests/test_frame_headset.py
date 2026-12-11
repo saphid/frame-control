@@ -209,6 +209,35 @@ class HeadsetWindow(unittest.TestCase):
             self.assertTrue((base / 'state.json').exists())
 
     @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_a_running_panels_state_file_is_kept_when_systemctl_cannot_reach_the_bus(self):
+        with tempfile.TemporaryDirectory() as home:
+            base = Path(home) / '.local/share/frame-control/headset'
+            base.mkdir(parents=True)
+            (base / 'receipt.json').write_text('{"managedBy": "Frame Control"}', encoding='utf-8')
+            (base / 'state.json').write_text('{"window": "0x1"}', encoding='utf-8')  # the live runtime's
+            unit = Path(home) / '.config/systemd/user/frame-control-headset.service'
+            unit.parent.mkdir(parents=True)
+            unit.write_text('[Unit]\n', encoding='utf-8')
+            bin_dir = Path(home) / 'bin'
+            bin_dir.mkdir()
+            # Running, but the first check can't reach the user manager: systemctl exits 1, not 3.
+            (bin_dir / 'systemctl').write_text(
+                f'#!/bin/sh\ncase "$*" in *is-active*) if [ "$3" = --quiet ] && [ ! -e {home}/failed ]; then '
+                f'touch {home}/failed; echo "Failed to connect to bus: Connection refused" >&2; exit 1; fi; '
+                f'[ "$3" = --quiet ] || echo active; exit 0;; esac\nexit 0\n')
+            (bin_dir / 'systemctl').chmod(0o755)
+            env = {**os.environ, 'HOME': home, 'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False) as script:
+                script.write(frame_headset.APPLY.replace('/opt/steamvr/bin/linuxarm64/vrcmd', 'true'))
+            try:
+                result = subprocess.run([sys.executable, script.name, 'open', secrets.token_hex(12), 'none'],
+                                        text=True, capture_output=True, env=env, timeout=20)
+            finally:
+                os.unlink(script.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((base / 'state.json').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
     def test_open_still_waits_while_the_service_runs(self):
         with tempfile.TemporaryDirectory() as home:
             base = Path(home) / '.local/share/frame-control/headset'

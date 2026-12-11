@@ -101,10 +101,12 @@ def drop_stale_state():
     """Before starting a stopped service: a state.json can only be left from a hard power-off (the
     runtime removes its own on exit), and must not stand for the runtime about to start."""
     try:
+        # 3: not running, 4: no such unit. Anything else (1: couldn't reach the user manager, a
+        # timeout) can't tell: keep it, it may belong to a running panel.
         stopped = subprocess.run(['systemctl','--user','is-active','--quiet','frame-control-headset.service'],
-                                 timeout=10).returncode != 0
+                                 timeout=10).returncode in (3, 4)
     except (OSError, subprocess.TimeoutExpired):
-        stopped = False  # can't tell: keep it, it may belong to a running panel
+        stopped = False
     if stopped: (base/'state.json').unlink(missing_ok=True)
 def show():
     deadline = time.monotonic() + 45
