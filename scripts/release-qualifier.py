@@ -52,6 +52,12 @@ REDISPATCH_AFTER = 3 * 3600
 SMOKE_TIMEOUT = 45 * 60
 SMOKE_STOP_GRACE = 5 * 60
 LOCK = "/tmp/frame-test.lock"   # tests/smoke/frame_smoke.py's shared headset lock
+TOKEN = re.compile(r"frame-smoke-[0-9a-f]{20}")   # its lock owner token
+# GitHub read errors from the gates, the audit and the publisher. The next run
+# retries them; after this many runs in a row the commit gets a failure.
+TRANSIENT = ("GitHub gate read failed", "invalid GitHub gate response", "GitHub read failed",
+             "download failed for", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
+TRANSIENT_LIMIT = 8
 STEAM_LOG = "~/.local/share/Steam/logs/connection_log.txt"
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 
@@ -170,6 +176,7 @@ class Qualifier:
         self.child = None
         self.stopping = False   # a stop signal arrived while the smoke ran
         self.interrupted = False   # the smoke was sent its one SIGINT
+        self.token = None   # the smoke's lock owner token, seen in its own ssh calls
 
     def on_signal(self, signum, _frame):
         if self.child is not None and self.child.poll() is None:
@@ -179,28 +186,79 @@ class Qualifier:
             return
         raise Interrupted(f"signal {signum}")
 
-    @staticmethod
-    def interruptible(out):
+    def interruptible(self, out, lock_calls):
         """Whether one SIGINT now runs the smoke's cleanup and lock release.
 
         frame_smoke.py prints "Locked read-only preflight" once it owns the lock
         and is inside the try block whose finally releases it, and "==> N passed,"
-        just before it leaves run_smoke to release the lock. A SIGINT while it is still
-        taking the lock, or while it releases it, would strand the lock.
+        just before it leaves run_smoke to release the lock. A SIGINT while it
+        takes or releases the lock would strand it, so none is sent while one of
+        its ssh calls on the lock runs either (an error can skip the "==>" line).
+        release_stranded covers what is left.
         """
         try:
             text = (out / "smoke.out").read_text(errors="replace")
         except OSError:
             return False
-        return ("Locked read-only preflight" in text
+        return ("Locked read-only preflight" in text and not lock_calls
                 and not re.search(r"^==> [0-9]+ passed, ", text, re.M))
+
+    def lock_calls(self):
+        """The smoke's own running ssh calls on the headset lock, from /proc (Linux).
+
+        Their command lines carry its owner token, kept for release_stranded.
+        """
+        calls = []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                if int(stat.read_text().rsplit(")", 1)[1].split()[1]) != self.child.pid:
+                    continue
+                command = (stat.parent / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            except (OSError, ValueError, IndexError):
+                continue
+            if LOCK in command:
+                calls.append(command)
+                found = TOKEN.search(command)
+                if found:
+                    self.token = found.group(0)
+        return calls
+
+    def release_stranded(self, work, env):
+        """Release the lock if it still names this run's smoke, with the smoke's own release_lock."""
+        if not self.token:
+            return True
+        try:
+            owner = self.ssh(f"cat {LOCK}/owner 2>/dev/null").stdout.strip()
+        except subprocess.TimeoutExpired:
+            return False
+        if owner != self.token:
+            return True
+        log(f"the smoke left its own headset lock {LOCK}; releasing it")
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import frame_smoke; "
+                "sys.exit(0 if frame_smoke.release_lock(sys.argv[2]) else 1)")
+        try:
+            return run([sys.executable, "-c", code, work / "tests" / "smoke", self.token],
+                       env=env, timeout=60).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def transient(self, sha, step, text):
+        """Raise for a GitHub read error: retry next run, or fail after TRANSIENT_LIMIT runs."""
+        if not any(marker in text for marker in TRANSIENT):
+            return
+        record = self.run_dir(sha) / "transient.json"
+        count = (json.loads(record.read_text()).get("count", 0) if record.exists() else 0) + 1
+        record.write_text(json.dumps({"count": count}))
+        if count >= TRANSIENT_LIMIT:
+            raise failure(f"{step}: GitHub read failed {count} runs in a row: {tail(text)}")
+        raise RuntimeError(f"{step}: GitHub read failed, retrying next run ({count}/{TRANSIENT_LIMIT}): {tail(text)}")
 
     # CI
     def check_ci(self, tag, sha):
         try:
             GATES["check_ci"](tag)
         except GATES["GateReadError"] as error:
-            raise RuntimeError(f"CI gates unreadable, retrying next run: {error}")
+            self.transient(sha, "CI gates", f"GitHub gate read failed: {error}")
         except GATES["GatePending"] as error:
             raise self.waiting_for_ci(sha, error)
         except GATES["GateError"] as error:
@@ -217,9 +275,11 @@ class Qualifier:
             try:
                 GATES["exact_runs"](name, "main", sha, ("push", "workflow_dispatch"))
             except GATES["GateReadError"] as read:
-                raise RuntimeError(f"CI gates unreadable, retrying next run: {read}")
+                self.transient(sha, "CI gates", f"GitHub gate read failed: {read}")
             except GATES["GatePending"]:
                 missing.append(name)
+            except GATES["GateError"] as other:
+                return failure(f"CI gate failed: {other}")
         main = gh_json("git/ref/heads/main").get("object", {}).get("sha")
         if main != sha:
             return failure(f"{', '.join(missing)} never ran at the release commit and main has moved on; "
@@ -273,8 +333,7 @@ class Qualifier:
                       "--report", report, "--launch-x86-appimage"], timeout=3600, env=self.env())
         (folder / "asset-audit.log").write_text(result.stdout + result.stderr)
         if result.returncode or not report.exists():
-            if "GitHub read failed" in result.stderr:
-                raise RuntimeError(f"installer audit could not read GitHub, retrying next run: {tail(result.stderr)}")
+            self.transient(sha, "installer audit", result.stderr)
             raise failure(f"installer audit failed: {tail(result.stderr) or tail(result.stdout)}")
         if not self.audit_matches(report, tag, release, work):
             raise failure("installer audit report does not match the release")
@@ -353,7 +412,7 @@ class Qualifier:
         # Unbuffered, so its "Locked read-only preflight" and "==> N passed" lines reach
         # smoke.out as they happen (see interruptible).
         env = self.env(FRAME_ALIAS=self.args.alias, FRAME_SMOKE_RESULTS=str(out), PYTHONUNBUFFERED="1")
-        code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out)
+        code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
         output = (out / "smoke.out").read_text(errors="replace")
         errors = (out / "smoke.err").read_text(errors="replace")
         print(output + errors, flush=True)
@@ -373,7 +432,7 @@ class Qualifier:
         shutil.copyfile(results[0], saved)
         return saved
 
-    def run_smoke(self, command, env, out):
+    def run_smoke(self, command, env, out, work):
         log("run: " + " ".join(command))
         with open(out / "smoke.out", "w") as stdout, open(out / "smoke.err", "w") as stderr:
             # Its own session: a terminal ^C or systemd's stop signal reaches only
@@ -393,7 +452,8 @@ class Qualifier:
                         self.child.kill()
                         self.child.wait()
                         raise failure(f"headset smoke did not stop; check {LOCK} on the headset")
-                    if (timed_out or self.stopping) and not self.interrupted and self.interruptible(out):
+                    calls = self.lock_calls()
+                    if (timed_out or self.stopping) and not self.interrupted and self.interruptible(out, calls):
                         log("asking the smoke to stop and release the headset lock")
                         self.interrupted = True
                         # SIGINT is KeyboardInterrupt in frame_smoke.py, whose finally
@@ -403,6 +463,8 @@ class Qualifier:
                 code = self.child.returncode
             finally:
                 self.child = None
+        if not self.release_stranded(work, env):
+            raise failure(f"smoke left its headset lock {LOCK} and it could not be released")
         if self.stopping:
             raise Interrupted("stop signal received during the smoke")
         if timed_out and self.interrupted:
@@ -449,13 +511,12 @@ class Qualifier:
         return result.returncode == 0
 
     # Gates and the publisher's dry run, both from the tag commit's own scripts
-    def gates(self, tag, smoke, work):
+    def gates(self, tag, sha, smoke, work):
         result = run([sys.executable, work / "scripts" / "verify-release-gates.py", tag, smoke],
                      timeout=900, env=self.env())
         print(result.stdout + result.stderr, flush=True)
         if result.returncode:
-            if "GitHub gate read failed" in result.stderr or "invalid GitHub gate response" in result.stderr:
-                raise RuntimeError(f"release gates unreadable, retrying next run: {tail(result.stderr)}")
+            self.transient(sha, "release gates", result.stderr)
             raise failure(tail(result.stderr) or "release gates failed")
 
     def dry_run(self, tag, sha, release, smoke, audit, work):
@@ -471,6 +532,7 @@ class Qualifier:
             # publish-release.sh checks every gate and the clean tag checkout,
             # then refuses a published release before touching it.
             return "already published: dry run passed its gates, then refused as designed"
+        self.transient(sha, "publisher dry run", result.stdout + result.stderr)
         raise failure("publisher dry run refused: " + (tail(result.stderr) or tail(result.stdout)))
 
     def env(self, **extra):
@@ -502,7 +564,7 @@ class Qualifier:
             steps["audit"] = str(audit)
             smoke = self.smoke(sha, work)
             steps["smoke"] = str(smoke)
-            self.gates(tag, smoke, work)
+            self.gates(tag, sha, smoke, work)
             steps["gates"] = "passed"
             steps["dry_run"] = self.dry_run(tag, sha, release, smoke, audit, work)
             passed = json.loads(smoke.read_text()).get("passed")
@@ -510,6 +572,7 @@ class Qualifier:
                                          f"gates; {steps['dry_run']}")
         except Outcome as result:
             outcome = result
+        (self.run_dir(sha) / "transient.json").unlink(missing_ok=True)
         record = {"tag": tag, "commit": sha, "state": outcome.state,
                   "description": clean_text(outcome.description), "steps": steps,
                   "started": started, "finished": time.time()}

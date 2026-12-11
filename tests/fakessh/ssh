@@ -86,7 +86,8 @@ if what == "headset":
     # /bin/sh with ~/ and the shared smoke lock /tmp/frame-test.lock moved into
     # $FAKESSH_DIR/headset/. The smoke's SteamVR and battery preflight (python3 - with
     # vrcmd on stdin) answers with $FAKESSH_DIR/headset/preflight.json instead.
-    # $FAKESSH_LOCK_REPLY_DELAY holds the reply to the lock's mkdir, as a slow network does.
+    # $FAKESSH_LOCK_REPLY_DELAY holds the reply to the lock's mkdir, as a slow network does;
+    # $FAKESSH_RELEASE_CONNECT_DELAY holds the lock release before it reaches the headset.
     root = os.path.join(os.environ["FAKESSH_DIR"], "headset")
     line = " ".join(command)
     if line.strip() == "python3 -":
@@ -97,6 +98,8 @@ if what == "headset":
         sys.stdout.write(open(os.path.join(root, "preflight.json")).read())
         sys.exit(0)
     taking_lock = line.startswith("mkdir /tmp/frame-test.lock")
+    if line.startswith('test "$(cat /tmp/frame-test.lock/owner)"') and os.environ.get("FAKESSH_RELEASE_CONNECT_DELAY"):
+        time.sleep(float(os.environ["FAKESSH_RELEASE_CONNECT_DELAY"]))   # a slow connect
     line = line.replace("/tmp/frame-test.lock", os.path.join(root, "frame-test.lock"))
     line = line.replace("~/", os.path.join(root, "home") + "/")
     code = subprocess.run(["/bin/sh", "-c", line]).returncode

@@ -29,11 +29,18 @@ COPIED = ("publish-release.sh", "verify-release-gates.py", "verify-frame-smoke-r
           "release-checksums.py", "verify-release-asset-audit.py", "release-safety-note.md",
           "frame-smoke.sh")
 
-SMOKE_SHIM = r'''"""Test stand-in: the real frame_smoke.main() with canned title steps."""
-import json, os, sys, time
+SMOKE_SHIM = r'''"""Test stand-in: the real frame_smoke.main() with canned title steps.
+
+Imported as frame_smoke (the qualifier releases a stranded lock that way), it
+offers the real module's release_lock.
+"""
+import importlib.util, json, os, sys, time
 from pathlib import Path
-sys.path.insert(0, os.environ["QUALIFIER_REAL_SMOKE"])
-import frame_smoke
+_spec = importlib.util.spec_from_file_location(
+    "real_frame_smoke", os.path.join(os.environ["QUALIFIER_REAL_SMOKE"], "frame_smoke.py"))
+frame_smoke = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(frame_smoke)
+release_lock = frame_smoke.release_lock
 
 frame_smoke.ROOT = Path(__file__).resolve().parent.parent.parent
 STEPS = ["cleanup: leftovers from earlier runs", "devkit service: properties.json", "status"] + [
@@ -47,6 +54,12 @@ def run_smoke(args, before):
     (headset / "smoke-started").write_text(mode)
     if mode == "hang":
         time.sleep(600)
+    if mode == "error":
+        # What os_release() does when its ssh fails: no "==> N passed" line.
+        raise RuntimeError("ssh frame: connection lost")
+    if mode == "strand":
+        # A smoke that wrongly believes it released its lock.
+        frame_smoke.release_lock = lambda token: True
     steps = [{"step": name, "ok": True} for name in STEPS]
     if mode == "fail":
         steps[6].update(ok=False, error="AssertionError: fc_smoke_x86_64 is not in the title list after installing")
@@ -71,12 +84,15 @@ def run_smoke(args, before):
     return (0 if passed == len(steps) else 1), out
 
 
-frame_smoke.run_smoke = run_smoke
-sys.exit(frame_smoke.main())
+if __name__ == "__main__":
+    frame_smoke.run_smoke = run_smoke
+    sys.exit(frame_smoke.main())
 '''
 
 AUDIT_STUB = r'''"""Test stand-in for the installer audit: copies $FAKE_AUDIT_REPORT."""
 import os, shutil, sys
+if os.environ.get("FAKE_AUDIT") == "download-502":
+    sys.exit("asset audit failed: download failed for SHA256SUMS: gh: HTTP 502: Bad Gateway")
 if os.environ.get("FAKE_AUDIT") == "fail":
     sys.exit("asset audit failed: Frame-Control-linux-x86_64.AppImage size differs")
 shutil.copyfile(os.environ["FAKE_AUDIT_REPORT"], sys.argv[sys.argv.index("--report") + 1])
@@ -314,6 +330,34 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertEqual(dispatched, ["framey-sample-browser.yml", "framey-sample-runtime.yml",
                                       "syncthing-candidate.yml", "syncthing-flatpak-package.yml"])
 
+    def test_github_errors_in_later_steps_post_nothing_and_the_next_run_qualifies(self):
+        # The third checks.yml read is the publisher dry run's own gate check.
+        self.extra_env = {"FAKEGH_FAIL_ONCE": "actions/workflows/checks.yml", "FAKEGH_FAIL_AT": "3"}
+        failed = subprocess.run(self.command(), env=self.environment(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("publisher dry run: GitHub read failed, retrying next run (1/8)", failed.stdout)
+        self.assertEqual(self.statuses(), [])
+        self.qualify()
+        self.assert_one_status("success", "headset smoke 13/13")
+        self.assertFalse((self.state / "runs" / self.commit / "transient.json").exists())
+
+    def test_audit_download_errors_retry_then_fail_after_eight_runs(self):
+        self.extra_env = {"FAKE_AUDIT": "download-502"}
+        for run in range(7):
+            failed = subprocess.run(self.command(), env=self.environment(), capture_output=True,
+                                    text=True, timeout=120)
+            self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+            self.assertIn(f"retrying next run ({run + 1}/8)", failed.stdout)
+        self.assertEqual(self.statuses(), [])
+        self.qualify()
+        self.assert_one_status("failure", "installer audit: GitHub read failed 8 runs in a row")
+
+    def test_inconsistent_run_list_while_dispatching_is_a_failure_not_a_crash(self):
+        self.gates = {"signed_missing": True, "incomplete_workflow": "framey-sample-browser.yml"}
+        result = self.qualify()
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        self.assert_one_status("failure", "CI gate failed: incomplete or duplicate framey-sample-browser.yml")
+
     def test_transient_github_error_posts_nothing_and_the_next_run_qualifies(self):
         self.extra_env = {"FAKEGH_FAIL_ONCE": "actions/workflows/checks.yml"}
         failed = subprocess.run(self.command(), env=self.environment(), capture_output=True, text=True, timeout=120)
@@ -385,6 +429,39 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertEqual(child.returncode, 130, output)
         self.assertFalse(self.lock.exists(), output)
         self.assertEqual(self.statuses(), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "/proc required")
+    def test_stop_signal_while_a_failed_smoke_releases_its_lock_waits_for_the_release(self):
+        # run_smoke raises, so no "==> N passed" line precedes the 3 s release.
+        self.extra_env = {"FAKE_SMOKE": "error", "FAKESSH_RELEASE_CONNECT_DELAY": "3"}
+        child = subprocess.Popen(self.command(), env=self.environment(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        deadline = time.monotonic() + 60
+        while not self.smoke_started() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.8)   # the release ssh is now connecting
+        self.assertTrue(self.lock.exists())
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, output)
+        self.assertFalse(self.lock.exists(), output)
+        self.assertEqual(self.statuses(), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "/proc required")
+    def test_lock_left_by_the_smoke_is_released_with_its_own_token(self):
+        self.extra_env = {"FAKE_SMOKE": "strand", "FAKESSH_LOCK_REPLY_DELAY": "1"}
+        result = self.qualify()
+        self.assertIn("the smoke left its own headset lock", result.stdout)
+        self.assertFalse(self.lock.exists())
+        self.assert_one_status("success", "headset smoke 13/13")
+
+    def test_lock_left_by_another_owner_is_never_touched(self):
+        # The smoke cannot take a busy lock, so its token never owns it.
+        self.lock.mkdir()
+        (self.lock / "owner").write_text("frame-smoke-0123456789abcdef0123")
+        self.qualify()
+        self.assertEqual((self.lock / "owner").read_text(), "frame-smoke-0123456789abcdef0123")
 
     def test_smoke_timeout_while_it_takes_its_lock_still_releases_it(self):
         self.extra_env = {"FAKE_SMOKE": "hang", "FAKESSH_LOCK_REPLY_DELAY": "3"}

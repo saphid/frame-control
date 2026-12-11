@@ -3,7 +3,8 @@
 tests/test_release_workflow.py. Serves the releases in $FAKEGH_RELEASES (a JSON list,
 drafts included) and the tags in $FAKEGH_TAGS (space-separated); an upload's body is
 written to $FAKEGH_UPLOAD. Commit statuses are kept in $FAKEGH_STATUSES (a JSON list,
-newest first). $FAKEGH_FAIL_ONCE makes the first call naming that text fail with HTTP 502.
+newest first). $FAKEGH_FAIL_ONCE makes the $FAKEGH_FAIL_AT-th (default first) call naming that
+text fail with HTTP 502.
 Every call is appended to $FAKEGH_LOG as a JSON line.
 Anything else fails; `gh release upload` works only when a release-workflow test
 explicitly sets FAKEGH_ALLOW_RELEASE_UPLOAD=1. POST .../releases (release.yml's draft step) answers as release
@@ -29,10 +30,12 @@ if args[:2] == ["release", "upload"] and os.environ.get("FAKEGH_ALLOW_RELEASE_UP
         sys.exit("release not found")
     sys.exit(0)
 if os.environ.get("FAKEGH_FAIL_ONCE") and any(os.environ["FAKEGH_FAIL_ONCE"] in a for a in args):
-    # One transient GitHub error for the first call naming this text.
-    marker = os.environ["FAKEGH_LOG"] + ".failed-once"
-    if not os.path.exists(marker):
-        open(marker, "w").close()
+    # One transient GitHub error for the Nth call naming this text ($FAKEGH_FAIL_AT, default 1).
+    counter = os.environ["FAKEGH_LOG"] + ".fail-count"
+    seen = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+    with open(counter, "w") as f:
+        f.write(str(seen))
+    if seen == int(os.environ.get("FAKEGH_FAIL_AT", "1")):
         sys.exit("gh: HTTP 502: Bad Gateway")
 if not args or args[0] != "api":
     sys.exit("fakegh: only `gh api` is supported: %r" % args)
@@ -168,7 +171,9 @@ elif method == "GET" and endpoint.startswith(repo + "actions/workflows/"):
         runs.append(dict(run, id=500, run_attempt=1, status="completed",
                          conclusion=gate.get("prior_release_run_conclusion", "failure"),
                          html_url="https://github.com/saphid/frame-control/actions/runs/500"))
-    if run_id == 502 and gate.get("release_run_list_incomplete"):
+    if gate.get("incomplete_workflow") == workflow:
+        print(json.dumps({"total_count": len(runs) + 1, "workflow_runs": runs}))
+    elif run_id == 502 and gate.get("release_run_list_incomplete"):
         print(json.dumps({"total_count": len(runs) + 1, "workflow_runs": runs}))
     else:
         print(json.dumps({"total_count": len(runs), "workflow_runs": runs}))

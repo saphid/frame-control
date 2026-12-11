@@ -178,7 +178,8 @@ commit's own scripts, it:
    CI has passed, every path-filtered workflow with no run at the release commit
    is dispatched with `--ref main`, all at once, while `main` still points to it
    (again after 3 hours if no run appears). If `main` has moved on, that is a
-   failure. A GitHub read error posts nothing; the next run retries;
+   failure. A GitHub read error here or in a later step posts nothing and the
+   next run retries; after 8 runs in a row it is a failure;
 2. runs `audit-release-assets.py --launch-x86-appimage`;
 3. checks that `ssh frame` connects and, read-only, that the headset's Steam
    connection log shows a signed-in account. It never signs in;
@@ -200,9 +201,12 @@ reports and smoke results are kept per commit in
 `~/.local/state/frame-control-qualifier/runs/<commit>/` and reused when the
 verifiers accept them again, so a later run never repeats a passed smoke. A stop
 signal or the 45-minute timeout during the smoke becomes one SIGINT for it, sent
-only after it prints that it holds the lock and before its final summary line,
-so its cleanup always removes its titles and releases its own
-`/tmp/frame-test.lock`. A stop signal posts nothing.
+only after it prints that it holds the lock, never while one of its ssh calls on
+the lock runs, and never after its final summary line. Its cleanup then removes
+its titles (a stop during that final cleanup leaves them for the next smoke's
+first step) and releases its `/tmp/frame-test.lock`. If the lock still names
+that smoke afterwards, the qualifier releases it with the smoke's own
+`release_lock`. A stop signal posts nothing.
 
 ```sh
 scripts/release-qualifier.py                          # what the timer runs
