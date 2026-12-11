@@ -88,6 +88,35 @@ class ServerGuards(unittest.TestCase):
                 self.assertIn(mime, headers['Content-Type'])
                 self.assertIn(marker, payload)
 
+    def test_voice_input_assets_and_model_guard(self):
+        """Voice input's code is served with types the page needs (wasm must be application/wasm);
+        model files only once downloaded and verified, and only the pinned names; /api/voice
+        is an API like the others."""
+        for path, mime, marker in (
+            ('/thanks-card.js', 'text/javascript', b'FrameThanksCard'),
+            ('/voice-input.js', 'text/javascript', b'FrameVoiceInput'),
+            ('/voice-worker.js', 'text/javascript', b'/voice-model/'),
+            ('/vendor/transformers/transformers.min.js', 'text/javascript', b'onnx'),
+            ('/vendor/transformers/ort-wasm-simd-threaded.mjs', 'text/javascript', b'wasm'),
+            ('/vendor/transformers/ort-wasm-simd-threaded.wasm', 'application/wasm', b'\0asm'),
+        ):
+            with self.subTest(path=path):
+                status, headers, payload = self.request('GET', path)
+                self.assertEqual(status, 200)
+                self.assertIn(mime, headers['Content-Type'])
+                self.assertIn(marker, payload[:200000])
+        for path in ('/voice-model/onnx-community/whisper-tiny/config.json',
+                     '/voice-model/onnx-community/whisper-tiny/../../../index.html',
+                     '/voice-model/onnx-community/whisper-tiny/verified.json',
+                     '/vendor/transformers/README.md', '/vendor/transformers-4.3.2/transformers.min.js'):
+            with self.subTest(path=path):
+                self.assertEqual(self.request('GET', path)[0], 404)
+        self.assertEqual(self.request('GET', '/api/voice')[0], 403)
+        status, _, payload = self.request('GET', '/api/voice', headers={'X-Frame-UI': '1'})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload), {'status': 'missing', 'bytes': 43613734})
+        self.assertEqual(self.request('POST', '/api/voice', {'action': 'download'})[0], 403)
+
     def test_modular_ui_assets_served_with_correct_types(self):
         for path, mime, marker in (
             ('/app.css', 'text/css', b':root {'),

@@ -18,7 +18,7 @@ import sys
 
 REPO = "saphid/frame-control"
 CONTEXT = "frame-control/release-qualified"
-QUALIFIED = re.compile(r"qualified release ([0-9]+) SHA256SUMS ([0-9a-f]{64})\b")
+QUALIFIED = re.compile(r"qualified release ([0-9]+) SHA256SUMS ([0-9a-f]{64})(?= |$)")
 
 
 def describe(release):
@@ -53,16 +53,20 @@ def newest_status(commit):
 def verify(commit, release):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("expected a full lowercase commit SHA-1")
-    if type(release.get("id")) is not int:
-        raise ValueError("the release has no id")
-    expected = sums_digest(release)
     status = newest_status(commit)
     if status is None:
         raise ValueError(f"no {CONTEXT} status on {commit}; run scripts/release-qualifier.py first")
     if status.get("state") != "success":
         raise ValueError(f"newest {CONTEXT} status on {commit} is {status.get('state')}: "
                          f"{status.get('description')}")
-    found = QUALIFIED.search(status.get("description") or "")
+    return verify_description(release, status.get("description"))
+
+
+def verify_description(release, description):
+    if type(release.get("id")) is not int:
+        raise ValueError("the release has no id")
+    expected = sums_digest(release)
+    found = QUALIFIED.match(description or "")
     if not found:
         raise ValueError(f"newest {CONTEXT} success does not name a release and SHA256SUMS digest; "
                          "re-run scripts/release-qualifier.py --force")

@@ -66,7 +66,7 @@ def asset_audit(release, tag="v9.8.7"):
 
 class PublishRelease(unittest.TestCase):
     def run_script(self, releases, *args, tags="v9.8.7", gates=None,
-                   corrupt_manifest_readback=False, smoke=None, audit=None, swap_on_upload=False,
+                   corrupt_manifest_readback=False, smoke=None, audit=None, swap_on_upload=(),
                    local_head=None, local_dirty=False, local_status_fail=False, qualified=None,
                    local_version="9.8.7"):
         d = Path(tempfile.mkdtemp())
@@ -130,7 +130,7 @@ class PublishRelease(unittest.TestCase):
                    FAKEGH_LOG=str(d / "log"), FAKEGH_UPLOAD=str(d / "upload.json"),
                    FAKEGH_GATES=str(d / "gates.json"), FAKEGH_STATUSES=str(d / "statuses.json"),
                    FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0",
-                   FAKEGH_SWAP_ON_UPLOAD="1" if swap_on_upload else "0")
+                   FAKEGH_SWAP_ON_UPLOAD=",".join(swap_on_upload))
         env.pop("FRAME_SMOKE_RESULT", None)
         if smoke is not False:
             env["FRAME_SMOKE_RESULT"] = str(d / "smoke.json")
@@ -196,16 +196,33 @@ class PublishRelease(unittest.TestCase):
         self.assertIn("SHA256SUMS " + "f" * 64, p.stderr)
 
     def test_refuses_installers_replaced_while_publishing(self):
-        # The draft is checked, then an installer and SHA256SUMS are replaced
-        # (release.yml re-run with --clobber) before the publishing PATCH.
-        p, log, upload = self.run_script([draft()], "v9.8.7", swap_on_upload=True)
-        self.assertNotEqual(p.returncode, 0, p.stdout)
-        self.assertIn("the draft's assets changed while publishing", p.stderr)
-        self.assertFalse(any("PATCH" in call for call in log), log)
+        installer = "Frame-Control-Setup-x64.exe"
+        for names in ((installer,), ("SHA256SUMS",), (installer, "SHA256SUMS")):
+            with self.subTest(replaced=names):
+                result, log, upload = self.run_script([draft()], "v9.8.7", swap_on_upload=names)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("the draft's assets changed while publishing", result.stderr)
+                self.assertIsNotNone(upload)
+                self.assertFalse(any("PATCH" in call for call in log), log)
+
+    def test_accepts_only_the_manifest_changing_while_publishing(self):
+        release = draft()
+        release["assets"].append({"id": 7, "name": "update.json", "size": 1, "digest": None})
+        result, log, upload = self.run_script([release], "v9.8.7", swap_on_upload=("update.json",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(upload)
+        self.assertTrue(any("PATCH" in call for call in log), log)
 
     def test_refuses_without_a_qualifying_status(self):
         p, log, upload = self.run_script([draft()], "v9.8.7", qualified=[])
         self.assert_refused_before_any_change(p, log, upload, "no frame-control/release-qualified status")
+
+    def test_refuses_a_success_that_only_contains_the_qualification_text(self):
+        release = draft()
+        status = self.qualified_status(release)
+        status["description"] = "un" + status["description"]
+        result, log, upload = self.run_script([release], "v9.8.7", qualified=[status])
+        self.assert_refused_before_any_change(result, log, upload, "does not name a release")
 
     def test_refuses_when_the_newest_qualification_is_not_success(self):
         rel = draft()
@@ -226,6 +243,8 @@ class PublishRelease(unittest.TestCase):
         p, log, upload = self.run_script([draft()], "--dry-run", "v9.8.7", qualified=[])
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertNotIn("qualified", p.stdout + p.stderr)
+        self.assertIsNone(upload)
+        self.assertFalse(any("-X" in call for call in log), log)
 
     def test_an_untagged_draft_may_carry_a_subtitle(self):
         p, log, upload = self.run_script([draft(name="Frame Control 9.8.7: faster")], "v9.8.7")

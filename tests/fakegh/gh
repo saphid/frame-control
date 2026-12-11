@@ -5,7 +5,7 @@ drafts included) and the tags in $FAKEGH_TAGS (space-separated); an upload's bod
 written to $FAKEGH_UPLOAD. Commit statuses are kept in $FAKEGH_STATUSES (a JSON list,
 newest first). $FAKEGH_FAIL_ONCE makes the $FAKEGH_FAIL_AT-th (default first) call naming that
 text fail with HTTP 502, and $FAKEGH_FAIL_ALL every read naming that text. With
-$FAKEGH_SWAP_ON_UPLOAD=1 an upload also replaces the .exe and SHA256SUMS digests.
+$FAKEGH_SWAP_ON_UPLOAD an upload changes the digests of the comma-separated asset names.
 Every call is appended to $FAKEGH_LOG as a JSON line.
 Anything else fails; `gh release upload` works only when a release-workflow test
 explicitly sets FAKEGH_ALLOW_RELEASE_UPLOAD=1. POST .../releases (release.yml's draft step) answers as release
@@ -23,6 +23,11 @@ from urllib.parse import parse_qs
 args = sys.argv[1:]
 with open(os.environ["FAKEGH_LOG"], "a") as f:
     f.write(json.dumps(args) + "\n")
+if os.environ.get("FAKEGH_SIGBLK_LOG") and os.path.exists("/proc/self/status"):
+    # The signals this gh started with blocked (Linux), for the qualifier's tests.
+    blocked = [line.split()[1] for line in open("/proc/self/status") if line.startswith("SigBlk:")]
+    with open(os.environ["FAKEGH_SIGBLK_LOG"], "a") as f:
+        f.write(blocked[0] + " " + " ".join(args[:2]) + "\n")
 if args[:2] == ["release", "upload"] and os.environ.get("FAKEGH_ALLOW_RELEASE_UPLOAD") == "1":
     releases = json.load(open(os.environ["FAKEGH_RELEASES"]))
     if os.environ.get("FAKEGH_UPLOAD_ERROR"):
@@ -233,14 +238,15 @@ elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[le
         sys.exit("gh: Not Found (HTTP 404)")
     print(json.dumps(found[0]))
 elif method == "POST" and endpoint.startswith("https://uploads.github.com/" + repo + "releases/"):
-    if os.environ.get("FAKEGH_SWAP_ON_UPLOAD") == "1":
-        # A release.yml re-run replacing an installer (and SHA256SUMS) mid-publish.
-        for r in releases:
-            for a in r.get("assets", []):
-                if a["name"] in ("Frame-Control-Setup-x64.exe", "SHA256SUMS"):
-                    a["digest"] = "sha256:" + "e" * 64
-        with open(os.environ["FAKEGH_RELEASES"], "w") as f:
-            json.dump(releases, f)
+    if os.environ.get("FAKEGH_SWAP_ON_UPLOAD"):
+        names = os.environ["FAKEGH_SWAP_ON_UPLOAD"].split(",")
+        release_id = int(endpoint.split("/releases/")[1].split("/")[0])
+        release = next(item for item in releases if item["id"] == release_id)
+        for asset in release["assets"]:
+            if asset["name"] in names:
+                asset["digest"] = "sha256:" + "e" * 64
+        with open(os.environ["FAKEGH_RELEASES"], "w") as target:
+            json.dump(releases, target)
     data = open(inp, "rb").read()
     with open(os.environ["FAKEGH_UPLOAD"], "wb") as dst:
         dst.write(data)
