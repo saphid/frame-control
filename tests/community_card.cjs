@@ -24,7 +24,7 @@ function makeDom() {
     addEventListener(type, fn) { if (type === "keydown") keydown.add(fn); },
     removeEventListener(type, fn) { if (type === "keydown") keydown.delete(fn); },
     listening: () => keydown.size,
-    querySelector: sel => (sel === "dialog[open]" && dialogOpen ? { tagName: "DIALOG" } : null),
+    querySelector: sel => (sel === 'dialog[open], [popover]:not([popover="manual"]):popover-open' && dialogOpen ? { tagName: "DIALOG" } : null),
     setDialogOpen(on) { dialogOpen = on; },
     // A key press as the browser delivers it: to the focused element, bubbling to the document.
     key(key, target = body) {
@@ -193,8 +193,8 @@ test("buttons open the Discord invite and the repo; Not now and Escape close it"
   const field = { tagName: "INPUT" };  // focus in a text field or a dialog elsewhere: Escape is theirs
   assert.equal(doc.key("Escape", field).defaultPrevented, false);
   assert.equal(k.el("communityNotice").hidden, false);
-  // A modal dialog is open but its clicked button went away, leaving focus on the page:
-  // Escape still belongs to the dialog.
+  // A modal dialog or the headset popover is open but focus fell to the page (a clicked
+  // button went away, or text was clicked): Escape still belongs to it.
   doc.setDialogOpen(true);
   assert.equal(doc.key("Escape").defaultPrevented, false);
   assert.equal(k.el("communityNotice").hidden, false);

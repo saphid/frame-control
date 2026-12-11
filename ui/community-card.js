@@ -72,11 +72,13 @@
     const state = { mode: null, version: null, shown: false };
 
     // Escape closes it from inside the card, or when nothing has focus (it never takes
-    // focus itself). Escape in a text field, or while any dialog is open (even one that
-    // lost focus to the page), keeps its usual meaning.
+    // focus itself). Escape in a text field, or while a dialog or a popover such as the
+    // headset details is open (even one that lost focus to the page), keeps its usual
+    // meaning. Manual popovers (the toast) don't take Escape, so they don't count.
+    const OVERLAY = 'dialog[open], [popover]:not([popover="manual"]):popover-open';
     function onKey(e) {
       if (e.key !== 'Escape' || card.hidden || e.defaultPrevented) return;
-      if (document.querySelector('dialog[open]')) return;
+      if (document.querySelector(OVERLAY)) return;
       const t = e.target;
       if (!(card.contains(t) || t === document.body || t === document.documentElement || t === document)) return;
       e.preventDefault();
