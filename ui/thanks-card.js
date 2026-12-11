@@ -90,7 +90,8 @@
       await ready;
       if (await askedElsewhere()) return false;  // a later visit, never two asks in one
       await Community.whenClear(blocked, onChange);
-      if (state.shown) return false;
+      // Again after waiting: another ask (the contact prompt) may have come up meanwhile.
+      if (state.shown || await askedElsewhere()) return false;
       // Saved before it shows: if saving fails, it never shows (so it can't repeat).
       try {
         if (await preferences.write('thanksCardShown', '1') !== true) return false;
@@ -126,7 +127,7 @@
         button.focus?.();
       } catch (err) {
         msg.textContent = "Couldn't send it right now. Check your internet connection and try again, or send it later with Report a problem. Your words are still here.";
-        msg.title = String((err && err.message) || err);
+        console.warn('thank-you card: send failed:', (err && err.message) || err);  // the detail, for the log only
       } finally {
         state.sending = false;
         button.setAttribute('aria-disabled', 'false');

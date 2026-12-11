@@ -130,6 +130,22 @@ test("a launch with another ask (community card, privacy notice, contact prompt)
   assert.equal(await next.card.decided, true);
 });
 
+test("an ask that comes up while it waits (the contact prompt) takes the visit", async () => {
+  let on = true, asked = false;
+  const watchers = new Set();
+  const t = mount({
+    saved: { activeDays: "4", lastActiveDay: "2026-12-10" }, asked: () => asked,
+    blocked: () => on, onChange: fn => { watchers.add(fn); return () => watchers.delete(fn); },
+  });
+  await tick();
+  asked = true;  // the Frame connected behind the wizard and the contact prompt showed
+  on = false;
+  for (const fn of [...watchers]) fn();
+  assert.equal(await t.card.decided, false);
+  assert.equal(t.el("thanksNotice").hidden, true);
+  assert.equal(t.preferences.saved.thanksCardShown, undefined, "still due for a later visit");
+});
+
 test("it waits for the first-run checks and for the Setup Wizard or notices to close", async () => {
   let release;
   const ready = new Promise(resolve => { release = resolve; });
@@ -193,6 +209,7 @@ test("Send posts the answer, confirms, and keeps the words if it fails", async (
   assert.equal(t.el("thanksText").value, "  A way to sort my library by size, please.  ", "nothing typed is lost");
   assert.equal(t.el("thanksNotice").hidden, false);
 
+  assert.ok(!t.el("thanksMsg").title, "no raw error on the status line (it would become its accessible name)");
   fail = false;
   await submit();
   assert.match(t.el("thanksMsg").textContent, /Thank you! It went privately/);
