@@ -19,11 +19,24 @@
 
   const validVersion = v => typeof v === 'string' && VERSION_RE.test(v);
 
+  // a newer than b, ordered as app/updater.js isNewer orders releases.
+  function newer(a, b) {
+    const parse = v => { const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/); return { nums: [+m[1], +m[2], +m[3]], pre: m[4] || null }; };
+    const x = parse(a), y = parse(b);
+    for (let i = 0; i < 3; i++) if (x.nums[i] !== y.nums[i]) return x.nums[i] > y.nums[i];
+    if (x.pre === y.pre) return false;
+    if (!x.pre) return true;   // 1.0.0 is newer than 1.0.0-beta
+    if (!y.pre) return false;
+    return x.pre > y.pre;
+  }
+
   // null: don't show. 'welcome': never shown before (a new user, or the first
-  // version with this card). 'update': shown for an earlier version.
+  // version with this card). 'update': shown only for an older version. Going back
+  // to an older build shows nothing, so the saved version only ever goes up.
   function cardMode(seen, current) {
-    if (!validVersion(current) || seen === current) return null;
-    return validVersion(seen) ? 'update' : 'welcome';
+    if (!validVersion(current)) return null;
+    if (!validVersion(seen)) return 'welcome';
+    return newer(current, seen) ? 'update' : null;
   }
 
   function releasePage(version) {

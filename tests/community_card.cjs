@@ -82,7 +82,11 @@ test("shows once per version: welcome when never shown, update after an earlier 
   assert.equal(Card.cardMode("garbage", "0.4.68"), "welcome");
   assert.equal(Card.cardMode("0.4.67", "0.4.68"), "update");
   assert.equal(Card.cardMode("0.4.68", "0.4.68"), null);
-  assert.equal(Card.cardMode("0.5.0", "0.4.68"), "update");  // a downgrade is a new version too
+  assert.equal(Card.cardMode("0.4.9", "0.4.68"), "update", "compared as numbers, not text");
+  assert.equal(Card.cardMode("0.5.0-beta.1", "0.5.0"), "update");
+  assert.equal(Card.cardMode("0.5.0-beta.1", "0.5.0-beta.2"), "update");
+  assert.equal(Card.cardMode("0.5.0", "0.4.68"), null, "going back to an older build");
+  assert.equal(Card.cardMode("0.5.0", "0.5.0-beta.2"), null);
   assert.equal(Card.cardMode(undefined, ""), null);
   assert.equal(Card.cardMode(undefined, undefined), null);
   assert.equal(Card.cardMode(undefined, "0.4.68<script>"), null);
@@ -136,6 +140,20 @@ test("the first launch after an update shows it with What's new, once", async ()
   const later = mount({ saved: t.preferences.saved, current: "0.4.69" });
   assert.equal(await later.card.decided, true);
   assert.equal(later.card.state.mode, "update");
+});
+
+test("going back to an older build and forward again never shows it twice for one version", async () => {
+  const saved = {};
+  const launches = [];
+  for (const current of ["0.4.67", "0.4.68", "0.4.67", "0.4.68", "0.4.69"]) {
+    const t = mount({ saved, current });
+    launches.push([current, await t.card.decided, t.card.state.mode]);
+  }
+  assert.deepEqual(launches, [
+    ["0.4.67", true, "welcome"], ["0.4.68", true, "update"],
+    ["0.4.67", false, null], ["0.4.68", false, null], ["0.4.69", true, "update"],
+  ]);
+  assert.equal(saved.communityCardSeen, "0.4.69");
 });
 
 test("it is saved as seen before it shows, so a failed save means it never shows (no nag loop)", async () => {
