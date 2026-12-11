@@ -165,6 +165,62 @@ To pull a bad release, mark the previous one as latest
 (`gh release edit v0.3.9 --latest`) or turn the bad one back into a draft.
 Copies that already updated stay on it. Nothing downgrades them.
 
+## Unattended qualification on lxso2
+
+`scripts/release-qualifier.py` runs steps 2 and 4's checks without a person:
+code, not an agent. It never publishes, tags, edits or deletes a release, and
+runs the publisher only with `--dry-run`. It picks the newest draft that is
+newer than the latest published release; older and `WITHDRAWN` drafts are
+ignored. Then, from a clean checkout of the exact tag commit and with that
+commit's own scripts, it:
+
+1. checks the exact-commit CI gates (`verify-release-gates.py`). If a
+   path-filtered workflow has no run at the release commit and `main` still
+   points to it, it runs `gh workflow run <workflow> --ref main` once (again
+   after 3 hours if no run appears). If `main` has moved on, that is a failure;
+2. runs `audit-release-assets.py --launch-x86-appimage`;
+3. checks that `ssh frame` connects and, read-only, that the headset's Steam
+   connection log shows a signed-in account. It never signs in;
+4. runs `frame-smoke.sh`, whose own lock and read-only preflight decide whether
+   the headset is idle, unworn and charged (at least 20%), and checks the
+   result with `verify-frame-smoke-result.py`;
+5. runs `verify-release-gates.py` with that result and
+   `publish-release.sh --dry-run`. For an already published release the
+   publisher refuses after all its gates and checkout checks pass; the
+   qualifier accepts exactly that refusal and says so.
+
+It posts the commit status `frame-control/release-qualified` on the tag commit:
+`success`, `failure` with the cause, or `pending` with what is needed, for
+example `headset unreachable over SSH (frame)`, `Steam signed out on headset`,
+`headset battery 14%; smoke needs 20%` or `waiting for CI: …`. A commit that
+already has `success` or `failure` is left alone; `--force` re-qualifies it. A
+`pending` status is re-posted only when its cause changes. Passing audit
+reports and smoke results are kept per commit in
+`~/.local/state/frame-control-qualifier/runs/<commit>/` and reused when the
+verifiers accept them again, so a later run never repeats a passed smoke. A stop
+signal during the smoke becomes one SIGINT for it, so its cleanup removes its
+titles and releases only its own `/tmp/frame-test.lock`; nothing is posted.
+
+```sh
+scripts/release-qualifier.py                          # what the timer runs
+scripts/release-qualifier.py --tag v0.4.68            # one tag, draft or published
+scripts/release-qualifier.py --tag v0.4.68 --force    # after a failure was fixed
+```
+
+The timer and service are in `automation/systemd/`. They run a reviewed clean
+checkout of `main` at `~/Services/frame-control-qualifier` every 15 minutes;
+update that checkout yourself (`git -C ~/Services/frame-control-qualifier pull
+--ff-only`) after a qualifier change is merged. Install on lxso2:
+
+```sh
+git clone https://github.com/saphid/frame-control.git ~/Services/frame-control-qualifier
+mkdir -p -m 0700 ~/.local/state/frame-control-qualifier
+cp ~/Services/frame-control-qualifier/automation/systemd/frame-release-qualifier.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now frame-release-qualifier.timer
+journalctl --user -u frame-release-qualifier.service   # what each run did
+```
+
 ## NxNative and LÖVE candidate checks
 
 Before tagging a candidate, run the NxNative data/source/UI suites, headset

@@ -2,7 +2,8 @@
 """A stand-in for the GitHub CLI's `gh api`, for tests/test_publish_release.py and
 tests/test_release_workflow.py. Serves the releases in $FAKEGH_RELEASES (a JSON list,
 drafts included) and the tags in $FAKEGH_TAGS (space-separated); an upload's body is
-written to $FAKEGH_UPLOAD. Every call is appended to $FAKEGH_LOG as a JSON line.
+written to $FAKEGH_UPLOAD. Commit statuses are kept in $FAKEGH_STATUSES (a JSON list,
+newest first). Every call is appended to $FAKEGH_LOG as a JSON line.
 Anything else fails; `gh release upload` works only when a release-workflow test
 explicitly sets FAKEGH_ALLOW_RELEASE_UPLOAD=1. POST .../releases (release.yml's draft step) answers as release
 $FAKEGH_NEW_ID (default 9001) without adding it to the listing, like GitHub's list
@@ -228,5 +229,25 @@ elif method == "PATCH" and endpoint.startswith(repo + "releases/"):
     page = "https://github.com/saphid/frame-control/releases/tag/%s" % fields.get("tag_name")
     answer({"id": int(rid), "tag_name": fields.get("tag_name"), "html_url": page},
            "published %s at %s" % (fields.get("tag_name"), page))
+elif method == "GET" and endpoint.startswith(repo + "commits/") and "/statuses" in endpoint:
+    # Commit statuses (scripts/release-qualifier.py), newest first, from $FAKEGH_STATUSES.
+    sha = endpoint[len(repo + "commits/"):].split("/")[0]
+    path = os.environ.get("FAKEGH_STATUSES")
+    statuses = json.load(open(path)) if path and os.path.exists(path) else []
+    print(json.dumps([item for item in statuses if item["sha"] == sha]))
+elif method == "POST" and endpoint.startswith(repo + "statuses/"):
+    path = os.environ["FAKEGH_STATUSES"]
+    statuses = json.load(open(path)) if os.path.exists(path) else []
+    item = dict(fields, sha=endpoint[len(repo + "statuses/"):], id=len(statuses) + 1)
+    statuses.insert(0, item)
+    with open(path, "w") as f:
+        json.dump(statuses, f)
+    print(json.dumps(item))
+elif method == "GET" and endpoint == repo + "git/ref/heads/main":
+    print(json.dumps({"ref": "refs/heads/main",
+                      "object": {"type": "commit", "sha": gate.get("main_head", commit)}}))
+elif (method == "POST" and endpoint.startswith(repo + "actions/workflows/")
+      and endpoint.endswith("/dispatches")):
+    pass  # a workflow_dispatch; the call is in $FAKEGH_LOG
 else:
     sys.exit("fakegh: unhandled %s %s" % (method, endpoint))
