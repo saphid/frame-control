@@ -286,6 +286,8 @@ def decide(pr: Dict[str, Any], checks: Dict[str, Any], verified: Optional[str], 
         return "awaiting_verdict", f"green; independent review starts after {lim['review_grace_minutes']} min unless a verdict is recorded"
     if ctx.get("review_tried"):
         return "stop_ask", "the review run on this head ended without a verdict"
+    if rounds >= lim["max_review_rounds"]:  # the cap holds even if the head moved after the last round
+        return "stop_ask", f"review requested changes in {rounds} rounds; a verified finding is still open"
     if ctx["paused"]:
         return "paused", "green; needs an independent review"
     if not ctx.get("lane_open", True):

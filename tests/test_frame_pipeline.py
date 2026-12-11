@@ -344,6 +344,21 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(self.decision(self.tick(), 922), "stopped")
         self.assertEqual(len([m for m in self.messages() if "needs a person" in m]), 1)
 
+    def test_no_fourth_review_round_after_a_new_push(self):  # round-2 finding
+        heads = [SHA_A, SHA_B, SHA_C]
+        self.add_pr(945, heads[0], GREEN)
+        for i, head in enumerate(heads):
+            plan = self.tick()
+            self.finish_review(plan, 945, head, "CHANGES_REQUESTED", ["cmd failed"])
+            if i < 2:
+                plan = self.tick()
+                self.sh.complete_run(plan["actions"][0]["run_id"], "completed", "PUSHED", "fixed", heads[i + 1])
+                self.add_pr(945, heads[i + 1], GREEN)
+        self.add_pr(945, "d" * 40, GREEN)  # the worker pushes before the tick reads round 3's verdict
+        plan = self.tick()
+        self.assertEqual(self.decision(plan, 945), "stop_ask")
+        self.assertEqual(plan["actions"], [])
+
     def test_review_without_verdict_stops_and_asks(self):
         self.add_pr(923, SHA_A, GREEN)
         plan = self.tick()
