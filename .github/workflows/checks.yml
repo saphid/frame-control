@@ -126,7 +126,7 @@ jobs:
       - name: Voice input end to end
         env:
           FRAME_VOICE_E2E: "1"
-        run: node --test app/test/voice-input-e2e.test.js
+        run: node --test --test-timeout=600000 app/test/voice-input-e2e.test.js
 
   # The iPhone app: builds for the Simulator and runs its unit tests.
   ios:

@@ -2,21 +2,26 @@
 // Opens the app's page from a running local server, feeds a recording through
 // Chromium's fake microphone, and drives the page's own voice input
 // (ui/voice-input.js: getUserMedia, AudioWorklet, the Whisper worker and the model
-// the server serves). Prints one JSON line: {"text", "status", ...} or {"error"}.
-//   electron voice-input-e2e.js <page url> <wav file> <X-Frame-UI key>
+// the server serves). Writes one JSON object, {"text", "status", ...} or {"error"},
+// to <result file> (a file, not stdout: Electron's stdout isn't reliable on Windows).
+//   electron voice-input-e2e.js <page url> <wav file> <X-Frame-UI key> <result file>
 const { app, BrowserWindow, systemPreferences } = require("electron");
+const fs = require("fs");
 
-const [url, wav, key] = process.argv.slice(-3);
+const [url, wav, key, resultFile] = process.argv.slice(-4);
 app.commandLine.appendSwitch("use-fake-device-for-media-stream");
 app.commandLine.appendSwitch("use-file-for-fake-audio-capture", wav);
 app.commandLine.appendSwitch("use-fake-ui-for-media-stream");
 
-const done = out => { process.stdout.write(JSON.stringify(out) + "\n"); app.exit(0); };
+const done = out => { fs.writeFileSync(resultFile, JSON.stringify(out)); app.exit(0); };
+process.on("uncaughtException", e => done({ error: "uncaught: " + String((e && e.stack) || e) }));
 
 app.whenReady().then(async () => {
   const timer = setTimeout(() => done({ error: "timed out" }), 240000);
   try {
     const win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, sandbox: true, backgroundThrottling: false } });
+    win.webContents.on("render-process-gone", (_e, d) => done({ error: "renderer gone: " + JSON.stringify(d) }));
+    win.webContents.on("console-message", e => { if (e.level === "error") process.stderr.write("page: " + e.message + "\n"); });
     await win.loadURL(url);
     const result = await win.webContents.executeJavaScript(`(async () => {
       const field = document.createElement("textarea"), button = document.createElement("button"), status = document.createElement("div");

@@ -6,7 +6,7 @@
 //   FRAME_VOICE_E2E=1 node --test app/test/voice-input-e2e.test.js   (Linux: under xvfb-run)
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn, execFile } = require("node:child_process");
+const { spawn, spawnSync, execFile } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -48,7 +48,12 @@ test("voice input turns speech into text on this computer, with the downloaded m
   let log = "";
   server.stdout.on("data", d => { log += d; });
   server.stderr.on("data", d => { log += d; });
-  t.after(() => server.kill());
+  // Stop the server and anything it started, and let go of its pipes, so the test can end.
+  t.after(() => {
+    server.stdout.destroy(); server.stderr.destroy();
+    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+    else server.kill();
+  });
 
   let up = false;
   for (let i = 0; i < 200 && !up; i++) {
@@ -67,15 +72,20 @@ test("voice input turns speech into text on this computer, with the downloaded m
   console.log(`model downloaded and verified in ${Math.round((Date.now() - started) / 1000)} s`);
 
   const wav = path.join(ROOT, "tests", "fixtures", "voice", "ask-not.wav");
-  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []),
-                path.join(__dirname, "electron", "voice-input-e2e.js"), `http://127.0.0.1:${port}/`, wav, KEY];
+  const resultFile = path.join(data, "result.json");
+  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr",
+                path.join(__dirname, "electron", "voice-input-e2e.js"), `http://127.0.0.1:${port}/`, wav, KEY, resultFile];
   const out = await new Promise((resolve, reject) => {
-    const electronEnv = { ...process.env };
+    const electronEnv = { ...process.env, ELECTRON_ENABLE_LOGGING: "1" };
     delete electronEnv.ELECTRON_RUN_AS_NODE;
-    execFile(binary, args, { env: electronEnv, timeout: 300000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
-      const line = stdout.trim().split("\n").filter(l => l.startsWith("{")).pop();
-      if (!line) return reject(new Error(`no result from Electron: ${err ? err.message : ""}\n${stderr}`));
-      resolve(JSON.parse(line));
+    execFile(binary, args, { env: electronEnv, timeout: 300000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+      let result = null;
+      try { result = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
+      if (!result) {
+        return reject(new Error(`no result from Electron (exit ${err ? err.code : 0}, signal ${err ? err.signal : "none"})\n`
+          + `stdout:\n${stdout.slice(-4000)}\nstderr:\n${stderr.slice(-12000)}`));
+      }
+      resolve(result);
     });
   });
   console.log(JSON.stringify(out));
