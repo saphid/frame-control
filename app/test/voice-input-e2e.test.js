@@ -76,8 +76,12 @@ test("voice input turns speech into text on this computer, with the downloaded m
   const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr", "--disable-gpu",
                 path.join(__dirname, "electron", "voice-input-e2e.js"), `http://127.0.0.1:${port}/`, wav, KEY, resultFile];
   const out = await new Promise((resolve, reject) => {
-    const electronEnv = { ...process.env, ELECTRON_ENABLE_LOGGING: "1" };
-    delete electronEnv.ELECTRON_RUN_AS_NODE;
+    // Not the test runner's own NODE_* variables (its child-process context): on Windows,
+    // Electron launched with them exits before running any script.
+    const dropped = Object.keys(process.env).filter(k => /^NODE_/i.test(k) || k === "ELECTRON_RUN_AS_NODE");
+    const electronEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !dropped.includes(k)));
+    electronEnv.ELECTRON_ENABLE_LOGGING = "1";
+    console.log("launching Electron without: " + (dropped.join(", ") || "nothing"));
     execFile(binary, args, { env: electronEnv, timeout: 300000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
       let result = null;
       try { result = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
