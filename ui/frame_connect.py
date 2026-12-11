@@ -276,12 +276,15 @@ HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:%-]*")
 
 
 def is_devkit(host):
-    """Whether a SteamOS devkit service answers at host, as it does on a Frame in Developer Mode."""
+    """Whether a SteamOS devkit service answers at host, as it does on a Frame in Developer Mode:
+    its properties.json names a login. Anything else on that port (or a reply that can't be read,
+    nested past Python's limit included) is not one."""
     try:
-        fetch_login(host)
-        return True
-    except (OSError, http.client.HTTPException, ValueError):
+        with _opener.open(devkit_url(host, DEVKIT_PORT, "/properties.json"), timeout=5) as r:
+            props = json.loads(_read_bounded(r))
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return False
+    return isinstance(props, dict) and isinstance(props.get("login"), str)
 
 
 def pick_host(arg):
