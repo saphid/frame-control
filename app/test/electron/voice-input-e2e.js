@@ -3,12 +3,13 @@
 // Chromium's fake microphone, and drives the page's own voice input
 // (ui/voice-input.js: getUserMedia, AudioWorklet, the Whisper worker and the model
 // the server serves). Writes one JSON object, {"text", "status", ...} or {"error"},
-// to <result file> (a file, not stdout: Electron's stdout isn't reliable on Windows).
-//   electron voice-input-e2e.js <page url> <wav file> <X-Frame-UI key> <result file>
+// to the result file (a file, not stdout: Electron's stdout isn't reliable on Windows).
+//   electron voice-input-e2e.js <config.json>   ({url, wav, key, resultFile}: one file
+//   path, no URL on the command line, which Electron on Windows didn't start with)
 const { app, BrowserWindow, systemPreferences } = require("electron");
 const fs = require("fs");
 
-const [url, wav, key, resultFile] = process.argv.slice(-4);
+const { url, wav, key, resultFile } = JSON.parse(fs.readFileSync(process.argv[process.argv.length - 1], "utf8"));
 // Each stage reached goes to <result file>.steps, so a failure shows how far it got.
 const step = name => { try { fs.appendFileSync(resultFile + ".steps", `${new Date().toISOString()} ${name}\n`); } catch {} };
 step(`started: electron ${process.versions.electron} on ${process.platform}`);

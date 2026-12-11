@@ -137,6 +137,10 @@ jobs:
           $out = Join-Path $dir 'out.txt'
           $p = Start-Process -FilePath $exe -ArgumentList @((Join-Path $dir 'main.js'), $out) -Wait -PassThru -NoNewWindow
           "electron main.js exited $($p.ExitCode); wrote: $(if (Test-Path $out) { Get-Content $out } else { 'nothing' })"
+          # The same, launched from Node with pipes (how a test starts it).
+          Remove-Item $out -ErrorAction SilentlyContinue
+          node -e "require('child_process').execFile(process.argv[1], [process.argv[2], process.argv[3]], (e) => console.log('electron from Node execFile: ' + (e ? 'exit ' + e.code : 'exit 0')))" $exe (Join-Path $dir 'main.js') $out
+          "wrote: $(if (Test-Path $out) { Get-Content $out } else { 'nothing' })"
       - name: Voice input end to end
         env:
           FRAME_VOICE_E2E: "1"

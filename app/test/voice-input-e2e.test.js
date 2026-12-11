@@ -6,7 +6,7 @@
 //   FRAME_VOICE_E2E=1 node --test app/test/voice-input-e2e.test.js   (Linux: under xvfb-run)
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn, spawnSync, execFile } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -73,8 +73,10 @@ test("voice input turns speech into text on this computer, with the downloaded m
 
   const wav = path.join(ROOT, "tests", "fixtures", "voice", "ask-not.wav");
   const resultFile = path.join(data, "result.json");
+  const config = path.join(data, "e2e-config.json");
+  fs.writeFileSync(config, JSON.stringify({ url: `http://127.0.0.1:${port}/`, wav, key: KEY, resultFile }));
   const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr", "--disable-gpu",
-                path.join(__dirname, "electron", "voice-input-e2e.js"), `http://127.0.0.1:${port}/`, wav, KEY, resultFile];
+                path.join(__dirname, "electron", "voice-input-e2e.js"), config];
   const out = await new Promise((resolve, reject) => {
     // Not the test runner's own NODE_* variables (its child-process context): on Windows,
     // Electron launched with them exits before running any script.
@@ -82,15 +84,20 @@ test("voice input turns speech into text on this computer, with the downloaded m
     const electronEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !dropped.includes(k)));
     electronEnv.ELECTRON_ENABLE_LOGGING = "1";
     console.log("launching Electron without: " + (dropped.join(", ") || "nothing"));
-    execFile(binary, args, { env: electronEnv, timeout: 300000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+    // Its output goes straight to this test's (the CI log); the answer comes back in resultFile.
+    const child = spawn(binary, args, { env: electronEnv, cwd: path.dirname(binary), stdio: ["ignore", "inherit", "inherit"] });
+    const killer = setTimeout(() => child.kill(), 300000);
+    child.on("error", e => { clearTimeout(killer); reject(e); });
+    child.on("exit", (code, signal) => {
+      clearTimeout(killer);
+      const err = code ? { code, signal } : signal ? { code, signal } : null;
       let result = null;
       try { result = JSON.parse(fs.readFileSync(resultFile, "utf8")); } catch {}
       if (!result) {
         let steps = "(none: its script never ran)";
         try { steps = fs.readFileSync(resultFile + ".steps", "utf8"); } catch {}
         return reject(new Error(`no result from Electron (exit ${err ? err.code : 0}, signal ${err ? err.signal : "none"})\n`
-          + `binary: ${binary} (exists: ${fs.existsSync(binary)})\nsteps:\n${steps}\n`
-          + `stdout:\n${stdout.slice(-4000)}\nstderr:\n${stderr.slice(-12000)}`));
+          + `binary: ${binary} (exists: ${fs.existsSync(binary)})\nsteps:\n${steps}\n(its output is above)`));
       }
       resolve(result);
     });
