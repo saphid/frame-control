@@ -110,6 +110,7 @@ ROUTE_RISKY = [
     "desktop/build*.py", "mac/frame-mac-view/build.sh", "tests/test_pc*.py",  # run by release.yml's build job,
     "tests/test_macview.py", "tests/sandbox.py",                              # which holds a contents:write token
     "*.npmrc", "*.yarnrc*",                                                   # npm config decides what `npm run` runs
+    "*npm-shrinkwrap.json", "*package-lock.json", "*yarn.lock", "*pnpm-lock.yaml",  # decide what `npm ci` installs
 ]
 ROUTE_LOW = [
     "android/*", "apk-catalog/*", "app/*", "bench/*", "compat-db/*", "desktop/*", "docs/*", "examples/*",
@@ -145,7 +146,25 @@ def outside_gate(triage: Optional[Dict[str, Any]], checks: Dict[str, Any], route
     return "pr:ready", "CI green and the independent review approved"
 
 
+_STDLIB = set(getattr(sys, "stdlib_module_names", ())) | {"shlex", "glob", "csv", "gzip", "platform", "tarfile", "uuid",
+                                                           "xml", "zipfile", "json", "os", "subprocess", "socket", "ssl"}
+
+
+def _shadows_imports_in_tests(path: str) -> bool:
+    """release.yml runs `unittest discover -s tests`, which puts tests/ ahead of the stdlib on sys.path. So any
+    importable non-test module at the top of tests/ can replace what the code under test imports there."""
+    parts = path.split("/")
+    if parts[0] != "tests" or len(parts) < 2:
+        return False
+    name = parts[1]
+    if len(parts) == 2:  # tests/<module>.py that is not a test file (helpers, or e.g. tests/shlex.py)
+        return name.endswith(".py") and not name.startswith("test_")
+    return (len(parts) == 3 and parts[2] == "__init__.py") or name.split(".")[0] in _STDLIB
+
+
 def route_of(path: str) -> str:
+    if _shadows_imports_in_tests(path):
+        return "risky"
     if any(fnmatch.fnmatchcase(path.lower(), g.lower()) for g in ROUTE_RISKY):  # case never makes a path safer
         return "risky"
     if any(fnmatch.fnmatchcase(path, g) for g in ROUTE_LOW):

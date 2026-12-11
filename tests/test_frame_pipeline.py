@@ -599,6 +599,13 @@ class ShepherdTest(unittest.TestCase):
         for path in ("app/.npmrc", ".npmrc", "app/.yarnrc.yml"):
             self.assertEqual(fp.route_of(path), "risky", path)
 
+    def test_modules_that_can_shadow_imports_in_the_release_tests_are_risky(self):  # round-5 findings
+        for path in ("tests/shlex.py", "tests/shlex/__init__.py", "tests/xml/sax.py", "tests/test/__init__.py",
+                     "tests/fakegh.py", "app/npm-shrinkwrap.json", "app/yarn.lock", "site/pnpm-lock.yaml"):
+            self.assertEqual(fp.route_of(path), "risky", path)
+        for path in ("tests/test_frame_pipeline.py", "tests/fakeframe/Dockerfile", "tests/fixtures/x.json"):
+            self.assertEqual(fp.route_of(path), "low", path)
+
     def test_one_unmergeable_low_pr_does_not_block_the_queue(self):  # review finding
         self.sh.cfg["auto_merge_low_risk"] = True
         self.ready_pr(981, SHA_A, ["ui/x.py"])
