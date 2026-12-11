@@ -281,6 +281,7 @@ class Triage:
         self.notes = []      # lines for the PM message
         self.judged = 0
         self.triaged = []    # case ids given a verdict this run
+        self.failures = []   # GitHub write failures not yet told to the PM
 
     # -- decisions --------------------------------------------------------
     def run_pending(self):
@@ -560,7 +561,8 @@ class Triage:
                 # Like a failing source: keep going, retry next run, tell the PM once.
                 target = str(p.get('issue') or 'new')
                 if not self.store.done(c['id'], 'write-failed', target, c['triaged_hash']):
-                    self.store.record_action(c['id'], 'write-failed', target, str(e)[:300], c['triaged_hash'])
+                    # Recorded as told only once a message carrying it is delivered (see run_once).
+                    self.failures.append((c['id'], target, str(e)[:300], c['triaged_hash']))
                     self.notes.append(f"- `{c['id']}` GitHub write failed, retried every run: {e}")
         return done
 
@@ -660,8 +662,9 @@ def pr_summary(c):
 
 # ------------------------------------------------------------------ PM report
 def needs_pm(c):
-    """A verdict the PM has to act on: a reply draft to review, a PM-review item, or a hold."""
-    return bool(c['draft']) or c['status'] in ('pm-review', 'held')
+    """A verdict the PM has to act on: a reply draft to review, a PM-review item, or a hold.
+    A case merged into another is not: the case it merged into carries the matter."""
+    return not c['parent'] and (bool(c['draft']) or c['status'] in ('pm-review', 'held'))
 
 
 def reply_route(c):
@@ -676,7 +679,9 @@ def pm_message(store, triage, done, counts, errors, errors_before=None):
     """A short delta for the PM thread, or '' when nothing needs the PM: new reply drafts, new
     PM-review items, holds (issue cap, privacy guard, model failures), failed writes, or a
     change in which sources can't be read. Items already reported are never repeated."""
-    items = [c for c in store.unreported() if needs_pm(c)]
+    noted = ' '.join(triage.notes)
+    # Cases a cap or privacy-guard note already lists are not listed twice.
+    items = [c for c in store.unreported() if needs_pm(c) and f"`{c['id']}`" not in noted]
     error_change = set(errors) != set(errors_before or {})
     if not (items or triage.notes or error_change):
         return ''
@@ -686,15 +691,13 @@ def pm_message(store, triage, done, counts, errors, errors_before=None):
                                             or 'none (all read again)'))
     if triage.notes:
         lines += triage.notes
-    for c in items[:20]:
+    for c in items:
         what = (c['summary'] or c['title'])[:160]
         link = f" {c['links'][0]}" if c['privacy'] == 'public' and c['links'] else ''
         note = f" — {c['note']}" if c['note'] else ''
         lines.append(f"- `{c['id']}` {SOURCE_NAMES[c['source']]}, {c['kind']} [{c['status']}]: {what}{link}{note}")
         if c['draft']:
             lines.append(f"  Draft reply ({reply_route(c)}): " + c['draft'].replace('\n', ' ')[:600])
-    if len(items) > 20:
-        lines.append(f'- … and {len(items) - 20} more (`intake_triage.py list --status pm-review`)')
     if done:
         lines.append('GitHub: ' + '; '.join(done))
     return '\n'.join(lines) + '\n'
@@ -775,6 +778,8 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
     if message and notify and not dry_run:
         notify(message)   # raises on failure: the verdicts stay unreported for the next run
         store.mark_reported()
+        for failure in triage.failures:
+            store.record_action(failure[0], 'write-failed', failure[1], failure[2], failure[3])
     elif not message and not dry_run:
         store.mark_reported()   # nothing in them needs the PM: never report them later
     store.finish_run(run_id, 'dry-run' if dry_run else 'ok', {'new_or_changed': counts, 'errors': errors,

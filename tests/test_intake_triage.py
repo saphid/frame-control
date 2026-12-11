@@ -1179,6 +1179,58 @@ class FinalRound(Base):
             self.assertEqual(cases.extract_version(text), want, text)
 
 
+class PmDelta(Base):
+    outsider, write_cfg = Output.outsider, Output.write_cfg
+
+    def test_1_failed_write_note_survives_a_failed_send(self):
+        class Locked(FakeGitHub):
+            def add_labels(self, *a, **k):
+                raise src.SourceError('HTTP 403 issue is locked')
+        gh = Locked(issues=[self.outsider(2, 'Keyboard input lost')])
+        judge = ScriptedJudge({'keyboard': {}})
+
+        def broken(msg):
+            raise RuntimeError('t3 thread send exited 1')
+        with self.assertRaises(RuntimeError):
+            tri.run_once(self.cfg, self.store, gh, judge, lambda: FakeIndex(), broken, log=lambda *a: None, run=no_x)
+        for _ in range(2):
+            self.run_triage(gh, judge)
+        self.assertTrue(any('GitHub write failed' in m for m in self.sent),
+                        'the failed write the failed send carried never reaches the PM')
+
+    def test_2_cap_held_case_is_one_line(self):
+        intake_db(self.cfg['intake_db'], [exception(f'Err{i}', f'distinct failure number {i}', '0.5.0')
+                                          for i in range(6)])
+        judge = ScriptedJudge({'err': lambda p: {'title': 'Distinct failure ' + p['case']['title'][3],
+                                                 'summary': 'A distinct failure.'}})
+        self.run_triage(FakeGitHub(), judge)
+        msg = self.sent[-1]
+        cid = self.store.cases("status='held'")[0]['id']
+        self.assertEqual(msg.count(f'`{cid}`'), 1, 'one line per item')
+
+    def test_3_overflow_drafts_reach_the_pm(self):
+        gh = FakeGitHub(issues=[self.outsider(n, f'Crash number {n}', body='it crashed') for n in range(2, 27)])
+        judge = ScriptedJudge({'crash': lambda p: {'evidence': 'missing-steps',
+                                                   'draft': f"Steps for {p['case']['title']}?"}})
+        self.run_triage(gh, judge)
+        unsent = [c for c in self.store.cases("status='needs-info'") if c['id'] not in self.sent[-1]]
+        self.run_triage(gh, judge)
+        self.assertEqual(unsent, [], 'every new draft reaches the PM')
+
+    def test_4_absorbed_case_resends_its_old_draft(self):
+        intake_db(self.cfg['intake_db'], [
+            ('problem_report', {'kind': 'bug', 'title': 'Upload stalls sometimes', 'message': 'upload stalls',
+                                'app_version': '0.5.0', 'os': 'Linux', 'report_id': 'R1',
+                                'contact': 'x@example.com', 'contact_followup': True}, None, [])])
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'sometimes': {'evidence': 'missing-steps',
+                                                         'draft': 'Which steps lead to it?'}}))
+        private = self.by_title('sometimes')
+        gh._issues = [self.outsider(2, 'Upload stalls at 40%')]
+        self.run_triage(gh, ScriptedJudge({'at 40': {'duplicate_of': private['id']}}))
+        self.assertEqual(len(self.sent), 1, 'the draft already sent is not sent again')
+
+
 class Guard(unittest.TestCase):
     def test_each_kind_of_personal_data_is_caught(self):
         cases_ = {

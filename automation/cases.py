@@ -402,8 +402,6 @@ class Store:
         if self.get(child) is None or parent is None or parent == child:
             raise ValueError('unknown case or a merge into itself')
         self.update(child, status='duplicate', parent=parent)
-        # The PM hears about the merge, even when the child's own verdict was reported before.
-        self.db.execute("UPDATE cases SET reported_hash='' WHERE id=?", (child,))
         self._touch(parent, int(time.time()))
         self.db.commit()
         return parent
