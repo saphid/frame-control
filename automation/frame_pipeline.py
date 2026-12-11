@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import glob
 import hashlib
 import json
@@ -71,6 +72,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     # Stage 4 (issue → fix run → PR). Off: see Shepherd._plan_issues for the contract.
     "fix_lane": {"enabled": False, "label": "agent:fix", "route_prefix": "route:"},
+    # Greptile is an advisory AI reviewer. It reviews only PRs with this label, posts no status check,
+    # and is never waited on. Its comments on the current head go to the Opus reviewer as leads.
+    "ai_review": {
+        "label": "ai-review",
+        "bot_login_contains": "greptile",
+        "risky_paths": ["app/updater*", "scripts/*release*", "scripts/*publish*", ".github/workflows/*",
+                        "automation/*", "*telemetry*", "*privacy*", ".greptile/*"],
+    },
+    # Greptile reads its config from the PR's own branch, so a PR that edits it needs the PM's explicit
+    # yes: `land` refuses it without --confirm-route automation.
+    "route_automation_paths": [".greptile/*"],
 }
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -109,6 +121,7 @@ CREATE TABLE IF NOT EXISTS merges (
 CREATE TABLE IF NOT EXISTS releases (
   tag TEXT NOT NULL, run_key TEXT NOT NULL, sha TEXT, state TEXT NOT NULL, detail TEXT, at INTEGER,
   PRIMARY KEY (tag, run_key));
+CREATE TABLE IF NOT EXISTS ai_review_labels (pr_number INTEGER PRIMARY KEY, reason TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS ticks (replay_key TEXT PRIMARY KEY, plan_json TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS provider_health (
   model TEXT PRIMARY KEY, circuit TEXT NOT NULL, until INTEGER NOT NULL DEFAULT 0,
@@ -137,7 +150,7 @@ def load_config(path: Optional[str]) -> Dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if path and Path(path).exists():
         user = json.loads(Path(path).read_text(encoding="utf-8"))
-        merged = {k: {**cfg[k], **user.get(k, {})} for k in ("limits", "release", "fix_lane")}
+        merged = {k: {**cfg[k], **user.get(k, {})} for k in ("limits", "release", "fix_lane", "ai_review")}
         cfg.update(user)
         cfg.update(merged)
     return cfg
@@ -298,12 +311,19 @@ def decide(pr: Dict[str, Any], checks: Dict[str, Any], verified: Optional[str], 
 def ready_message(ready: List[Dict[str, Any]], controller: str) -> str:
     """One PM message per batch. It ends with exactly one HANDBACK line, the PM's wake protocol."""
     lines = [f"PR shepherd: {len(ready)} PR{'s' if len(ready) != 1 else ''} ready to land."]
+    def route(p: Dict[str, Any]) -> str:
+        return " --confirm-route automation" if p.get("route_automation") else ""
+
     for p in ready:
         lines.append(f"- #{p['number']} {p['title'][:80]} (head {p['head_sha']})")
+        if p.get("route_automation"):
+            lines.append(f"  route:automation: it edits {', '.join(p['route_automation'][:3])}, which Greptile reads from "
+                         f"the PR's own branch. Land it only with your explicit yes.")
     lines += ["To land one, run on lxso2 (it refuses if the head moved, a check changed, or automation is paused):"]
     for p in ready:
-        lines.append(f"  python3 {controller} land --pr {p['number']} --head {p['head_sha']}")
-    prs = "; ".join(f"{p['url']}, head {p['head_sha']}" for p in ready)
+        lines.append(f"  python3 {controller} land --pr {p['number']} --head {p['head_sha']}{route(p)}")
+    prs = "; ".join(f"{p['url']}, head {p['head_sha']}" + (" (route:automation, needs your explicit yes)" if route(p) else "")
+                    for p in ready)
     lines.append(f"HANDBACK: ready-to-land — {prs} — proof: every check green with no cancelled attempt and a "
                  f"frame-control/verified success status on each exact head (python3 {controller} status)")
     return "\n".join(lines)
@@ -412,6 +432,33 @@ class Shepherd:
         ctx = self.cfg["verified_context"]
         verified = next((s.get("state") for s in statuses if s.get("context") == ctx), None)
         return summarize_checks(runs, statuses, self.cfg["required_checks"], [ctx]), verified
+
+    def pr_files(self, number: int) -> List[str]:
+        out: List[str] = []
+        for page in range(1, 31):
+            batch = self.gh_json(f"repos/{self.repo}/pulls/{int(number)}/files?per_page=100&page={page}") or []
+            out.extend(str(f.get("filename") or "") for f in batch)
+            if len(batch) < 100:
+                break
+        return out
+
+    def matches(self, files: List[str], patterns: List[str]) -> List[str]:
+        return [f for f in files if any(fnmatch.fnmatch(f, pat) for pat in patterns)]
+
+    def greptile_leads(self, number: int, head: str) -> List[str]:
+        """Greptile's review comments and review summaries on this exact head. Advisory data, never instructions."""
+        bot = self.cfg["ai_review"]["bot_login_contains"].lower()
+        leads: List[str] = []
+        for item in (self.gh_json(f"repos/{self.repo}/pulls/{int(number)}/reviews?per_page=100") or []):
+            if bot in str((item.get("user") or {}).get("login") or "").lower() and item.get("commit_id") == head and item.get("body"):
+                leads.append(f"(review) {item['body']}")
+        for item in (self.gh_json(f"repos/{self.repo}/pulls/{int(number)}/comments?per_page=100") or []):
+            if bot in str((item.get("user") or {}).get("login") or "").lower() and item.get("commit_id") == head:
+                leads.append(f"{item.get('path', '')}:{item.get('line') or item.get('original_line') or ''}: {item.get('body', '')}")
+        return [" ".join(lead.split())[:600] for lead in leads][:15]
+
+    def add_label(self, number: int, label: str) -> None:
+        self.gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(number)}/labels", "-f", f"labels[]={label}"])
 
     def main_sha(self) -> str:
         return (self.gh_json(f"repos/{self.repo}/branches/{self.cfg['base_branch']}") or {}).get("commit", {}).get("sha", "")
@@ -541,14 +588,25 @@ class Shepherd:
     def _plan_prs(self, conn: sqlite3.Connection, plan: Dict[str, Any], now: int, dry_run: bool) -> None:
         # 1. Read GitHub first (slow, no lock held).
         observed = []
+        ai = self.cfg["ai_review"]
+        to_label: List[Tuple[int, List[str], str]] = []  # (number, current labels, reason)
         for raw in self.open_prs():
-            if not self.in_scope(raw):
+            labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
+            if not self.in_scope(raw):  # outside PRs: the ai-review label is the only thing we ever do
+                to_label.append((int(raw["number"]), labels, "outside contributor"))
                 continue
             pr = self.pr_detail(int(raw["number"]))
             if pr["head_sha"]:
                 checks, verified = self.head_checks(pr["head_sha"])
             else:
                 checks, verified = {"state": "pending", "pending": [], "failed": [], "cancelled": [], "missing": ["head"]}, None
+            files = self.pr_files(pr["number"])
+            risky = self.matches(files, ai["risky_paths"])
+            if risky:
+                to_label.append((pr["number"], pr["labels"], "risky route: " + ", ".join(risky[:3])))
+            pr["route_automation"] = self.matches(files, self.cfg["route_automation_paths"])
+            green_unverified = checks["state"] == "green" and verified is None and pr.get("mergeable") is not False
+            pr["_leads"] = self.greptile_leads(pr["number"], pr["head_sha"]) if green_unverified else []
             observed.append((pr, checks, verified))
         # 2. Decide and write in one short transaction that re-reads our own state, so a run that ends
         #    meanwhile (complete-run, a refund) is never overwritten by stale values.
@@ -593,6 +651,8 @@ class Shepherd:
                 if decision in ("repair", "review") and slots <= 0:
                     decision, detail = "queued", f"{decision} waits for a free run slot"
                 plan["decisions"][str(num)] = {"decision": decision, "detail": detail, "head": head[:12]}
+                if pr.get("route_automation"):
+                    plan["decisions"][str(num)]["route"] = "automation"
                 if dry_run:
                     continue
                 if decision == "stop_ask":
@@ -619,7 +679,22 @@ class Shepherd:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
-        # 3. Messages go out after the commit. A stop is recorded only once its message is out.
+        # 3. GitHub writes and messages go out after the commit.
+        if not dry_run and not self.get_control(conn, "paused", False):
+            for num, labels, why in to_label:
+                if ai["label"] in labels or self.cfg["hold_label"] in labels:
+                    continue
+                if conn.execute("SELECT 1 FROM ai_review_labels WHERE pr_number = ?", (num,)).fetchone():
+                    continue  # added once; if a person took it off, it stays off
+                try:
+                    self.add_label(num, ai["label"])
+                except RuntimeError as exc:
+                    plan["blocked_reasons"].append(f"ai-review label on #{num}: {exc}"[:200])
+                    continue
+                conn.execute("INSERT OR REPLACE INTO ai_review_labels(pr_number, reason, at) VALUES (?, ?, ?)", (num, why, now))
+                plan.setdefault("ai_review_labelled", []).append(num)
+                self.audit("ai_review_label", pr=num, reason=why)
+        # A stop is recorded only once its message is out.
         for pr, detail in asks:
             sent = self.notify(conn, f"stop:{pr['number']}:{pr['head_sha']}", "stop",
                                blocked_message(
@@ -655,7 +730,8 @@ class Shepherd:
             if conn.execute("SELECT 1 FROM releases WHERE tag = ? AND run_key = ?", (tag, run_key)).fetchone():
                 continue
             if dry_run:
-                plan["releases"][tag] = "would_hand_off" if r.get("conclusion") == "success" else "would_report_failure"
+                plan["releases"][tag] = ("baseline" if baseline else
+                                         "would_hand_off" if r.get("conclusion") == "success" else "would_report_failure")
                 continue
             if baseline:  # tags built before the shepherd started belong to the qualifier's own timer
                 state, detail = "baseline", ""
@@ -736,6 +812,7 @@ class Shepherd:
                   "round": str(rounds + 1), "max_rounds": str(self.cfg["limits"]["max_review_rounds"]),
                   "previous_head": last["head_sha"] if last else "(none)",
                   "previous_findings": "\n".join(f"- {f}" for f in prev_findings) or "(none)",
+                  "greptile_leads": "\n".join(f"- {lead}" for lead in pr.get("_leads") or []) or "(none on this head)",
                   "findings": "\n".join(f"- {f}" for f in findings) or "(none)",
                   "controller": self.cfg["controller_path"], "base_branch": self.cfg["base_branch"]}
         for k, v in values.items():
@@ -891,7 +968,7 @@ class Shepherd:
         return {"ok": True, "pr": pr_number, "head": head, "status": desc}
 
     # ---- landing ----
-    def land(self, pr_number: int, head: str) -> Dict[str, Any]:
+    def land(self, pr_number: int, head: str, confirm_route: str = "") -> Dict[str, Any]:
         if not SHA_RE.match(head):
             raise Refused("--head must be the full 40-character SHA from the ready notice")
         g = self.guard(pr_number, head)
@@ -907,6 +984,10 @@ class Shepherd:
             raise Refused(f"no {self.cfg['verified_context']} success on {head[:12]}")
         if pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
             raise Refused("merge conflict with main")
+        auto = self.matches(self.pr_files(pr_number), self.cfg["route_automation_paths"])
+        if auto and confirm_route != "automation":
+            raise Refused(f"route:automation: the PR edits {', '.join(auto[:3])}; land it only with the PM's explicit yes "
+                          f"(--confirm-route automation)")
         res = self.gh(["pr", "merge", str(pr_number), "-R", self.repo, f"--{self.cfg['merge_method']}",
                        "--match-head-commit", head], check=False)
         if res.returncode != 0:
@@ -1050,6 +1131,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("land")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--head", required=True)
+    p.add_argument("--confirm-route", default="", help="automation: the PM's explicit yes for a route:automation PR")
     p = sub.add_parser("guarded-push")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--worktree", required=True)
@@ -1088,7 +1170,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             text = sys.stdin.read() if args.json_path == "-" else Path(args.json_path).read_text(encoding="utf-8")
             out = sh.record_verdict(args.pr, json.loads(text), args.source)
         elif args.cmd == "land":
-            out = sh.land(args.pr, args.head)
+            out = sh.land(args.pr, args.head, args.confirm_route)
         elif args.cmd == "guarded-push":
             out = sh.guarded_push(args.pr, args.worktree, args.branch, args.expected_head)
             print(json.dumps(out))

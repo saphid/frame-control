@@ -379,6 +379,74 @@ class ShepherdTest(unittest.TestCase):
         with self.assertRaises(fp.Refused):
             self.sh.land(924, SHA_A)
 
+    # ---- Greptile (advisory AI review) ----
+    def label_calls(self):
+        return [c for c in self.load().get("calls", []) if c[:3] == ["api", "-X", "POST"] and c[3].endswith("/labels")]
+
+    def test_ai_review_label_only_on_outside_and_risky_prs(self):
+        self.add_pr(676, SHA_A, FAILED, author="someone-else")
+        self.add_pr(677, SHA_A, FAILED, author="someone-else", labels=["hold"])
+        self.add_pr(950, SHA_B, PENDING)
+        self.add_pr(951, SHA_C, PENDING)
+        self.load()
+        self.gh_state["files"] = {"950": ["automation/bug_intake.py", "docs/x.md"], "951": ["app/main.js", "docs/y.md"]}
+        self.save()
+        plan = self.tick()
+        self.assertEqual(sorted(plan["ai_review_labelled"]), [676, 950])
+        prs = self.load()["prs"]
+        self.assertIn({"name": "ai-review"}, prs["676"]["labels"])
+        self.assertEqual(prs["951"]["labels"], [])  # routine worker PR: no credits spent
+        self.assertNotIn({"name": "ai-review"}, prs["677"]["labels"])  # hold is respected
+        self.assertEqual(plan["actions"], [])  # the outside PR gets the label and nothing else
+        self.load()
+        self.gh_state["prs"]["950"]["labels"] = []  # a person takes it off
+        self.save()
+        self.tick()
+        self.assertEqual(len(self.label_calls()), 2)  # added once each, never again
+
+    def test_no_labels_while_paused(self):
+        self.add_pr(676, SHA_A, FAILED, author="someone-else")
+        self.sh.manual_pause("x")
+        self.tick()
+        self.assertEqual(self.label_calls(), [])
+
+    def test_greptile_comments_on_this_head_are_leads_for_the_reviewer(self):
+        (Path(self.sh.cfg["prompts_dir"]) / "review.md").write_text("leads:\n{greptile_leads}", encoding="utf-8")
+        self.add_pr(952, SHA_B, GREEN)
+        self.load()
+        bot = {"login": "greptile-apps[bot]"}
+        self.gh_state["reviews"] = {"952": [{"user": bot, "commit_id": SHA_B, "body": "Possible None   deref in tick"},
+                                            {"user": {"login": "saphid"}, "commit_id": SHA_B, "body": "self note"}]}
+        self.gh_state["comments"] = {"952": [{"user": bot, "commit_id": SHA_B, "path": "a.py", "line": 3, "body": "off by one"},
+                                             {"user": bot, "commit_id": SHA_A, "path": "a.py", "line": 9, "body": "old head"}]}
+        self.save()
+        plan = self.tick()
+        brief = Path(plan["actions"][0]["prompt_path"]).read_text(encoding="utf-8")
+        self.assertEqual(brief, "leads:\n- (review) Possible None deref in tick\n- a.py:3: off by one")
+
+    def test_no_greptile_comments_never_holds_up_the_review(self):
+        (Path(self.sh.cfg["prompts_dir"]) / "review.md").write_text("leads:\n{greptile_leads}", encoding="utf-8")
+        self.add_pr(953, SHA_A, GREEN)
+        plan = self.tick()
+        self.assertEqual(self.decision(plan, 953), "review")
+        self.assertEqual(Path(plan["actions"][0]["prompt_path"]).read_text(encoding="utf-8"), "leads:\n(none on this head)")
+
+    def test_greptile_config_edit_needs_the_pms_explicit_yes(self):
+        self.add_pr(960, SHA_A, GREEN, verified=True)
+        self.load()
+        self.gh_state["files"] = {"960": [".greptile/config.json", "CONTRIBUTING.md"]}
+        self.save()
+        plan = self.tick()
+        self.assertEqual(plan["decisions"]["960"]["route"], "automation")
+        msg = self.messages()[0]
+        self.assertIn("(route:automation, needs your explicit yes)", msg.splitlines()[-1])
+        self.assertIn(f"land --pr 960 --head {SHA_A} --confirm-route automation", msg)
+        with self.assertRaises(fp.Refused) as cm:
+            self.sh.land(960, SHA_A)
+        self.assertIn("route:automation", str(cm.exception))
+        self.assertEqual(self.merge_calls(), [])
+        self.assertTrue(self.sh.land(960, SHA_A, confirm_route="automation")["merged"])
+
     # ---- release tags ----
     def release_run(self, run_id, tag, status="completed", conclusion="success"):
         return {"id": run_id, "run_attempt": 1, "head_branch": tag, "head_sha": "9" * 40, "status": status,

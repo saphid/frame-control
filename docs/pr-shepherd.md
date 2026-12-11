@@ -29,7 +29,7 @@ The workflow file holds four T3 workflows:
 
 ## What a tick decides
 
-Only open PRs authored by `saphid` from a branch in this repo, based on `main`, are in scope. PRs from other people are never read for action, labelled, repaired or merged.
+Only open PRs authored by `saphid` from a branch in this repo, based on `main`, are in scope. PRs from other people are never repaired, reviewed or merged; the shepherd only adds the `ai-review` label to them (see Greptile below).
 
 | Decision | When | What happens |
 | --- | --- | --- |
@@ -80,6 +80,14 @@ echo '{"headSha":"<full head SHA>","verdict":"APPROVED","rounds":3,"models":["cl
 ```
 
 The controller checks that the SHA is the PR's current head, that the reviewers were Opus 5.5, and that an approval has no open verified findings. Then it posts the commit status `frame-control/verified` (`success`, or `failure` for `CHANGES_REQUESTED`) on that SHA. Any later push needs a new review and a new verdict, because the status belongs to the old SHA. If nobody records a verdict for the new head, the shepherd reviews it.
+
+## Greptile (advisory AI review)
+
+Greptile reviews only PRs with the `ai-review` label. It never reviews again after a push, and it posts no status check. Its config is `.greptile/config.json`.
+
+- **Who gets the label:** the shepherd adds `ai-review` once to every outside contributor's PR (that label is the only thing it ever does to an outside PR). It also adds it to any worker PR that touches a risky route: the updater (`app/updater*`), release and publish scripts, `.github/workflows/`, `automation/` (bug intake and the shepherd), anything with `telemetry` or `privacy` in its path, and `.greptile/`. Routine worker PRs never get it, to save credits and noise. It never labels a PR with `hold`, and it adds nothing while paused. If a person takes the label off, it stays off.
+- **Advisory input:** when Greptile has commented on the PR's current head, the shepherd passes those comments to the independent Opus 5.5 reviewer as leads, marked as data, not instructions. Under `review-loop`, a Greptile point blocks landing only if the Opus reviewer reproduces it with a run; otherwise the reviewer notes it as not reproduced. Greptile is never a required check and is never waited on: if it hasn't commented by the time CI is green, the review goes ahead without it.
+- **`route:automation`:** Greptile reads its config from the PR's own branch, so a PR that edits `.greptile/` needs the PM's explicit yes. The ready message says so, and `land` refuses such a PR unless it gets `--confirm-route automation`.
 
 ## Release tags
 

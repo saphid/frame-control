@@ -5,12 +5,19 @@
 
 STATE.json holds the fake GitHub: {"prs": {num: raw PR}, "checks": {sha: [check runs]},
 "statuses": {sha: [statuses]}, "main_sha": str, "compare": [commits], "release_runs": [workflow runs],
-"issues": [issues], "calls": [argv...]}. "fail_all": true fails every call; "fail_compare": N fails the
+"issues": [issues], "files": {num: [paths]}, "reviews": {num: [...]}, "comments": {num: [...]},
+"calls": [argv...]}. "fail_all": true fails every call; "fail_compare": N fails the
 next N compare calls.
 """
 import json
+import re
 import sys
 from pathlib import Path
+
+
+def page_of(path: str) -> int:
+    m = re.search(r"[?&]page=(\d+)", path)  # not per_page=
+    return int(m.group(1)) if m else 1
 
 
 def gh(state_path: Path, args: list) -> int:
@@ -20,6 +27,13 @@ def gh(state_path: Path, args: list) -> int:
     code = 0
     if state.get("fail_all"):
         code, out = 1, "HTTP 502: Bad Gateway"
+    elif args[:1] == ["api"] and "-X" in args and args[3].endswith("/labels"):
+        num = args[3].split("/")[4]
+        label = args[args.index("-f") + 1].split("=", 1)[1]
+        pr = state["prs"][num]
+        if label not in [lb["name"] for lb in pr["labels"]]:
+            pr["labels"].append({"name": label})
+        out = [{"name": lb["name"]} for lb in pr["labels"]]
     elif args[:1] == ["api"] and "-X" in args:
         path = args[3]
         sha = path.rsplit("/", 1)[-1]
@@ -32,12 +46,17 @@ def gh(state_path: Path, args: list) -> int:
         repo_path = path.split("?", 1)[0]
         parts = repo_path.split("/")
         if parts[3] == "pulls" and len(parts) == 4:
-            page = int(path.rsplit("page=", 1)[-1]) if "page=" in path else 1
+            page = page_of(path)
             out = [p for p in state["prs"].values() if p["state"] == "open"] if page == 1 else []
+        elif parts[3] == "pulls" and len(parts) == 6:  # files, reviews, comments
+            page = page_of(path)
+            items = state.get(parts[5], {}).get(parts[4], [])
+            out = [{"filename": f} for f in items] if parts[5] == "files" else items
+            out = out if page == 1 else []
         elif parts[3] == "pulls":
             out = state["prs"][parts[4]]
         elif parts[3] == "commits" and parts[5] == "check-runs":
-            page = int(path.rsplit("page=", 1)[-1]) if "page=" in path else 1
+            page = page_of(path)
             out = {"check_runs": state.get("checks", {}).get(parts[4], []) if page == 1 else []}
         elif parts[3] == "commits" and parts[5] == "status":
             out = {"statuses": state.get("statuses", {}).get(parts[4], [])}
