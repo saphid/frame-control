@@ -295,6 +295,14 @@ def scrub(text, limit=2000, *, _sub=re.sub):
     return t[:limit]
 
 
+INSTALLER_CODES = frozenset((
+    'INSTALL_FAILED_INSUFFICIENT_STORAGE', 'INSTALL_FAILED_INVALID_APK', 'INSTALL_FAILED_MISSING_SHARED_LIBRARY',
+    'INSTALL_FAILED_NO_MATCHING_ABIS', 'INSTALL_FAILED_OLDER_SDK', 'INSTALL_FAILED_UPDATE_INCOMPATIBLE',
+    'INSTALL_FAILED_VERSION_DOWNGRADE', 'INSTALL_FAILED_ALREADY_EXISTS', 'INSTALL_PARSE_FAILED_NO_CERTIFICATES',
+    'INSTALL_PARSE_FAILED_BAD_MANIFEST', 'INSTALL_PARSE_FAILED_NOT_APK',
+))
+
+
 # From the most to the least specific; the first match wins.
 CATEGORIES = [
     # A web-link download (frame_webinstall) that broke or didn't check out: not the headset,
@@ -523,7 +531,7 @@ def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props)
         p['seconds'] = round(seconds, 1)
     if error is not None:
         p['error_category'], code = categorize(error)
-        if code and kind == 'apk':
+        if kind == 'apk' and code in INSTALLER_CODES:
             p['installer_code'] = code
     elif not ok:
         p['error_category'] = 'other'
@@ -564,7 +572,7 @@ def diagnostic(where, error, tb=None):
             if fingerprint in _seen_errors:
                 return
         else:
-            fingerprint = f'{where}|{message[:120]}'
+            fingerprint = f'{where}|{category}|{message[:120]}'
             if now - _seen_errors.get(fingerprint, 0) < REPEAT_WINDOW:
                 return
         if len(_seen_errors) > 512:
@@ -572,9 +580,9 @@ def diagnostic(where, error, tb=None):
                       if not k.startswith('expected|') and now - ts >= REPEAT_WINDOW]:
                 _seen_errors.pop(k, None)
         _seen_errors[fingerprint] = now
-    if where in ('title install failed', 'steam install failed', 'web install failed'):
-        message = category
     exc_type = type(error).__name__ if isinstance(error, BaseException) else 'Error'
+    if where in ('title install failed', 'steam install failed', 'web install failed', 'web install', 'apk install failed'):
+        message = category
     frames = []
     if tb is None and isinstance(error, BaseException):
         tb = error.__traceback__

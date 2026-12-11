@@ -61,8 +61,8 @@ computer, exactly as they were sent.
 | `update_health` | Once per update, after the new version has had the page up for 5 minutes, or as soon as it fails to start twice in a row, or after rolling back | `from_version`, `to_version`, `started_ok`, `crash_loop`, `rolled_back`, `bad_launches`, `connected_ok`, `installs_ok` (see below) |
 
 `install_finished` never includes a file name, path or error message. An
-error becomes one category from this fixed list, plus Android's own
-`INSTALL_FAILED_…` code (`installer_code`) when there is one:
+error becomes one category from this fixed list, plus an `installer_code`
+for APKs only when it matches a built-in list of Android installer errors:
 `android_installer`, `apk_needs_newer_android`, `apk_wrong_abi`, `flatpak_wrong_arch`,
 `layer_missing`, `apk_repack_failed`, `rdp_client_missing`, `tool_missing`, `apk_unreadable`,
 `cant_run_on_frame`, `title_target_missing`, `title_runtime_unsupported`,
@@ -81,15 +81,15 @@ that's already public:
 - F-Droid catalogue apps: `package`. Never the version, since a local build can reuse a
   catalogue app's package name
 - Flathub apps: `flatpak_id`
-- Steam games: `steam_appid` only when the request succeeds
+- Steam games: `steam_appid`
 - A sideloaded title: its `runtime` (Proton or Linux) on success, and whether
   the title folder contains `steam_appid.txt` (`has_steam_appid_txt`, yes or
   no). Frame Control does not read its contents for analytics.
 - A web link: the install type (`kind_detail`) and, on failure, the `stage`
   (download or install), not the link.
 
-For an APK, `catalog` says whether it is in the catalogue. Any other APK is
-sent as `catalog: false`, with no name.
+Failed Steam requests omit `steam_appid`. For an APK, `catalog` says whether
+it is in the catalogue. Any other APK is sent as `catalog: false`, with no name.
 
 `update_health` says whether a new version works about as well as the one
 before it, so a bad release can be found and withdrawn quickly
@@ -137,6 +137,10 @@ into the compatibility database, marked `via=community…`. It takes at most
 
 ## Error details (opt-in)
 
+Steam game, web link and sideloaded title install diagnostics use the fixed
+category instead of the error message. The APK installer does the same,
+including when a web link opens an APK. The original message stays local.
+
 `$exception` events carry an error message, the Frame Control file, line and
 function it came from, and the request that failed (for example
 `POST /api/android install`). Before anything is sent, the message is
@@ -149,10 +153,6 @@ scrubbed:
 - URLs are cut down to their scheme and a public host name, or `<url>`. User
   names, passwords, ports, paths and queries are dropped
 - `token=`, `key=`, `password=` and similar values are replaced
-
-For failed Steam game, web link and sideloaded title installs the error message is
-replaced by the fixed category, even with error details on. The original
-message stays on your computer.
 
 Expected outcomes that already have a fixed usage category aren't sent as
 `$exception`: an APK needing newer Android, a missing ssh, scp, rsync or adb, no

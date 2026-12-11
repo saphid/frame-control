@@ -750,6 +750,41 @@ class AllowedFields(Base):
 
 
 class GameInstallFailures(Base):
+    def test_web_apk_errors_keep_filenames_and_untrusted_codes_local(self):
+        import server
+        tm.update_settings({'diagnostics': True})
+        plan = dict(kind='apk', name=None, exe=None, url='https://example.org/private.apk')
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(server, 'ensure_master'), \
+                mock.patch.object(server, 'LINK', None):
+            for filename in ('private-98123764.apk', 'INSTALL_FAILED_PRIVATE.apk'):
+                path = Path(root) / filename
+                path.write_bytes(b'not an apk')
+                job = dict(phase='download', cancel=False)
+                with mock.patch.object(server.frame_webinstall, 'download', return_value=str(path)):
+                    server._webinstall_run(plan, job)
+                self.assertIn(filename, job['error'])
+            with mock.patch.object(server.frame_webinstall, 'download', return_value=str(path)), \
+                    mock.patch.object(server.frame_webinstall, 'dispatch', side_effect=ValueError('private-98123764.apk')):
+                server._webinstall_run(plan, dict(phase='download', cancel=False))
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764|INSTALL_FAILED_PRIVATE')
+        diagnostics = [event['properties'] for event in self.queued() if event['event'] == '$exception']
+        self.assertEqual([props['where'] for props in diagnostics], ['apk install failed'] * 2 + ['web install'])
+        for props in diagnostics:
+            self.assertEqual(props['$exception_message'], props['error_category'])
+            self.assertEqual(props['$exception_list'][0]['value'], props['error_category'])
+        tm.install_finished('apk', False, error=RuntimeError('Failure [INSTALL_FAILED_INVALID_APK: private]'))
+        self.assertEqual(self.queued()[-2]['properties']['installer_code'], 'INSTALL_FAILED_INVALID_APK')
+        self.assertNotIn('private', json.dumps(self.queued()))
+
+    def test_long_common_target_does_not_hide_a_different_failure(self):
+        tm.update_settings({'diagnostics': True})
+        target = 'private' * 25 + '.exe'
+        for suffix in ('is not a file in the title', "isn't a program the Frame can start",
+                       "isn't a program the Frame can start"):
+            tm.install_finished('title', False, error=RuntimeError(f'{target} {suffix}'))
+        self.assertEqual([event['properties']['$exception_message'] for event in self.queued()
+                          if event['event'] == '$exception'], ['title_target_missing', 'title_runtime_unsupported'])
+
     def test_web_title_failure_keeps_the_executable_local(self):
         import server
         tm.update_settings({'diagnostics': True})
