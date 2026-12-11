@@ -131,6 +131,11 @@ class FakeIndex:
     where = tri.ReleaseIndex.where
 
 
+def own_issue(n, labels):
+    return {'number': n, 'title': 'Transfers drop', 'body': 'Summary', 'labels': list(labels), 'author': 'saphid',
+            'is_bot': False, 'url': f'u{n}', 'state': 'OPEN'}
+
+
 class ScriptedJudge:
     """Answers by the first keyword in the case title; records every payload it saw."""
 
@@ -805,6 +810,65 @@ class Output(Base):
         after = self.store.get(private['id'])
         self.assertEqual((after['status'], after['parent']), ('duplicate', self.by_title('at 40')['id']))
 
+    def test_an_issue_triage_opened_returns_to_the_lane_when_confirmed_again(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'transfer': {'title': 'Transfers drop', 'summary': 'Transfers drop.'}}))
+        gh._issues = [own_issue(901, ['bug', 'agent:fix', 'route:ui'])]
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.1')])
+        self.run_triage(gh, ScriptedJudge({'transfer': {'evidence': 'missing-steps'}}))
+        gh._issues = [own_issue(901, ['bug', 'route:ui'])]
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.2')])
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({'transfer': {}}))
+        c = self.by_title('TransferError')
+        self.assertIn(('label', 901, ('agent:fix',)), [w[:3] for w in gh.writes[n:]],
+                      'confirmed again: #901 should be back in the fix lane')
+
+    def test_a_duplicate_of_a_maintainer_issue_leaves_that_issue_alone(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'transfer': {'title': 'Transfers drop', 'summary': 'Transfers drop.'}}))
+        # The maintainer's own issue #5 (not collected as a case), labelled agent:fix by the maintainer.
+        mine = {'number': 5, 'title': 'Transfer drops on flaky wifi', 'body': 'transfer dropped', 'author': 'saphid',
+                'labels': ['bug', 'agent:fix'], 'is_bot': False, 'url': 'u5', 'state': 'OPEN'}
+        gh._issues = [own_issue(901, ['bug', 'agent:fix', 'route:ui']), mine]
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.1')])
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({'transfer': {'duplicate_of': '#5'}}))
+        c = self.by_title('TransferError')
+        self.assertNotIn(5, [w[1] for w in gh.writes[n:]], 'triage never added agent:fix to #5')
+        self.assertIn(901, [w[1] for w in gh.writes[n:]], 'the duplicate #901 should leave the lane')
+
+    def test_an_agent_fix_a_person_put_back_is_theirs(self):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        gh._issues = [dict(issue, labels=['bug', 'route:ui'])]          # a person took agent:fix off
+        self.run_triage(gh, ScriptedJudge({}))
+        gh._issues = [dict(issue, labels=['bug', 'route:ui', 'agent:fix'])]   # ...and later put it back
+        self.run_triage(gh, ScriptedJudge({}))
+        gh._issues = [dict(issue, labels=['bug', 'route:ui', 'agent:fix'], body=issue['body'] + ' (edited)')]
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({'keyboard': {'evidence': 'missing-steps'}}))
+        self.assertFalse([w for w in gh.writes[n:] if len(w) > 3 and 'agent:fix' in w[3]],
+                         'the agent:fix now on #2 is the person\'s')
+
+    def test_migration_does_not_resend_old_verdicts(self):
+        path = self.dir / 'old.sqlite'
+        db = sqlite3.connect(path)
+        db.executescript(cases.SCHEMA.replace("  reported_hash TEXT NOT NULL DEFAULT '',\n", ''))
+        db.execute("INSERT INTO cases(id,source,source_id,privacy,kind,dedupe_key,content_hash,triaged_hash,status,"
+                   "first_seen,updated) VALUES('c-1','discord','1','private','bug','k','h','h','needs-info',1,1)")
+        db.commit()
+        db.close()
+        old = cases.Store(path)
+        self.addCleanup(old.close)
+        self.assertEqual(old.unreported(), [])
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -859,6 +923,12 @@ class Guard(unittest.TestCase):
                            ('Steam Link 1.3.9 on the Frame; frame control app is the latest', ''),
                            ('OpenXR runtime 1.0.34, frame-control v0.5.0', '0.5.0'),
                            ('SteamVR version 1.2.3 and the latest version 0.5.0', '0.5.0'),
+                           ('Steam Link on 1.3.9, Frame Control on Windows', ''),
+                           ('ALVR on 1.0.2 and Frame Control latest', ''), ('using 1.0.2 of ALVR', ''),
+                           ('updated it to 1.0.2 today (WiVRn)', ''), ('headset firmware version 1.0.3', ''),
+                           ('Crashes when I press Pair.\nVersion: 0.4.8', '0.4.8'),
+                           ('Black screen on mirror\nVersion 0.4.8\nOS: Windows 11', '0.4.8'),
+                           ('App crashes. Version: 0.5.0', '0.5.0'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),

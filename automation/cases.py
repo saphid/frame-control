@@ -92,14 +92,34 @@ PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bm
 
 APP_MAJORS = (0, 1)   # Frame Control is 0.x; macOS, Node, SteamOS, Electron... are not
 APP_NAME = r'(?:frame[ -]?control|\bfc\b)'
-# Words that may stand right before a version number that belongs to Frame Control. A number
-# after any other word ("WiVRn 0.22.1", "Steam Link 1.3.9", "runtime 1.0.34") is someone else's.
-NEUTRAL = {'', 'on', 'is', 'am', 'using', 'running', 'with', 'version', 'ver', 'v', 'app', 'release', 'at', 'of'}
+# Words that may stand right before a bare version number of Frame Control.
+NEUTRAL = {'on', 'is', 'am', 'using', 'running', 'with', 'version', 'ver', 'v', 'app', 'release', 'at'}
+# Words skipped when looking for whose version it is ("my current app version 0.4.8").
+FILLER = NEUTRAL | {'the', 'my', 'current', 'latest', 'newest', 'of', 'im', "i'm"}
+# Lower-case owners that are never Frame Control ("headset firmware version 1.0.3").
+OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'bios', 'os', 'sdk', 'api', 'plugin',
+                'mod', 'game', 'client', 'proton', 'mesa', 'link', 'headset', 'steam', 'steamvr', 'python', 'node',
+                'electron', 'chrome', 'obs', 'windows', 'macos', 'linux', 'ios', 'android', 'steamos', 'alvr',
+                'wivrn', 'quest', 'openxr', 'vulkan', 'gpu', 'nvidia', 'amd', 'intel', 'controller', 'browser'}
+CLAUSE = re.compile(r'[.!?;|(,]\s|\n')
 
 
-def _prev_word(text, pos):
-    m = re.search(r'([A-Za-z]+)\W*$', text[max(0, pos - 30):pos])
-    return m.group(1).lower() if m else ''
+def _ours(text, m):
+    """Whether a bare 0.x/1.x number looks like Frame Control's: the word right before it is
+    neutral (or a clause starts there), no product name owns it ("Steam Link on 1.3.9",
+    "SteamVR version 1.2.3") and nothing after names another one ("1.0.2 of ALVR")."""
+    clause = CLAUSE.split(text[max(0, m.start() - 80):m.start()])[-1]
+    words = re.findall(r"[A-Za-z][A-Za-z0-9']*", clause)
+    if words and words[-1].lower() not in NEUTRAL:
+        return False
+    while words and words[-1].lower() in FILLER:
+        words.pop()
+    if words:
+        w = words[-1]
+        if any(ch.isupper() for ch in w[1:]) or (w[0].isupper() and len(words) > 1 and w != 'I') \
+                or w.lower() in OTHER_OWNERS:
+            return False
+    return not re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?[A-Z]', text[m.end():])
 
 
 def extract_version(text):
@@ -107,27 +127,19 @@ def extract_version(text):
     it hides the releases the reporter is missing from the already-fixed check.
 
     In order: a number labelled "Frame Control" (or "frame-control", "FC"), optionally with
-    "app"/"version" between; "updated (Frame Control|the app|it) [from X] to Y"; then a bare
-    number with major 0 or 1 whose preceding word is neutral ("on", "version", "(I am on X)")."""
+    "app"/"version" between; "updated [Frame Control|the app] [from X] to Y"; then a bare
+    0.x/1.x number that passes the ownership check in `_ours`."""
     text = text or ''
     m = re.search(APP_NAME + r'\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?(?:is\W{1,3}|on\W{1,3})?' + VERSION.pattern,
                   text, re.I)
     if m:
         return m.group(1)
-    m = re.search(r'\b(?:updat|upgrad)\w*\s+(?:(?:' + APP_NAME + r'|the app|it|app)\s+)?(?:from\s+v?[\d.]+\s+)?to\s+'
+    m = re.search(r'\b(?:updat|upgrad)\w*\s+(?:(?:' + APP_NAME + r'|the app)\s+)?(?:from\s+v?[\d.]+\s+)?to\s+'
                   + VERSION.pattern, text, re.I)
     if m:
         return m.group(1)
     for m in VERSION.finditer(text):
-        if version_key(m.group(1))[:1] not in [(v,) for v in APP_MAJORS]:
-            continue
-        word = _prev_word(text, m.start())
-        if word in ('version', 'ver', 'v'):   # whose version? "SteamVR version 1.2.3" is not ours
-            before = re.search(r'([A-Za-z]+)\W*' + word + r'\W*$', text[max(0, m.start() - 40):m.start()], re.I)
-            word = before.group(1).lower() if before else ''
-            if word in ('the', 'my', 'current', 'latest', 'newest'):
-                word = ''
-        if word in NEUTRAL:
+        if version_key(m.group(1))[:1] in [(v,) for v in APP_MAJORS] and _ours(text, m):
             return m.group(1)
     return ''
 
@@ -254,6 +266,9 @@ class Store:
         for name, decl in self.ADDED_COLUMNS.items():
             if name not in have:
                 self.db.execute(f'ALTER TABLE cases ADD COLUMN {name} {decl}')
+                if name == 'reported_hash':
+                    # Older versions reported every verdict in the run that made it.
+                    self.db.execute('UPDATE cases SET reported_hash=triaged_hash')
         self.db.commit()
 
     def scratch_copy(self):
@@ -418,18 +433,28 @@ class Store:
         self.db.execute("UPDATE cases SET reported_hash=triaged_hash WHERE triaged_hash<>''")
         self.db.commit()
 
-    def labels_added(self, cid):
-        """Labels triage itself put on this case's issue (so they are not mistaken for a
-        maintainer's hold)."""
+    def labels_added(self, cid, issue=None):
+        """Labels triage itself put on this case's issue and still owns: added by triage, not
+        since removed by triage, and not since seen gone (a person took it off; if one comes
+        back, it is theirs)."""
         out = set()
-        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind IN ('label','create-labels') "
-                                 "ORDER BY at, rowid", (cid,)):
+        target = '' if issue is None else ' AND target=?'
+        args = (cid,) if issue is None else (cid, str(issue))
+        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind IN "
+                                 "('label','create-labels','label-gone')" + target + " ORDER BY at, rowid", args):
             for x in filter(None, r['detail'].split(',')):
                 if x.startswith('-'):
                     out.discard(x[1:])   # once triage took it off, a later one is a person's
                 else:
                     out.add(x)
         return out
+
+    def labels_gone(self, cid, issue, labels):
+        """Record that labels triage owned are no longer on the issue."""
+        self.db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,?,?,?)',
+                        (cid, 'label-gone', str(issue), ','.join('-' + x for x in sorted(labels)),
+                         f'gone:{time.time_ns()}', int(time.time())))
+        self.db.commit()
 
     def actions(self, since=0):
         return [dict(r) for r in self.db.execute('SELECT * FROM actions WHERE at>=? ORDER BY at', (since,))]

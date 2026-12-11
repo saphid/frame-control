@@ -419,9 +419,8 @@ class Triage:
         elif dup_case:
             d.update(status='duplicate', duplicate_of_case=dup_case, note=f'matches {dup}')
         elif dup:
+            # An issue no case stands for (the maintainer's own, say): note it, never take it over.
             d.update(status='duplicate', note=f'matches {dup}')
-            if not public_source:
-                d['issue'] = int(dup[1:])
         elif a['already_fixed'] in ('fixed-in-release', 'fixed-on-main') and a['kind'] == 'bug':
             # Code, not the model, decides released vs main from where each cited PR landed.
             shipped = [f['ref'] for f in fixes if f['ref'] in a['fixed_by'] and f['in'] != 'main']
@@ -479,12 +478,18 @@ class Triage:
             have = set(c['extra'].get('labels', [])) if public else open_labels.get(c['issue'])
             if have is None:
                 continue
+            gone = self.store.labels_added(c['id'], c['issue']) - have
+            if gone:
+                self.store.labels_gone(c['id'], c['issue'], gone)
             in_lane = not c['parent'] and c['status'] in ('actionable', 'published')
-            want = issue_labels(c) if public and not c['parent'] and \
-                c['status'] in ('actionable', 'published', 'needs-info') else []
-            if cases.AGENT_FIX in want and self.maintainer_holds(c):
+            if public:
+                want = issue_labels(c) if not c['parent'] and \
+                    c['status'] in ('actionable', 'published', 'needs-info') else []
+            else:   # an issue triage opened: back into the lane when its case is confirmed again
+                want = issue_labels(c) if in_lane else []
+            own = self.store.labels_added(c['id'], c['issue'])
+            if cases.AGENT_FIX in want and (have & MAINTAINER_HOLDS) - own:
                 continue
-            own = self.store.labels_added(c['id'])
             add = sorted(set(want) - have)
             leaving = {'needs-info'} - set(want)
             if not in_lane:
