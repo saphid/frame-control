@@ -296,15 +296,21 @@ def decide(pr: Dict[str, Any], checks: Dict[str, Any], verified: Optional[str], 
 
 
 def ready_message(ready: List[Dict[str, Any]], controller: str) -> str:
-    lines = ["Ready to land: " + ", ".join(f"#{p['number']} ({p['head_sha'][:12]})" for p in ready), ""]
+    """One PM message per batch. It ends with exactly one HANDBACK line, the PM's wake protocol."""
+    lines = [f"PR shepherd: {len(ready)} PR{'s' if len(ready) != 1 else ''} ready to land."]
     for p in ready:
-        lines.append(f"- #{p['number']} {p['title'][:80]} head {p['head_sha']}")
-    lines += ["", "Every check is green with no cancelled attempt, and the review verdict is on that exact head.",
-              "To land one, run on lxso2:"]
+        lines.append(f"- #{p['number']} {p['title'][:80]} (head {p['head_sha']})")
+    lines += ["To land one, run on lxso2 (it refuses if the head moved, a check changed, or automation is paused):"]
     for p in ready:
         lines.append(f"  python3 {controller} land --pr {p['number']} --head {p['head_sha']}")
-    lines.append("The merge refuses if the head moved, a check changed, or automation is paused. — PR shepherd")
+    prs = "; ".join(f"{p['url']}, head {p['head_sha']}" for p in ready)
+    lines.append(f"HANDBACK: ready-to-land — {prs} — proof: every check green with no cancelled attempt and a "
+                 f"frame-control/verified success status on each exact head (python3 {controller} status)")
     return "\n".join(lines)
+
+
+def blocked_message(text: str, decision: str) -> str:
+    return f"{text}\nHANDBACK: blocked — {decision}"
 
 
 # ---------------- Controller ----------------
@@ -441,7 +447,10 @@ class Shepherd:
             return
         self.set_control(conn, "paused", True)
         self.set_control(conn, "pause_reason", reason)
-        self.set_control(conn, "paused_at", now_ts())
+        # The key names this one pause, even when two pauses fall in the same second.
+        seq = int(self.get_control(conn, "pause_seq", 0)) + 1
+        self.set_control(conn, "pause_seq", seq)
+        self.set_control(conn, "paused_at", f"{now_ts()}-{seq}")
         self.audit("pause", reason=reason)
 
     def lane(self, conn: sqlite3.Connection, now: int) -> Tuple[bool, str]:
@@ -508,8 +517,11 @@ class Shepherd:
             if not dry_run:
                 if plan["paused"]:
                     self.notify(conn, f"pause:{plan['pause_key']}", "pause",
-                                f"PR shepherd paused: {plan['pause_reason']}\nNothing is repaired, reviewed, announced or "
-                                f"landed until someone runs:\n  python3 {self.cfg['controller_path']} resume\n— PR shepherd")
+                                blocked_message(
+                                    f"PR shepherd paused: {plan['pause_reason']}. Nothing is repaired, reviewed, announced "
+                                    f"or landed while paused.",
+                                    f"resume the PR shepherd or keep it paused (to resume: python3 "
+                                    f"{self.cfg['controller_path']} resume)"))
                 if replay_key:
                     conn.execute("INSERT OR REPLACE INTO ticks(replay_key, plan_json, at) VALUES (?, ?, ?)",
                                  (replay_key, json.dumps(plan), now))
@@ -610,9 +622,10 @@ class Shepherd:
         # 3. Messages go out after the commit. A stop is recorded only once its message is out.
         for pr, detail in asks:
             sent = self.notify(conn, f"stop:{pr['number']}:{pr['head_sha']}", "stop",
-                               f"PR #{pr['number']} needs a person: {detail} (head {pr['head_sha']}). {pr['url']}\n"
-                               f"The shepherd stopped working on it. After fixing it by hand, clear the stop with:\n"
-                               f"  python3 {self.cfg['controller_path']} reset --pr {pr['number']}\n— PR shepherd")
+                               blocked_message(
+                                   f"PR shepherd stopped working on #{pr['number']} (head {pr['head_sha']}): {detail}.",
+                                   f"{pr['url']} needs a person: {detail}; after fixing it, run python3 "
+                                   f"{self.cfg['controller_path']} reset --pr {pr['number']}"))
             if sent:
                 conn.execute("UPDATE prs SET stopped = 1, stop_reason = ?, decision = 'stopped' WHERE number = ?", (detail, pr["number"]))
         fresh = [p for p in ready if not conn.execute(
@@ -657,8 +670,10 @@ class Shepherd:
             else:
                 state, detail = "ci_failed", str(r.get("conclusion"))
                 if not self.notify(conn, f"release:{tag}:{run_key}", "release",
-                                   f"Release tag {tag}: its {rel['workflow']} run ended {r.get('conclusion')}. The release "
-                                   f"qualifier was not started. {r.get('html_url', '')}\n— PR shepherd"):
+                                   blocked_message(
+                                       f"Release tag {tag}: its {rel['workflow']} run ended {r.get('conclusion')}. "
+                                       f"The release qualifier was not started.",
+                                       f"the {tag} release build failed ({r.get('html_url', '')}); fix and retag, or drop the tag")):
                     plan["releases"][tag] = "ci_failed_notice_not_sent"
                     continue  # no row: the next tick sends it again
             conn.execute("INSERT OR REPLACE INTO releases(tag, run_key, sha, state, detail, at) VALUES (?, ?, ?, ?, ?, ?)",

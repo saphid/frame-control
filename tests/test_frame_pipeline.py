@@ -85,7 +85,12 @@ class ShepherdTest(unittest.TestCase):
         return [c for c in self.load().get("calls", []) if c[:2] == ["pr", "merge"]]
 
     def tick(self, key=""):
-        return self.sh.tick(replay_key=key)
+        plan = self.sh.tick(replay_key=key)
+        for m in self.messages():  # the PM's wake protocol: exactly one HANDBACK line, and it is the last
+            lines = m.rstrip("\n").splitlines()
+            self.assertEqual(sum(ln.startswith("HANDBACK: ") for ln in lines), 1, m)
+            self.assertRegex(lines[-1], r"^HANDBACK: (ready-to-land|blocked) — ")
+        return plan
 
     def decision(self, plan, num):
         return plan["decisions"][str(num)]["decision"]
@@ -169,12 +174,13 @@ class ShepherdTest(unittest.TestCase):
         self.tick()
         self.tick()
         self.assertEqual(len(self.messages()), 1)
-        self.assertIn("Ready to land: #905 (aaaaaaaaaaaa)", self.messages()[0])
+        last = self.messages()[0].rstrip("\n").splitlines()[-1]
+        self.assertTrue(last.startswith(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/905, head {SHA_A} — proof:"), last)
         self.assertIn(f"land --pr 905 --head {SHA_A}", self.messages()[0])
         self.add_pr(906, SHA_B, GREEN, verified=True)
         self.tick()
         self.assertEqual(len(self.messages()), 2)
-        self.assertIn("Ready to land: #906 (bbbbbbbbbbbb)", self.messages()[1])
+        self.assertIn(f"HANDBACK: ready-to-land — https://github.com/{REPO}/pull/906, head {SHA_B} — proof:", self.messages()[1])
         self.assertNotIn("#905", self.messages()[1])  # never announced twice for the same head
         self.assertEqual(self.merge_calls(), [])  # ask-to-land: never merges by itself
 
@@ -220,7 +226,7 @@ class ShepherdTest(unittest.TestCase):
         self.assertTrue(plan["paused"])
         self.assertEqual((self.decision(plan, 910), self.decision(plan, 911)), ("paused", "paused"))
         self.assertEqual(plan["actions"], [])
-        self.assertFalse(any("Ready to land" in m for m in self.messages()))
+        self.assertFalse(any("ready-to-land" in m for m in self.messages()))
         with self.assertRaises(fp.Refused):
             self.sh.land(911, SHA_B)
         self.assertTrue(self.tick()["paused"])  # stays paused

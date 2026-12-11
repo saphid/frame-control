@@ -4,7 +4,7 @@ The PR shepherd looks after the pull requests that our worker threads open in `s
 
 - a failed check or a merge conflict starts a repair run;
 - green checks with no review verdict on the head start an independent review run;
-- a reviewed, green head goes into one "Ready to land" message to the PM.
+- a reviewed, green head goes into one `HANDBACK: ready-to-land` message to the PM.
 
 When a release tag's CI finishes, it starts the release qualifier at once. It never merges by itself.
 
@@ -39,11 +39,11 @@ Only open PRs authored by `saphid` from a branch in this repo, based on `main`, 
 | `pending` | a check is queued or running, the `checks` check has not reported yet, or GitHub is still computing mergeability | nothing |
 | `failed_grace` | a check failed or was cancelled, or the PR conflicts with `main`, less than 20 minutes ago | nothing yet; the worker may still be on it |
 | `repair` | the failure or conflict outlasted the grace time | one repair run (at most 2 runs at once) |
-| `stop_ask` → `stopped` | 3 CI repair attempts are used up; 3 review rounds ended with a verified finding still open; a repair for review findings pushed nothing; or a review run ended with no verdict | one "needs a person" message to the PM (retried until it goes out), then nothing more on that PR |
+| `stop_ask` → `stopped` | 3 CI repair attempts are used up; 3 review rounds ended with a verified finding still open; a repair for review findings pushed nothing; or a review run ended with no verdict | one `HANDBACK: blocked` message to the PM (retried until it goes out), then nothing more on that PR |
 | `awaiting_verdict` | every check is green, there is no `frame-control/verified` status on this head yet, and the head turned green less than 10 minutes ago | nothing yet; the worker can still record its own `review-loop` verdict |
 | `review` | green, no verdict, and the 10 minutes have passed (at once on a head that a shepherd repair pushed) | one independent review run, at most 3 rounds per PR |
 | `repair` (`review_findings`) | the verdict on this head requests changes | one repair run with the reviewer's findings and commands. Its new head gets the next review round, which looks only at what changed. Review fixes don't use the 3 CI repair attempts. |
-| `ready` | every check is green with no cancelled attempt, and `frame-control/verified` is `success` on this exact head | part of the next "Ready to land" message |
+| `ready` | every check is green with no cancelled attempt, and `frame-control/verified` is `success` on this exact head | part of the next `HANDBACK: ready-to-land` message |
 | `paused` | automation is paused | nothing |
 | `lane_held` | the Opus 5.5 lane hit its quota or rate limit | nothing until the reset time |
 
@@ -51,13 +51,13 @@ Only open PRs authored by `saphid` from a branch in this repo, based on `main`, 
 
 ## Ready to land (ask-to-land mode)
 
-When new PRs become ready, the shepherd sends one message to the PM thread for the batch:
+When new PRs become ready, the shepherd sends one message to the PM thread for the batch. The message lists each PR with its full head SHA and the command to land it. Like every shepherd message to the PM, it ends with exactly one `HANDBACK:` line, which is the PM's wake protocol:
 
 ```text
-Ready to land: #956 (842b7665a0b8), #957 (…)
+HANDBACK: ready-to-land — https://github.com/saphid/frame-control/pull/956, head 842b7665…; https://github.com/saphid/frame-control/pull/958, head … — proof: every check green with no cancelled attempt and a frame-control/verified success status on each exact head (python3 …/frame_pipeline.py status)
 ```
 
-It lists every ready PR with its full head SHA and the command to land it. The same PR at the same head is never announced twice. A new head is a new announcement.
+Only PRs not yet announced at that head are listed: the same PR at the same head is never announced twice, and a new head is a new announcement. Messages that need a decision end with `HANDBACK: blocked — <the decision>`. These are a PR the shepherd stopped on, a pause, and a failed release-tag build.
 
 To land a PR after a yes, the PM runs on lxso2:
 
