@@ -133,9 +133,14 @@ count. So a build reaches people only when you publish it, after testing it.
    release id and the SHA-256 of its current `SHA256SUMS` asset
    (`scripts/verify-release-qualified.py`). `SHA256SUMS` lists every
    installer's digest, so installers rebuilt or replaced after qualification
-   are refused until the qualifier runs again (see below). Just before
-   publishing, the script reads the draft again and refuses if any asset
-   other than the newly uploaded `update.json` changed after its checks.
+   are refused until the qualifier runs again (see below).
+
+   **Keep other writers off the draft while publishing.** Do not rerun the
+   installer workflow or replace assets until publishing finishes. The script
+   reads the draft again after uploading `update.json` and refuses if it sees
+   a change to any other asset. This read and the publishing `PATCH` are
+   separate requests. A replacement between them can still go live without
+   qualification. Do not publish if you cannot exclude concurrent writers.
 
    The script checks that the tag is on GitHub, that exact-commit main CI
    (including e2e), native amd64/ARM64 Decky runtime and ownership/watchdog checks, signed Syncthing
