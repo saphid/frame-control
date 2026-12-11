@@ -724,6 +724,8 @@ class UnreachableMessages(unittest.TestCase):
             "Connection to <ip> closed by remote host.": "dropped",
             "close - IO is still pending on closed socket. read:1, write:0, io:0000": "dropped",
             "ssh_dispatch_run_fatal: Connection to 192.168.1.9 port 22: Connection aborted": "dropped",
+            "Received disconnect from 192.168.1.9 port 22:11: Disconnected by application\r\n"
+            "Disconnected from 192.168.1.9 port 22": "dropped",
             "Timed out talking to frame": "too long",
         }
         for raw, words in cases.items():
@@ -756,6 +758,22 @@ class UnreachableMessages(unittest.TestCase):
             handler.do_POST()
         diagnostic.assert_not_called()
         self.assertIn("ssh_dispatch_run_fatal", sent[0])
+
+    def test_windows_dropped_session_exit_status_is_a_link_failure(self):
+        # Seen from Windows OpenSSH 9.5 (windows-latest): a session the server drops exits 4294967295
+        # (ssh's -1, which Unix truncates to 255), so "closed by remote host" was never marked there.
+        import frame_host
+        windows_drop = "Warning: Permanently added '[127.0.0.1]:52803' (ED25519) to the list of known hosts.\r\n" \
+                       "Connection to 127.0.0.1 closed by remote host.\r\n"
+        for rc in (255, 4294967295, -1):
+            self.assertTrue(frame_host.ssh_link_failed(rc, windows_drop), rc)
+        self.assertFalse(frame_host.ssh_link_failed(1, windows_drop))
+        sshd_quit = ("Received disconnect from 127.0.0.1 port 52831:11: Disconnected by application\r\n"
+                     "Disconnected from 127.0.0.1 port 52831\r\n")
+        self.assertTrue(frame_host.ssh_link_failed(255, sshd_quit))
+        refused = "Received disconnect from 10.0.0.5 port 22:2: Too many authentication failures\r\n"
+        self.assertTrue(frame_host.ssh_link_failed(255, refused))  # no command ran either way
+        self.assertEqual(self.server.error_body(refused.strip()), ({"error": refused.strip()}, None))
 
     def test_other_errors_pass_through(self):
         for raw in ("bad Flatpak app ID", "error: No remote refs found for 'org.example.App'",
