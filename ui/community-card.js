@@ -58,8 +58,19 @@
     const card = get('communityNotice');
     const state = { mode: null, version: null, shown: false };
 
+    // Escape closes it from inside the card, or when nothing has focus (it never takes
+    // focus itself). Escape in a dialog or a text field keeps its usual meaning.
+    function onKey(e) {
+      if (e.key !== 'Escape' || card.hidden || e.defaultPrevented) return;
+      const t = e.target;
+      if (!(card.contains(t) || t === document.body || t === document.documentElement || t === document)) return;
+      e.preventDefault();
+      hide();
+    }
+
     function hide() {
       card.hidden = true;
+      document.removeEventListener('keydown', onKey);
     }
 
     function whenClear() {
@@ -84,6 +95,7 @@
       get('communityNotes').hidden = mode !== 'update';
       get('communityLater').textContent = 'Not now';
       card.hidden = false;
+      document.addEventListener('keydown', onKey);
     }
 
     const opened = url => {
@@ -94,9 +106,6 @@
     get('communityStar').onclick = () => opened(GITHUB_URL);
     get('communityNotes').onclick = () => openExternal(releasePage(state.version));
     get('communityLater').onclick = hide;
-    card.addEventListener('keydown', e => {
-      if (e.key === 'Escape') { e.preventDefault?.(); hide(); }
-    });
 
     async function run() {
       if (!preferences || !version) return false;

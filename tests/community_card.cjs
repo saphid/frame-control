@@ -11,15 +11,25 @@ const ROOT = path.resolve(__dirname, "..");
 
 function makeDom() {
   const elements = new Map();
-  for (const id of ["communityNotice", "communityText", "communityNotes", "communityDiscord", "communityStar", "communityLater"]) {
-    const listeners = {};
-    elements.set(id, {
-      id, hidden: id === "communityNotice" || id === "communityNotes", innerHTML: "", textContent: "",
-      addEventListener(type, fn) { listeners[type] = fn; },
-      fire(type, event) { listeners[type](event); },
-    });
-  }
-  return { getElementById: id => elements.get(id) || null, el: id => elements.get(id) };
+  const ids = ["communityNotice", "communityText", "communityNotes", "communityDiscord", "communityStar", "communityLater"];
+  for (const id of ids) elements.set(id, { id, hidden: id === "communityNotice" || id === "communityNotes", innerHTML: "", textContent: "" });
+  const inCard = new Set(ids.filter(id => id !== "communityNotice").map(id => elements.get(id)));
+  elements.get("communityNotice").contains = node => node === elements.get("communityNotice") || inCard.has(node);
+  const keydown = new Set();
+  const body = { tagName: "BODY" }, documentElement = { tagName: "HTML" };
+  return {
+    body, documentElement,
+    getElementById: id => elements.get(id) || null, el: id => elements.get(id),
+    addEventListener(type, fn) { if (type === "keydown") keydown.add(fn); },
+    removeEventListener(type, fn) { if (type === "keydown") keydown.delete(fn); },
+    listening: () => keydown.size,
+    // A key press as the browser delivers it: to the focused element, bubbling to the document.
+    key(key, target = body) {
+      const event = { key, target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      for (const fn of [...keydown]) fn(event);
+      return event;
+    },
+  };
 }
 
 // The desktop app's preference store, as window.frameApp.preferences exposes it.
@@ -156,12 +166,24 @@ test("buttons open the Discord invite and the repo; Not now and Escape close it"
 
   const k = mount({ saved: {} });
   await k.card.decided;
-  let prevented = false;
-  k.el("communityNotice").fire("keydown", { key: "Tab", preventDefault() { prevented = true; } });
+  const doc = k.document;
+  assert.equal(doc.key("Tab").defaultPrevented, false);
   assert.equal(k.el("communityNotice").hidden, false);
-  k.el("communityNotice").fire("keydown", { key: "Escape", preventDefault() { prevented = true; } });
+  const field = { tagName: "INPUT" };  // focus in a text field or a dialog elsewhere: Escape is theirs
+  assert.equal(doc.key("Escape", field).defaultPrevented, false);
+  assert.equal(k.el("communityNotice").hidden, false);
+  // Nothing focused (the card never takes focus): Escape closes it.
+  assert.equal(doc.key("Escape").defaultPrevented, true);
   assert.equal(k.el("communityNotice").hidden, true);
-  assert.equal(prevented, true);
+  assert.equal(doc.listening(), 0, "stops listening once closed");
+
+  const inside = mount({ saved: {} });
+  await inside.card.decided;
+  inside.document.key("Escape", inside.el("communityStar"));
+  assert.equal(inside.el("communityNotice").hidden, true, "Escape from a focused card button");
+  const hidden = mount({ saved: { communityCardSeen: "0.4.68" } });
+  await hidden.card.decided;
+  assert.equal(hidden.document.listening(), 0, "no key handling when it doesn't show");
 });
 
 test("it stays away when the first-run checks fail, the version is unknown, or there's no desktop bridge", async () => {
