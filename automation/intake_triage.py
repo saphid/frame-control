@@ -466,7 +466,9 @@ class Triage:
         open_labels = {i['number']: set(i['labels']) for i in self.issues}
         for c in self.store.cases("source<>'github-pr'"):
             public = c['source'] in ('github-issue', 'feedback-form')
-            current = c['triaged_hash'] == c['content_hash'] and c['triaged_hash'] != ''
+            verdict = c['triaged_hash'] == c['content_hash'] and c['triaged_hash'] != ''
+            # A hold after model failures is no verdict on the current content.
+            current = verdict and not (c['status'] == 'held' and c['note'].startswith('triage model failed'))
             # A case out of the lane (any status but actionable/published, or merged) loses the
             # agent:fix triage owns even if its report changed since; anything else waits for a
             # verdict on its current content.
@@ -475,7 +477,7 @@ class Triage:
                 continue
             if c['status'] == 'held':
                 # Only the issue cap holds for approval, and only new private-source issues.
-                if current and not public and not c['parent'] and c['approved'] and c['note'].startswith(CAP_NOTE):
+                if verdict and not public and not c['parent'] and c['approved'] and c['note'].startswith(CAP_NOTE):
                     plan.append({'case': c, 'kind': 'create', 'labels': issue_labels(c)})
                     continue
             elif current and not public and not c['parent'] and c['status'] == 'actionable' and not c['issue']:

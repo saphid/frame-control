@@ -98,16 +98,9 @@ LABEL_WORDS = {'version', 'ver', 'v', 'app', 'release', 'the', 'my', 'current', 
 PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
 # What may come before "version N" when the version is ours: nothing, or a joining word.
 JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
-# "<subject> on/is N": the subject must be a person or the app itself, or a failure verb whose
-# own subject is not a product ("upload stalls on 0.4.0", not "Steam Link crashes on 1.3.9").
-SELF = {'i', 'we', 'fc', 'app', 'control'}
 ADVERBS = {'still', 'now', 'currently', 'also', 'just', 'stuck', 'and', 'but', 'keeps', 'kept', 'always', 'often',
            'sometimes', 'randomly', 'constantly'}
-# What may fail in a Frame Control report: the app or one of its own features.
-OPS = {'upload', 'uploads', 'transfer', 'transfers', 'install', 'installs', 'download', 'downloads',
-       'mirror', 'mirroring', 'pairing', 'connection', 'connecting', 'sync', 'backup', 'backups',
-       'setup', 'stream', 'streaming', 'capture', 'recording', 'keyboard', 'mouse', 'input',
-       'everything', 'update', 'updater', 'launch', 'import'}
+SELF_WORDS = {'i', 'we', 'im', "i'm", 'the', 'my', 'a', 'an', 'fc', 'app', 'frame', 'control'}
 VERBS = {'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
          'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works', 'worked',
          'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'errors'}
@@ -118,15 +111,28 @@ OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'b
                 'wivrn', 'quest', 'openxr', 'vulkan', 'gpu', 'nvidia', 'amd', 'intel', 'controller', 'browser'}
 
 
+def _names_a_product(words):
+    """Whether a clause names a product other than Frame Control: a mixed-case name (SteamVR,
+    WiVRn), a known other owner, or a capitalised word that does not start the clause."""
+    for i, w in enumerate(words):
+        if w in ('I', 'Frame', 'Control', 'FC') and not (w == 'Frame' and i + 1 < len(words)
+                                                           and words[i + 1] != 'Control'):
+            continue
+        if any(ch.isupper() for ch in w[1:]) or w.lower() in OTHER_OWNERS or (w[0].isupper() and i > 0):
+            return True
+    return False
+
+
 def _ours(text, m):
-    """Whether a bare 0.x/1.x number looks like Frame Control's. It must follow a neutral word
-    on its own line (never a number alone on a line, never a table cell). "<X> version N" is
-    ours only when X is nothing or a joining word ("protocol version 1.0.2", "Steam Link
-    version 1.3.9" are not); "<subject> on N" only when the subject is not a product
-    ("Steam Link on 1.3.9", "SteamVR on 1.0.4"); and nothing after it names another product
-    ("1.0.2 of ALVR")."""
+    """Whether a bare 0.x/1.x number looks like Frame Control's. A miss is fine; another
+    product's version is not. It must follow a neutral word on its own line (never a number
+    alone on a line, never a table cell). "<X> version N" is ours only when X is nothing or a
+    joining word ("protocol version 1.0.2" is not). "<subject> on/is N" is ours only when the
+    clause names no other product and the subject is made of allowlisted words: the reporter,
+    the app's own name, articles and one failure verb. Nothing after it may name another
+    product ("1.0.2 of ALVR")."""
     line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-    clause = re.split(r'[.!?;(]\s', line)[-1]   # not at commas: "SteamVR, version 1.2.3" is SteamVR's
+    clause = re.split(r'[.!?;]\s|\(', line)[-1]   # not at commas: "SteamVR, version 1.2.3" is SteamVR's
     if '|' in clause:
         return False
     words = re.findall(r"[A-Za-z][A-Za-z0-9']*", clause)
@@ -135,29 +141,27 @@ def _ours(text, m):
     while words and words[-1].lower() in LABEL_WORDS:
         words.pop()
     if words and words[-1].lower() in PREPS:
-        while words and words[-1].lower() in PREPS:
+        if _names_a_product(words):
+            return False   # "On Steam Link the stream crashes on 1.3.9", "With WiVRn my streaming fails"
+        while words and words[-1].lower() in PREPS | ADVERBS:
             words.pop()
-        if words and words[-1].lower() in LABEL_WORDS:
+        if words and words[-1].lower() in LABEL_WORDS - {'the', 'my'}:
             # "<X> version is N", "<X> app on N": X owns it, so X must be nothing or a joining word.
             while words and words[-1].lower() in LABEL_WORDS:
                 words.pop()
             if words and words[-1].lower() not in JOINERS:
                 return False
-        elif words:
-            while words and words[-1].lower() in ADVERBS | PREPS:   # "still on", "is now on", "stuck on"
+        else:
+            # Allowlist only: the reporter, the app's own name, an article, and at most one
+            # failure verb. "Crashes on 0.4.9", "I am on 0.9.2", "the app is on 0.5.0",
+            # "Frame Control app crashes on 0.5.0". Anything else ("upload stalls", "my virtual
+            # desktop", "Steam Frame update") is a miss, never another product's version.
+            if words and words[-1].lower() in VERBS:
                 words.pop()
-            if words and words[-1].lower() not in SELF:
-                if words[-1].lower() not in VERBS:
-                    return False   # any other noun owns it: "my virtual desktop is on 1.33.4"
-                words.pop()
-                while words and words[-1].lower() in ADVERBS:   # "keeps crashing", "still crashes"
+                while words and words[-1].lower() in ADVERBS:
                     words.pop()
-                # The verb's own subject must be the app or one of its features: "upload stalls"
-                # yes; "Steam Link crashes", "Immersed crashes", "my virtual desktop crashes" no.
-                if words and words[-1].lower() not in SELF | OPS:
-                    return False
-                if len(words) > 1 and words[-2].lower() not in {'the', 'my', 'an', 'a', 'frame', 'fc'} | SELF:
-                    return False   # "Steam Link app crashes": the app belongs to Steam Link
+            if any(w.lower() not in SELF_WORDS for w in words):
+                return False
     elif words and words[-1].lower() not in JOINERS:
         return False
     return not re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?[A-Z]', text[m.end():])

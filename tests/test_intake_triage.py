@@ -242,7 +242,7 @@ class Adapters(Base):
         self.assertNotIn('phx', str(e.exception))
 
     def test_discord_maps_kinds_and_returns_names_for_the_guard(self):
-        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'upload stalls on 0.4.0 windows', ''),
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'I am on 0.4.0 windows; upload stalls', ''),
                                             ('feature', 'Battery alerts', 'battery alert pls', 'battery_alerts'),
                                             ('other', 'hello', 'hi all', ''),
                                             ('feature', 'Battery alerts again', 'still want it', 'battery_alerts')])
@@ -1100,6 +1100,19 @@ class Round10(Base):
     def test_pm_review_case_loses_owned_agent_fix_after_its_report_changed(self):
         self.assertEqual(self.run_case({'kind': 'question'}), [('label', 2, (), ('-', 'agent:fix'))])
 
+class Round11(Base):
+    outsider = Output.outsider
+
+    def test_needs_info_stays_when_changed_report_is_held_by_model_failures(self):
+        issue = self.outsider(5, 'Crash somewhere', body='it crashed')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'crash': {'evidence': 'missing-steps'}}))   # +needs-info (owned)
+        gh._issues = [dict(issue, body='it crashed on Frame Control 0.5.0, steps: open mirror', labels=['needs-info'])]
+        n = len(gh.writes)
+        for _ in range(4):
+            self.run_triage(gh, ScriptedJudge({'crash': tri.ModelError('bad answer')}))
+        self.assertEqual(gh.writes[n:], [], 'no verdict on the new report: needs-info must stay')
+
 
 class Guard(unittest.TestCase):
     def test_each_kind_of_personal_data_is_caught(self):
@@ -1162,7 +1175,10 @@ class Guard(unittest.TestCase):
                            ('Crashes on 0.5.0', '0.5.0'),
                            ('Steam Link keeps crashing on 1.3.9', ''), ('SteamVR still crashes on 1.0.4', ''),
                            ('Steam Link app crashes on 1.3.9', ''), ('Immersed crashes on 1.0.4', ''),
-                           ('my virtual desktop crashes on 1.33.4', ''), ('my upload keeps failing on 0.4.2', '0.4.2'),
+                           ('my virtual desktop crashes on 1.33.4', ''), ('my upload keeps failing on 0.4.2', ''), ('upload stalls on 0.4.0', ''),
+                           ('On Steam Link the stream keeps crashing on 1.3.9', ''),
+                           ('In Steam Link, the stream crashes on 1.3.9', ''), ('With WiVRn my streaming fails on 0.22.0', ''),
+                           ('the Steam Frame update fails on 1.0.2', ''), ('Frame Control app crashes on 0.5.0', '0.5.0'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
