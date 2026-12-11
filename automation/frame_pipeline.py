@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""Frame Control PR shepherd: the deterministic controller behind ~/.t3/workflows/frame-pr-shepherd.ts.
+
+A code-only dispatcher calls `tick` every 2 minutes. The tick reads GitHub for the open PRs that
+our workers opened in saphid/frame-control, decides what each one needs, and returns a plan:
+start a short repair run, start a re-verify run, or nothing. It also sends the PM one "Ready to
+land" message per new batch. Merging happens only through `land`, which the PM runs after a yes.
+
+Functions ported (not vendored) from PR Hunter's t3_pr_hunter.py: the tick/replay-key skeleton,
+the run state machine (record-dispatch, complete-run, cancel-if-live), guarded push, auto-pause,
+and the provider circuit. See docs/pr-shepherd.md.
+
+State lives in ~/.local/state/frame-control-pipeline/ (SQLite), never in the repo.
+Runs on Python 3.9+ (CI runs the tests on 3.9).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import glob
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+HOME = Path.home()
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "repo": "saphid/frame-control",
+    "author": "saphid",
+    "base_branch": "main",
+    "state_dir": str(HOME / ".local" / "state" / "frame-control-pipeline"),
+    "prompts_dir": str(Path(__file__).resolve().parent / "shepherd-prompts"),
+    "gh_cmd": ["gh"],
+    "t3_cmd": "auto",
+    "pm_thread": "mcp:launch:c405909b75b53ea7a85bc3697d2923ad749ae8856c59a4c0717d6dc12264b8a4",
+    "t3_project": "74cd7f55-05d4-49bd-8d6d-8719bad00083",
+    "controller_path": str(Path(__file__).resolve()),
+    # Opus 5.5 only (Alex's rule). One model, no other families, no failover.
+    "model": {"provider": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "high"}},
+    "hold_label": "hold",
+    "verified_context": "frame-control/verified",
+    "required_checks": ["checks"],
+    "merge_method": "merge",
+    "limits": {
+        "max_repairs_per_pr": 3,
+        # Above one PR's own cap, so one stubborn PR stops itself; failures across PRs pause everything.
+        "max_consecutive_repair_failures": 4,
+        "repair_grace_minutes": 20,
+        "max_concurrent_runs": 2,
+        "run_deadline_minutes": 60,
+    },
+}
+
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+OK_CONCLUSIONS = {"success", "neutral", "skipped"}
+REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
+REVERT_PR_RE = re.compile(r'^Revert "[^\n]*\(#(\d+)\)', re.M)
+RESET_IN_RE = re.compile(r"(?:resets?|try again|retry)\s+in\s+((?:\d+\s*[dhms]\w*\s*)+)", re.I)
+RESET_AT_RE = re.compile(r"resets?\s+at\s+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d)?)", re.I)
+APPROVED_MODELS = {"claude-opus-5-5"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS prs (
+  number INTEGER PRIMARY KEY, title TEXT, url TEXT, branch TEXT, head_sha TEXT,
+  decision TEXT, detail TEXT, failing_head TEXT, failing_since INTEGER,
+  repairs INTEGER NOT NULL DEFAULT 0, stopped INTEGER NOT NULL DEFAULT 0, stop_reason TEXT,
+  seen_at INTEGER, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL,
+  reason TEXT, state TEXT NOT NULL, verdict TEXT, detail TEXT, task_id TEXT, thread_id TEXT,
+  new_head TEXT, counted INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL, dispatched_at INTEGER, ended_at INTEGER);
+CREATE TABLE IF NOT EXISTS verdicts (
+  pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, verdict TEXT NOT NULL, rounds INTEGER,
+  models TEXT, open_findings INTEGER, summary TEXT, source TEXT, recorded_at INTEGER,
+  PRIMARY KEY (pr_number, head_sha));
+CREATE TABLE IF NOT EXISTS notifications (
+  key TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
+  detail TEXT, created_at INTEGER NOT NULL, sent_at INTEGER);
+CREATE TABLE IF NOT EXISTS notified_ready (
+  pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, notification_key TEXT,
+  PRIMARY KEY (pr_number, head_sha));
+CREATE TABLE IF NOT EXISTS merges (
+  pr_number INTEGER PRIMARY KEY, head_sha TEXT NOT NULL, merge_commit_sha TEXT,
+  merged_at INTEGER NOT NULL, main_state TEXT NOT NULL DEFAULT 'pending');
+CREATE TABLE IF NOT EXISTS ticks (replay_key TEXT PRIMARY KEY, plan_json TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_health (
+  model TEXT PRIMARY KEY, circuit TEXT NOT NULL, until INTEGER NOT NULL DEFAULT 0,
+  fails INTEGER NOT NULL DEFAULT 0, last_class TEXT, last_reason TEXT, updated_at INTEGER);
+"""
+
+
+def now_ts() -> int:
+    return int(time.time())
+
+
+def iso(ts: Optional[int]) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(value: str) -> Optional[int]:
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    except (ValueError, AttributeError):
+        return None
+
+
+def load_config(path: Optional[str]) -> Dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if path and Path(path).exists():
+        user = json.loads(Path(path).read_text(encoding="utf-8"))
+        limits = {**cfg["limits"], **user.get("limits", {})}
+        cfg.update(user)
+        cfg["limits"] = limits
+    return cfg
+
+
+def resolve_t3_cmd(cfg: Dict[str, Any]) -> List[str]:
+    """The `t3` on PATH can be an old launcher without `thread`; prefer the newest runtime version."""
+    if cfg.get("t3_cmd") and cfg["t3_cmd"] != "auto":
+        return list(cfg["t3_cmd"])
+    found = sorted(glob.glob(str(HOME / ".t3" / "runtime" / "versions" / "*" / "t3")), key=os.path.getmtime)
+    return [found[-1]] if found else ["t3"]
+
+
+# ---------------- Provider errors (ported from PR Hunter's classifier) ----------------
+
+def classify_provider_error(reason: str, now: Optional[int] = None) -> Dict[str, Any]:
+    """{"class": quota|429|5xx|timeout|other, "reset_at": epoch|None}."""
+    now = now or now_ts()
+    low = (reason or "").lower()
+    reset: Optional[int] = None
+    m = RESET_IN_RE.search(reason or "")
+    if m:
+        units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        secs = sum(int(n) * units[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", m.group(1), re.I))
+        reset = now + secs if secs else None
+    m = RESET_AT_RE.search(reason or "")
+    if reset is None and m:
+        reset = parse_iso(m.group(1))
+    if reset is not None and not (now < reset <= now + 8 * 86400):
+        reset = None
+    if any(w in low for w in ("quota", "usage limit", "usage_limit", "credit", "billing", "resource_exhausted")) or re.search(r"\b402\b", low):
+        cls = "quota"
+    elif re.search(r"\b429\b", low) or "rate limit" in low or "rate_limit" in low or "too many requests" in low:
+        cls = "429"
+    elif re.search(r"\b50[0234]\b", low) or "overloaded" in low or "unavailable" in low or "cut short" in low:
+        cls = "5xx"
+    elif "timeout" in low or "timed out" in low:
+        cls = "timeout"
+    else:
+        cls = "other"
+    return {"class": cls, "reset_at": reset}
+
+
+# ---------------- Pure decision logic (what the tests drive) ----------------
+
+def summarize_checks(check_runs: List[Dict[str, Any]], statuses: List[Dict[str, Any]],
+                     required: List[str], ignore_contexts: List[str]) -> Dict[str, Any]:
+    """Collapse the head's latest check runs and commit statuses into green, pending or failed."""
+    pending: List[str] = []
+    failed: List[str] = []
+    cancelled: List[str] = []
+    names = set()
+    for cr in check_runs:
+        name = str(cr.get("name") or "")
+        names.add(name)
+        if cr.get("status") != "completed":
+            pending.append(name)
+        elif cr.get("conclusion") == "cancelled":
+            cancelled.append(name)
+        elif cr.get("conclusion") not in OK_CONCLUSIONS:
+            failed.append(name)
+    for st in statuses:
+        ctx = str(st.get("context") or "")
+        if ctx in ignore_contexts:
+            continue
+        names.add(ctx)
+        if st.get("state") == "pending":
+            pending.append(ctx)
+        elif st.get("state") != "success":
+            failed.append(ctx)
+    missing = [r for r in required if r not in names]
+    if pending or missing:
+        state = "pending"
+    elif failed or cancelled:
+        state = "failed"
+    else:
+        state = "green"
+    return {"state": state, "pending": sorted(pending), "failed": sorted(failed),
+            "cancelled": sorted(cancelled), "missing": missing}
+
+
+def decide(pr: Dict[str, Any], checks: Dict[str, Any], verified: Optional[str], row: Dict[str, Any],
+           ctx: Dict[str, Any]) -> Tuple[str, str]:
+    """(decision, detail) for one in-scope PR. ctx: now, paused, cfg, active_run, lane_open, repaired_heads."""
+    cfg = ctx["cfg"]
+    lim = cfg["limits"]
+    head = pr["head_sha"]
+    if cfg["hold_label"] in pr["labels"]:
+        return "held", f"'{cfg['hold_label']}' label"
+    if pr["draft"]:
+        return "draft", "draft PR"
+    if ctx.get("active_run"):
+        return "run_active", f"{ctx['active_run']['kind']} run {ctx['active_run']['id']} in flight"
+    conflict = pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty"
+    if not conflict and pr.get("mergeable") is None:
+        return "pending", "GitHub is still computing mergeability"
+    if not conflict and checks["state"] == "pending":
+        what = checks["pending"] or [f"missing {m}" for m in checks["missing"]]
+        return "pending", f"checks pending: {', '.join(what[:4])}"
+    if conflict or checks["state"] == "failed":
+        why = "merge_conflict" if conflict else "ci_failed"
+        if not conflict:
+            bad = checks["failed"] + [f"{c} (cancelled)" for c in checks["cancelled"]]
+            why += ": " + ", ".join(bad[:6])
+        if row.get("stopped"):
+            return "stopped", row.get("stop_reason") or "stopped"
+        if row.get("repairs", 0) >= lim["max_repairs_per_pr"]:
+            return "stop_ask", f"{why}; {row.get('repairs', 0)} repair attempts used"
+        since = row.get("failing_since") if row.get("failing_head") == head else None
+        grace = lim["repair_grace_minutes"] * 60
+        if since is None or ctx["now"] - since < grace:
+            return "failed_grace", f"{why}; repair after {lim['repair_grace_minutes']} min grace"
+        if ctx["paused"]:
+            return "paused", why
+        if not ctx.get("lane_open", True):
+            return "lane_held", f"{why}; model lane held: {ctx.get('lane_reason', '')}"
+        return "repair", why
+    # Green on this head.
+    if verified == "success":
+        if ctx["paused"]:
+            return "paused", "ready, but automation is paused"
+        return "ready", "checks green, verified on this head"
+    repaired = head in ctx.get("repaired_heads", ())
+    if verified in ("failure", "error"):
+        if repaired and not row.get("stopped"):
+            return "stop_ask", "the review after an automated repair requests changes"
+        return "changes_requested", "review verdict on this head requests changes"
+    if repaired:  # our own repair moved the head: re-verify it
+        if row.get("stopped"):
+            return "stopped", row.get("stop_reason") or "stopped"
+        if ctx["paused"]:
+            return "paused", "needs re-verify after repair"
+        if ctx.get("verify_tried"):
+            return "stop_ask", "the re-verify run after an automated repair did not approve"
+        if not ctx.get("lane_open", True):
+            return "lane_held", f"re-verify; model lane held: {ctx.get('lane_reason', '')}"
+        return "verify", "green after an automated repair; needs a fresh review"
+    return "awaiting_verdict", f"green; waiting for a {cfg['verified_context']} status on this head"
+
+
+def ready_message(ready: List[Dict[str, Any]], controller: str) -> str:
+    lines = ["Ready to land: " + ", ".join(f"#{p['number']} ({p['head_sha'][:12]})" for p in ready), ""]
+    for p in ready:
+        lines.append(f"- #{p['number']} {p['title'][:80]} head {p['head_sha']}")
+    lines += ["", "Every check is green with no cancelled attempt, and the review verdict is on that exact head.",
+              "To land one, run on lxso2:"]
+    for p in ready:
+        lines.append(f"  python3 {controller} land --pr {p['number']} --head {p['head_sha']}")
+    lines.append("The merge refuses if the head moved, a check changed, or automation is paused. — PR shepherd")
+    return "\n".join(lines)
+
+
+# ---------------- Controller ----------------
+
+class Refused(Exception):
+    pass
+
+
+class Shepherd:
+    def __init__(self, cfg: Dict[str, Any]):
+        self.cfg = cfg
+        self.repo = cfg["repo"]
+        self.state_dir = Path(cfg["state_dir"]).expanduser()
+        self.db_path = self.state_dir / "state.sqlite"
+        self.gh_cmd = list(cfg["gh_cmd"])
+
+    # ---- storage ----
+    @contextlib.contextmanager
+    def db(self) -> Iterator[sqlite3.Connection]:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.executescript(SCHEMA)
+            yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_control(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
+        row = conn.execute("SELECT value FROM control WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    @staticmethod
+    def set_control(conn: sqlite3.Connection, key: str, value: Any) -> None:
+        conn.execute("INSERT INTO control(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     (key, json.dumps(value)))
+
+    def audit(self, event: str, **fields: Any) -> None:
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.state_dir / "audit.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": iso(now_ts()), "event": event, **fields}, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+    # ---- GitHub ----
+    def gh(self, args: List[str], check: bool = True) -> subprocess.CompletedProcess:
+        res = subprocess.run(self.gh_cmd + args, capture_output=True, text=True, timeout=120)
+        if check and res.returncode != 0:
+            raise RuntimeError(f"gh {' '.join(args[:3])} failed: {(res.stderr or res.stdout).strip()[:300]}")
+        return res
+
+    def gh_json(self, path: str) -> Any:
+        out = self.gh(["api", path]).stdout.strip()
+        return json.loads(out) if out else None
+
+    def open_prs(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for page in range(1, 6):
+            batch = self.gh_json(f"repos/{self.repo}/pulls?state=open&per_page=100&page={page}") or []
+            out.extend(batch)
+            if len(batch) < 100:
+                break
+        return out
+
+    def in_scope(self, raw: Dict[str, Any]) -> bool:
+        """Only PRs our workers opened: authored by the configured account, from a branch in this repo."""
+        head_repo = ((raw.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        return ((raw.get("user") or {}).get("login") == self.cfg["author"]
+                and head_repo.lower() == self.repo.lower()
+                and (raw.get("base") or {}).get("ref") == self.cfg["base_branch"])
+
+    def pr_detail(self, number: int) -> Dict[str, Any]:
+        raw = self.gh_json(f"repos/{self.repo}/pulls/{int(number)}")
+        return {
+            "number": int(raw["number"]), "title": raw.get("title") or "", "url": raw.get("html_url") or "",
+            "state": raw.get("state"), "merged": bool(raw.get("merged")), "draft": bool(raw.get("draft")),
+            "author": (raw.get("user") or {}).get("login") or "",
+            "branch": (raw.get("head") or {}).get("ref") or "",
+            "head_repo": (((raw.get("head") or {}).get("repo") or {}).get("full_name") or ""),
+            "base": (raw.get("base") or {}).get("ref") or "",
+            "head_sha": (raw.get("head") or {}).get("sha") or "",
+            "labels": [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)],
+            "mergeable": raw.get("mergeable"), "mergeable_state": raw.get("mergeable_state") or "",
+            "merge_commit_sha": raw.get("merge_commit_sha") or "", "_raw": raw,
+        }
+
+    def head_checks(self, sha: str) -> Tuple[Dict[str, Any], Optional[str]]:
+        runs: List[Dict[str, Any]] = []
+        for page in range(1, 6):
+            data = self.gh_json(f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100&page={page}") or {}
+            batch = data.get("check_runs") or []
+            runs.extend(batch)
+            if len(batch) < 100:
+                break
+        combined = self.gh_json(f"repos/{self.repo}/commits/{sha}/status?per_page=100") or {}
+        statuses = combined.get("statuses") or []
+        ctx = self.cfg["verified_context"]
+        verified = next((s.get("state") for s in statuses if s.get("context") == ctx), None)
+        return summarize_checks(runs, statuses, self.cfg["required_checks"], [ctx]), verified
+
+    def main_sha(self) -> str:
+        return (self.gh_json(f"repos/{self.repo}/branches/{self.cfg['base_branch']}") or {}).get("commit", {}).get("sha", "")
+
+    def post_status(self, sha: str, state: str, description: str) -> None:
+        self.gh(["api", "-X", "POST", f"repos/{self.repo}/statuses/{sha}", "-f", f"state={state}",
+                 "-f", f"context={self.cfg['verified_context']}", "-f", f"description={description[:139]}"])
+
+    # ---- notifications (PM thread only, never GitHub comments) ----
+    def notify(self, conn: sqlite3.Connection, key: str, kind: str, body: str) -> bool:
+        """At most once per key: the row is written before sending, so a crash mid-send never re-sends."""
+        row = conn.execute("SELECT state FROM notifications WHERE key = ?", (key,)).fetchone()
+        if row and row["state"] in ("sent", "sending"):
+            return False
+        conn.execute("INSERT INTO notifications(key, kind, body, state, created_at) VALUES (?, ?, ?, 'sending', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET state = 'sending', body = excluded.body", (key, kind, body, now_ts()))
+        try:
+            res = subprocess.run(resolve_t3_cmd(self.cfg) + ["thread", "send", self.cfg["pm_thread"], "-"],
+                                 input=body, capture_output=True, text=True, timeout=60)
+            ok, detail = res.returncode == 0, (res.stderr or res.stdout).strip()[-300:]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            ok, detail = False, str(exc)[:300]
+        conn.execute("UPDATE notifications SET state = ?, detail = ?, sent_at = ? WHERE key = ?",
+                     ("sent" if ok else "failed", detail, now_ts() if ok else None, key))
+        self.audit("notify", key=key, kind=kind, ok=ok)
+        return ok
+
+    # ---- pause ----
+    def pause(self, conn: sqlite3.Connection, reason: str) -> None:
+        if self.get_control(conn, "paused", False):
+            return
+        at = now_ts()
+        self.set_control(conn, "paused", True)
+        self.set_control(conn, "pause_reason", reason)
+        self.set_control(conn, "paused_at", at)
+        self.audit("pause", reason=reason)
+        self.notify(conn, f"pause:{at}", "pause",
+                    f"PR shepherd paused: {reason}\nNothing is repaired, announced or landed until someone runs:\n"
+                    f"  python3 {self.cfg['controller_path']} resume\n— PR shepherd")
+
+    def lane(self, conn: sqlite3.Connection, now: int) -> Tuple[bool, str]:
+        row = conn.execute("SELECT * FROM provider_health WHERE model = ?", (self.cfg["model"]["model"],)).fetchone()
+        if row and row["circuit"] == "open" and row["until"] > now:
+            return False, f"{row['last_class']} until {iso(row['until'])}"
+        return True, ""
+
+    # ---- auto-pause checks (ported idea: closures → our signals: revert, red main, repair streak) ----
+    def check_main(self, conn: sqlite3.Connection, main_sha: str) -> Optional[str]:
+        for m in conn.execute("SELECT * FROM merges WHERE main_state = 'pending' AND merge_commit_sha != ''").fetchall():
+            summary, _ = self.head_checks(m["merge_commit_sha"])
+            if summary["state"] == "failed":
+                conn.execute("UPDATE merges SET main_state = 'red' WHERE pr_number = ?", (m["pr_number"],))
+                bad = ", ".join((summary["failed"] + summary["cancelled"])[:4])
+                return f"main is red after the automated merge of #{m['pr_number']} ({bad})"
+            if summary["state"] == "green":
+                conn.execute("UPDATE merges SET main_state = 'green' WHERE pr_number = ?", (m["pr_number"],))
+        last = self.get_control(conn, "last_main_sha", "")
+        self.set_control(conn, "last_main_sha", main_sha)
+        merged = conn.execute("SELECT pr_number, head_sha, merge_commit_sha FROM merges").fetchall()
+        if not last or last == main_sha or not merged:
+            return None
+        cmp = self.gh_json(f"repos/{self.repo}/compare/{last}...{main_sha}") or {}
+        shas = {s for m in merged for s in (m["head_sha"], m["merge_commit_sha"]) if s}
+        numbers = {int(m["pr_number"]) for m in merged}
+        for c in cmp.get("commits") or []:
+            msg = ((c.get("commit") or {}).get("message")) or ""
+            for ref in REVERTS_RE.findall(msg):
+                if any(s.startswith(ref) for s in shas):
+                    return f"commit {c.get('sha', '')[:12]} on main reverts an automated merge"
+            for num in REVERT_PR_RE.findall(msg):
+                if int(num) in numbers:
+                    return f"commit {c.get('sha', '')[:12]} on main reverts automated merge #{num}"
+        return None
+
+    # ---- tick ----
+    def tick(self, replay_key: str = "", dry_run: bool = False) -> Dict[str, Any]:
+        with self.db() as conn:
+            if replay_key:
+                row = conn.execute("SELECT plan_json FROM ticks WHERE replay_key = ?", (replay_key,)).fetchone()
+                if row:
+                    return {**json.loads(row["plan_json"]), "replayed": True}
+            now = now_ts()
+            plan: Dict[str, Any] = {"tick_at": iso(now), "actions": [], "blocked_reasons": [], "decisions": {},
+                                    "notified": [], "main_sha": ""}
+            try:
+                plan["main_sha"] = self.main_sha()
+                if not dry_run:
+                    reason = self.check_main(conn, plan["main_sha"])
+                    if reason:
+                        self.pause(conn, reason)
+                streak = self.get_control(conn, "repair_failure_streak", 0)
+                if not dry_run and streak >= self.cfg["limits"]["max_consecutive_repair_failures"]:
+                    self.pause(conn, f"{streak} automated repairs failed in a row")
+                plan["actions"] += self._deadline_actions(conn, now)
+                self._plan_prs(conn, plan, now, dry_run)
+            except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                plan["blocked_reasons"].append(f"github: {exc}"[:300])
+            plan["paused"] = bool(self.get_control(conn, "paused", False))
+            plan["pause_reason"] = self.get_control(conn, "pause_reason", "") or ""
+            plan["pause_key"] = str(self.get_control(conn, "paused_at", "") or "")
+            if not dry_run:
+                if replay_key:
+                    conn.execute("INSERT OR REPLACE INTO ticks(replay_key, plan_json, at) VALUES (?, ?, ?)",
+                                 (replay_key, json.dumps(plan), now))
+                    conn.execute("DELETE FROM ticks WHERE at < ?", (now - 2 * 86400,))
+                self.write_status(conn)
+            return plan
+
+    def _deadline_actions(self, conn: sqlite3.Connection, now: int) -> List[Dict[str, Any]]:
+        limit = self.cfg["limits"]["run_deadline_minutes"] * 60
+        out = []
+        for r in conn.execute("SELECT * FROM runs WHERE state IN ('reserved', 'running')").fetchall():
+            started = r["dispatched_at"] or r["created_at"]
+            if now - started > limit + 600:
+                out.append({"action": "cancel_run", "run_id": r["id"], "task_id": r["task_id"], "reason": "deadline_exceeded"})
+        return out
+
+    def _plan_prs(self, conn: sqlite3.Connection, plan: Dict[str, Any], now: int, dry_run: bool) -> None:
+        paused = bool(self.get_control(conn, "paused", False))
+        lane_open, lane_reason = self.lane(conn, now)
+        live = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE state IN ('reserved', 'running')").fetchone()["c"]
+        slots = max(0, self.cfg["limits"]["max_concurrent_runs"] - live)
+        ready: List[Dict[str, Any]] = []
+        seen = []
+        for raw in self.open_prs():
+            if not self.in_scope(raw):
+                continue
+            pr = self.pr_detail(int(raw["number"]))
+            seen.append(pr["number"])
+            row = conn.execute("SELECT * FROM prs WHERE number = ?", (pr["number"],)).fetchone()
+            row_d = dict(row) if row else {"repairs": 0, "stopped": 0}
+            checks, verified = self.head_checks(pr["head_sha"]) if pr["head_sha"] else ({"state": "pending", "pending": [], "failed": [], "cancelled": [], "missing": ["head"]}, None)
+            active = conn.execute("SELECT id, kind FROM runs WHERE pr_number = ? AND state IN ('reserved', 'running')",
+                                  (pr["number"],)).fetchone()
+            repaired = {r["new_head"] for r in conn.execute(
+                "SELECT new_head FROM runs WHERE pr_number = ? AND kind = 'repair' AND new_head IS NOT NULL", (pr["number"],))}
+            verify_tried = conn.execute("SELECT 1 FROM runs WHERE pr_number = ? AND kind = 'verify' AND head_sha = ? AND counted = 1",
+                                        (pr["number"], pr["head_sha"])).fetchone() is not None
+            failing = checks["state"] == "failed" or pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty"
+            if failing and row_d.get("failing_head") != pr["head_sha"]:
+                row_d["failing_head"], row_d["failing_since"] = pr["head_sha"], now
+            elif not failing:
+                row_d["failing_head"], row_d["failing_since"] = None, None
+            ctx = {"now": now, "paused": paused, "cfg": self.cfg, "active_run": dict(active) if active else None,
+                   "lane_open": lane_open, "lane_reason": lane_reason, "repaired_heads": repaired, "verify_tried": verify_tried}
+            decision, detail = decide(pr, checks, verified, row_d, ctx)
+            if decision in ("repair", "verify") and slots <= 0:
+                decision, detail = "queued", f"{decision} waits for a free run slot"
+            plan["decisions"][str(pr["number"])] = {"decision": decision, "detail": detail, "head": pr["head_sha"][:12]}
+            if dry_run:
+                continue
+            if decision == "stop_ask":
+                row_d["stopped"], row_d["stop_reason"] = 1, detail
+                self.notify(conn, f"stop:{pr['number']}", "stop",
+                            f"PR #{pr['number']} needs a person: {detail}. The shepherd stopped repairing it "
+                            f"(head {pr['head_sha']}). {pr['url']}\nAfter fixing it by hand, clear the stop with:\n"
+                            f"  python3 {self.cfg['controller_path']} reset --pr {pr['number']}\n— PR shepherd")
+            if decision in ("repair", "verify"):
+                slots -= 1
+                plan["actions"].append(self._reserve(conn, decision, pr, detail, row_d, now))
+            if decision == "ready":
+                ready.append(pr)
+            conn.execute(
+                "INSERT INTO prs(number, title, url, branch, head_sha, decision, detail, failing_head, failing_since, repairs, stopped, stop_reason, seen_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(number) DO UPDATE SET title = excluded.title, url = excluded.url, "
+                "branch = excluded.branch, head_sha = excluded.head_sha, decision = excluded.decision, detail = excluded.detail, "
+                "failing_head = excluded.failing_head, failing_since = excluded.failing_since, repairs = excluded.repairs, "
+                "stopped = excluded.stopped, stop_reason = excluded.stop_reason, seen_at = excluded.seen_at, updated_at = excluded.updated_at",
+                (pr["number"], pr["title"], pr["url"], pr["branch"], pr["head_sha"], decision, detail, row_d.get("failing_head"),
+                 row_d.get("failing_since"), row_d.get("repairs", 0), row_d.get("stopped", 0), row_d.get("stop_reason"), now, now))
+        if not dry_run:
+            if seen:
+                conn.execute(f"DELETE FROM prs WHERE number NOT IN ({','.join('?' * len(seen))})", seen)
+            else:
+                conn.execute("DELETE FROM prs")
+            fresh = [p for p in ready if not conn.execute(
+                "SELECT 1 FROM notified_ready WHERE pr_number = ? AND head_sha = ?", (p["number"], p["head_sha"])).fetchone()]
+            if fresh and not paused:
+                key = "ready:" + hashlib.sha256(",".join(f"{p['number']}@{p['head_sha']}" for p in ready).encode()).hexdigest()[:16]
+                if self.notify(conn, key, "ready", ready_message(ready, self.cfg["controller_path"])):
+                    for p in ready:
+                        conn.execute("INSERT OR IGNORE INTO notified_ready(pr_number, head_sha, notification_key) VALUES (?, ?, ?)",
+                                     (p["number"], p["head_sha"], key))
+                    plan["notified"] = [p["number"] for p in ready]
+                else:  # a failed send is retried next tick; a crash mid-send ("sending") is not
+                    plan["blocked_reasons"].append("ready notice not sent")
+
+    def _reserve(self, conn: sqlite3.Connection, kind: str, pr: Dict[str, Any], reason: str,
+                 row_d: Dict[str, Any], now: int) -> Dict[str, Any]:
+        seq = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE pr_number = ?", (pr["number"],)).fetchone()["c"] + 1
+        run_id = f"{kind}-{pr['number']}-{pr['head_sha'][:10]}-{seq}"
+        prior = ""
+        if kind == "repair":
+            row_d["repairs"] = row_d.get("repairs", 0) + 1
+        else:
+            got = conn.execute("SELECT head_sha FROM verdicts WHERE pr_number = ? AND verdict = 'APPROVED' "
+                               "ORDER BY recorded_at DESC LIMIT 1", (pr["number"],)).fetchone()
+            prior = got["head_sha"] if got else ""
+        conn.execute("INSERT INTO runs(id, kind, pr_number, head_sha, reason, state, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', ?)",
+                     (run_id, kind, pr["number"], pr["head_sha"], reason, now))
+        run_dir = self.state_dir / "runs" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        tpl = (Path(self.cfg["prompts_dir"]) / f"{kind}.md").read_text(encoding="utf-8")
+        values = {"run_id": run_id, "repo": self.repo, "pr_number": str(pr["number"]), "pr_url": pr["url"],
+                  "pr_title": pr["title"], "branch": pr["branch"], "head_sha": pr["head_sha"], "reason": reason,
+                  "attempt": str(row_d.get("repairs", 0)), "max_attempts": str(self.cfg["limits"]["max_repairs_per_pr"]),
+                  "verified_head": prior or "(none recorded)", "controller": self.cfg["controller_path"],
+                  "base_branch": self.cfg["base_branch"]}
+        for k, v in values.items():
+            tpl = tpl.replace("{" + k + "}", v)
+        (run_dir / "brief.md").write_text(tpl, encoding="utf-8")
+        m = self.cfg["model"]
+        self.audit("reserve", run=run_id, kind=kind, pr=pr["number"], head=pr["head_sha"])
+        return {"action": f"dispatch_{kind}", "run_id": run_id, "pr_number": pr["number"], "pr_url": pr["url"],
+                "pr_title": pr["title"], "branch": pr["branch"], "head_sha": pr["head_sha"], "reason": reason,
+                "prompt_path": str(run_dir / "brief.md"), "project": self.cfg["t3_project"],
+                "provider": m["provider"], "model": m["model"], "options": m.get("options", {})}
+
+    # ---- run state machine ----
+    def guard(self, pr_number: int, expected_head: str = "") -> Dict[str, Any]:
+        """Re-checked right before an agent starts and before any push: a person may have stepped in."""
+        with self.db() as conn:
+            if self.get_control(conn, "paused", False):
+                return {"held": True, "retryable": False, "reason": "automation paused"}
+        try:
+            pr = self.pr_detail(pr_number)
+        except RuntimeError as exc:
+            return {"held": True, "retryable": True, "reason": f"pr_lookup_failed: {exc}"}
+        if pr["state"] != "open":
+            return {"held": True, "retryable": False, "reason": "pr_not_open"}
+        if pr["author"] != self.cfg["author"] or pr["head_repo"].lower() != self.repo.lower():
+            return {"held": True, "retryable": False, "reason": "not an in-scope worker PR"}
+        if self.cfg["hold_label"] in pr["labels"]:
+            return {"held": True, "retryable": False, "reason": f"'{self.cfg['hold_label']}' label"}
+        if expected_head and pr["head_sha"] != expected_head:
+            return {"held": True, "retryable": False, "reason": f"head_moved: expected {expected_head[:12]}, PR head is {pr['head_sha'][:12]}"}
+        return {"held": False, "reason": "", "pr": {k: v for k, v in pr.items() if k != "_raw"}}
+
+    def record_dispatch(self, run_id: str, task_id: str) -> Dict[str, Any]:
+        with self.db() as conn:
+            conn.execute("UPDATE runs SET state = 'running', task_id = ?, dispatched_at = ? WHERE id = ? AND state = 'reserved'",
+                         (task_id, now_ts(), run_id))
+        return {"ok": True}
+
+    def _refund(self, conn: sqlite3.Connection, run: sqlite3.Row) -> None:
+        conn.execute("UPDATE runs SET counted = 0 WHERE id = ?", (run["id"],))
+        if run["kind"] == "repair":
+            conn.execute("UPDATE prs SET repairs = MAX(0, repairs - 1) WHERE number = ?", (run["pr_number"],))
+
+    def complete_run(self, run_id: str, status: str, verdict: str = "", reason: str = "", new_head: str = "",
+                     thread_id: str = "", provider_failure: bool = False) -> Dict[str, Any]:
+        with self.db() as conn:
+            run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if not run:
+                return {"ok": False, "reason": "unknown run"}
+            if run["state"] in ("completed", "failed", "cancelled"):
+                return {"ok": True, "already": run["state"]}
+            conn.execute("UPDATE runs SET state = ?, verdict = ?, detail = ?, thread_id = COALESCE(NULLIF(?, ''), thread_id), "
+                         "new_head = ?, ended_at = ? WHERE id = ?",
+                         (status, verdict or None, reason[:500], thread_id,
+                          new_head if (new_head and new_head != run["head_sha"] and SHA_RE.match(new_head)) else None,
+                          now_ts(), run_id))
+            if status == "cancelled" or provider_failure or verdict == "HELD":
+                self._refund(conn, run)  # not the repair's fault: no attempt spent
+            elif run["kind"] == "repair":
+                good = status == "completed" and verdict in ("PUSHED", "RERUN")
+                streak = 0 if good else self.get_control(conn, "repair_failure_streak", 0) + 1
+                self.set_control(conn, "repair_failure_streak", streak)
+                # The fix's CI result must be seen fresh, with a fresh grace window.
+                conn.execute("UPDATE prs SET failing_head = NULL, failing_since = NULL WHERE number = ?", (run["pr_number"],))
+                if streak >= self.cfg["limits"]["max_consecutive_repair_failures"]:
+                    self.pause(conn, f"{streak} automated repairs failed in a row (last: PR #{run['pr_number']}: {reason[:120]})")
+            self.audit("complete", run=run_id, status=status, verdict=verdict, reason=reason[:200])
+            self.write_status(conn)
+            return {"ok": True}
+
+    def cancel_if_live(self, run_id: str, reason: str) -> Dict[str, Any]:
+        with self.db() as conn:
+            run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if not run or run["state"] not in ("reserved", "running"):
+                return {"cancelled": False}
+        return {**self.complete_run(run_id, "cancelled", reason=reason), "cancelled": True}
+
+    def record_provider_error(self, error_class: str, reason: str) -> Dict[str, Any]:
+        now = now_ts()
+        c = classify_provider_error(reason, now)
+        cls = c["class"] if c["class"] != "other" else (error_class or "other")
+        with self.db() as conn:
+            model = self.cfg["model"]["model"]
+            row = conn.execute("SELECT fails FROM provider_health WHERE model = ?", (model,)).fetchone()
+            fails = (row["fails"] if row else 0) + 1
+            if cls == "quota":  # hold the lane until the stated reset; unknown reset backs off from 1 h
+                until = c["reset_at"] or now + min(3600 * 2 ** min(fails - 1, 3), 8 * 3600)
+            elif cls == "429":
+                until = c["reset_at"] or now + [900, 1800, 3600][min(fails - 1, 2)]
+            elif cls in ("5xx", "timeout") and fails >= 2:
+                until = now + 1800
+            else:
+                until = 0
+            conn.execute("INSERT INTO provider_health(model, circuit, until, fails, last_class, last_reason, updated_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(model) DO UPDATE SET circuit = excluded.circuit, "
+                         "until = excluded.until, fails = excluded.fails, last_class = excluded.last_class, "
+                         "last_reason = excluded.last_reason, updated_at = excluded.updated_at",
+                         (model, "open" if until else "closed", until, fails, cls, reason[:300], now))
+            return {"class": cls, "until": iso(until) if until else "", "provider_failure": cls != "other"}
+
+    def record_provider_success(self) -> Dict[str, Any]:
+        with self.db() as conn:
+            conn.execute("UPDATE provider_health SET circuit = 'closed', until = 0, fails = 0 WHERE model = ?",
+                         (self.cfg["model"]["model"],))
+        return {"ok": True}
+
+    # ---- review verdicts ----
+    def record_verdict(self, pr_number: int, data: Dict[str, Any], source: str = "worker") -> Dict[str, Any]:
+        head = str(data.get("headSha") or "")
+        verdict = str(data.get("verdict") or "")
+        rounds = int(data.get("rounds") or 0)
+        models = [str(m) for m in data.get("models") or []]
+        open_findings = int(data.get("openFindings") or 0)
+        if not SHA_RE.match(head):
+            raise Refused("headSha must be a full 40-character SHA")
+        if verdict not in ("APPROVED", "CHANGES_REQUESTED"):
+            raise Refused("verdict must be APPROVED or CHANGES_REQUESTED")
+        if not models or not set(models) <= APPROVED_MODELS:
+            raise Refused(f"models must be Opus 5.5 reviewers only ({', '.join(sorted(APPROVED_MODELS))})")
+        if verdict == "APPROVED" and (open_findings or rounds < 1):
+            raise Refused("APPROVED needs at least one round and zero open verified findings")
+        pr = self.pr_detail(pr_number)  # recording is allowed while paused or held; a moved head is not
+        if pr["state"] != "open" or pr["author"] != self.cfg["author"] or pr["head_repo"].lower() != self.repo.lower():
+            raise Refused("not an open in-scope worker PR")
+        if pr["head_sha"] != head:
+            raise Refused(f"head_moved: verdict is for {head[:12]}, PR head is {pr['head_sha'][:12]}")
+        if verdict == "APPROVED":
+            desc = f"review-loop approved: {rounds} round{'s' if rounds != 1 else ''}, Opus 5.5, no open findings"
+        else:
+            desc = f"review-loop requests changes: {open_findings} open verified finding(s)"
+        self.post_status(head, "success" if verdict == "APPROVED" else "failure", desc)
+        with self.db() as conn:
+            conn.execute("INSERT OR REPLACE INTO verdicts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (pr_number, head, verdict, rounds, json.dumps(models), open_findings,
+                          str(data.get("summary") or "")[:1000], source, now_ts()))
+        self.audit("verdict", pr=pr_number, head=head, verdict=verdict, source=source)
+        return {"ok": True, "pr": pr_number, "head": head, "status": desc}
+
+    # ---- landing ----
+    def land(self, pr_number: int, head: str) -> Dict[str, Any]:
+        if not SHA_RE.match(head):
+            raise Refused("--head must be the full 40-character SHA from the ready notice")
+        g = self.guard(pr_number, head)
+        if g["held"]:
+            raise Refused(g["reason"])
+        pr = g["pr"]
+        if pr["draft"] or pr["base"] != self.cfg["base_branch"]:
+            raise Refused("draft or wrong base branch")
+        checks, verified = self.head_checks(head)
+        if checks["state"] != "green":
+            raise Refused(f"checks are {checks['state']}: {', '.join((checks['failed'] + checks['cancelled'] + checks['pending'])[:5])}")
+        if verified != "success":
+            raise Refused(f"no {self.cfg['verified_context']} success on {head[:12]}")
+        if pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
+            raise Refused("merge conflict with main")
+        res = self.gh(["pr", "merge", str(pr_number), "-R", self.repo, f"--{self.cfg['merge_method']}",
+                       "--match-head-commit", head], check=False)
+        if res.returncode != 0:
+            raise Refused(f"gh pr merge refused: {(res.stderr or res.stdout).strip()[:300]}")
+        merge_sha = ""
+        with contextlib.suppress(RuntimeError, KeyError, TypeError):
+            merge_sha = self.pr_detail(pr_number).get("merge_commit_sha") or ""
+        with self.db() as conn:
+            conn.execute("INSERT OR REPLACE INTO merges(pr_number, head_sha, merge_commit_sha, merged_at, main_state) "
+                         "VALUES (?, ?, ?, ?, 'pending')", (pr_number, head, merge_sha, now_ts()))
+        self.audit("land", pr=pr_number, head=head, merge_commit=merge_sha)
+        return {"merged": True, "pr": pr_number, "head": head, "merge_commit": merge_sha}
+
+    # ---- guarded push (ported from PR Hunter) ----
+    def guarded_push(self, pr_number: int, worktree: str, branch: str, expected_head: str) -> Dict[str, Any]:
+        res = self._guarded_push(pr_number, worktree, branch, expected_head)
+        self.audit("push", pr=pr_number, branch=branch, expected_head=expected_head, pushed=res.get("pushed", False),
+                   refused=res.get("refused"), head_sha=res.get("head_sha"))
+        return res
+
+    def _guarded_push(self, pr_number: int, worktree: str, branch: str, expected_head: str) -> Dict[str, Any]:
+        if branch in (self.cfg["base_branch"], "") or branch.startswith("refs/"):
+            return {"pushed": False, "retryable": False, "refused": f"refusing to push branch {branch!r}"}
+        if not SHA_RE.match(expected_head):
+            return {"pushed": False, "retryable": False, "refused": f"expected head is not a full SHA: {expected_head!r}"}
+        g = self.guard(pr_number, expected_head)
+        if g["held"]:
+            return {"pushed": False, "retryable": g.get("retryable", False), "refused": g["reason"]}
+        if g["pr"]["branch"] != branch:
+            return {"pushed": False, "retryable": False, "refused": f"pr_head_mismatch: PR branch is {g['pr']['branch']}"}
+        url = f"https://github.com/{self.repo}.git"
+        res = subprocess.run(["git", "-C", worktree, "push", f"--force-with-lease=refs/heads/{branch}:{expected_head}",
+                              url, f"HEAD:refs/heads/{branch}"], capture_output=True, text=True, timeout=180)
+        if res.returncode != 0:
+            return {"pushed": False, "retryable": True, "refused": "git_push_failed", "detail": (res.stderr or res.stdout).strip()[-400:]}
+        new_sha = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        return {"pushed": True, "previous_head": expected_head, "head_sha": new_sha}
+
+    # ---- operator commands ----
+    def resume(self) -> Dict[str, Any]:
+        with self.db() as conn:
+            self.set_control(conn, "paused", False)
+            self.set_control(conn, "pause_reason", "")
+            self.set_control(conn, "repair_failure_streak", 0)
+            self.audit("resume")
+            self.write_status(conn)
+        return {"paused": False}
+
+    def manual_pause(self, reason: str) -> Dict[str, Any]:
+        with self.db() as conn:
+            self.pause(conn, f"paused by hand: {reason}")
+            self.write_status(conn)
+        return {"paused": True}
+
+    def reset(self, pr_number: int) -> Dict[str, Any]:
+        with self.db() as conn:
+            conn.execute("UPDATE prs SET repairs = 0, stopped = 0, stop_reason = NULL WHERE number = ?", (pr_number,))
+            conn.execute("UPDATE runs SET counted = 0 WHERE pr_number = ? AND kind = 'verify'", (pr_number,))
+            conn.execute("DELETE FROM notifications WHERE key = ?", (f"stop:{pr_number}",))
+        return {"reset": pr_number}
+
+    def status(self) -> Dict[str, Any]:
+        with self.db() as conn:
+            return self._status(conn)
+
+    def _status(self, conn: sqlite3.Connection) -> Dict[str, Any]:
+        return {
+            "paused": bool(self.get_control(conn, "paused", False)),
+            "pause_reason": self.get_control(conn, "pause_reason", ""),
+            "repair_failure_streak": self.get_control(conn, "repair_failure_streak", 0),
+            "prs": [dict(r) for r in conn.execute("SELECT number, head_sha, decision, detail, repairs, stopped FROM prs ORDER BY number")],
+            "live_runs": [dict(r) for r in conn.execute("SELECT id, kind, pr_number, state FROM runs WHERE state IN ('reserved', 'running')")],
+            "recent_runs": [dict(r) for r in conn.execute("SELECT id, state, verdict, detail FROM runs ORDER BY created_at DESC LIMIT 10")],
+            "lane": [dict(r) for r in conn.execute("SELECT model, circuit, until, last_class FROM provider_health")],
+        }
+
+    def write_status(self, conn: sqlite3.Connection) -> None:
+        s = self._status(conn)
+        lines = [f"# PR shepherd status ({iso(now_ts())})", "",
+                 f"Paused: {'YES — ' + str(s['pause_reason']) if s['paused'] else 'no'}",
+                 f"Repair failure streak: {s['repair_failure_streak']}", "", "| PR | head | decision | detail |", "|---|---|---|---|"]
+        lines += [f"| #{p['number']} | {str(p['head_sha'])[:12]} | {p['decision']} | {p['detail']} |" for p in s["prs"]]
+        lines += ["", "Live runs: " + (", ".join(f"{r['id']} ({r['state']})" for r in s["live_runs"]) or "none")]
+        for ln in s["lane"]:
+            if ln["circuit"] == "open":
+                lines.append(f"Model lane held: {ln['model']} {ln['last_class']} until {iso(ln['until'])}")
+        tmp = self.state_dir / "status.md.tmp"
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, self.state_dir / "status.md")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--config", default=os.environ.get("FRAME_PIPELINE_CONFIG", str(Path(__file__).resolve().parent / "config.json")))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    p = sub.add_parser("tick")
+    p.add_argument("--replay-key", default="")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("guard")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--head", default="")
+    p = sub.add_parser("record-dispatch")
+    p.add_argument("--run", required=True)
+    p.add_argument("--task-id", required=True)
+    p = sub.add_parser("complete-run")
+    p.add_argument("--run", required=True)
+    p.add_argument("--status", choices=["completed", "failed", "cancelled"], required=True)
+    p.add_argument("--verdict", default="")
+    p.add_argument("--reason", default="")
+    p.add_argument("--head-sha", default="")
+    p.add_argument("--thread-id", default="")
+    p.add_argument("--provider-failure", action="store_true")
+    p = sub.add_parser("cancel-if-live")
+    p.add_argument("--run", required=True)
+    p.add_argument("--reason", default="")
+    p = sub.add_parser("record-provider-error")
+    p.add_argument("--error-class", default="")
+    p.add_argument("--reason", default="")
+    sub.add_parser("record-provider-success")
+    p = sub.add_parser("record-verdict", help="record a review-loop verdict as the frame-control/verified status")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--json", dest="json_path", required=True, help="file with the typed verdict, or - for stdin")
+    p.add_argument("--source", default="worker")
+    p = sub.add_parser("land")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--head", required=True)
+    p = sub.add_parser("guarded-push")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--worktree", required=True)
+    p.add_argument("--branch", required=True)
+    p.add_argument("--expected-head", required=True)
+    p = sub.add_parser("pause")
+    p.add_argument("--reason", default="no reason given")
+    sub.add_parser("resume")
+    p = sub.add_parser("reset")
+    p.add_argument("--pr", type=int, required=True)
+    sub.add_parser("status")
+    args = ap.parse_args(argv)
+    sh = Shepherd(load_config(args.config))
+    try:
+        if args.cmd == "init":
+            with sh.db() as conn:
+                sh.write_status(conn)
+            out: Any = {"ok": True, "state_dir": str(sh.state_dir)}
+        elif args.cmd == "tick":
+            out = sh.tick(args.replay_key, args.dry_run)
+        elif args.cmd == "guard":
+            out = sh.guard(args.pr, args.head)
+            out.pop("pr", None)
+        elif args.cmd == "record-dispatch":
+            out = sh.record_dispatch(args.run, args.task_id)
+        elif args.cmd == "complete-run":
+            out = sh.complete_run(args.run, args.status, args.verdict, args.reason, args.head_sha, args.thread_id, args.provider_failure)
+        elif args.cmd == "cancel-if-live":
+            out = sh.cancel_if_live(args.run, args.reason)
+        elif args.cmd == "record-provider-error":
+            out = sh.record_provider_error(args.error_class, args.reason)
+        elif args.cmd == "record-provider-success":
+            out = sh.record_provider_success()
+        elif args.cmd == "record-verdict":
+            text = sys.stdin.read() if args.json_path == "-" else Path(args.json_path).read_text(encoding="utf-8")
+            out = sh.record_verdict(args.pr, json.loads(text), args.source)
+        elif args.cmd == "land":
+            out = sh.land(args.pr, args.head)
+        elif args.cmd == "guarded-push":
+            out = sh.guarded_push(args.pr, args.worktree, args.branch, args.expected_head)
+            print(json.dumps(out))
+            return 0 if out.get("pushed") else 1
+        elif args.cmd == "pause":
+            out = sh.manual_pause(args.reason)
+        elif args.cmd == "resume":
+            out = sh.resume()
+        elif args.cmd == "reset":
+            out = sh.reset(args.pr)
+        else:
+            out = sh.status()
+    except Refused as exc:
+        print(json.dumps({"ok": False, "refused": str(exc)}))
+        return 1
+    print(json.dumps(out, indent=None if args.cmd == "tick" else 1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
