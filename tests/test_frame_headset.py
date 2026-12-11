@@ -127,6 +127,63 @@ class HeadsetWindow(unittest.TestCase):
             frame_headset.change(lambda *a, **k: next(replies), 'close')
 
     @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_reports_why_the_service_stopped_instead_of_waiting_out_the_timeout(self):
+        # On the headset the runtime exits within a second when it can't start (seen: "xprop failed"),
+        # and open used to wait 45 s for a registration that could no longer happen, then say only
+        # "did not register within 45 seconds".
+        with tempfile.TemporaryDirectory() as home:
+            base = Path(home) / '.local/share/frame-control/headset'
+            base.mkdir(parents=True)
+            (base / 'receipt.json').write_text('{"managedBy": "Frame Control"}', encoding='utf-8')
+            unit = Path(home) / '.config/systemd/user/frame-control-headset.service'
+            unit.parent.mkdir(parents=True)
+            unit.write_text('[Unit]\n', encoding='utf-8')
+            bin_dir = Path(home) / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'systemctl').write_text(
+                '#!/bin/sh\ncase "$2" in is-active) echo failed; exit 3;; show) echo inv42;; esac\nexit 0\n')
+            (bin_dir / 'journalctl').write_text(
+                '#!/bin/sh\ncase "$*" in *_SYSTEMD_INVOCATION_ID=inv42*) ;; *) exit 1;; esac\n'
+                "echo 'Started Frame Control headset panel.'\n"
+                "echo \"xprop failed: [Errno 2] No such file or directory: 'xprop'\"\n"
+                "echo 'frame-control-headset.service: Main process exited, code=exited, status=1/FAILURE'\n")
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            env = {**os.environ, 'HOME': home, 'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            result = subprocess.run([sys.executable, '-', 'open', secrets.token_hex(12), 'none'],
+                                    input=frame_headset.APPLY, text=True, capture_output=True, env=env, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("The headset panel could not start: xprop failed: [Errno 2]", result.stderr)
+            self.assertNotIn('within 45 seconds', result.stderr)
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
+    def test_open_still_waits_while_the_service_runs(self):
+        with tempfile.TemporaryDirectory() as home:
+            base = Path(home) / '.local/share/frame-control/headset'
+            base.mkdir(parents=True)
+            (base / 'receipt.json').write_text('{"managedBy": "Frame Control"}', encoding='utf-8')
+            unit = Path(home) / '.config/systemd/user/frame-control-headset.service'
+            unit.parent.mkdir(parents=True)
+            unit.write_text('[Unit]\n', encoding='utf-8')
+            bin_dir = Path(home) / 'bin'
+            bin_dir.mkdir()
+            # The service is up and registers its panel a moment later.
+            (bin_dir / 'systemctl').write_text(
+                f'#!/bin/sh\ncase "$2" in start) (sleep 1; touch {base}/state.json) &;; is-active) echo active;; esac\nexit 0\n')
+            (bin_dir / 'systemctl').chmod(0o755)
+            env = {**os.environ, 'HOME': home, 'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False) as script:
+                # vrcmd lives at an absolute path on the Frame; point it at a stand-in that succeeds.
+                script.write(frame_headset.APPLY.replace('/opt/steamvr/bin/linuxarm64/vrcmd', 'true'))
+            try:
+                result = subprocess.run([sys.executable, script.name, 'open', secrets.token_hex(12), 'none'],
+                                        text=True, capture_output=True, env=env, timeout=20)
+            finally:
+                os.unlink(script.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Asked SteamVR to show Frame Control', result.stdout)
+
+    @unittest.skipIf(os.name == 'nt', 'remote script runs on Linux')
     def test_probe_and_apply_guard_non_dict_receipt_and_state_json(self):
         with tempfile.TemporaryDirectory() as home:
             base = Path(home) / '.local/share/frame-control/headset'

@@ -80,9 +80,31 @@ def managed():
         data = json.loads(receipt.read_text(encoding='utf-8', errors='replace'))
         return unit.is_file() and isinstance(data, dict) and data.get('managedBy') == 'Frame Control'
     except (OSError, ValueError): return False
+def stopped_reason():
+    """Why the panel's user service already stopped (its own last words), or None while it runs.
+    The runtime exits within seconds when it can't start (no Chromium, SteamVR not up), and
+    waiting out the full registration time would only hide that reason."""
+    def out(*args):
+        try:
+            return subprocess.run(args, capture_output=True, text=True, encoding='utf-8',
+                                  errors='replace', timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    state = out('systemctl','--user','is-active','frame-control-headset.service')
+    if state is None or state in ('active','activating','reloading'): return None
+    invocation = out('systemctl','--user','show','-p','InvocationID','--value','frame-control-headset.service')
+    log = out('journalctl','--user','--no-pager','-o','cat',
+              *(['_SYSTEMD_INVOCATION_ID='+invocation] if invocation else ['-u','frame-control-headset.service','-n','20'])) or ''
+    said = [l.strip() for l in log.splitlines() if l.strip() and not l.startswith(('frame-control-headset.service: ','Started ','Starting ','Stopped ','Stopping '))]
+    return said[-1][-400:] if said else 'its user service stopped (' + state + ')'
 def show():
     deadline = time.monotonic() + 45
+    checked = 0
     while time.monotonic() < deadline:
+        if time.monotonic() - checked >= 1 and not (base/'state.json').is_file():
+            checked = time.monotonic()
+            reason = stopped_reason()
+            if reason: raise RuntimeError('The headset panel could not start: ' + reason)
         if (base/'state.json').is_file():
             try:
                 p = subprocess.run(['/opt/steamvr/bin/linuxarm64/vrcmd','--showdashboard',overlay],
