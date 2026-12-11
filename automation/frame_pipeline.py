@@ -98,11 +98,12 @@ ROUTE_RISKY = [
     "app/updater*",                                                           # the auto-updater
     "scripts/*release*", "scripts/publish-*", "scripts/*frame-smoke*",       # release, publish, smoke gates
     ".github/*", ".greptile/*", "automation/*", ".claude/*", "AGENTS.md",     # CI, review and agent config
-    "ui/frame_telemetry.py", "docs/privacy*.md",                              # telemetry and privacy
+    "*telemetry*", "*privacy*",                                               # telemetry and privacy, any file
     "app/package.json", "app/package-lock.json", "app/build/*",               # desktop installer build + signing
     "scripts/check-mac-installer-payload.sh", "scripts/check-appimage-launch.py", "ui/frame_apk_sign.py",
     "android/build.gradle", "android/app/build.gradle", "android/settings.gradle", "android/gradle.properties",
-    "android/gradle/*", "android/scripts/*",                                  # Android signing + upload
+    "android/gradle/*", "android/gradlew*", "android/scripts/*",              # Android signing + upload (gradlew
+                                                                              # runs with the keystore secrets)
     "ios/project.yml", "ios/*.xcodeproj/*", "ios/scripts/*",                  # iOS signing + TestFlight
     "site/functions/*",                                                       # server-side site code
 ]
@@ -510,14 +511,21 @@ class Shepherd:
         verified = next((s.get("state") for s in statuses if s.get("context") == ctx), None)
         return summarize_checks(runs, statuses, self.cfg["required_checks"], [ctx]), verified
 
-    def pr_files(self, number: int) -> List[str]:
+    def pr_files(self, number: int, changed: Optional[int] = None) -> List[str]:
+        """Every path the PR touches. GitHub lists at most 3,000; if the PR changed more, an unmapped marker
+        is added, so the PR routes as risky."""
         out: List[str] = []
-        for page in range(1, 31):
+        entries, capped = 0, True
+        for page in range(1, 31):  # GitHub lists at most 30 pages of 100
             batch = self.gh_json(f"repos/{self.repo}/pulls/{int(number)}/files?per_page=100&page={page}") or []
+            entries += len(batch)
             for f in batch:  # a rename's old path counts too: moving a file out of a route still touches it
                 out.extend(str(f[k]) for k in ("filename", "previous_filename") if f.get(k))
             if len(batch) < 100:
+                capped = False
                 break
+        if capped or (changed is not None and int(changed) > entries):
+            out.append("<more files than GitHub lists>")
         return out
 
     def matches(self, files: List[str], patterns: List[str]) -> List[str]:
@@ -552,6 +560,9 @@ class Shepherd:
         row = conn.execute("SELECT state FROM notifications WHERE key = ?", (key,)).fetchone()
         if row and row["state"] in ("sent", "sending"):
             return True
+        # Exactly one HANDBACK line, the last: quote any earlier one (agent or contributor text can hold one).
+        lines = body.rstrip("\n").split("\n")
+        body = "\n".join([("> " + ln if ln.lstrip().startswith("HANDBACK") else ln) for ln in lines[:-1]] + lines[-1:])
         conn.execute("INSERT INTO notifications(key, kind, body, state, created_at) VALUES (?, ?, ?, 'sending', ?) "
                      "ON CONFLICT(key) DO UPDATE SET state = 'sending', body = excluded.body", (key, kind, body, now_ts()))
         try:
@@ -586,6 +597,11 @@ class Shepherd:
 
     # ---- auto-pause checks (ported idea: closures → our signals: revert, red main, repair streak) ----
     def check_main(self, conn: sqlite3.Connection, main_sha: str) -> Optional[str]:
+        for m in conn.execute("SELECT pr_number FROM merges WHERE main_state = 'pending' AND merge_commit_sha = ''").fetchall():
+            # land could not read the merge commit back; read it again so the queue is not stuck for good
+            sha = self.pr_detail(m["pr_number"]).get("merge_commit_sha") or ""
+            if sha:
+                conn.execute("UPDATE merges SET merge_commit_sha = ? WHERE pr_number = ?", (sha, m["pr_number"]))
         for m in conn.execute("SELECT * FROM merges WHERE main_state = 'pending' AND merge_commit_sha != ''").fetchall():
             summary, _ = self.head_checks(m["merge_commit_sha"])
             if summary["state"] == "failed":
@@ -688,7 +704,7 @@ class Shepherd:
                 checks, verified = self.head_checks(pr["head_sha"])
             else:
                 checks, verified = {"state": "pending", "pending": [], "failed": [], "cancelled": [], "missing": ["head"]}, None
-            files = self.pr_files(pr["number"])
+            files = self.pr_files(pr["number"], pr["_raw"].get("changed_files"))
             pr["route"], risky = pr_route(files)
             pr["risky_files"] = risky
             if risky:
@@ -818,21 +834,26 @@ class Shepherd:
         if not low:
             return []
         pending = conn.execute("SELECT pr_number FROM merges WHERE main_state = 'pending'").fetchone()
-        if pending:
+        if pending:  # the queue waits for main; nothing is stuck behind one PR's own problem
             plan["blocked_reasons"].append(f"auto-merge waits for main's checks after #{pending['pr_number']}")
             return []
-        p = sorted(low, key=lambda x: x["number"])[0]
-        if p.get("mergeable") is not True or p.get("mergeable_state") in ("dirty", "blocked", "draft", "unknown"):
-            plan["blocked_reasons"].append(f"auto-merge: #{p['number']} is not cleanly mergeable ({p.get('mergeable_state')})")
-            return []
-        try:
-            out = self.land(p["number"], p["head_sha"], source="auto-low-risk")
-            plan["auto_merged"] = [p["number"]]
-            plan["decisions"][str(p["number"])]["decision"] = "auto_merged"
-            self.audit("auto_merge", pr=p["number"], head=p["head_sha"], merge_commit=out.get("merge_commit"))
-        except (Refused, RuntimeError) as exc:
-            plan["blocked_reasons"].append(f"auto-merge #{p['number']} refused: {exc}"[:240])
-        return []
+        to_pm: List[Dict[str, Any]] = []
+        for p in sorted(low, key=lambda x: x["number"]):
+            if plan.get("auto_merged"):
+                break  # one merge per tick; the rest wait for the next
+            if p.get("mergeable") is not True or p.get("mergeable_state") in ("dirty", "blocked", "draft", "unknown"):
+                plan["blocked_reasons"].append(f"auto-merge: #{p['number']} is not cleanly mergeable ({p.get('mergeable_state')})")
+                to_pm.append(p)  # the PM sees it, and it does not block the queue
+                continue
+            try:
+                out = self.land(p["number"], p["head_sha"], source="auto-low-risk")
+                plan["auto_merged"] = [p["number"]]
+                plan["decisions"][str(p["number"])]["decision"] = "auto_merged"
+                self.audit("auto_merge", pr=p["number"], head=p["head_sha"], merge_commit=out.get("merge_commit"))
+            except (Refused, RuntimeError) as exc:
+                plan["blocked_reasons"].append(f"auto-merge #{p['number']} refused: {exc}"[:240])
+                to_pm.append(p)
+        return to_pm
 
     def _plan_outside(self, conn: sqlite3.Connection, plan: Dict[str, Any], now: int, dry_run: bool,
                       raws: List[Dict[str, Any]]) -> None:
@@ -856,7 +877,7 @@ class Shepherd:
             pr = self.pr_detail(num)
             head = pr["head_sha"]
             checks, _ = self.head_checks(head)
-            files = self.pr_files(num)
+            files = self.pr_files(num, pr["_raw"].get("changed_files"))
             route, risky = pr_route(files)
             waiting = [r for r in (self.gh_json(f"repos/{self.repo}/actions/runs?head_sha={head}&status=action_required&per_page=50")
                                    or {}).get("workflow_runs") or []]

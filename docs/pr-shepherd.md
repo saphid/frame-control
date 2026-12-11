@@ -63,12 +63,12 @@ Alex's decision (11 Dec): "Low risk PRs from us should merge without asking me, 
   - release, publish and smoke scripts (`scripts/*release*`, `scripts/publish-*`, `scripts/*frame-smoke*`);
   - `.github/**`, `.greptile/**`, `automation/**`;
   - agent config (`.claude/**`, `AGENTS.md`);
-  - telemetry and privacy (`ui/frame_telemetry.py`, `docs/privacy*.md`);
-  - signing and installer config: `app/package.json` and its lockfile (electron-builder config and signing identity), `app/build/**`, the installer-payload checks, `ui/frame_apk_sign.py`, the Android gradle and upload files, and iOS `project.yml`, the Xcode project and the TestFlight scripts;
+  - telemetry and privacy (any path with `telemetry` or `privacy` in it, such as `ui/telemetry.json` and the site's privacy page);
+  - signing and installer config: `app/package.json` and its lockfile (electron-builder config and signing identity), `app/build/**`, the installer-payload checks, `ui/frame_apk_sign.py`, the Android gradle files, `gradlew` (it runs with the keystore secrets) and the upload script, and iOS `project.yml`, the Xcode project and the TestFlight scripts;
   - `site/functions/**`.
 - **Low:** everything else under the known top-level folders, plus the root docs.
 
-On 11 Dec this map put 83 of 2,909 tracked paths in risky and the rest in low. Beyond the PM's list, I added `scripts/*frame-smoke*` (it also covers `verify-frame-smoke-result.py`), `.claude/**` and `AGENTS.md` (they steer the agents), and the Android gradle wrapper and requirements files (supply chain).
+On 11 Dec this map put 90 of 2,911 tracked paths in risky and the rest in low. A PR whose file list GitHub truncates (over 3,000 files) is risky. Beyond the PM's list, I added `scripts/*frame-smoke*` (it also covers `verify-frame-smoke-result.py`), `.claude/**` and `AGENTS.md` (they steer the agents), and the Android gradle wrapper and requirements files (supply chain).
 
 **Low-risk worker PRs** are merged by the controller itself, never by an agent, when all of these hold:
 - every check on the exact head is green with no cancelled attempt;
@@ -76,7 +76,7 @@ On 11 Dec this map put 83 of 2,909 tracked paths in risky and the rest in low. B
 - the PR is cleanly mergeable into `main`;
 - it has no `hold` label, and the shepherd is not paused.
 
-It merges one PR per tick, and the next waits until `main`'s checks on the previous merge commit are green. A red `main` after an automated merge pauses everything.
+It merges one PR per tick, and the next waits until `main`'s checks on the previous merge commit are green. A low-risk PR that can't be merged (for example, not cleanly mergeable) goes to the PM's batch instead of holding up the queue. A red `main` after an automated merge pauses everything.
 
 **Risky worker PRs** are never merged automatically. They go to the PM in the ready batch.
 
