@@ -27,6 +27,7 @@ Usage:
 See docs/releasing.md.
 """
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -38,6 +39,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+if __name__ == "__main__":
+    # Held until entry() installs the stop handler, so an early stop gives 130 too.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
 
 REPO = "saphid/frame-control"
 CONTEXT = "frame-control/release-qualified"
@@ -93,8 +99,30 @@ class GhError(RuntimeError):
     """A gh call failed; the qualifier counts it as a GitHub read error."""
 
 
+def say(text):
+    """Write to stdout; if it is gone (a closed pipe, a hung-up terminal), carry on.
+
+    A failed write must never cut short the stop path (the smoke's SIGINT, the
+    release of its lock), and Python's flush at exit must not fail either, so
+    stdout is then pointed at /dev/null for the rest of the run.
+    """
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError):
+            pass
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
 def log(message):
-    print(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + message, flush=True)
+    say(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + message)
 
 
 def tail(text, lines=1):
@@ -109,11 +137,121 @@ def clean_text(text, limit=140):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+# --- Stop signals ---------------------------------------------------------------
+#
+# SIGTERM, SIGINT and SIGHUP stop a run: exit 130, and no status posted after the
+# stop. A handler that only sets a flag leaves a window between checking the flag
+# and acting on it, so the sections that must not be cut short (starting a
+# command, the smoke and the release of a lock it left, posting the status)
+# block the signals instead and read them with sigpending(). When the outermost
+# such section ends, a stop that came meanwhile is consumed and raised as
+# Interrupted, in place of anything else being raised.
+
+_stop = {"signal": 0, "raised": False}
+
+
+def interrupted(message):
+    """The Interrupted to raise for a stop. Later stop signals are then ignored."""
+    _stop["raised"] = True
+    return Interrupted(message)
+
+
+def on_stop(signum, _frame):
+    # No I/O: a print interrupted by this handler and repeated in it would raise
+    # "reentrant call inside BufferedWriter".
+    _stop["signal"] = _stop["signal"] or signum
+    if not _stop["raised"]:
+        raise interrupted(f"stop signal {signum}")
+
+
+def pending_stop():
+    """A stop signal held pending right now, or 0. It stays pending."""
+    pending = signal.sigpending()
+    return next((signum for signum in STOP_SIGNALS if signum in pending), 0)
+
+
+@contextlib.contextmanager
+def stops_held(message):
+    """Hold stop signals for the block; then raise Interrupted for one that came."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    outermost = not any(signum in old for signum in STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        came = 0
+        if outermost:
+            pending = signal.sigpending()
+            for signum in STOP_SIGNALS:
+                if signum in pending:
+                    signal.sigwait({signum})
+                    came = came or signum
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        if came:
+            _stop["signal"] = _stop["signal"] or came
+            if not _stop["raised"]:
+                raise interrupted(f"stop signal {came} received {message}")
+
+
+def default_signal_mask():
+    """preexec_fn: commands start without the qualifier's held stop signals."""
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+
+
+class _UnblockedSubprocess:
+    """verify-release-gates.py's subprocess module, whose children start with stop
+    signals unblocked like run()'s. Its reads run while stops are held, and some
+    shells (bash as /bin/sh, as on macOS) pass a blocked mask on to gh."""
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    @staticmethod
+    def run(*args, **kwargs):
+        kwargs.setdefault("preexec_fn", default_signal_mask)
+        return subprocess.run(*args, **kwargs)
+
+
+GATES["api"].__globals__["subprocess"] = _UnblockedSubprocess()
+
+
+def stops_are_held():
+    return any(signum in signal.pthread_sigmask(signal.SIG_BLOCK, []) for signum in STOP_SIGNALS)
+
+
 def run(command, *, timeout=600, env=None, cwd=None):
-    log("run: " + " ".join(str(part) for part in command))
-    return subprocess.run([str(part) for part in command], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout, env=env, cwd=cwd,
-                          check=False)
+    """Run one command in its own process group; a stop or a timeout kills the whole group.
+
+    Stops stay held for the whole command: raised from inside subprocess's own
+    waiting, an exception can leave its internal lock taken and hang the next
+    wait. A stop is noticed between short waits instead. Inside an outer held
+    section (the smoke window) the command is left to finish.
+    """
+    args = [str(part) for part in command]
+    log("run: " + " ".join(args))
+    outermost = not stops_are_held()
+    with stops_held("while a command ran; no status posted"):
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", env=env, cwd=cwd,
+                                start_new_session=True, preexec_fn=default_signal_mask)
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                if outermost and pending_stop():
+                    raise RuntimeError("stopped")   # stops_held raises Interrupted instead
+                try:
+                    out, err = proc.communicate(timeout=max(0.01, min(0.2, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args, timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait()
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 # --- GitHub ------------------------------------------------------------------
@@ -184,19 +322,10 @@ class Qualifier:
         self.args = args
         self.state = Path(args.state_dir)
         self.child = None
-        self.stopping = False   # a stop signal arrived while the smoke ran
+        self.stop_logged = False
         self.interrupted = False   # the smoke was sent its one SIGINT
         self.token = None   # the smoke's lock owner token, seen in its own ssh calls
-        self.recovering = False   # releasing a lock the smoke left; signals wait
         self.recovered = False   # the qualifier released a lock the smoke left
-
-    def on_signal(self, signum, _frame):
-        if self.recovering or (self.child is not None and self.child.poll() is None):
-            if not self.stopping:
-                log(f"signal {signum}: the smoke will be asked to stop once that cannot strand its lock")
-                self.stopping = True
-            return
-        raise Interrupted(f"signal {signum}")
 
     @staticmethod
     def interruptible(out, lock_calls):
@@ -251,7 +380,6 @@ class Qualifier:
         self.lock_calls(out)
         if not self.token:
             return "none"
-        self.recovering = True
         try:
             owner = self.ssh(f"cat {LOCK}/owner 2>/dev/null").stdout.strip()
             if owner != self.token:
@@ -264,14 +392,16 @@ class Qualifier:
             return "released" if result.returncode == 0 else "failed"
         except subprocess.TimeoutExpired:
             return "failed"
-        finally:
-            self.recovering = False
 
     def transient(self, sha, step, text, always=False):
         """Raise for a GitHub read error: retry next run, or fail after TRANSIENT_LIMIT runs.
 
         Each step counts its own runs in a row; passed() clears a step's count.
         """
+        if pending_stop():
+            # A stop killed the read (a terminal ^C reaches gh too): not GitHub's
+            # fault, and stops_held raises Interrupted in place of this.
+            raise RuntimeError("stopped")
         if not always and not any(marker in text for marker in TRANSIENT):
             return
         record = self.run_dir(sha) / "transient.json"
@@ -291,6 +421,10 @@ class Qualifier:
 
     # CI
     def check_ci(self, tag, sha):
+        with stops_held("during the CI check; no status posted"):
+            self.check_ci_held(tag, sha)
+
+    def check_ci_held(self, tag, sha):
         try:
             GATES["check_ci"](tag)
         except GATES["GateReadError"] as error:
@@ -457,10 +591,13 @@ class Qualifier:
                        PATH=str(tap) + os.pathsep + os.environ.get("PATH", ""),
                        FRAME_QUALIFIER_SSH=shutil.which("ssh") or "ssh",
                        FRAME_QUALIFIER_SSH_LOG=str(out / "ssh-calls.log"))
-        code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
+        # Stops are held from before the smoke starts until a lock it left is
+        # released; run_smoke reads them with pending_stop().
+        with stops_held("during the smoke; no status posted"):
+            code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
         output = (out / "smoke.out").read_text(errors="replace")
         errors = (out / "smoke.err").read_text(errors="replace")
-        print(output + errors, flush=True)
+        say(output + errors)
         if "could not release owned Frame lock" in errors:
             if self.recovered:
                 # The lock is free again, but the smoke's result says it was not
@@ -488,22 +625,40 @@ class Qualifier:
             # Its own session: a terminal ^C or systemd's stop signal reaches only
             # this process, which turns it into one SIGINT for the smoke, sent only
             # while that SIGINT cannot strand the headset lock.
+            if pending_stop():   # stopped before the smoke exists: never start it
+                raise interrupted(f"stop signal {pending_stop()} received before the smoke started; "
+                                  "no status posted")
             self.child = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr,
-                                          stdin=subprocess.DEVNULL, start_new_session=True)
+                                          stdin=subprocess.DEVNULL, start_new_session=True,
+                                          preexec_fn=default_signal_mask)
             try:
                 deadline = time.monotonic() + self.args.smoke_timeout
                 timed_out = killed = False
+                if pending_stop():
+                    # It came as the smoke was being started: it is still starting
+                    # Python, far from its lock. Stop it and everything it started.
+                    os.killpg(self.child.pid, signal.SIGKILL)
+                    self.child.wait()
                 while self.child.poll() is None:
                     if time.monotonic() > deadline and not timed_out:
                         log("smoke timed out: it will be asked to stop once that cannot strand its lock")
                         timed_out = True
                         deadline = time.monotonic() + self.args.smoke_stop_grace
                     elif time.monotonic() > deadline:
-                        self.child.kill()
+                        # Its whole session: an ssh call still in flight must not
+                        # outlive it and take the lock after release_stranded looked.
+                        os.killpg(self.child.pid, signal.SIGKILL)
                         self.child.wait()
+                        deadline = time.monotonic() + 30
+                        while self.lock_calls(out) and time.monotonic() < deadline:
+                            time.sleep(0.1)
                         killed = True
                         break
-                    if ((timed_out or self.stopping) and not self.interrupted
+                    stop = pending_stop()
+                    if stop and not self.stop_logged:
+                        log(f"signal {stop}: the smoke will be asked to stop once that cannot strand its lock")
+                        self.stop_logged = True
+                    if ((timed_out or stop) and not self.interrupted
                             and self.interruptible(out, self.lock_calls(out))):
                         log("asking the smoke to stop and release the headset lock")
                         self.interrupted = True
@@ -516,10 +671,10 @@ class Qualifier:
                 self.child = None
         released = self.release_stranded(out, work, env)
         self.recovered = released == "released"
-        if self.stopping:
+        if pending_stop():   # stops_held raises it when the smoke window closes
             if released == "failed":
                 log(f"the smoke's headset lock {LOCK} is still held and could not be released")
-            raise Interrupted("stop signal received during the smoke")
+            return code
         if released == "failed":
             raise failure(f"smoke left its headset lock {LOCK} and it could not be released")
         if killed:
@@ -572,7 +727,7 @@ class Qualifier:
     def gates(self, tag, sha, smoke, work):
         result = run([sys.executable, work / "scripts" / "verify-release-gates.py", tag, smoke],
                      timeout=900, env=self.env())
-        print(result.stdout + result.stderr, flush=True)
+        say(result.stdout + result.stderr)
         if result.returncode:
             self.transient(sha, "release gates", result.stderr)
             raise failure(tail(result.stderr) or "release gates failed")
@@ -582,7 +737,7 @@ class Qualifier:
         env = self.env(FRAME_SMOKE_RESULT=str(smoke), RELEASE_ASSET_AUDIT=str(audit))
         result = run(["sh", work / "scripts" / "publish-release.sh", "--dry-run", tag],
                      timeout=900, env=env)
-        print(result.stdout + result.stderr, flush=True)
+        say(result.stdout + result.stderr)
         (self.run_dir(sha) / "publish-dry-run.log").write_text(result.stdout + result.stderr)
         if result.returncode == 0 and release.get("draft"):
             return "publisher dry run passed"
@@ -600,7 +755,8 @@ class Qualifier:
     # One tag
     def qualify(self, tag):
         try:
-            sha = GATES["tag_commit"](tag)
+            with stops_held("while reading the tag; no status posted"):
+                sha = GATES["tag_commit"](tag)
         except GATES["GateError"] as error:
             log(f"{tag}: not qualifying: {error}")
             return None
@@ -639,9 +795,13 @@ class Qualifier:
                   "started": started, "finished": time.time()}
         with open(self.run_dir(sha) / "history.jsonl", "a") as history:
             history.write(json.dumps(record) + "\n")
-        post_status(sha, outcome, previous)
-        # Only once the outcome is on GitHub: a failed post keeps the counts.
-        (self.run_dir(sha) / "transient.json").unlink(missing_ok=True)
+        with stops_held("while the status was being posted; it may be on GitHub"):
+            if pending_stop():
+                raise interrupted(f"stop signal {pending_stop()} received before the status was posted; "
+                                  "no status posted")
+            post_status(sha, outcome, previous)
+            # Only once the outcome is on GitHub: a failed post keeps the counts.
+            (self.run_dir(sha) / "transient.json").unlink(missing_ok=True)
         return outcome.state
 
     def main(self):
@@ -652,8 +812,6 @@ class Qualifier:
             except BlockingIOError:
                 log("another qualifier run holds the lock; nothing to do")
                 return 0
-            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                signal.signal(signum, self.on_signal)
             tag = self.args.tag or candidate(releases())
             if tag:
                 self.qualify(tag)
@@ -676,12 +834,32 @@ def parse_args(argv):
     return args
 
 
-if __name__ == "__main__":
+def entry(argv):
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, on_stop)
     try:
-        sys.exit(Qualifier(parse_args(sys.argv[1:])).main())
+        # The outer try also catches a stop that lands while an error is handled.
+        try:
+            # Held since the script started: a stop that came during the imports
+            # is delivered here and handled like any other.
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+            code = Qualifier(parse_args(argv)).main()
+            # Finished: from here a stop cannot cut the exit short; it still gives 130.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            late = pending_stop()
+            if late:
+                log(f"stopped: stop signal {late} received after the run finished")
+                sys.exit(130)
+            sys.exit(code)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            log(f"qualifier error: {error}")
+            sys.exit(130 if pending_stop() else 1)
     except Interrupted as stop:
-        log(f"stopped: {stop}; no status posted")
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)   # the run is over
+        log(f"stopped: {stop}")
         sys.exit(130)
-    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        log(f"qualifier error: {error}")
-        sys.exit(1)
+
+
+if __name__ == "__main__":
+    entry(sys.argv[1:])

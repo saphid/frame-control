@@ -10,8 +10,10 @@ canned result, chosen with FAKE_SMOKE. Its installer audit copies a prepared
 report, since tests/test_audit_release_assets.py covers the real audit.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -20,6 +22,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_publish_release import asset_audit, draft
 
@@ -51,7 +54,7 @@ STEPS = ["cleanup: leftovers from earlier runs", "devkit service: properties.jso
 def run_smoke(args, before):
     mode = os.environ.get("FAKE_SMOKE", "pass")
     headset = Path(os.environ["FAKESSH_DIR"]) / "headset"
-    (headset / "smoke-started").write_text(mode)
+    (headset / "smoke-started").write_text(f"{mode} {os.getpid()}")
     if mode == "hang":
         time.sleep(600)
     if mode == "error":
@@ -103,6 +106,12 @@ if __name__ == "__main__":
 
 AUDIT_STUB = r'''"""Test stand-in for the installer audit: copies $FAKE_AUDIT_REPORT."""
 import os, shutil, sys
+if os.environ.get("FAKE_AUDIT") == "hang":
+    # A long download: a child that must not outlive a stopped qualifier.
+    import subprocess, time
+    child = subprocess.Popen(["sleep", "60"])
+    open(os.environ["FAKE_AUDIT_CHILD"], "w").write(str(child.pid))
+    child.wait()
 if os.environ.get("FAKE_AUDIT") == "download-502":
     sys.exit("asset audit failed: download failed for SHA256SUMS: gh: HTTP 502: Bad Gateway")
 if os.environ.get("FAKE_AUDIT") == "fail":
@@ -116,6 +125,132 @@ SIGNED_IN = ("[2026-12-11 11:43:33] [Logged On, 4, 407] [U:1:42] RecvMsgClientLo
 SIGNED_OUT = ("[2026-12-09 10:00:00] [Logged On, 4, 407] [U:1:42] RecvMsgClientLogOnResponse()\n"
               "[2026-12-10 15:36:34] [Logged Off, 4, 0] [U:1:42] ConnectionDisconnected('Disconnected "
               "By Remote Host') : 'Access Denied'\n")
+SIGNAL_AT = r'''"""Run the qualifier's real entry() with a SIGTERM to itself at the start of one
+Qualifier method ("-" for none), with SECOND_SIGNAL_AT_STOPPED_LOG=1 another during its
+"stopped" log, and with SIGNAL_AT_FAILURE=<text> one while a failure naming that text is raised."""
+import os, runpy, signal, sys
+qualifier, method = sys.argv.pop(1), sys.argv.pop(1)
+module = runpy.run_path(qualifier, run_name="release_qualifier")
+if method != "-":
+    original = getattr(module["Qualifier"], method)
+
+    def signalled(self, *args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return original(self, *args, **kwargs)
+
+    setattr(module["Qualifier"], method, signalled)
+if os.environ.get("SIGNAL_IN_FUNCTION"):
+    names = module["entry"].__globals__
+    name = os.environ["SIGNAL_IN_FUNCTION"]
+    inner = names[name]
+
+    def with_signal(*args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return inner(*args, **kwargs)
+
+    names[name] = with_signal
+if os.environ.get("SIGNAL_AFTER_MAIN") == "1":
+    main = module["Qualifier"].main
+
+    def main_then_signal(self):
+        code = main(self)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return code
+
+    module["Qualifier"].main = main_then_signal
+if os.environ.get("SIGNAL_IN_SMOKE_POPEN") == "1":
+    popen = module["entry"].__globals__["subprocess"].Popen
+
+    class SignalledPopen(popen):
+        def __init__(self, args, *rest, **kwargs):
+            if any("frame-smoke.sh" in str(part) for part in args):
+                os.kill(os.getpid(), signal.SIGTERM)   # lands while the smoke is being started
+            super().__init__(args, *rest, **kwargs)
+
+    module["entry"].__globals__["subprocess"] = type(sys)("subprocess_with_signal")
+    module["entry"].__globals__["subprocess"].__dict__.update(
+        {k: getattr(__import__("subprocess"), k) for k in dir(__import__("subprocess")) if not k.startswith("__")})
+    module["entry"].__globals__["subprocess"].Popen = SignalledPopen
+if os.environ.get("SIGNAL_IN_WAITPID_LOCK") == "1":
+    # One real SIGHUP just after Popen._wait took its _waitpid_lock without
+    # blocking, before its try: raised there, the lock was never released.
+    real = __import__("subprocess")
+    sent = []
+
+    class SignallingLock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def acquire(self, blocking=True, timeout=-1):
+            got = self.lock.acquire(blocking, timeout)
+            if got and not blocking and not sent:
+                sent.append(1)
+                os.kill(os.getpid(), signal.SIGHUP)
+            return got
+
+        def release(self):
+            return self.lock.release()
+
+        def __enter__(self):
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+    class LockSignallingPopen(real.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if not sent:
+                self._waitpid_lock = SignallingLock(self._waitpid_lock)
+
+    shim = type(sys)("subprocess")
+    shim.__dict__.update({k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    shim.Popen = LockSignallingPopen
+    module["entry"].__globals__["subprocess"] = shim
+if os.environ.get("ERROR_THEN_SIGNAL_IN_HANDLER") == "1":
+    # main() fails; a stop lands as entry() starts handling that error.
+    def failing_main(self):
+        raise module["GhError"]("gh api releases failed: HTTP 502")
+
+    module["Qualifier"].main = failing_main
+    real_signal = module["entry"].__globals__["signal"]
+
+    class SignalShim:
+        sent = False
+
+        def __getattr__(self, name):
+            return getattr(real_signal, name)
+
+        def pthread_sigmask(self, how, signals):
+            if how == real_signal.SIG_BLOCK and not SignalShim.sent:
+                SignalShim.sent = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real_signal.pthread_sigmask(how, signals)
+
+    module["entry"].__globals__["signal"] = SignalShim()
+if os.environ.get("SIGNAL_AT_FAILURE"):
+    names = module["entry"].__globals__
+    failure = names["failure"]
+
+    def failure_with_signal(description):
+        if os.environ["SIGNAL_AT_FAILURE"] in description:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return failure(description)
+
+    names["failure"] = failure_with_signal
+if os.environ.get("SECOND_SIGNAL_AT_STOPPED_LOG") == "1":
+    names = module["entry"].__globals__
+    log = names["log"]
+
+    def log_with_second_signal(message):
+        if message.startswith("stopped:"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        log(message)
+
+    names["log"] = log_with_second_signal
+module["entry"](sys.argv[1:])
+'''
+
 STANDBY = {"activity": 3, "proximity": [2.3125], "battery": [88]}
 
 
@@ -522,9 +657,249 @@ class ReleaseQualifier(unittest.TestCase):
         self.assertFalse(self.lock.exists(), output)
         self.assertEqual(self.statuses(), [])
 
+    def test_stop_signal_during_a_stdout_write_does_not_break_the_write(self):
+        # The race from CI, forced: the signal arrives inside a write to the real
+        # buffered stdout. A handler that wrote there raised "reentrant call inside
+        # BufferedWriter". Inside a held section no handler runs; outside one the
+        # handler raises Interrupted without writing.
+        class SignalDuringWrite(io.RawIOBase):
+            sent = False
+            written = b""
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                if not self.sent:
+                    self.sent = True
+                    os.kill(os.getpid(), signal.SIGTERM)   # handled before this write returns
+                self.written += bytes(data)
+                return len(data)
+
+        for held in (True, False):
+            with self.subTest(held=held):
+                qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+                raw = SignalDuringWrite()
+                stdout = io.TextIOWrapper(io.BufferedWriter(raw), write_through=True)
+                previous = signal.signal(signal.SIGTERM, qualifier_module["on_stop"])
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+                try:
+                    with self.assertRaises(qualifier_module["Interrupted"]) as stop, \
+                            mock.patch.object(sys, "stdout", stdout):
+                        if held:
+                            with qualifier_module["stops_held"]("while releasing a lock"):
+                                qualifier_module["log"]("the smoke left its own headset lock; releasing it")
+                                stdout.flush()
+                        else:
+                            qualifier_module["log"]("the smoke left its own headset lock; releasing it")
+                            stdout.flush()
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                self.assertTrue(raw.sent)
+                self.assertIn("stop signal 15", str(stop.exception))
+                if held:
+                    self.assertIn(b"releasing it", raw.written)
+
+    def signal_at(self, method, *args, timeout=120):
+        wrapper = self.dir / "signal_at.py"
+        wrapper.write_text(SIGNAL_AT)
+        command = [sys.executable, str(wrapper), str(QUALIFIER), method] + self.command(*args)[2:]
+        return subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=timeout)
+
+    def test_stop_signal_just_before_the_smoke_starts_never_starts_it(self):
+        result = self.signal_at("run_smoke")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stop signal 15 received before the smoke started", result.stdout)
+        self.assertFalse(self.smoke_started())
+        self.assertFalse(any("frame-test.lock" in " ".join(call) for call in self.calls("ssh.log")))
+        self.assertEqual(self.statuses(), [])
+
+    def test_second_stop_signal_while_logging_the_stop_still_exits_130(self):
+        self.extra_env = {"SECOND_SIGNAL_AT_STOPPED_LOG": "1"}
+        result = self.signal_at("run_smoke")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("stopped: stop signal 15 received before the smoke started", result.stdout)
+
+    def test_stop_signal_while_a_smoke_failure_is_raised_posts_nothing(self):
+        self.extra_env = {"FAKE_SMOKE": "deaf", "SIGNAL_AT_FAILURE": "did not stop and was killed"}
+        result = self.signal_at("-", "--smoke-timeout", "8", "--smoke-stop-grace", "1")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stop signal 15 received during the smoke", result.stdout)
+        self.assertEqual(self.statuses(), [])
+        self.assertFalse(self.lock.exists())
+
+    def test_killed_smoke_leaves_no_ssh_call_to_take_the_lock_later(self):
+        # The smoke is killed while its lock mkdir is still connecting; an
+        # orphaned ssh would create the lock after the qualifier looked.
+        self.extra_env = {"FAKESSH_LOCK_CONNECT_DELAY": "4"}
+        self.qualify("--smoke-timeout", "1", "--smoke-stop-grace", "1")
+        self.assert_one_status("failure", "headset smoke did not stop and was killed")
+        time.sleep(6)   # past the 4 s an orphaned ssh would take to reach the headset
+        self.assertFalse(self.lock.exists())
+
+    def test_stop_signal_while_an_error_is_handled_still_exits_130(self):
+        self.extra_env = {"ERROR_THEN_SIGNAL_IN_HANDLER": "1"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("stopped: stop signal 15", result.stdout)
+
+    @unittest.skipUnless(os.path.exists("/proc/self/status") and os.path.exists("/bin/bash"),
+                         "Linux /proc and bash required")
+    def test_every_gh_call_starts_with_stop_signals_unblocked(self):
+        # bash as /bin/sh (as on macOS) passes a blocked signal mask on; the CI
+        # gate's gh calls run while stops are held.
+        shells = self.dir / "bash-as-sh"
+        shells.mkdir()
+        (shells / "sh").symlink_to("/bin/bash")
+        self.extra_env = {"FAKEGH_SIGBLK_LOG": str(self.dir / "sigblk.log")}
+        env = self.environment()
+        env["PATH"] = os.pathsep.join([str(ROOT / "tests" / "fakegh"), str(ROOT / "tests" / "fakessh"),
+                                       str(shells), os.environ["PATH"]])
+        result = subprocess.run(self.command(), env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = (self.dir / "sigblk.log").read_text().splitlines()
+        self.assertTrue(any("git/ref/tags" in row for row in rows), rows)
+        blocked = [row for row in rows if int(row.split()[0], 16) & ((1 << 0) | (1 << 1) | (1 << 14))]
+        self.assertEqual(blocked, [])
+
+    def test_stop_signal_during_startup_exits_130(self):
+        # A stop that arrives while the script still loads: pending when it starts.
+        launcher = ("import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}); "
+                    "os.kill(os.getpid(), signal.SIGTERM); os.execv(sys.executable, [sys.executable] + sys.argv[1:])")
+        result = subprocess.run([sys.executable, "-c", launcher] + self.command()[1:], env=self.environment(),
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("stopped: stop signal 15", result.stdout)
+        self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_inside_subprocess_waiting_does_not_hang(self):
+        self.extra_env = {"SIGNAL_IN_WAITPID_LOCK": "1"}
+        result = self.signal_at("-", timeout=60)   # the hang never ended on its own
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stopped: stop signal 1", result.stdout)
+        self.assertEqual(self.statuses(), [])
+
+    def test_a_stop_that_kills_a_gate_read_does_not_use_up_a_retry(self):
+        # A terminal ^C reaches the gate's gh too; that dead read is not GitHub's fault.
+        self.extra_env = {"FAKEGH_FAIL_ALL": "actions/workflows/checks.yml"}
+        for run in range(7):
+            self.assertIn(f"CI gates: retrying next run ({run + 1}/8)", self.run_failing())
+        q = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+        record = self.state / "runs" / self.commit / "transient.json"
+        before = record.read_text()
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        previous = signal.signal(signal.SIGINT, q["on_stop"])
+        try:
+            with self.assertRaises(q["Interrupted"]):
+                with q["stops_held"]("during the CI check; no status posted"):
+                    os.kill(os.getpid(), signal.SIGINT)   # held: pending, as during a gate read
+                    qualifier = q["Qualifier"](q["parse_args"](["--state-dir", str(self.state)]))
+                    qualifier.transient(self.commit, "CI gates", "GitHub gate read failed: gh killed")
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        self.assertEqual(record.read_text(), before)
+
+    def test_stop_with_stdout_gone_still_stops_the_smoke_and_frees_the_lock(self):
+        # ^C on `qualifier | tee log`: the pipe's reader is gone, so every write
+        # fails; the stop must still reach the smoke and free its lock.
+        self.extra_env = {"FAKE_SMOKE": "hang"}
+        child = subprocess.Popen(self.command(), env=self.environment(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        deadline = time.monotonic() + 60
+        while not self.smoke_started() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        smoke_pid = int((self.headset / "smoke-started").read_text().split()[1])
+        child.stdout.close()   # the reader goes away
+        child.send_signal(signal.SIGINT)
+        _, errors = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, errors)
+        self.assertNotIn("Traceback", errors)
+        self.assertFalse(self.lock.exists())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(smoke_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(smoke_pid, 0)
+        self.assertEqual(self.statuses(), [])
+
+    def test_signal_handler_raises_only_once(self):
+        qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+        with self.assertRaises(qualifier_module["Interrupted"]):
+            qualifier_module["on_stop"](signal.SIGINT, None)
+        self.assertIsNone(qualifier_module["on_stop"](signal.SIGINT, None))
+
+    def test_stop_signal_during_the_status_post_says_it_may_be_posted(self):
+        self.extra_env = {"SIGNAL_IN_FUNCTION": "post_status"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("received while the status was being posted; it may be on GitHub", result.stdout)
+        self.assertNotIn("no status posted", result.stdout)
+        self.assertEqual(len(self.statuses()), 1)
+
+    def test_stop_signal_after_the_run_finished_still_exits_130(self):
+        self.extra_env = {"SIGNAL_AFTER_MAIN": "1"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stopped: stop signal 15", result.stdout)
+        self.assertNotIn("no status posted", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_stop_signal_while_the_smoke_is_being_started_kills_it_before_its_lock(self):
+        self.extra_env = {"SIGNAL_IN_SMOKE_POPEN": "1"}
+        result = self.signal_at("-")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("stop signal 15 received during the smoke; no status posted", result.stdout)
+        self.assertFalse(self.smoke_started())
+        self.assertFalse(any("mkdir /tmp/frame-test.lock" in " ".join(call) for call in self.calls("ssh.log")))
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_during_a_command_leaves_none_of_its_processes(self):
+        self.extra_env = {"FAKE_AUDIT": "hang", "FAKE_AUDIT_CHILD": str(self.dir / "audit-child")}
+        child = self.start_qualifier()
+        deadline = time.monotonic() + 60
+        while not (self.dir / "audit-child").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        grandchild = int((self.dir / "audit-child").read_text())
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, output)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild, 0)
+        self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_after_the_smoke_exits_still_releases_its_lock(self):
+        # The smoke has exited holding its lock; the signal lands as the qualifier
+        # starts to release it, after self.child is reset.
+        self.extra_env = {"FAKE_SMOKE": "strand"}
+        result = self.signal_at("release_stranded")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("the smoke left its own headset lock", result.stdout)
+        self.assertIn("stop signal 15 received during the smoke", result.stdout)
+        self.assertFalse(self.lock.exists(), result.stdout)
+        self.assertEqual(self.statuses(), [])
+
     def test_smoke_killed_after_the_grace_still_has_its_lock_released(self):
         self.extra_env = {"FAKE_SMOKE": "deaf"}
-        self.qualify("--smoke-timeout", "1", "--smoke-stop-grace", "1")
+        # Long enough for the smoke to hold its lock before it times out, even on a loaded runner.
+        self.qualify("--smoke-timeout", "8", "--smoke-stop-grace", "1")
         self.assert_one_status("failure", "headset smoke did not stop and was killed; the qualifier released its lock")
         self.assertFalse(self.lock.exists())
 
