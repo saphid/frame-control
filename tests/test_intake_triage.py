@@ -163,6 +163,7 @@ class Base(unittest.TestCase):
                     'discord_db': str(self.dir / 'discord.db'), 'posthog_key_file': str(self.dir / 'none.key'),
                     'pm_thread': 'pm'}
         self.store = cases.Store(self.dir / 'state/cases.sqlite')
+        self.addCleanup(lambda: self.store.close())   # before the directory goes (Windows)
         self.sent = []
         os.environ.pop('POSTHOG_PERSONAL_API_KEY', None)
 
@@ -470,7 +471,6 @@ class Output(Base):
         self.assertEqual(len(held), 6)
         self.assertIn('Held 6 new public issues (cap 5)', self.sent[-1])
         tri.main(['--config', str(self.write_cfg()), 'approve', held[0]['id']])
-        self.store = cases.Store(self.dir / 'state/cases.sqlite')
         self.run_triage(gh, judge)
         created = [w for w in gh.writes if w[0] == 'create']
         self.assertEqual(len(created), 1, 'only the approved one opens; the rest stay held')
@@ -536,6 +536,62 @@ class Output(Base):
             self.run_triage(FakeGitHub(), judge)
         self.assertEqual(self.by_title('B:')['status'], 'held')
         self.assertIn('triage model failed 3 times', self.by_title('B:')['note'])
+
+    def test_held_cases_stay_held_until_approved_even_when_they_change(self):
+        reports = [exception(f'Err{i}', f'distinct failure number {i}', '0.5.0') for i in range(6)]
+        intake_db(self.cfg['intake_db'], reports)
+        judge = ScriptedJudge({'err': lambda p: {'title': 'Distinct failure ' + p['case']['title'][3],
+                                                 'summary': 'A distinct failure.'}})
+        gh = FakeGitHub()
+        self.run_triage(gh, judge)
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], reports + [exception(f'Err{i}', f'distinct failure number {i}', '0.5.1')
+                                                    for i in range(5)])
+        self.run_triage(gh, judge)
+        self.assertEqual([w for w in gh.writes if w[0] == 'create'], [])
+        self.assertEqual(len(self.store.cases("status='held'")), 6)
+        changed = self.store.cases("status='held'")[0]
+        tri.main(['--config', str(self.write_cfg()), 'approve', changed['id']])
+        self.assertEqual(self.store.get(changed['id'])['status'], 'new', 'changed since held: triaged again')
+
+    def test_approve_only_releases_cap_holds_and_never_labels_over_holds(self):
+        gh = FakeGitHub(issues=[self.outsider(4, 'Mirror black screen', ['bug', 'waiting-on-alex'])])
+        self.run_triage(gh, ScriptedJudge({'mirror': tri.ModelError('malformed')}))
+        self.run_triage(gh, ScriptedJudge({'mirror': tri.ModelError('malformed')}))
+        self.run_triage(gh, ScriptedJudge({'mirror': tri.ModelError('malformed')}))
+        case = self.by_title('Mirror')
+        self.assertEqual(case['status'], 'held')
+        with self.assertRaises(SystemExit):
+            tri.main(['--config', str(self.write_cfg()), 'approve', case['id']])
+        self.store.update(case['id'], approved=1)   # even if forced, plan() must not act on it
+        self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes, [])
+
+    def test_names_from_earlier_runs_still_guard_when_a_source_is_down(self):
+        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
+        self.cfg['max_judge_calls'] = 0
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))
+        os.remove(self.cfg['discord_db'])
+        self.cfg['max_judge_calls'] = 30
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'wifi': {'summary': 'Reported by zephyrcat after the update.'}}))
+        self.assertEqual([w for w in gh.writes if w[0] == 'create'], [])
+        self.assertIn('known name or handle', self.by_title('Wifi')['note'])
+
+    def test_case_lookup_ignores_issues_triage_did_not_open(self):
+        cid = cases.case_id('discord', 'cluster:battery_alerts')
+        ours = f'Summary.\n\nOpened by intake triage from private reports; the originals stay private. Case `{cid}`.'
+        found = [
+            {'number': 66, 'author': {'login': 'bluefin_rider'}, 'body': ours},
+            {'number': 67, 'author': {'login': 'saphid'}, 'body': src.FEEDBACK_MARK + ' x\n\n' + ours},
+            {'number': 68, 'author': {'login': 'saphid'}, 'body': f'mentions `{cid}` in passing'},
+        ]
+
+        def gh(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(found), '')
+        self.assertIsNone(src.GitHub(run=gh).find_case_issue(cid))
+        found.append({'number': 69, 'author': {'login': 'saphid'}, 'body': ours})
+        self.assertEqual(src.GitHub(run=gh).find_case_issue(cid), 69)
 
     def write_cfg(self):
         p = self.dir / 'config.json'

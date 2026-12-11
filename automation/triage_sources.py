@@ -35,7 +35,7 @@ def _ro(path):
     path = Path(path)
     if not path.exists():
         raise SourceError(f'{path.name} not found')
-    db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=30)
+    db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=30)
     db.row_factory = sqlite3.Row
     return db
 
@@ -289,9 +289,17 @@ class GitHub:
         self._gh('issue', 'edit', str(int(number)), '--repo', self.repo, '--add-label', ','.join(labels))
 
     def find_case_issue(self, cid):
+        """An issue triage itself opened for this case: written by the owner account, not
+        through the website form (whose marker line always comes first), ending in our line."""
         out = self._gh('issue', 'list', '--repo', self.repo, '--state', 'all', '--search', f'"{cid}" in:body',
-                       '--json', 'number,body')
-        return next((i['number'] for i in json.loads(out) if f'`{cid}`' in (i.get('body') or '')), None)
+                       '--json', 'number,body,author')
+        for i in json.loads(out):
+            body = (i.get('body') or '').rstrip()
+            if ((i.get('author') or {}).get('login') == cases.OWNER and not is_feedback_form(i)
+                    and body.splitlines()[-1:] and body.splitlines()[-1].startswith('Opened by intake triage')
+                    and body.endswith(f'Case `{cid}`.')):
+                return i['number']
+        return None
 
     def create_issue(self, title, body, labels):
         url = self._gh('issue', 'create', '--repo', self.repo, '--title', title, '--body-file', '-',

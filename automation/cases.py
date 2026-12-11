@@ -192,6 +192,7 @@ CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
 CREATE TABLE IF NOT EXISTS actions(
   case_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL,
   content_hash TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(case_id, kind, target, content_hash));
+CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY, started INTEGER, finished INTEGER, outcome TEXT, counts TEXT, error TEXT);
 """
@@ -207,6 +208,17 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         os.chmod(path, 0o600)
+
+    def close(self):
+        self.db.close()
+
+    def remember_identities(self, names):
+        """Every name and handle any source ever showed, so the privacy guard still knows a
+        member's name on a run where their source could not be read."""
+        self.db.executemany('INSERT OR IGNORE INTO identities VALUES(?)',
+                            [(n.strip(),) for n in names if n and len(n.strip()) >= 3])
+        self.db.commit()
+        return [r[0] for r in self.db.execute('SELECT name FROM identities')]
 
     def _row(self, r):
         if r is None:
@@ -224,7 +236,8 @@ class Store:
 
     def pending(self):
         """Cases whose current content has not been triaged (new, or changed since)."""
-        return self.cases("parent='' AND status NOT IN ('closed','duplicate') AND triaged_hash<>content_hash")
+        # Held cases wait for the PM (approve or dismiss); new content never releases them.
+        return self.cases("parent='' AND status NOT IN ('closed','duplicate','held') AND triaged_hash<>content_hash")
 
     def upsert(self, obs, now=None):
         """Insert or refresh one observation. Returns (case_id, 'new'|'changed'|'same').

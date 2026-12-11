@@ -16,7 +16,6 @@ Outputs (see docs/intake-triage.md):
   -> one message to the PM thread. Nothing is ever posted to a reporter.
 """
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -51,6 +50,7 @@ DEFAULTS = {
     'model_key_file': '~/.config/cliproxyapi/local/client-key',
 }
 MAX_MODEL_ATTEMPTS = 3
+CAP_NOTE = 'held by the issue cap:'
 # Labels a maintainer set that mean "not for the fix lane yet"; triage never adds agent:fix over them.
 MAINTAINER_HOLDS = {'needs-info', 'wontfix', 'invalid', 'duplicate', 'waiting-on-alex', 'hold', 'no-action',
                     'to-discuss', 'inprogress'}
@@ -428,15 +428,20 @@ class Triage:
 
     # -- output -------------------------------------------------------------
     def plan(self):
-        """GitHub writes for every case whose triage asks for one and that is not done yet."""
+        """GitHub writes for every case whose current triage asks for one and that is not done yet."""
         plan = []
-        for c in self.store.cases("parent='' AND status IN ('actionable','needs-info','held') AND triaged_hash<>''"):
-            if c['status'] == 'held' and not c['approved']:
-                continue
+        for c in self.store.cases("parent='' AND status IN ('actionable','needs-info','held') "
+                                  "AND triaged_hash=content_hash"):
             public = c['source'] in ('github-issue', 'feedback-form')
+            if c['status'] == 'held':
+                # Only the issue cap holds for approval, and only new private-source issues.
+                if public or not c['approved'] or not c['note'].startswith(CAP_NOTE):
+                    continue
             labels = issue_labels(c)
             if public:
                 have = set(c['extra'].get('labels', []))
+                if not c['issue'] or (have & MAINTAINER_HOLDS and cases.AGENT_FIX in labels):
+                    continue
                 add = sorted(set(labels) - have)
                 if add and not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
                     plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add})
@@ -460,8 +465,8 @@ class Triage:
         if hold_creates:
             for p in creates:
                 if not dry_run:
-                    self.store.update(p['case']['id'], status='held', note=f'held: this run planned {len(creates)} '
-                                      f'new issues (cap {cap}); approve to open')
+                    self.store.update(p['case']['id'], status='held', note=f'{CAP_NOTE} this run planned '
+                                      f'{len(creates)} new issues (cap {cap}); approve to open')
             self.notes.append(f'**Held {len(creates)} new public issues (cap {cap}).** Approve with '
                               f'`intake_triage.py approve CASE...`:')
             self.notes += [f"- `{p['case']['id']}` [{','.join(p['labels'])}] "
@@ -662,6 +667,7 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
         if state != 'same':
             counts[obs['source']] = counts.get(obs['source'], 0) + 1
     index = index_factory()
+    identities = store.remember_identities(identities)
     triage = Triage(store, github, judge, index, cfg, identities, issues, log=log)
     triage.run_pending()
     done = triage.execute(triage.plan(), dry_run=dry_run)
@@ -713,6 +719,13 @@ def main(argv=None):
     cfg = load_config(args.config)
     state = Path(cfg['state_dir'])
     store = cases.Store(state / 'cases.sqlite')
+    try:
+        return command(args, cfg, state, store)
+    finally:
+        store.close()
+
+
+def command(args, cfg, state, store):
     if args.cmd == 'status':
         print((state / 'status.md').read_text() if (state / 'status.md').exists() else 'no runs yet')
         return 0
@@ -735,13 +748,18 @@ def main(argv=None):
             if c is None:
                 sys.exit(f'unknown case {cid}')
             if args.cmd == 'approve':
-                if c['status'] != 'held':
-                    sys.exit(f'{cid} is {c["status"]}, not held')
-                store.update(cid, approved=1)
+                if c['status'] != 'held' or not c['note'].startswith(CAP_NOTE):
+                    sys.exit(f'{cid} is not held by the issue cap ({c["status"]}: {c["note"]})')
+                if c['triaged_hash'] != c['content_hash']:
+                    # It changed after it was held: triage it again (and count it against the cap again).
+                    store.update(cid, status='new', approved=0, note='changed after it was held')
+                else:
+                    store.update(cid, approved=1)
             else:
                 store.update(cid, status='closed', note='dismissed by the PM')
         return 0
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    import fcntl  # POSIX only; the service runs on lxso2, the tests also run on Windows
     with open(state / 'run.lock', 'w') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
