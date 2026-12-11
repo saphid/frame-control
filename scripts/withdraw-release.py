@@ -118,7 +118,8 @@ def plan(gh, tag, rollback_to=None, reason=None):
     if not isinstance(manifest, dict) or tag_version(manifest.get('version')) != version:
         raise SystemExit(f"v{version}'s update.json is for {manifest.get('version') if isinstance(manifest, dict) else '?'}")
     if current and not staged and manifest.get('withdrawn') is True and withdrawn(bad):
-        raise SystemExit(f'v{version} is already withdrawn')
+        raise SystemExit(f"v{version} is already withdrawn (rollback_to {manifest.get('rollback_to')}); "
+                         'a finished withdrawal is not changed by running this again')
 
     def usable(r):
         v = tag_version(r.get('tag_name'))
@@ -171,9 +172,14 @@ def plan(gh, tag, rollback_to=None, reason=None):
               f"[Rolling back](https://github.com/{REPO}/blob/main/docs/rollback.md).")
     body = bad.get('body') or ''
     latest = gh.latest_tag()
+    # The bad release is latest, or an earlier run for another target already moved latest to
+    # an older release: either way latest becomes this run's target.
+    latest_v = tag_version(latest)
+    move_latest = latest == f'v{version}' or bool(
+        latest_v and version_key(latest_v) < version_key(version) and latest_v != target)
     return {
         'version': version, 'rollback_to': target, 'release_id': bad['id'], 'rollback_release_id': good['id'],
-        'latest_now': latest, 'make_rollback_latest': latest == f'v{version}',
+        'latest_now': latest, 'make_rollback_latest': move_latest,
         'manifest_asset_id': current['id'] if current else None,
         'staged_asset_id': staged['id'] if staged else None,
         # The staged manifest is already the withdrawn one: only the rename is left.

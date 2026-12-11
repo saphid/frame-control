@@ -230,6 +230,22 @@ class Execute(unittest.TestCase):
         m = json.loads(gh.blobs[next(a['id'] for a in bad['assets'] if a['name'] == 'update.json')])
         self.assertEqual((m['withdrawn'], m['rollback_to']), (True, '0.4.64'))
 
+    def test_a_rerun_for_another_target_moves_latest_to_it_too(self):
+        gh = world()
+        orig = gh.rename_asset
+
+        def fail(*a, **k):
+            raise SystemExit('gh api failed: HTTP 502')
+        gh.rename_asset = fail
+        with self.assertRaises(SystemExit):
+            run(gh, 'v0.4.68', '--rollback-to', 'v0.4.62', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+        self.assertEqual(gh.latest, 'v0.4.62')
+        gh.rename_asset = orig
+        run(gh, 'v0.4.68', '--execute', '--confirm', 'v0.4.68', '--backup-dir', self.backups)
+        self.assertEqual(gh.latest, 'v0.4.64')
+        # A newer release that is latest is never moved back.
+        self.assertFalse(wr.plan(world(latest='v0.4.70'), 'v0.4.68')['make_rollback_latest'])
+
     @unittest.skipUnless(shutil.which('node'), 'needs node')
     def test_the_desktop_app_reads_the_new_manifest_as_withdrawn(self):
         gh = world()
