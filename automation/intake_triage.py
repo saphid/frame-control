@@ -281,6 +281,7 @@ class Triage:
         self.notes = []      # lines for the PM message
         self.judged = 0
         self.triaged = []    # case ids given a verdict this run
+        self.failures = []   # GitHub write failures not yet told to the PM
 
     # -- decisions --------------------------------------------------------
     def run_pending(self):
@@ -560,7 +561,8 @@ class Triage:
                 # Like a failing source: keep going, retry next run, tell the PM once.
                 target = str(p.get('issue') or 'new')
                 if not self.store.done(c['id'], 'write-failed', target, c['triaged_hash']):
-                    self.store.record_action(c['id'], 'write-failed', target, str(e)[:300], c['triaged_hash'])
+                    # Recorded as told only once a message carrying it is delivered (see run_once).
+                    self.failures.append((c['id'], target, str(e)[:300], c['triaged_hash']))
                     self.notes.append(f"- `{c['id']}` GitHub write failed, retried every run: {e}")
         return done
 
@@ -659,50 +661,48 @@ def pr_summary(c):
 
 
 # ------------------------------------------------------------------ PM report
+def needs_pm(c):
+    """A verdict the PM has to act on: a PM-review item, a hold, or a needs-info reply draft.
+    Closed, noise, duplicate, fixed and published cases need nothing, even with a draft; a
+    case merged into another is carried by that one."""
+    if c['parent']:
+        return False
+    return c['status'] in ('pm-review', 'held') or (c['status'] == 'needs-info' and bool(c['draft']))
+
+
+def reply_route(c):
+    channel = c['extra'].get('reply', 'reporter')
+    if 'in-app' in channel:
+        # Email follow-ups have no posting route: nothing may ever send them.
+        return f'{channel}; email, no posting route: do not send'
+    return f'{channel}; not sent'
+
+
 def pm_message(store, triage, done, counts, errors, errors_before=None):
-    """One private message for the PM thread, or '' when nothing new happened. Verdicts are
-    the ones given this run; a source that stays unreadable is repeated only alongside news."""
-    fresh = store.unreported()
-    if not (fresh or done or triage.notes or set(errors) != set(errors_before or {})):
+    """A short delta for the PM thread, or '' when nothing needs the PM: new reply drafts, new
+    PM-review items, holds (issue cap, privacy guard, model failures), failed writes, or a
+    change in which sources can't be read. Items already reported are never repeated."""
+    noted = ' '.join(triage.notes)
+    # Cases a cap or privacy-guard note already lists are not listed twice.
+    items = [c for c in store.unreported() if needs_pm(c) and f"`{c['id']}`" not in noted]
+    error_change = set(errors) != set(errors_before or {})
+    if not (items or triage.notes or error_change):
         return ''
-    lines = ['**Intake triage**', '']
-    if counts:
-        lines.append('New or changed this run: ' + ', '.join(
-            f"{SOURCE_NAMES[s]} {n}" for s, n in sorted(counts.items()) if n) + '.')
-    if errors:
-        lines.append('Sources not read: ' + '; '.join(f'{SOURCE_NAMES[s]} ({e})' for s, e in sorted(errors.items())))
-    if done:
-        lines += ['', 'GitHub:'] + [f'- {d}' for d in done]
+    lines = [f"**Intake triage: {len(items)} new for you**" if items else '**Intake triage**']
+    if error_change:
+        lines.append('Sources not read: ' + ('; '.join(f'{SOURCE_NAMES[s]} ({e})' for s, e in sorted(errors.items()))
+                                            or 'none (all read again)'))
     if triage.notes:
-        lines += [''] + triage.notes
-    groups = {}
-    for c in fresh:
-        groups.setdefault(c['status'], []).append(c)
-    order = ('published', 'actionable', 'needs-info', 'fixed-in-release', 'fixed-on-main', 'pm-review', 'duplicate',
-             'held', 'closed')
-    for status in order:
-        items = groups.get(status, [])
-        if not items:
-            continue
-        lines += ['', f'{status} ({len(items)}):']
-        for c in items[:15]:
-            what = c['summary'] or c['title']
-            extra = ''
-            if c['fixed_by']:
-                extra = f" fixed by {', '.join(c['fixed_by'])}"
-            if c['parent']:
-                extra = f" → {c['parent']}"
-            elif c['issue'] and status in ('duplicate', 'published'):
-                extra = f" → #{c['issue']}"
-            if c['note']:
-                extra += f" — {c['note']}"
-            link = f" {c['links'][0]}" if c['privacy'] == 'public' and c['links'] else ''
-            lines.append(f"- `{c['id']}` {SOURCE_NAMES[c['source']]}, {c['kind']}: {what[:160]}{link}{extra}")
-            if c['draft']:
-                lines.append(f"  Draft reply ({c['extra'].get('reply', 'reporter')}; not sent): "
-                             + c['draft'].replace('\n', ' ')[:600])
-        if len(items) > 15:
-            lines.append(f'- … and {len(items) - 15} more (`intake_triage.py list --status {status}`)')
+        lines += triage.notes
+    for c in items:
+        what = (c['summary'] or c['title'])[:160]
+        link = f" {c['links'][0]}" if c['privacy'] == 'public' and c['links'] else ''
+        note = f" — {c['note']}" if c['note'] else ''
+        lines.append(f"- `{c['id']}` {SOURCE_NAMES[c['source']]}, {c['kind']} [{c['status']}]: {what}{link}{note}")
+        if c['draft']:
+            lines.append(f"  Draft reply ({reply_route(c)}): " + c['draft'].replace('\n', ' ')[:600])
+    if done:
+        lines.append('GitHub: ' + '; '.join(done))
     return '\n'.join(lines) + '\n'
 
 
@@ -781,6 +781,10 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
     if message and notify and not dry_run:
         notify(message)   # raises on failure: the verdicts stay unreported for the next run
         store.mark_reported()
+        for failure in triage.failures:
+            store.record_action(failure[0], 'write-failed', failure[1], failure[2], failure[3])
+    elif not message and not dry_run:
+        store.mark_reported()   # nothing in them needs the PM: never report them later
     store.finish_run(run_id, 'dry-run' if dry_run else 'ok', {'new_or_changed': counts, 'errors': errors,
                                                               'github': done})
     if dry_run:

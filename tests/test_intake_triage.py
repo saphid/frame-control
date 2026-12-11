@@ -529,7 +529,7 @@ class Output(Base):
         self.assertEqual(self.by_title('gm')['status'], 'closed')
         self.assertEqual(self.by_title('frametop')['status'], 'pm-review')
         self.assertEqual(self.by_title('sideload')['draft'], '', 'the Discord monitor drafts Discord replies')
-        self.assertIn('outside PRs, idea: idea PR, 1 files +900/-3', self.sent[-1])
+        self.assertIn('outside PRs, idea [pm-review]: idea PR, 1 files +900/-3', self.sent[-1])
         self.assertEqual(len(judge.calls), 1, 'only the question needed the model')
 
     def test_ideas_need_two_reporters_for_an_issue(self):
@@ -767,7 +767,7 @@ class Output(Base):
         def broken(msg):
             raise RuntimeError('t3 thread send exited 1')
         with self.assertRaises(RuntimeError):
-            tri.run_once(self.cfg, self.store, FakeGitHub(), ScriptedJudge({'a:': {'evidence': 'missing-steps'}}),
+            tri.run_once(self.cfg, self.store, FakeGitHub(), ScriptedJudge({'a:': {'kind': 'question'}}),
                          lambda: FakeIndex(), broken, log=lambda *a: None, run=no_x)
         self.run_triage(FakeGitHub(), ScriptedJudge({}))
         self.assertIn('alpha fails', self.sent[-1].lower() + self.by_title('A:')['title'].lower())
@@ -794,7 +794,8 @@ class Output(Base):
             tri.run_once(self.cfg, self.store, FakeGitHub(), judge, lambda: FakeIndex(), broken,
                          log=lambda *a: None, run=no_x)
         self.run_triage(FakeGitHub(), judge)
-        self.assertIn('#901', self.sent[-1])
+        self.assertNotIn('901', ''.join(self.sent), 'an opened issue alone needs nothing from the PM')
+        self.assertEqual(self.store.unreported(), [], 'and is not reported later either')
 
     def test_triage_takes_its_agent_fix_off_when_a_case_leaves_the_lane(self):
         issues = [self.outsider(n, t) for n, t in ((2, 'Mirror freezes'), (3, 'Mirror lags'), (4, 'Mirror flickers'))]
@@ -990,7 +991,7 @@ class Output(Base):
         judge = ScriptedJudge({'wifi': {'evidence': 'missing-steps'}})
         self.run_triage(gh, judge)
         self.assertIn('GitHub issues (failed (TimeoutExpired))', self.sent[-1])
-        self.assertIn('Discord 1', self.sent[-1], 'the other sources are still read')
+        self.assertIn('discord', [c['source'] for c in self.store.cases()], 'the other sources are still read')
         # Without the open issues the duplicate check is blind: nothing is judged or written.
         self.assertEqual((self.by_title('Wifi')['status'], judge.calls, gh.writes), ('new', [], []))
 
@@ -1018,6 +1019,52 @@ class Output(Base):
         self.assertEqual((case['status'], case['evidence']), ('needs-info', 'missing-version'))
         self.assertIn('Which version of Frame Control', case['draft'])
         self.assertEqual([w for w in gh.writes if w[0] == 'label'], [('label', 2, ('needs-info',))])
+
+    def test_pm_hears_a_short_delta_only_for_what_needs_the_pm(self):
+        intake_db(self.cfg['intake_db'], [
+            exception('A', 'alpha fails', '0.5.0'),                                   # needs-info, no one to ask
+            ('problem_report', {'kind': 'bug', 'title': 'Beta', 'message': 'beta fails', 'app_version': '0.4.0',
+                                'os': 'Linux', 'report_id': 'R1', 'contact': 'x@example.com',
+                                'contact_followup': True}, None, []),               # email follow-up draft
+        ])
+        discord_db(self.cfg['discord_db'], [('other', 'gm', 'gm', '')])               # noise
+        judge = ScriptedJudge({'a:': {'evidence': 'missing-steps'},
+                               'beta': {'evidence': 'missing-steps', 'draft': 'Which steps lead to it?'}})
+        self.run_triage(FakeGitHub(), judge)
+        msg = self.sent[-1]
+        self.assertTrue(msg.startswith('**Intake triage: 1 new for you**'), msg)
+        self.assertIn('email, no posting route: do not send', msg)
+        self.assertNotIn('alpha', msg.lower())
+        self.assertNotIn('gm', msg)
+        self.assertNotIn('x@example.com', msg)
+        for _ in range(2):
+            self.run_triage(FakeGitHub(), judge)
+        self.assertEqual(len(self.sent), 1, 'never repeated, nothing new')
+
+    def test_closed_noise_duplicate_and_fixed_cases_never_message_the_pm(self):
+        intake_db(self.cfg['intake_db'], [])
+        discord_db(self.cfg['discord_db'], [])
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))       # the first run reports the unread sources once
+        n = len(self.sent)
+        os.remove(self.cfg['discord_db'])
+        intake_db(self.cfg['intake_db'], [
+            ('problem_report', {'kind': 'bug', 'title': 'Synthetic deployment check', 'message': 'automated test',
+                                'app_version': '0.5.0', 'os': 'Linux', 'report_id': 'S1'}, None, []),
+            ('problem_report', {'kind': 'bug', 'title': 'Mirror freezes', 'message': 'mirror freezes',
+                                'app_version': '0.4.0', 'os': 'Linux', 'report_id': 'R1', 'contact': 'x@example.com',
+                                'contact_followup': True}, 'fixed', ['https://github.com/saphid/frame-control/pull/40']),
+            ('problem_report', {'kind': 'bug', 'title': 'Upload stalled', 'message': 'transfer stalled upload',
+                                'app_version': '0.4.0', 'os': 'Linux', 'report_id': 'R2', 'contact': 'y@example.com',
+                                'contact_followup': True}, None, []),
+        ])
+        discord_db(self.cfg['discord_db'], [('other', 'gm', 'gm', '')])
+        judge = ScriptedJudge({'synthetic': {'kind': 'noise', 'draft': 'Thanks!'},
+                               'upload stalled': {'already_fixed': 'fixed-in-release', 'fixed_by': ['#40'],
+                                                  'draft': 'Please update to 0.5.0.'}})
+        self.run_triage(FakeGitHub(), judge)
+        self.assertEqual(self.by_title('Upload stalled')['status'], 'fixed-in-release')
+        self.assertEqual(self.sent[n:], [], 'noise, closed and fixed cases need nothing from the PM')
+        self.assertEqual(self.store.unreported(), [], 'and are never sent later')
 
     def write_cfg(self):
         p = self.dir / 'config.json'
@@ -1155,6 +1202,58 @@ class FinalRound(Base):
                            (issue_form('mirror stalls on Frame Control 0.5.0', '_No response_', 'Windows 11'), '0.5.0'),
                            ('worked in Frame Control 0.4.0, broke in Frame Control 0.5.0', '0.5.0')):
             self.assertEqual(cases.extract_version(text), want, text)
+
+
+class PmDelta(Base):
+    outsider, write_cfg = Output.outsider, Output.write_cfg
+
+    def test_1_failed_write_note_survives_a_failed_send(self):
+        class Locked(FakeGitHub):
+            def add_labels(self, *a, **k):
+                raise src.SourceError('HTTP 403 issue is locked')
+        gh = Locked(issues=[self.outsider(2, 'Keyboard input lost')])
+        judge = ScriptedJudge({'keyboard': {}})
+
+        def broken(msg):
+            raise RuntimeError('t3 thread send exited 1')
+        with self.assertRaises(RuntimeError):
+            tri.run_once(self.cfg, self.store, gh, judge, lambda: FakeIndex(), broken, log=lambda *a: None, run=no_x)
+        for _ in range(2):
+            self.run_triage(gh, judge)
+        self.assertTrue(any('GitHub write failed' in m for m in self.sent),
+                        'the failed write the failed send carried never reaches the PM')
+
+    def test_2_cap_held_case_is_one_line(self):
+        intake_db(self.cfg['intake_db'], [exception(f'Err{i}', f'distinct failure number {i}', '0.5.0')
+                                          for i in range(6)])
+        judge = ScriptedJudge({'err': lambda p: {'title': 'Distinct failure ' + p['case']['title'][3],
+                                                 'summary': 'A distinct failure.'}})
+        self.run_triage(FakeGitHub(), judge)
+        msg = self.sent[-1]
+        cid = self.store.cases("status='held'")[0]['id']
+        self.assertEqual(msg.count(f'`{cid}`'), 1, 'one line per item')
+
+    def test_3_overflow_drafts_reach_the_pm(self):
+        gh = FakeGitHub(issues=[self.outsider(n, f'Crash number {n}', body='it crashed') for n in range(2, 27)])
+        judge = ScriptedJudge({'crash': lambda p: {'evidence': 'missing-steps',
+                                                   'draft': f"Steps for {p['case']['title']}?"}})
+        self.run_triage(gh, judge)
+        unsent = [c for c in self.store.cases("status='needs-info'") if c['id'] not in self.sent[-1]]
+        self.run_triage(gh, judge)
+        self.assertEqual(unsent, [], 'every new draft reaches the PM')
+
+    def test_4_absorbed_case_resends_its_old_draft(self):
+        intake_db(self.cfg['intake_db'], [
+            ('problem_report', {'kind': 'bug', 'title': 'Upload stalls sometimes', 'message': 'upload stalls',
+                                'app_version': '0.5.0', 'os': 'Linux', 'report_id': 'R1',
+                                'contact': 'x@example.com', 'contact_followup': True}, None, [])])
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'sometimes': {'evidence': 'missing-steps',
+                                                         'draft': 'Which steps lead to it?'}}))
+        private = self.by_title('sometimes')
+        gh._issues = [self.outsider(2, 'Upload stalls at 40%')]
+        self.run_triage(gh, ScriptedJudge({'at 40': {'duplicate_of': private['id']}}))
+        self.assertEqual(len(self.sent), 1, 'the draft already sent is not sent again')
 
 
 class Guard(unittest.TestCase):
