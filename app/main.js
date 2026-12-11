@@ -1,7 +1,7 @@
 // Frame Control as a desktop app (macOS, Windows, Linux): starts ui/server.py on
 // a free loopback port and shows it in a native window. The server does all the
 // work over the `frame` SSH alias; this file only hosts it.
-const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, screen, session, shell } = require("electron");
+const { app, BrowserWindow, ClipboardItem, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, screen, session, shell } = require("electron");
 const { execFile, spawn } = require("child_process");
 const { promisify } = require("util");
 const fs = require("fs");
@@ -15,6 +15,7 @@ const { preferenceStore, clampWindowBounds, MIN_WINDOW_BOUNDS } = require("./pre
 const { createPathResolver } = require("./shell-path");
 const { createLoginItem } = require("./login-item");
 const { createMetaSignIn } = require("./meta-signin");
+const { writeImageToClipboard } = require("./clipboard-image");
 
 const run = promisify(execFile);
 
@@ -304,11 +305,9 @@ ipcMain.handle("clipboard:write", (e, text) => {
 ipcMain.handle("preferences:read", (e) => fromUi(e) ? preferences.read() : {});
 ipcMain.handle("preferences:write", (e, key, value) => fromUi(e) ? preferences.write(key, value) : false);
 // A PNG or JPEG (a screenshot) onto the clipboard as an image.
-ipcMain.handle("clipboard:writeImage", (e, bytes) => {
+ipcMain.handle("clipboard:writeImage", async (e, bytes) => {
   if (!fromUi(e) || !(bytes instanceof Uint8Array)) return false;
-  const img = nativeImage.createFromBuffer(Buffer.from(bytes));
-  if (img.isEmpty()) throw new Error("not an image");
-  clipboard.writeImage(img);
+  await writeImageToClipboard({ clipboard, ClipboardItem, nativeImage }, bytes);
   return true;
 });
 ipcMain.handle("connection:setup", (e) => { if (fromUi(e)) setUpConnection(); });

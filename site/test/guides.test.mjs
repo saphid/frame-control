@@ -231,6 +231,8 @@ test('homepage and navigation expose /guides/ and all 4 guides', () => {
   const obsGuide = readFileSync(path.join(publicDir, 'guides/obs-headset-source/index.html'), 'utf8');
   assert.ok(!obsGuide.includes('Windows button is hidden'), 'OBS guide should reflect Windows OBS headset source support');
   assert.ok(obsGuide.includes('Windows, macOS and Linux'), 'OBS guide should mention Windows, macOS and Linux');
+  assert.ok(obsGuide.includes('Windows needs Frame Control 0.4.67 or later'), 'OBS guide should state the first Windows version with Start OBS source');
+  assert.ok(obsGuide.includes('href="#blank-source"') && obsGuide.includes('id="blank-source"'), 'OBS guide should link its blank-source checklist');
   for (const page of ['privacy/index.html', 'feedback/index.html', '404.html']) {
     const html = readFileSync(path.join(publicDir, page), 'utf8');
     assert.ok(html.includes('href="/guides/"'), `${page} missing link to /guides/`);
