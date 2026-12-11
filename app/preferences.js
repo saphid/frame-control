@@ -5,7 +5,12 @@ const path = require("node:path");
 const binary = value => value === "0" || value === "1";
 // The app version the community card (ui/community-card.js) last showed for.
 const version = value => typeof value === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,32})?$/.test(value);
-const VALIDATORS = { mvSeparate: binary, padUsed: binary, pcView: binary, communityCardSeen: version };
+// The thank-you card (ui/thanks-card.js): distinct local days the app was used, the last
+// one counted, and whether it has shown.
+const count = value => typeof value === "string" && /^\d{1,5}$/.test(value);
+const day = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+const VALIDATORS = { mvSeparate: binary, padUsed: binary, pcView: binary, communityCardSeen: version,
+                     activeDays: count, lastActiveDay: day, thanksCardShown: binary };
 const KEYS = Object.keys(VALIDATORS);
 const valid = (key, value) => Object.hasOwn(VALIDATORS, key) && VALIDATORS[key](value);
 

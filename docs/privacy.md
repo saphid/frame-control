@@ -224,6 +224,31 @@ The maintainer reads reports on the Frame Control dashboard in PostHog, or
 with `python3 ui/frame_report.py inbox [days]`, which uses the same personal
 API key as `frame_compat_db.py sync`.
 
+## Thank-you card and voice input
+
+On the fifth day you use the desktop app, it shows a one-time thank-you that
+asks what you'd like to see or improve. To know when that is, the app counts the
+distinct days it's opened or brought back, in its own preferences file on your
+computer (`client-preferences.json`: `activeDays`, `lastActiveDay` and
+`thanksCardShown`). The count is never sent anywhere. If you answer in the card
+and press **Send**, your words go the same private way as **Report a problem**:
+a `problem_report` event with kind `idea`, the title "Feedback from the
+thank-you card" and your text. There are no diagnostics and no email address
+with it, and it's sent whatever the analytics settings are, because you send it
+deliberately.
+
+**Voice input** (the card's **Speak** button) turns speech into text on your
+computer with OpenAI's Whisper model. The page listens only between **Speak**
+and **Stop**, and the audio is never saved or sent anywhere: only the text you
+then choose to send is. The first press downloads the speech model (about
+44 MB) once from Hugging Face (`huggingface.co`, revision
+`ff4177021cc41f7db950912b73ea4fdf7d01d8e7` of `onnx-community/whisper-tiny`).
+That request carries no id, but like any download it shows Hugging Face your IP
+address. Every file is checked against a fixed SHA-256 before it's used, and it's
+kept in Frame Control's data folder under `voice-model`. On macOS the system
+asks once whether Frame Control may use the microphone. On Windows it follows
+**Settings → Privacy & security → Microphone**.
+
 ## Contact email (optional)
 
 Frame Control never needs an email address. If you'd like to leave one, there

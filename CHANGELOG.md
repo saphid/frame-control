@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A one-time thank-you in the desktop app on the fifth day you use it, asking
+  what you'd like to see or improve. Answer there and then, typed or spoken
+  (voice input turns speech into text on your computer; the first use downloads
+  a 44 MB speech model), or later with Report a problem or the feedback form.
+
 - The desktop app invites you to the Frame Control Discord and to star the
   project on GitHub, once per version: after first-run setup (never on top of
   the Setup Wizard or the privacy notice) and on the first launch after an

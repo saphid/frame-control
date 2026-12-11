@@ -1,0 +1,146 @@
+// A one-time thank-you on the fifth day someone uses Frame Control, asking what they'd
+// like to see or improve, with a field to answer there and then (typed, or spoken with
+// ui/voice-input.js) and the usual ways to send feedback later.
+//
+// Desktop app only. It counts the distinct local calendar days the app is opened or
+// brought back, in the desktop app's own preferences (app/preferences.js): no telemetry.
+// On the fifth such day it shows once, ever: "shown" is saved before it appears. It never
+// appears in a launch that showed the community card (ui/community-card.js) or on top of
+// the Setup Wizard or the privacy notice; it waits for the next launch or for them to close.
+// The answer goes the same private way as Report a problem (POST /api/report, kind "idea").
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./community-card.js'));
+  else root.FrameThanksCard = factory(root.FrameCommunityCard);
+})(typeof window === 'object' ? window : globalThis, function (Community) {
+  const DAY_TO_SHOW = 5;
+  const MIN_TEXT = 10;      // what /api/report accepts (ui/frame_report.py compose)
+  const TITLE = 'Feedback from the thank-you card';
+  const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  // The local calendar day, as the person's own clock sees it.
+  function localDay(date = new Date()) {
+    const pad = n => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  // The saved day count after a visit on `today`: counts each distinct day once.
+  function countDay(saved, today) {
+    const days = /^\d{1,5}$/.test(saved?.activeDays || '') ? Number(saved.activeDays) : 0;
+    if (!DAY_RE.test(today)) return { activeDays: days, changed: false };
+    if (saved?.lastActiveDay === today) return { activeDays: days, changed: false };
+    return { activeDays: Math.min(days + 1, 99999), lastActiveDay: today, changed: true };
+  }
+
+  const due = (activeDays, saved) => activeDays >= DAY_TO_SHOW && saved?.thanksCardShown !== '1';
+
+  // askedElsewhere(): resolves true when another card or prompt had this visit's ask.
+  // ready, blocked, onChange: as ui/community-card.js. send(text) posts the answer.
+  // onVisible(fn): calls fn when the window is brought back (to count a new day then).
+  function mount({
+    document,
+    preferences,
+    today = () => localDay(),
+    ready = Promise.resolve(),
+    askedElsewhere = async () => false,
+    blocked = () => false,
+    onChange = () => {},
+    onVisible = () => {},
+    send,
+    onShow = () => {},
+    onHide = () => {},
+    onSent = () => {},
+  }) {
+    const get = id => document.getElementById(id);
+    const card = get('thanksNotice');
+    const field = get('thanksText');
+    const msg = get('thanksMsg');
+    const state = { shown: false, sent: false, checking: null };
+    const escape = Community.escapeCloser(document, card, () => hide());
+
+    function hide() {
+      card.hidden = true;
+      escape.off();
+      onHide();
+    }
+
+    function show() {
+      state.shown = true;
+      msg.textContent = '';
+      card.hidden = false;
+      escape.on();
+      onShow();
+    }
+
+    // Counts today, and shows the card if it's due and nothing is in the way.
+    async function check() {
+      if (state.shown) return false;
+      let saved;
+      try { saved = await preferences.read(); } catch { return false; }
+      const count = countDay(saved, today());
+      if (count.changed) {
+        try {
+          if (await preferences.write('activeDays', String(count.activeDays)) !== true) return false;
+          if (await preferences.write('lastActiveDay', count.lastActiveDay) !== true) return false;
+        } catch { return false; }
+      }
+      if (!due(count.activeDays, saved)) return false;
+      await ready;
+      if (await askedElsewhere()) return false;  // a later visit, never two asks in one
+      await Community.whenClear(blocked, onChange);
+      if (state.shown) return false;
+      // Saved before it shows: if saving fails, it never shows (so it can't repeat).
+      try {
+        if (await preferences.write('thanksCardShown', '1') !== true) return false;
+      } catch { return false; }
+      show();
+      return true;
+    }
+
+    function recheck() {
+      if (state.shown || state.checking) return;
+      state.checking = check().catch(() => false).finally(() => { state.checking = null; });
+    }
+
+    get('thanksLater').onclick = hide;
+    card.onsubmit = async e => {
+      e.preventDefault();
+      if (state.sent) { hide(); return; }
+      const text = field.value.trim();
+      if (text.length < MIN_TEXT) { msg.textContent = `Say a little more (at least ${MIN_TEXT} characters).`; field.focus?.(); return; }
+      const button = get('thanksSend');
+      button.disabled = true;
+      msg.textContent = 'Sending…';
+      try {
+        await send(text);
+        state.sent = true;
+        field.disabled = true;
+        msg.textContent = 'Thank you! It went privately to the Frame Control developer.';
+        button.textContent = 'Close';
+        get('thanksLater').hidden = true;
+        onSent();
+      } catch (err) {
+        msg.textContent = `Couldn't send it (${(err && err.message) || err}). Your words are still here: try again, or send them later with Report a problem.`;
+      } finally {
+        button.disabled = false;
+      }
+    };
+    field.addEventListener?.('keydown', e => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); card.requestSubmit?.(); }
+    });
+
+    // Resolves true if it showed at launch, false if it won't this launch.
+    const decided = (async () => {
+      if (!preferences || !send) return false;
+      return check();
+    })().catch(() => false);
+    decided.then(() => onVisible(recheck));
+
+    return { decided, state, hide, recheck };
+  }
+
+  async function sendReport(api, text) {
+    return api('/api/report', { kind: 'idea', title: TITLE, message: text });
+  }
+
+  return { mount, countDay, localDay, sendReport, DAY_TO_SHOW, MIN_TEXT, TITLE };
+});
