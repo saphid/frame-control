@@ -56,7 +56,7 @@ class Intake(unittest.TestCase):
 
     def journal(self, job, outcome='accepted', lease=None):
         with self.q.connect() as db:
-            db.execute('INSERT INTO dispatches VALUES(?,?,?,?,?)',
+            db.execute('INSERT INTO dispatches(report_id,lease,started,outcome,status) VALUES(?,?,?,?,?)',
                        (job['id'], lease or job['lease'], self.now, outcome, 202))
 
     def investigation(self):
@@ -482,6 +482,108 @@ class Intake(unittest.TestCase):
         self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now+7200, sender), 'idle')
         self.assertEqual(len(calls), 1)
 
+    def fallback_wakes(self):
+        wakes = []
+        def sender(status):
+            def send(url, raw, key):
+                wakes.append((url, key, json.loads(raw)))
+                return status
+            return send
+        return wakes, sender
+
+    def test_fallback_wakes_once_when_primary_never_starts(self):
+        # Fake provider error: T3 accepts the primary wake (202), but the primary model is out
+        # of quota, so its worker never runs `inspect`.
+        self.send(self.body())
+        wakes, sender = self.fallback_wakes()
+        fallback = ('https://fallback.invalid/hook', b'f'*32)
+        self.assertEqual(dispatcher.dispatch(self.q, 'https://primary.invalid/hook', self.key, self.now,
+                                             sender(202), fallback), 'accepted')
+        eid, lease = wakes[0][2]['id'], wakes[0][2]['lease']
+        self.assertEqual(wakes[0][2]['route'], 'primary')
+        before = self.now + dispatcher.FALLBACK_AFTER - 1
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, before, sender(202), fallback), 'idle')
+        after = self.now + dispatcher.FALLBACK_AFTER
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, after, sender(202), fallback),
+                         'fallback-accepted')
+        self.assertEqual(wakes[1], (fallback[0], fallback[1], {'id': eid, 'lease': lease, 'route': 'fallback'}))
+        # The late primary worker can no longer use the lease; the fallback worker can.
+        for action in (lambda route: self.q.inspect(eid, lease, after, route),
+                       lambda route: self.q.context(eid, lease, after, route),
+                       lambda route: self.q.investigate(eid, lease, self.investigation(), after, route)):
+            with self.assertRaises(ValueError):
+                action('primary')
+            action('fallback')
+        with self.assertRaises(ValueError):
+            self.q.finish(eid, lease, after, 'blocked: need context', 'primary')
+        # Only one fallback per lease, even if the fallback worker is slow too.
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, after + 3600, sender(202), fallback), 'idle')
+        self.q.finish(eid, lease, after, 'blocked: need context', 'fallback')
+        self.assertEqual(len(wakes), 2)
+        with self.q.connect() as db:
+            row = db.execute('SELECT route,outcome,status,fallback_started FROM dispatches').fetchone()
+        self.assertEqual(tuple(row), ('fallback', 'accepted', 202, after))
+
+    def test_no_fallback_once_primary_worker_started(self):
+        self.send(self.body())
+        wakes, sender = self.fallback_wakes()
+        fallback = ('https://fallback.invalid/hook', b'f'*32)
+        dispatcher.dispatch(self.q, 'unused', self.key, self.now, sender(202), fallback)
+        eid, lease = wakes[0][2]['id'], wakes[0][2]['lease']
+        self.q.inspect(eid, lease, self.now + 60)
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now + 3600, sender(202), fallback), 'idle')
+        self.assertEqual(len(wakes), 1)
+        self.q.finish(eid, lease, self.now + 3600, 'duplicate: already fixed')
+
+    def test_rejected_primary_wake_falls_back_immediately(self):
+        self.send(self.body())
+        wakes, sender = self.fallback_wakes()
+        statuses = iter((503, 202))
+        def send(url, raw, key):
+            wakes.append((url, key, json.loads(raw)))
+            return next(statuses)
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now, send,
+                                             ('https://fallback.invalid/hook', b'f'*32)), 'fallback-accepted')
+        self.assertEqual([w[2]['route'] for w in wakes], ['primary', 'fallback'])
+        self.q.inspect(wakes[0][2]['id'], wakes[0][2]['lease'], self.now, 'fallback')
+
+    def test_no_fallback_for_uncertain_or_expired_primary_or_without_config(self):
+        self.send(self.body())
+        wakes, sender = self.fallback_wakes()
+        fallback = ('https://fallback.invalid/hook', b'f'*32)
+        def lost(url, raw, key):
+            wakes.append(raw)
+            raise OSError('connection reset')
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now, lost, fallback), 'uncertain')
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now + 3600, lost, fallback), 'idle')
+        with self.q.connect() as db:
+            db.execute("UPDATE dispatches SET outcome='accepted'")
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now + 3600, lost), 'idle')
+        self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, self.now + 7200, lost, fallback), 'idle')
+        self.assertEqual(len(wakes), 1)
+
+    def test_existing_dispatches_migrate_as_started_primary(self):
+        self.send(self.body())
+        job = self.q.claim(self.now)
+        with self.q.connect() as db:
+            db.execute('DROP TABLE dispatches')
+            db.execute('CREATE TABLE dispatches (report_id TEXT PRIMARY KEY, lease TEXT NOT NULL, '
+                       'started INTEGER NOT NULL, outcome TEXT NOT NULL, status INTEGER)')
+            db.execute('INSERT INTO dispatches VALUES(?,?,?,?,?)', (job['id'], job['lease'], self.now, 'accepted', 202))
+        self.q = m.Queue(self.path)
+        self.assertIsNone(self.q.begin_fallback(self.now + 3600, dispatcher.FALLBACK_AFTER))
+        self.assertEqual(self.q.inspect(job['id'], job['lease'], self.now + 3600)['route'], 'primary')
+
+    def test_route_cli_rejects_unknown_route(self):
+        self.send(self.body())
+        job = self.q.claim(self.now)
+        self.journal(job)
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'automation/bug_intake.py'),
+                                 '--db', self.path, 'inspect', job['id'], job['lease'], '--route', 'other'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('invalid choice', result.stderr)
+
     def test_app_exception_shape_must_match(self):
         for change in (lambda p: p.pop('$exception_list'),
                        lambda p: p.update({'$exception_list': [{'type': 'Error', 'value': 'different'}]}),
@@ -517,7 +619,8 @@ class Intake(unittest.TestCase):
         for now in (self.now+1, self.now+7201, self.now+86400):
             self.assertEqual(dispatcher.dispatch(self.q, 'unused', self.key, now, sender), 'idle')
         self.assertEqual(len(calls), 1)
-        self.assertEqual(set(calls[0]), {'id', 'lease'})
+        self.assertEqual(set(calls[0]), {'id', 'lease', 'route'})
+        self.assertEqual(calls[0]['route'], 'primary')
         with self.q.connect() as db:
             self.assertEqual(db.execute('SELECT outcome FROM dispatches').fetchone()[0], 'uncertain')
             self.assertEqual(db.execute("SELECT count(*) FROM reports WHERE state='held'").fetchone()[0], 1)
@@ -721,10 +824,20 @@ class Intake(unittest.TestCase):
                 {'checkout': 123},
                 {'webhook_url': 456},
                 {'webhook_url': 'https://example.invalid/hook\r\nX-Injected: 1'},
+                {'fallback_webhook_url': 'https://example.invalid/fallback'},
+                {'fallback_key_file': str(Path(self.tmp.name).resolve() / 'fallback.key')},
+                {'fallback_webhook_url': 'http://example.invalid/fallback', 'fallback_key_file': '/k'},
+                {'fallback_webhook_url': 'https://example.invalid/fallback', 'fallback_key_file': 'k'},
+                {'fallback_webhook_url': 'https://example.invalid/hook', 'fallback_key_file': '/k'},
             ):
                 cfg_file.write_text(json.dumps({**base_cfg, **override}), encoding='utf-8')
                 with self.subTest(override=override), self.assertRaises(ValueError):
                     dispatcher.load_config(cfg_file)
+            with_fallback = {**base_cfg, 'fallback_webhook_url': 'https://example.invalid/fallback',
+                             'fallback_key_file': str(Path(self.tmp.name).resolve() / 'fallback.key')}
+            for good in (base_cfg, with_fallback):
+                cfg_file.write_text(json.dumps(good), encoding='utf-8')
+                self.assertEqual(dispatcher.load_config(cfg_file), good)
 
         # 7. bug_dispatch.send defaults empty path to '/'
         fake_conn = mock.Mock()

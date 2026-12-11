@@ -15,6 +15,12 @@ from urllib.parse import urlsplit
 
 from bug_intake import Queue, REPO
 
+REQUIRED = {'repository', 'checkout', 'database', 'lock', 'webhook_url', 'key_file'}
+FALLBACK = {'fallback_webhook_url', 'fallback_key_file'}
+# A primary worker runs `inspect` first, within a minute or two. No inspect after this long
+# means the primary model never started (quota, 429, provider error), so the fallback wakes.
+FALLBACK_AFTER = 600
+
 
 def private_file(path):
     path = Path(path)
@@ -26,21 +32,31 @@ def private_file(path):
 
 def load_config(path):
     config = json.loads(private_file(path).read_text(encoding='utf-8'))
-    if not isinstance(config, dict) or set(config) != {'repository', 'checkout', 'database', 'lock', 'webhook_url', 'key_file'}:
+    if not isinstance(config, dict) or set(config) not in (REQUIRED, REQUIRED | FALLBACK):
         raise ValueError('invalid configuration fields')
     if config['repository'] != REPO:
         raise ValueError('wrong repository')
-    for field in ('checkout', 'database', 'lock', 'key_file'):
-        value = config[field]
+    for field in ('checkout', 'database', 'lock', 'key_file', 'fallback_key_file'):
+        value = config.get(field, '/')
         if not isinstance(value, str) or not Path(value).is_absolute():
             raise ValueError('paths must be absolute')
-    webhook = config['webhook_url']
-    if not isinstance(webhook, str) or any(ord(c) < 32 or ord(c) == 127 for c in webhook):
-        raise ValueError('webhook must be a fixed HTTPS URL')
-    url = urlsplit(webhook)
-    if url.scheme != 'https' or not url.hostname or url.username or url.password or url.fragment:
-        raise ValueError('webhook must be a fixed HTTPS URL')
+    for field in ('webhook_url', 'fallback_webhook_url'):
+        webhook = config.get(field, 'https://unused')
+        if not isinstance(webhook, str) or any(ord(c) < 32 or ord(c) == 127 for c in webhook):
+            raise ValueError('webhook must be a fixed HTTPS URL')
+        url = urlsplit(webhook)
+        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.fragment:
+            raise ValueError('webhook must be a fixed HTTPS URL')
+    if config.get('fallback_webhook_url') == config['webhook_url']:
+        raise ValueError('fallback must be a different webhook')
     return config
+
+
+def load_key(path):
+    key = private_file(path).read_bytes().strip()
+    if len(key) < 32:
+        raise ValueError('operator key is too short')
+    return key
 
 
 def verify_checkout(path):
@@ -69,16 +85,37 @@ def send(url, body, key):
         connection.close()
 
 
-def dispatch(queue, url, key, now=None, sender=send):
+def dispatch(queue, url, key, now=None, sender=send, fallback=None):
+    """Wake the primary webhook for a new job, or the fallback for a primary that never started.
+
+    `fallback` is an optional (url, key) pair for the second T3 webhook task, which runs the
+    fallback model. Without it, behaviour is unchanged: one delivery per lease, never replayed.
+    """
     now = int(time.time()) if now is None else now
+
+    def wake_fallback():
+        job = queue.begin_fallback(now, FALLBACK_AFTER) if fallback is not None else None
+        return None if job is None else 'fallback-' + deliver(queue, job, 'fallback', *fallback, sender)
+
+    outcome = wake_fallback()
+    if outcome is not None:
+        return outcome
     job = queue.claim(now)
     if job is None:
         return 'idle'
     # Commit BEFORE any network I/O. A crash here sacrifices availability, never retries a wake.
     with queue.connect() as db:
-        db.execute('INSERT INTO dispatches VALUES(?,?,?,?,NULL)',
+        db.execute("INSERT INTO dispatches(report_id,lease,started,outcome,route) VALUES(?,?,?,?,'primary')",
                    (job['id'], job['lease'], now, 'uncertain'))
-    body = json.dumps({'id': job['id'], 'lease': job['lease']}, separators=(',', ':')).encode()
+    outcome = deliver(queue, job, 'primary', url, key, sender)
+    # A rejected primary wake started no worker, so the fallback can go straight away.
+    return (outcome == 'rejected' and wake_fallback()) or outcome
+
+
+def deliver(queue, job, route, url, key, sender):
+    """One signed POST for an already-journaled dispatch; records the outcome."""
+    body = json.dumps({'id': job['id'], 'lease': job['lease'], 'route': route},
+                      separators=(',', ':')).encode()
     status = None
     try:
         raw_status = sender(url, body, key)
@@ -111,10 +148,11 @@ def main():
                 return
             verify_checkout(config['checkout'])
             queue = Queue(config['database'])
-            key = private_file(config['key_file']).read_bytes().strip()
-            if len(key) < 32:
-                raise ValueError('operator key is too short')
-            dispatch(queue, config['webhook_url'], key)
+            key = load_key(config['key_file'])
+            fallback = None
+            if 'fallback_webhook_url' in config:
+                fallback = (config['fallback_webhook_url'], load_key(config['fallback_key_file']))
+            dispatch(queue, config['webhook_url'], key, fallback=fallback)
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
         # URLs, credentials, reports, and exception strings must never enter journal logs.
         parser.exit(1, 'dispatcher failed; inspect private configuration and queue locally\n')
