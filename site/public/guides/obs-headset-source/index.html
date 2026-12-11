@@ -82,10 +82,10 @@
           <h3 id="blank-source">If the OBS source is blank</h3>
           <ol>
             <li>Check the status next to <strong>Start OBS source</strong>. It must say <strong>Sending … to udp://127.0.0.1:15099</strong> (or your port). If it shows an error, fix that first; OBS cannot show anything until this says Sending.</li>
-            <li>Use a <strong>Media Source</strong>, not a Browser Source. A Browser Source cannot open Frame Control’s live view. In the Media Source, <strong>Local File</strong> must be cleared, <strong>Input</strong> must match the port in <strong>OBS setup</strong> exactly, and <strong>Input Format</strong> must be <code>mpegts</code>.</li>
+            <li>Use a <strong>Media Source</strong>, not a Browser Source. A Browser Source would show the whole app, and the app’s local address changes each time it starts. In the Media Source, <strong>Local File</strong> must be cleared, <strong>Input</strong> must match the port in <strong>OBS setup</strong> exactly, and <strong>Input Format</strong> must be <code>mpegts</code>.</li>
             <li>Start Frame Control’s source first. Then hide and show the Media Source, or open its properties and click OK, so that OBS opens the stream again.</li>
             <li>Look at Frame Control’s live view. If it is black too, the headset is idle or unworn; wake it and wear it.</li>
-            <li>If you use <strong>Window Capture</strong> of the Frame Control window instead, set <strong>Capture Method</strong> to <strong>Windows 10 (1903 and up)</strong> and do not minimize the window. The older BitBlt method shows a black window. Window Capture has no headset sound and shows the app around the view.</li>
+            <li>If you use <strong>Window Capture</strong> of the Frame Control window instead, set <strong>Capture Method</strong> to <strong>Modern (WGC)</strong> (called <strong>Windows 10 (1903 and up)</strong> before OBS 33) and do not minimize the window. <strong>Legacy (BitBlt)</strong> can show a black window. Window Capture has no headset sound and shows the app around the view.</li>
           </ol>
 
           <p>To share the OBS view in a call, see the short <a href="https://github.com/saphid/frame-control/blob/main/docs/streaming-to-discord.md">Discord setup guide on GitHub</a>.</p>

@@ -5,7 +5,7 @@
 - OBS guide, website guide and the app's **OBS setup** now say that Windows needs
   Frame Control 0.4.67 or later for **Start OBS source**, and list checks for a
   blank OBS source: the Sending status, Media Source settings, reopening the
-  source, an idle headset and the Window Capture method.
+  source, an idle headset and the Window Capture method (OBS 33 names).
 
 - Link the new [Frame Control Discord](https://discord.gg/eq8VMhqGYw) for questions,
   help and chat: **Help → Join the Discord** in the desktop app, Settings →

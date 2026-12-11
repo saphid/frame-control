@@ -343,14 +343,14 @@ class BlankSourceGuidanceTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertIn('Windows needs Frame Control 0.4.67 or later', text)
                 self.assertIn('If the OBS source is blank', text)
-                self.assertIn('Windows 10 (1903 and up)', text)
+                self.assertIn('Modern (WGC)', text)  # OBS 33's name for Windows Graphics Capture
                 self.assertIn('not a Browser Source', text)
 
     def test_app_obs_setup_says_blank_until_sending(self):
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
         setup = html[html.index('<summary>OBS setup</summary>'):html.index('</details>', html.index('<summary>OBS setup</summary>'))]
         self.assertIn('OBS stays blank until the status above says <strong>Sending</strong>', setup)
-        self.assertIn('Browser Source cannot open this live view', setup)
+        self.assertIn('Use a Media Source, not a Browser Source.', setup)
         # The status text the guidance points at.
         self.assertIn('`Sending ${next.alias} view and sound to udp://127.0.0.1:',
                       (ROOT / 'ui' / 'capture-ui.js').read_text(encoding='utf-8'))
