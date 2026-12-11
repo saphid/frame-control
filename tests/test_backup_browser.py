@@ -22,12 +22,14 @@ class BackupBrowser(unittest.TestCase):
           const receipt = {name:'fixture', parts:2, coverage:'partial', saved:[{label:'Game', files:1}],
             skipped:[{label:'Game', path:'<missing>.sav', reason:'Retry'}], unknown:[{label:'App', reason:'Unavailable'}]};
           const calls = [];
-          let warning = '', damaged = false;
+          let warning = '', damaged = false, onlyIntact = true;
           window.confirm = message => { warning = message; return false; };
-          const log = () => {}, toast = () => {};
+          const log = () => {}, toast = () => {}, act = (label, work) => work();
           const api = async (path, body) => {
             calls.push(body.action);
+            if (body.action === 'preview') return {parts:[], android:[], excluded:[], unknown:[{label:'Steam', path:'userdata', reason:'Check access'}]};
             if (body.action === 'list') return {backups:[receipt, {name:'empty', parts:0, coverage:'empty'}]};
+            if (body.action === 'verify' && onlyIntact) return {...receipt, intact:1, parts:[{label:'Game', status:'intact'}]};
             if (body.action === 'verify') return {...receipt, intact:damaged ? 0 : 1, parts:[
               {label:'Game', status:damaged ? 'damaged' : 'intact'}, {label:'Lost', status:'damaged', reason:'Checksum mismatch'}]};
             if (body.action === 'plan') return {...receipt, parts:[
@@ -43,6 +45,9 @@ class BackupBrowser(unittest.TestCase):
             document.querySelector('[value="android"]').click();
             $('backupStart').click();
             if (!warning.includes('unencrypted') || !warning.includes('sign-ins') || calls.length) throw Error('consent');
+            await $('backupPreview').onclick({currentTarget:$('backupPreview')});
+            const estimate = $('backupSummary').textContent;
+            if (!/estimate/i.test(estimate) || !/check access/i.test(estimate) || !/receipt/i.test(estimate)) throw Error('preview');
             await loadBackups();
             const list = $('backupList');
             if (!['Partial copy','<missing>.sav','Unavailable','Nothing saved'].every(value => list.innerText.includes(value) || list.textContent.includes(value))) throw Error('receipt');
@@ -50,6 +55,9 @@ class BackupBrowser(unittest.TestCase):
             const verify = list.querySelector('[data-backup-verify]');
             verify.click(); await Promise.resolve();
             const plan = $('restorePlan');
+            if (!plan.textContent.includes('1 of 1') || !plan.querySelector('details').open || !/before resetting/i.test(plan.textContent)) throw Error('partial warning');
+            onlyIntact = false;
+            verify.click(); await Promise.resolve();
             if (!plan.textContent.includes('1 of 2') || !plan.textContent.includes('does not test recovery') || $('restoreStart')) throw Error('verification');
             plan.querySelector('[data-backup-plan]').click(); await Promise.resolve();
             if (!plan.querySelector('[data-restore-part="saves:1"]').disabled || !$('restoreStart')) throw Error('restore choices');
@@ -68,4 +76,4 @@ class BackupBrowser(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr[-2000:])
         result = re.search(r'<pre id="result">([^<]*)</pre>', run.stdout)
         self.assertIsNotNone(result, run.stderr[-2000:])
-        self.assertEqual(html.unescape(result.group(1)), 'list,verify,plan,verify')
+        self.assertEqual(html.unescape(result.group(1)), 'preview,list,verify,verify,plan,verify')

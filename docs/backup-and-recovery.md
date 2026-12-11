@@ -55,9 +55,11 @@ Private Android data can contain sign-ins and other personal information.
 Keep the folder private. Close games and apps before copying.
 
 **Game saves** and **Steam and desktop settings** are selected by default.
-Select **Include private Android app data** only if you want it. Use **See
-what's included** to preview the selection, then **Back up now**. Backing up
-only reads the headset. The command line also needs an explicit opt-in:
+Select **Include private Android app data** only if you want it. **Estimate
+backup** previews the selection. **Back up now** runs a fresh scan, so files
+removed since the estimate may not appear in the receipt. Check the saved list
+for each game you need. Backing up only reads the headset. The command line
+also needs an explicit opt-in:
 `python3 ui/frame_backup.py backup --include-android`.
 
 Each backup is a folder named after the time it started:
@@ -82,7 +84,9 @@ becomes visible only after the receipt is written.
 1. Expand the dated receipt in **Verify and restore**. **Saved** lists parts
    recorded at copy time, not a guarantee that every game uses those folders.
    **Skipped** explains omissions. **Unknown** means coverage could not be
-   established, for example because files changed or the copy predates receipts.
+   established, for example because a folder was unreadable, a selected category
+   is missing from the receipt or the copy predates receipts. If a path was
+   unreadable, check access on the headset and make a new backup.
    **Nothing saved** is a receipt only, not a restore point.
 2. For a partial copy, keep the files you have. Close busy apps, check missing
    files and back up again. If a game is absent, check where it stores progress.
@@ -93,10 +97,10 @@ becomes visible only after the receipt is written.
    Other intact parts remain available. After a restore, open the game to
    confirm your progress.
 
-On the command line, `backup` exits with status 1 for an empty or partial
-copy. `python3 ui/frame_backup.py verify NAME` exits with status 1 if there
-are no archives or any fail verification. An integrity check can pass for
-the saved parts of a partial copy. Read the receipt as well.
+On the command line, `backup` and `python3 ui/frame_backup.py verify NAME`
+exit with status 1 for empty, partial or unknown coverage. Verification also
+exits with status 1 if an archive fails its integrity check. The intact count
+only covers listed archives. All of them can pass even if a game is missing.
 
 ### What's saved
 

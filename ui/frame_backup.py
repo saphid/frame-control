@@ -28,10 +28,13 @@ import frame_host
 
 REMOTE = Path(__file__).resolve().parent / 'frame_backup_remote.py'
 NAME = re.compile(r'^\d{4}-\d{2}-\d{2}-\d{6}$', re.ASCII)
-ARCHIVE = re.compile(r'^(saves|settings|android)/[A-Za-z0-9._-]{1,200}\.tar\.gz$', re.ASCII)
-PART = re.compile(r'^(saves:(\d{1,10}|linux)|settings:(steam|system)|android:[A-Za-z][\w]*(\.[A-Za-z_][\w]*)+)$', re.ASCII)
+MAX_ARCHIVE_STEM = 200
+ARCHIVE = re.compile(rf'^(saves|settings|android)/[A-Za-z0-9._-]{{1,{MAX_ARCHIVE_STEM}}}\.tar\.gz$', re.ASCII)
+PART = re.compile(r'^(saves:(\d{1,10}|linux)|settings:(steam|system)|'
+                  rf'android:(?=.{{1,{MAX_ARCHIVE_STEM}}}\Z)[A-Za-z]\w*(\.[A-Za-z_]\w*)+)$', re.ASCII)
 DEFAULT_KINDS = ('saves', 'settings')
 KINDS = (*DEFAULT_KINDS, 'android')
+KIND_LABELS = {'saves': 'Game saves', 'settings': 'Settings', 'android': 'Android apps'}
 FORMAT = 1
 # Fixed SteamOS switches only; never execute a command supplied by remote status.
 SELECTORS = ('steamosctl', 'holo-session-select', 'steamos-session-select')
@@ -172,13 +175,19 @@ def _android_file_count(path):
     return count if size else 0
 
 
+def _discovery_issues(plan, kinds):
+    return [issue for issue in plan.get('unknown', []) if issue['id'].partition(':')[0] in kinds]
+
+
 def preview(kinds=DEFAULT_KINDS):
-    """What a backup would hold, before making one."""
+    """Estimate only: a backup scans the selected categories again at copy time."""
     plan = remote_json('plan')
-    for part in plan.get('parts', []):
+    parts = [part for part in plan.get('parts', []) if part['kind'] in kinds]
+    for part in parts:
         part.pop('inventory', None)
     apps, error = _android_apps() if 'android' in kinds else ([], None)
-    return {'build': plan.get('build'), 'version': plan.get('version'), 'parts': plan.get('parts', []),
+    return {'build': plan.get('build'), 'version': plan.get('version'), 'parts': parts,
+            'estimate': True, 'unknown': _discovery_issues(plan, kinds),
             'android': apps, 'android_error': error, 'excluded': plan.get('excluded', []), 'folder': str(backup_root())}
 
 
@@ -201,6 +210,7 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
     parts = [p for p in (raw_parts if isinstance(raw_parts, list) else [])
              if isinstance(p, dict) and p.get('kind') in kinds and p.get('kind') in DEFAULT_KINDS
              and PART.fullmatch(str(p.get('id'))) and p['id'].startswith(p['kind'] + ':')]
+    unknown = _discovery_issues(plan, kinds)
     apps, error = _android_apps() if 'android' in kinds else ([], None)
     root = backup_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -214,15 +224,14 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
         staging.mkdir(mode=0o700)
     except FileExistsError:
         raise BackupError('a backup was started this second already; try again')
-    entries = []
-    skipped, unknown = [], []
+    entries, skipped = [], []
     if error:
         unknown.append({'id': 'android', 'label': 'Android apps', 'reason': error})
     elif 'android' in kinds and not apps:
         unknown.append({'id': 'android', 'label': 'Android apps', 'reason': 'No apps found. Check the headset and retry'})
     for kind in DEFAULT_KINDS:
         if kind in kinds and not any(part['kind'] == kind for part in parts):
-            unknown.append({'id': kind, 'label': 'Game saves' if kind == 'saves' else 'Settings',
+            unknown.append({'id': kind, 'label': KIND_LABELS[kind],
                             'reason': 'No files found in supported folders. Check where your files are saved'})
     total = len(parts) + len(apps) or 1
     try:
@@ -274,7 +283,9 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
             report('Copying ' + app['label'] + ' (Android app data)', 2 + 90 * (len(parts) + j) / total)
             part_id = 'android:' + str(app['package'])
             if not PART.fullmatch(part_id):
-                skipped.append({'id': part_id, 'label': app['label'], 'reason': 'Not a supported Android package name'})
+                reason = ('Package name exceeds the %d-character backup limit' % MAX_ARCHIVE_STEM
+                          if len(str(app['package'])) > MAX_ARCHIVE_STEM else 'Not a supported Android package name')
+                skipped.append({'id': part_id, 'label': app['label'], 'reason': reason})
                 continue
             if app['running']:
                 skipped.append({'id': part_id, 'label': app['label'], 'reason': 'It was open; close it and back up again'})
@@ -309,6 +320,8 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
                     'requested': kinds, 'parts': entries, 'skipped': skipped, 'unknown': unknown,
                     'excluded': plan.get('excluded', [])}
         (staging / 'manifest.json').write_text(json.dumps(manifest, indent=1), encoding='utf-8')
+        if _load_manifest(staging) != manifest:
+            raise BackupError('The saved receipt changed while writing. Check the backup folder and retry')
         os.rename(str(staging), str(final))
     except BaseException:
         shutil.rmtree(str(staging), ignore_errors=True)
@@ -335,6 +348,10 @@ def human(n):
 
 def read_manifest(name):
     path = backup_path(name)
+    return path, _load_manifest(path)
+
+
+def _load_manifest(path):
     try:
         manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
@@ -350,7 +367,7 @@ def read_manifest(name):
                 not ARCHIVE.fullmatch(str(part.get('archive'))) or part['archive'] != archive_name(part['id'])):
             raise BackupError('that backup manifest lists something unexpected')
         seen.add(part['id'])
-    return path, manifest
+    return manifest
 
 
 def _receipt(manifest):
@@ -367,6 +384,16 @@ def _receipt(manifest):
                   and isinstance(manifest.get('unknown'), list) and isinstance(manifest.get('skipped'), list))
     if legacy:
         unknown.append({'label': 'Coverage', 'reason': 'No full receipt. Check the files you need or make a new copy'})
+    else:
+        accounted = {part['kind'] for part in manifest['parts']}
+        accounted.update(row['id'].partition(':')[0] for row in skipped + unknown if isinstance(row.get('id'), str))
+        for kind in KINDS:
+            if kind in requested and kind not in accounted:
+                unknown.append({'id': kind, 'label': KIND_LABELS[kind],
+                                'reason': 'Missing from the receipt. Check another copy or back up again'})
+            elif kind in accounted and kind not in requested:
+                unknown.append({'id': kind, 'label': KIND_LABELS[kind],
+                                'reason': 'Not in the recorded selection. Check the files before restoring'})
     for part in manifest['parts']:
         files = part.get('files')
         count = len(files) if isinstance(files, list) else files
@@ -443,7 +470,10 @@ def verify(name):
     path, manifest = read_manifest(name)
     parts = _verified_parts(path, manifest)
     intact = sum(part['status'] == 'intact' for part in parts)
-    return {'name': name, 'parts': parts, 'intact': intact, **_receipt(manifest)}
+    receipt = _receipt(manifest)
+    if intact != len(parts) and receipt['coverage'] == 'saved':
+        receipt['coverage'] = 'partial'
+    return {'name': name, 'parts': parts, 'intact': intact, **receipt}
 
 
 def restore_plan(name):
@@ -608,7 +638,7 @@ def main():
     print(json.dumps(r, indent=1))
     if cmd == 'backup' and r['coverage'] != 'saved':
         return 1
-    if cmd == 'verify' and (not r['intact'] or r['intact'] != len(r['parts'])):
+    if cmd == 'verify' and r['coverage'] != 'saved':
         return 1
     if cmd == 'restore' and (not r['restored'] or r['skipped']):
         return 1

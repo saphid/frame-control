@@ -888,7 +888,7 @@
       </div>
       <div class="hint"><strong>Backups are not encrypted.</strong> Game folders and private Android data can include sign-ins.
         Keep the folder private. Open Android apps are skipped.</div>
-      <div class="row" style="margin-top:12px"><button class="small" id="backupPreview">See what's included</button>
+      <div class="row" style="margin-top:12px"><button class="small" id="backupPreview">Estimate backup</button>
         <button class="small action" id="backupStart">Back up now</button></div>
       <div class="sub" id="backupProgress" role="status" aria-live="polite"></div>
       <div class="list" id="backupSummary"></div>
@@ -3108,7 +3108,7 @@ function sizeText(n) {
   }
 }
 const backupKinds = () => [...$("backupKinds").querySelectorAll("input:checked")].map(i => i.value);
-let backupSeq = 0, restoreSeq = 0, backupBusy = false;
+let backupSeq = 0, restoreSeq = 0, estimateSeq = 0, backupBusy = false;
 function backupReceipt(receipt) {
   const {saved = [], skipped = [], unknown = []} = receipt;
   const title = {saved: "Copy receipt", partial: "Partial copy", empty: "Nothing saved", unknown: "Coverage unknown"};
@@ -3140,15 +3140,20 @@ function backupPartRow(p, restore) {
   const box = restore ? `<input type="checkbox" data-restore-part="${esc(p.id)}" ${p.status === "ok" ? "checked" : "disabled"} aria-label="Restore ${esc(p.label)}"> ` : "";
   return `<div class="item"><div class="grow"><div class="t">${box}${esc(p.label)}</div><div class="s">${esc(detail)}</div></div></div>`;
 }
-$("backupPreview").onclick = e => act("Check what a backup includes", async () => {
+$("backupPreview").onclick = e => act("Estimate backup", async () => {
+  if (backupBusy) return {message: "Wait for the current job to finish before estimating."};
+  const seq = ++estimateSeq;
   const kinds = backupKinds(), r = await api("/api/backup", {action: "preview", kinds});
+  if (seq !== estimateSeq) return {message: "Estimate expired. Check the new receipt after copying."};
   const rows = r.parts.filter(p => kinds.includes(p.kind)).map(p => backupPartRow(p, false));
   if (kinds.includes("android")) rows.push(...r.android.map(a => `<div class="item"><div class="grow"><div class="t">${esc(a.label)} (Android app data)</div>
-      <div class="s">${a.running ? "Open now: close it or it's skipped" : "Saved while closed"}</div></div></div>`));
+      <div class="s">${a.running ? "Open now: close it or it's skipped" : "Keep this app closed while copying"}</div></div></div>`));
   if (r.android_error && kinds.includes("android")) rows.push(`<div class="sub">Android apps couldn't be listed: ${esc(r.android_error)}</div>`);
-  $("backupSummary").innerHTML = (rows.join("") || '<div class="sub">Nothing to back up for that choice.</div>') +
+  $("backupSummary").innerHTML = `<div class="sub">Estimate only. The backup scans again when it starts. Files can disappear between scans. Check the new receipt for each game before resetting.</div>` +
+    (r.unknown || []).map(item => `<div class="sub">Unknown: ${esc(item.label)} · ${esc(item.path)} — ${esc(item.reason)}</div>`).join("") +
+    (rows.join("") || '<div class="sub">No supported files found for that choice.</div>') +
     `<details><summary>Save and settings exclusions (not filters for private Android data)</summary><ul>${r.excluded.map(x => `<li>${esc(x)}</li>`).join("")}</ul></details>`;
-  return {message: `SteamOS build ${r.build || "unknown"}: ${rows.length} part${rows.length === 1 ? "" : "s"} to back up`};
+  return {message: `Estimate only for SteamOS build ${r.build || "unknown"}. Check the receipt after copying.`};
 }, e.currentTarget);
 // Like runJob, without counting as an install in the header.
 async function backupJob(label, start) {
@@ -3179,16 +3184,19 @@ $("backupStart").onclick = async e => {
   if (!kinds.length) return toast("Choose something to back up", true);
   if (backupBusy) return;
   if (kinds.includes("android") && !confirm("Include private Android app data? This unencrypted copy may contain sign-ins and other personal information. Keep it private.")) return;
+  ++estimateSeq;
+  $("backupPreview").disabled = true;
   backupBusy = true; e.currentTarget.disabled = true;
   $("backupSummary").replaceChildren();
   try {
     const r = await backupJob("Back up the Frame", () => api("/api/backup", {action: "backup", kinds, includePrivateAndroid: kinds.includes("android")}));
     if (r) {
-      $("backupSummary").innerHTML = `<div class="sub">${esc(r.message)}</div>` + backupReceipt(r);
-      $("backupSummary").querySelector("details").open = r.coverage !== "saved";
+      $("backupSummary").innerHTML = `<div class="sub">${esc(r.message)}</div>
+        <div class="sub">This receipt uses the scan at copy time. If anything you expected is missing, check its location and back up again before resetting.</div>` + backupReceipt(r);
+      $("backupSummary").querySelector("details").open = true;
       loadBackups();
     }
-  } finally { backupBusy = false; $("backupStart").disabled = false; $("backupProgress").textContent = ""; }
+  } finally { backupBusy = false; $("backupPreview").disabled = false; $("backupStart").disabled = false; $("backupProgress").textContent = ""; }
 };
 $("backupFolder").onclick = e => act("Open backups folder", () => api("/api/backup", {action: "open"}), e.currentTarget);
 $("backupRefresh").onclick = loadBackups;
@@ -3200,11 +3208,14 @@ $("backupList").onclick = async e => {
     const result = await api("/api/backup", {action: "verify", name});
     if (seq !== restoreSeq) return;
     const intact = result.intact;
-    $("restorePlan").innerHTML = `<h3>${esc(name)} · ${intact} of ${result.parts.length} archives intact</h3>` +
+    const incomplete = result.coverage !== "saved" || intact !== result.parts.length;
+    $("restorePlan").innerHTML = `<h3>${esc(name)} · ${intact} of ${result.parts.length} listed archives intact</h3>` +
+      (incomplete ? `<p class="sub"><strong>Coverage is incomplete or unknown.</strong> Check missing items and make another copy before resetting. You can still recover intact parts.</p>` : "") +
       `<p class="sub">This checks local files only. It does not test recovery or replace missing data.</p>` + backupReceipt(result) +
       result.parts.map(part => `<div class="sub">${esc(part.label)}: ${part.status === "intact" ? "Checksum and contents match" : esc(part.reason || "Unknown")}</div>`).join("") +
       `<div class="row" style="margin-top:12px">${intact ? `<button class="small" data-backup-plan="${esc(name)}">Review restore…</button>` : "Make a new backup or choose another copy."}
        <button class="small" data-backup-open="${esc(name)}">Show files</button></div>`;
+    $("restorePlan").querySelector("details").open = incomplete;
   } catch (err) { if (seq === restoreSeq) failed($("restorePlan"), err); }
 };
 $("restorePlan").onclick = async e => {

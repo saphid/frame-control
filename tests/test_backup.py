@@ -224,6 +224,23 @@ class Remote(unittest.TestCase):
         self.assertEqual(files, [])
         self.assertEqual({s['reason'] for s in skipped}, {'over 2 GiB'})
 
+    def test_discovery_reports_failed_stat_but_not_absent_optional_roots(self):
+        save = '.config/unity3d/Game/progress'
+        blocked = write(self.home, save, b'progress')
+        write(self.home, '.config/unity3d/Game/other', b'other')
+        self.assertFalse(remote.plan().get('unknown'))
+        lstat = Path.lstat
+
+        def fail_one(path):
+            if path == blocked:
+                raise PermissionError('fixture denied')
+            return lstat(path)
+
+        with patch.object(Path, 'lstat', fail_one):
+            plan = remote.plan()
+        self.assertEqual([item['path'] for item in plan.get('unknown', [])], [save])
+        self.assertEqual(plan['parts'][0]['files'], 1)
+
     def test_pack_holds_exactly_the_planned_files(self):
         frame_home(self.home)
         out = io.BytesIO()
@@ -674,7 +691,83 @@ class Local(unittest.TestCase):
         old.pop('requested', None)
         path.write_text(json.dumps(old))
         self.assertEqual(backup.list_backups()['backups'][0]['coverage'], 'unknown')
+        self.assert_verify_warning(result['name'], 'unknown')
         self.assertEqual(backup.restore_plan(result['name'])['parts'][0]['status'], 'ok')
+
+    def assert_verify_warning(self, name, coverage='partial'):
+        with patch.object(sys, 'argv', ['frame_backup.py', 'verify', name]), \
+                patch.object(sys, 'stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(backup.main(), 1)
+        verified = json.loads(output.getvalue())
+        self.assertEqual(verified['coverage'], coverage)
+        self.assertGreater(verified['intact'], 0)
+        self.assertEqual(verified['intact'], len(verified['parts']))
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'Requires Unix directory permissions')
+    def test_discovery_denied_is_durable_and_scoped_to_selected_categories(self):
+        for rel, kind in ((remote.COMPAT, 'saves'), (STEAM + '/userdata', 'settings'),
+                          (USER % 1234 + '/Documents/My Games', 'saves'), (STEAM + '/userdata/555', 'settings')):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as folder, \
+                    patch.dict(os.environ, FRAME_BACKUP_DIR=folder):
+                directory = self.home / rel
+                mode = directory.stat().st_mode
+                directory.chmod(0)
+                try:
+                    result = backup.backup(kinds=[kind])
+                    other = 'settings' if kind == 'saves' else 'saves'
+                    with patch.dict(os.environ, FRAME_BACKUP_DIR=str(Path(folder) / 'other')):
+                        self.assertEqual(backup.backup(kinds=[other])['coverage'], 'saved')
+                finally:
+                    directory.chmod(mode)
+                self.assertEqual(result['coverage'], 'partial')
+                receipt = backup.list_backups()['backups'][0]
+                self.assertEqual(receipt['coverage'], 'partial')
+                self.assertTrue(any(row.get('path', '').startswith(rel) for row in receipt['unknown']), receipt)
+                self.assert_verify_warning(result['name'])
+
+    def test_requested_category_missing_from_receipt_keeps_intact_parts_usable(self):
+        result = backup.backup()
+        path = Path(result['path']) / 'manifest.json'
+        data = json.loads(path.read_text())
+        data['parts'] = [part for part in data['parts'] if part['kind'] != 'saves']
+        path.write_text(json.dumps(data))
+        receipt = backup.list_backups()['backups'][0]
+        self.assertEqual(receipt['coverage'], 'partial')
+        self.assertIn('saves', [row['id'] for row in receipt['unknown']])
+        self.assert_verify_warning(result['name'])
+        self.reset()
+        restored = backup.restore(result['name'], ['settings:system', 'saves:linux'], confirmed=True)
+        self.assertEqual([row['id'] for row in restored['restored']], ['settings:system'])
+        self.assertEqual((self.home / '.config/kdeglobals').read_bytes(), b'[General]')
+        self.assertFalse((self.home / '.config/unity3d').exists())
+
+    def test_android_archive_name_boundary_preserves_unrelated_saves(self):
+        limit = 'org.' + 'a' * 196
+        over = limit + 'a'
+        for package in (limit, over):
+            write(self.home, 'private/' + package + '/progress', b'progress')
+        with patch.object(android, 'list_apps', return_value=[{'package': limit}, {'package': over}]), \
+                patch.object(android, 'backup_data', side_effect=self.android_backup) as copy:
+            result = backup.backup(kinds=['saves', 'android'])
+        self.assertNotIn('error', backup.list_backups()['backups'][0])
+        self.assertEqual([call.args[0] for call in copy.call_args_list], [limit])
+        self.assertEqual(result['skipped'][0]['id'], 'android:' + over)
+        self.assert_verify_warning(result['name'])
+        self.reset()
+        with patch.object(android, 'list_apps', return_value=[]):
+            restored = backup.restore(result['name'], ['saves:linux'], confirmed=True)
+        self.assertEqual(restored['restored'][0]['written'], 1)
+        self.assertEqual((self.home / '.config/unity3d/Company/LinuxGame/prefs').read_bytes(), b'prefs')
+
+    def test_unreadable_staged_manifest_is_never_promoted(self):
+        write_text = Path.write_text
+
+        def corrupt(path, text, **kwargs):
+            return write_text(path, '{' if path.name == 'manifest.json' else text, **kwargs)
+
+        with patch.object(Path, 'write_text', corrupt), self.assertRaises(backup.BackupError):
+            backup.backup(kinds=['saves'])
+        self.assertEqual(list(self.store.iterdir()), [])
 
     def test_backup_writes_a_manifest_with_checksums(self):
         result = self.make()
