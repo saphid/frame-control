@@ -210,11 +210,13 @@ class Adapters(Base):
     def test_discord_maps_kinds_and_returns_names_for_the_guard(self):
         discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'upload stalls on 0.4.0 windows', ''),
                                             ('feature', 'Battery alerts', 'battery alert pls', 'battery_alerts'),
-                                            ('other', 'hello', 'hi all', '')])
+                                            ('other', 'hello', 'hi all', ''),
+                                            ('feature', 'Battery alerts again', 'still want it', 'battery_alerts')])
         obs, names = src.collect_discord(self.cfg['discord_db'])
-        self.assertEqual([o['kind'] for o in obs], ['bug', 'idea', 'noise'])
+        self.assertEqual([o['kind'] for o in obs], ['bug', 'noise', 'idea'])
         self.assertEqual((obs[0]['app_version'], obs[0]['platform']), ('0.4.0', 'Windows'))
-        self.assertEqual(obs[1]['dedupe_key'], 'idea:battery_alerts')
+        self.assertEqual((obs[2]['dedupe_key'], obs[2]['reporters']), ('idea:battery_alerts', 1),
+                         'two messages from one member are one reporter')
         self.assertEqual(set(names), set(NAMES))
 
     def test_x_reads_a_fixed_query_and_counts_distinct_posters(self):

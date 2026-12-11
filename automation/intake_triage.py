@@ -348,13 +348,14 @@ class Triage:
         """Open issues (as #N) and open private-source cases (as their id), ranked by overlap."""
         want = terms(f"{case['title']} {case['text'][:2000]}")
         own = case['extra'].get('number')
-        pool = [(f"#{i['number']}", f"{i['title']} [{', '.join(i['labels'])}]") for i in self.issues
-                if i['number'] != own]
-        pool += [(c['id'], f"{c['kind']}: {c['summary'] or c['title']}") for c in self.store.cases(
-            "parent='' AND id<>? AND privacy='private' AND issue IS NULL AND status IN "
-            "('needs-info','actionable','pm-review','held')", (case['id'],))]
-        ranked = sorted(pool, key=lambda p: -len(want & terms(p[1])))
-        return [p for p in ranked if want & terms(p[1])][:limit]
+        # (ref, what the judge sees, what the ranking reads)
+        pool = [(f"#{i['number']}", f"{i['title']} [{', '.join(i['labels'])}]",
+                 f"{i['title']} {(i.get('body') or '')[:1500]}") for i in self.issues if i['number'] != own]
+        pool += [(c['id'], f"{c['kind']}: {c['summary'] or c['title']}", f"{c['summary']} {c['title']}")
+                 for c in self.store.cases("parent='' AND id<>? AND privacy='private' AND issue IS NULL AND status IN "
+                                           "('needs-info','actionable','pm-review','held')", (case['id'],))]
+        ranked = sorted(pool, key=lambda p: -len(want & terms(p[2])))
+        return [p[:2] for p in ranked if want & terms(p[2])][:limit]
 
     def model_decision(self, case):
         version = case['app_version']

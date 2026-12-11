@@ -162,10 +162,16 @@ def collect_discord(path=DISCORD_DB):
     db = _ro(path)
     try:
         names = [r['name'] for r in db.execute('SELECT name FROM names')]
-        out = []
+        out, ideas = [], {}
         for it in db.execute('SELECT * FROM items WHERE kind IS NOT NULL ORDER BY first_sort'):
             kind = DISCORD_KINDS.get(it['kind'], 'question')
             cluster = it['cluster_key'] or ''
+            if kind == 'idea' and cluster:
+                # One case per want cluster; reporters are distinct members, not messages.
+                c = ideas.setdefault(cluster, {'items': [], 'senders': set()})
+                c['items'].append(it)
+                c['senders'].add(it['sender'])
+                continue
             out.append({
                 'source': 'discord', 'source_id': it['id'], 'privacy': 'private', 'kind': kind,
                 'title': it['summary'] or '', 'text': _cut('\n'.join(filter(None, (it['need'], it['text'])))),
@@ -175,6 +181,16 @@ def collect_discord(path=DISCORD_DB):
                 'extra': {'answered': bool(it['answered']), 'coverage': it['coverage'] or '',
                           'cluster': it['cluster_title'] or cluster, 'reply': '',
                           'reply_drafted_by': 'frame-discord-monitor' if kind in ('bug', 'question') else ''}})
+        for cluster, c in sorted(ideas.items()):
+            first = c['items'][0]
+            out.append({
+                'source': 'discord', 'source_id': 'cluster:' + cluster, 'privacy': 'private', 'kind': 'idea',
+                'title': first['cluster_title'] or cluster.replace('_', ' '),
+                'text': _cut('\n'.join(f"{i['need'] or i['summary']}\n{i['text']}" for i in c['items'])),
+                'app_version': '', 'platform': '', 'dedupe_key': 'idea:' + cluster,
+                'reporters': len(c['senders']), 'links': [],
+                'extra': {'coverage': first['coverage'] or '', 'cluster': first['cluster_title'] or cluster,
+                          'reply': '', 'hash_parts': [len(c['senders'])]}})
         return out, names
     finally:
         db.close()
