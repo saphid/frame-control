@@ -54,7 +54,7 @@ STEPS = ["cleanup: leftovers from earlier runs", "devkit service: properties.jso
 def run_smoke(args, before):
     mode = os.environ.get("FAKE_SMOKE", "pass")
     headset = Path(os.environ["FAKESSH_DIR"]) / "headset"
-    (headset / "smoke-started").write_text(mode)
+    (headset / "smoke-started").write_text(f"{mode} {os.getpid()}")
     if mode == "hang":
         time.sleep(600)
     if mode == "error":
@@ -803,6 +803,34 @@ class ReleaseQualifier(unittest.TestCase):
             signal.signal(signal.SIGINT, previous)
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         self.assertEqual(record.read_text(), before)
+
+    def test_stop_with_stdout_gone_still_stops_the_smoke_and_frees_the_lock(self):
+        # ^C on `qualifier | tee log`: the pipe's reader is gone, so every write
+        # fails; the stop must still reach the smoke and free its lock.
+        self.extra_env = {"FAKE_SMOKE": "hang"}
+        child = subprocess.Popen(self.command(), env=self.environment(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        deadline = time.monotonic() + 60
+        while not self.smoke_started() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        smoke_pid = int((self.headset / "smoke-started").read_text().split()[1])
+        child.stdout.close()   # the reader goes away
+        child.send_signal(signal.SIGINT)
+        _, errors = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 130, errors)
+        self.assertNotIn("Traceback", errors)
+        self.assertFalse(self.lock.exists())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(smoke_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(smoke_pid, 0)
+        self.assertEqual(self.statuses(), [])
 
     def test_signal_handler_raises_only_once(self):
         qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")

@@ -99,8 +99,30 @@ class GhError(RuntimeError):
     """A gh call failed; the qualifier counts it as a GitHub read error."""
 
 
+def say(text):
+    """Write to stdout; if it is gone (a closed pipe, a hung-up terminal), carry on.
+
+    A failed write must never cut short the stop path (the smoke's SIGINT, the
+    release of its lock), and Python's flush at exit must not fail either, so
+    stdout is then pointed at /dev/null for the rest of the run.
+    """
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError):
+            pass
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
 def log(message):
-    print(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + message, flush=True)
+    say(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + message)
 
 
 def tail(text, lines=1):
@@ -575,7 +597,7 @@ class Qualifier:
             code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
         output = (out / "smoke.out").read_text(errors="replace")
         errors = (out / "smoke.err").read_text(errors="replace")
-        print(output + errors, flush=True)
+        say(output + errors)
         if "could not release owned Frame lock" in errors:
             if self.recovered:
                 # The lock is free again, but the smoke's result says it was not
@@ -705,7 +727,7 @@ class Qualifier:
     def gates(self, tag, sha, smoke, work):
         result = run([sys.executable, work / "scripts" / "verify-release-gates.py", tag, smoke],
                      timeout=900, env=self.env())
-        print(result.stdout + result.stderr, flush=True)
+        say(result.stdout + result.stderr)
         if result.returncode:
             self.transient(sha, "release gates", result.stderr)
             raise failure(tail(result.stderr) or "release gates failed")
@@ -715,7 +737,7 @@ class Qualifier:
         env = self.env(FRAME_SMOKE_RESULT=str(smoke), RELEASE_ASSET_AUDIT=str(audit))
         result = run(["sh", work / "scripts" / "publish-release.sh", "--dry-run", tag],
                      timeout=900, env=env)
-        print(result.stdout + result.stderr, flush=True)
+        say(result.stdout + result.stderr)
         (self.run_dir(sha) / "publish-dry-run.log").write_text(result.stdout + result.stderr)
         if result.returncode == 0 and release.get("draft"):
             return "publisher dry run passed"
