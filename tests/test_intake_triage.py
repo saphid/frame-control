@@ -185,6 +185,75 @@ class Base(unittest.TestCase):
         return next(c for c in self.store.cases() if fragment.lower() in c['title'].lower())
 
 
+class ModelHub(Base):
+    def judge(self, opener, **overrides):
+        cfg = {**self.cfg, **overrides}
+        return tri.Judge(cfg['model'], cfg['effort'], cfg['model_url'], cfg['model_key_file'], opener=opener)
+
+    def response(self):
+        answer = {'kind': 'bug', 'in_scope': True, 'already_fixed': 'not-fixed', 'fixed_by': [],
+                  'duplicate_of': '', 'evidence': 'sufficient', 'severity': 'medium', 'area': 'ui',
+                  'title': 'Transfers stop', 'summary': 'Transfers fail after a network stall.',
+                  'repro': ['Start a transfer', 'Interrupt the connection'], 'draft': ''}
+        return {'model': 'gpt-6.3-astra', 'reasoning': {'effort': 'high'}, 'status': 'completed',
+                'output': [{'type': 'reasoning'},
+                           {'type': 'message', 'role': 'assistant', 'status': 'completed', 'phase': 'final_answer',
+                            'content': [{'type': 'output_text', 'text': json.dumps(answer)}]}]}
+
+    def test_astra_high_accepts_one_structured_answer_after_reasoning(self):
+        def respond(body):
+            self.assertEqual(body['model'], 'gpt-6.3-astra')
+            self.assertEqual(body['reasoning'], {'effort': 'high'})
+            self.assertIs(body['store'], False)
+            self.assertEqual(body['text']['format'], {'name': 'case_triage', 'type': 'json_schema',
+                                                     'strict': True, 'schema': tri.judge_schema([], [])})
+            return self.response()
+
+        answer = self.judge(respond)(tri.INSTRUCTIONS, {}, tri.judge_schema([], []), 'case_triage')
+        self.assertEqual(tri.validate_judgement(answer, [], [])['title'], 'Transfers stop')
+
+    def test_config_cannot_switch_model_or_effort(self):
+        for override in ({'model': 'other-model'}, {'effort': 'low'}):
+            with self.subTest(override=override), self.assertRaises(tri.ModelError):
+                self.judge(self.fail, **override)
+
+    def test_rejects_unverified_or_ambiguous_answers(self):
+        response = self.response()
+        message = response['output'][-1]
+        for change in ({'model': 'other-model'}, {'model': None}, {'reasoning': {'effort': 'low'}},
+                       {'reasoning': None}, {'reasoning': {}}, {'reasoning': 'high'}, {'status': 'incomplete'},
+                       {'output': [message, message]}, {'output': [{**message, 'status': 'incomplete'}]},
+                       {'output': [{**message, 'phase': 'commentary'}]},
+                       {'output': [{**message, 'content': [{'type': 'refusal'}] + message['content']}]}):
+            with self.subTest(change=change), self.assertRaises(tri.ModelError):
+                judge = self.judge(lambda body: {**response, **change}, model='gpt-6.3-astra')
+                judge(tri.INSTRUCTIONS, {}, tri.judge_schema([], []), 'case_triage')
+
+    def test_missing_or_non_string_output_text_is_a_model_error(self):
+        for fields in ({}, {'text': None}, {'text': 42}, {'text': True}, {'text': {}}, {'text': []}):
+            response = self.response()
+            response['output'][-1]['content'] = [{'type': 'output_text', **fields}]
+            with self.subTest(fields=fields), self.assertRaises(tri.ModelError):
+                self.judge(lambda body: response)(tri.INSTRUCTIONS, {}, tri.judge_schema([], []), 'case_triage')
+
+    def test_wrong_effort_cannot_publish_and_only_the_hold_notifies_once(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'Connection interrupted', '0.5.0')])
+        github = FakeGitHub()
+        judge = self.judge(lambda body: {**self.response(), 'reasoning': {'effort': SECRET_LINE}},
+                           model='gpt-6.3-astra')
+        self.run_triage(github, judge)
+        self.sent.clear()
+        self.run_triage(github, judge)
+        self.assertEqual(self.sent, [])
+        self.run_triage(github, judge)
+        self.run_triage(github, judge)
+        self.assertEqual(github.writes, [])
+        self.assertEqual(self.by_title('TransferError')['status'], 'held')
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('triage model failed 3 times', self.sent[0])
+        self.assertNotIn(SECRET_LINE, self.sent[0])
+
+
 # --------------------------------------------------------------- adapters
 class Adapters(Base):
     def test_intake_is_read_only_and_groups_by_fingerprint(self):

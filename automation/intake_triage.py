@@ -4,7 +4,7 @@
 Runs on lxso2 from a user timer (automation/systemd/frame-intake-triage.timer). Code decides
 everything a rule can: collection, exact dedupe, version and platform extraction, the
 candidate fixes for the "already fixed?" check, routing of PRs, the privacy guard, the
-issue cap and every GitHub write. Claude Opus 5.5 is called only for the judgement on a
+issue cap and every GitHub write. Codex Astra 6.3 is called only for the judgement on a
 case: kind, scope, duplicate, already fixed, evidence, severity, area and a PII-free
 summary. Its answer is validated against the candidates code gave it.
 
@@ -46,7 +46,7 @@ DEFAULTS = {
     'max_new_issues': 5,       # more planned new issues than this in one run: open none, ask the PM
     'max_judge_calls': 30,     # per run; the rest wait for the next run
     'idea_min_reporters': 2,   # private-source ideas need this many distinct reporters for an issue
-    'model': 'claude-opus-5-5',
+    'model': 'gpt-6.3-astra',
     'effort': 'high',
     'model_url': 'https://lxso2.tail4e5636.ts.net:8443/v1/responses',
     'model_key_file': '~/.config/cliproxyapi/local/client-key',
@@ -155,6 +155,8 @@ class Judge:
     and X monitors use). The key is read in process and never logged."""
 
     def __init__(self, model, effort, url, key_file, timeout=600, opener=None):
+        if model != DEFAULTS['model'] or effort != DEFAULTS['effort']:
+            raise ModelError('triage requires gpt-6.3-astra with high reasoning effort')
         parts = urlsplit(url)
         if parts.scheme != 'https' or parts.path != '/v1/responses':
             raise ModelError('model URL must be an HTTPS /v1/responses endpoint')
@@ -188,12 +190,25 @@ class Judge:
             raise ModelError('model response not completed')
         if result.get('model') != self.model:
             raise ModelError('model response came from a different model')
-        texts = [c.get('text') for o in result.get('output') or [] if isinstance(o, dict) and o.get('type') == 'message'
-                 for c in o.get('content') or [] if isinstance(c, dict) and c.get('type') == 'output_text']
-        if len(texts) != 1:
+        reasoning = result.get('reasoning')
+        if not isinstance(reasoning, dict) or reasoning.get('effort') != self.effort:
+            raise ModelError('model response did not confirm the requested reasoning effort')
+        output = result.get('output')
+        if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
+            raise ModelError('malformed model output')
+        messages = [item for item in output if item.get('type') != 'reasoning']
+        if len(messages) != 1:
+            raise ModelError('model returned no single message')
+        message = messages[0]
+        if (message.get('type') != 'message' or message.get('role') != 'assistant'
+                or message.get('status') != 'completed' or message.get('phase', 'final_answer') != 'final_answer'):
+            raise ModelError('model returned no completed assistant answer')
+        content = message.get('content')
+        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or content[0].get('type') != 'output_text'):
             raise ModelError('model returned no single JSON answer')
         try:
-            return json.loads(texts[0])
+            return json.loads(content[0].get('text'))
         except (TypeError, ValueError):
             raise ModelError('model answer is not JSON') from None
 
