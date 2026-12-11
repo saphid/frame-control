@@ -399,6 +399,7 @@ class _CancelHandle:
         self._event = event
         self._lock = lock
         self._hooks = []
+        self._publishing = False
 
     def is_set(self):
         return self._event.is_set()
@@ -406,6 +407,11 @@ class _CancelHandle:
     def check(self):
         if self._event.is_set():
             raise JobCancelled()
+
+    def begin_publication(self):
+        with self._lock:
+            self.check()
+            self._publishing = True
 
     def on_cancel(self, fn):
         """Register fn() to run when cancelled, or right away if already cancelled."""
@@ -431,6 +437,8 @@ class _CancelHandle:
 
     def trigger_locked(self):
         """Mark cancelled and pop cleanup hooks while self._lock is held."""
+        if self._publishing:
+            raise Failure("The Frame is finishing the copy. It can no longer be cancelled.", 409)
         self._event.set()
         hooks = list(self._hooks)
         self._hooks.clear()
@@ -544,10 +552,10 @@ def cancel_job(body):
             if entry.get("cancelled"):
                 return {"message": entry.get("message") or f"Cancelled {entry['label']}", "cancelled": True}
             raise Failure("this job has already finished", 409)
-        entry["cancelling"] = True
         handle = entry.get("_cancel")
         if handle:
             hooks = handle.trigger_locked()
+        entry["cancelling"] = True
         label = entry["label"]
     if hooks:
         _CancelHandle.run_hooks(hooks)
@@ -727,7 +735,7 @@ def _run_retryable_ssh(command, **kwargs):
     return fh.run_ssh(command(), **kwargs)
 
 
-def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False):
+def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None):
     # Long-lived helper delivery/cleanup owns an immutable command prefix. It
     # must not reconnect through the currently selected headset after a switch.
     fh = _get("frame_host")
@@ -743,6 +751,8 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False):
         feed = {"input": stdin} if stdin is not None else {"stdin": sub.DEVNULL}
         run = dict(capture_output=True, **feed, text=text, encoding="utf-8" if text else None,
                    errors="replace" if text else None, timeout=timeout)
+        if before_send:
+            before_send()
         if retry and route is None:
             r = _get("_run_retryable_ssh")(lambda: [*_get("SSH"), _get("FRAME"), remote], **run)
         else:
@@ -1055,7 +1065,8 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
             f"test -f {remote_part_q} && ! test -L {remote_part_q} "
             f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
-            f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60)
+            f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60,
+            before_send=cancel.begin_publication if cancel else None)
     except BaseException:
         _get("_cleanup_remote_part")(remote_part_q)
         raise

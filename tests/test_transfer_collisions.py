@@ -83,6 +83,54 @@ class TransferCollisions(unittest.TestCase):
             self.skipTest('rsync lacks progress2')
         self.check_sends()
 
+    def test_cancel_while_reconnecting_before_publication(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                ready, resume = threading.Event(), threading.Event()
+
+                def reconnect():
+                    if list(self.downloads.glob('*.part')):
+                        ready.set()
+                        self.assertTrue(resume.wait(5))
+
+                with patch.object(server, 'ensure_master', side_effect=reconnect):
+                    job = server.transfer_local({'action': 'copy-local', 'path': str(self.sources[0]),
+                                                 'replace': replace})['job']
+                    try:
+                        self.assertTrue(ready.wait(5))
+                        self.assertTrue(server.cancel_job({'job': job})['cancelled'])
+                    finally:
+                        resume.set()
+                    result = _wait_job(job)
+                self.assertTrue(result.get('cancelled'), result)
+                self.assertEqual(self.original.read_bytes(), b'original')
+                self.assertEqual(list(self.downloads.iterdir()), [self.original])
+
+    def test_cancel_cannot_be_accepted_after_publication_starts(self):
+        ready, resume = threading.Event(), threading.Event()
+        run = server.frame_host.run_ssh
+
+        def dispatch(argv, **kwargs):
+            if 'python3 -c' in argv[-1]:
+                ready.set()
+                self.assertTrue(resume.wait(5))
+            return run(argv, **kwargs)
+
+        with patch.object(server.frame_host, 'run_ssh', dispatch):
+            job = server.transfer_local({'action': 'copy-local', 'path': str(self.sources[0])})['job']
+            try:
+                self.assertTrue(ready.wait(5))
+                with self.assertRaises(server.Failure) as denied:
+                    server.cancel_job({'job': job})
+                self.assertEqual(denied.exception.status, 409)
+                self.assertFalse(server.job_status('id=' + job).get('cancelling'))
+            finally:
+                resume.set()
+                result = _wait_job(job)
+        self.assertFalse(result.get('cancelled'))
+        self.assertEqual(result['message'], "Sent to ~/Downloads/a film's $cut (1).bin")
+        self.assertEqual(self.original.read_bytes(), b'original')
+
     def test_browser_requires_explicit_replace_and_reports_saved_name(self):
         def upload(mode):
             headers = {'X-Filename': quote(self.name), 'Content-Length': '7', 'X-Mode': mode}
