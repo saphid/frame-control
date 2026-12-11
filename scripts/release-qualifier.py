@@ -184,17 +184,20 @@ class Qualifier:
         self.args = args
         self.state = Path(args.state_dir)
         self.child = None
-        self.stopping = False   # a stop signal arrived while the smoke ran
+        self.stopping = 0   # the stop signal that arrived while the smoke ran
+        self.stop_logged = False
         self.interrupted = False   # the smoke was sent its one SIGINT
         self.token = None   # the smoke's lock owner token, seen in its own ssh calls
-        self.recovering = False   # releasing a lock the smoke left; signals wait
+        self.in_smoke = False   # from starting the smoke to releasing a lock it left; signals wait
         self.recovered = False   # the qualifier released a lock the smoke left
 
     def on_signal(self, signum, _frame):
-        if self.recovering or (self.child is not None and self.child.poll() is None):
-            if not self.stopping:
-                log(f"signal {signum}: the smoke will be asked to stop once that cannot strand its lock")
-                self.stopping = True
+        # No I/O here. A signal that arrives while the main code is writing to
+        # stdout runs this handler inside that write; writing again from here
+        # raises "reentrant call inside BufferedWriter", which could abort the
+        # release of a lock the smoke left. run_smoke logs the signal instead.
+        if self.in_smoke:
+            self.stopping = self.stopping or signum
             return
         raise Interrupted(f"signal {signum}")
 
@@ -251,7 +254,6 @@ class Qualifier:
         self.lock_calls(out)
         if not self.token:
             return "none"
-        self.recovering = True
         try:
             owner = self.ssh(f"cat {LOCK}/owner 2>/dev/null").stdout.strip()
             if owner != self.token:
@@ -264,8 +266,6 @@ class Qualifier:
             return "released" if result.returncode == 0 else "failed"
         except subprocess.TimeoutExpired:
             return "failed"
-        finally:
-            self.recovering = False
 
     def transient(self, sha, step, text, always=False):
         """Raise for a GitHub read error: retry next run, or fail after TRANSIENT_LIMIT runs.
@@ -457,7 +457,15 @@ class Qualifier:
                        PATH=str(tap) + os.pathsep + os.environ.get("PATH", ""),
                        FRAME_QUALIFIER_SSH=shutil.which("ssh") or "ssh",
                        FRAME_QUALIFIER_SSH_LOG=str(out / "ssh-calls.log"))
-        code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
+        # A stop signal from here until a lock the smoke left is released only
+        # sets self.stopping, so it cannot cut that release short.
+        self.in_smoke = True
+        try:
+            code = self.run_smoke(["sh", str(work / "scripts" / "frame-smoke.sh")], env, out, work)
+        finally:
+            self.in_smoke = False
+        if self.stopping:
+            raise Interrupted(f"stop signal {self.stopping} received during the smoke")
         output = (out / "smoke.out").read_text(errors="replace")
         errors = (out / "smoke.err").read_text(errors="replace")
         print(output + errors, flush=True)
@@ -503,6 +511,9 @@ class Qualifier:
                         self.child.wait()
                         killed = True
                         break
+                    if self.stopping and not self.stop_logged:
+                        log(f"signal {self.stopping}: the smoke will be asked to stop once that cannot strand its lock")
+                        self.stop_logged = True
                     if ((timed_out or self.stopping) and not self.interrupted
                             and self.interruptible(out, self.lock_calls(out))):
                         log("asking the smoke to stop and release the headset lock")
@@ -519,7 +530,7 @@ class Qualifier:
         if self.stopping:
             if released == "failed":
                 log(f"the smoke's headset lock {LOCK} is still held and could not be released")
-            raise Interrupted("stop signal received during the smoke")
+            raise Interrupted(f"stop signal {self.stopping} received during the smoke")
         if released == "failed":
             raise failure(f"smoke left its headset lock {LOCK} and it could not be released")
         if killed:

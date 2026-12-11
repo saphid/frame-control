@@ -10,8 +10,10 @@ canned result, chosen with FAKE_SMOKE. Its installer audit copies a prepared
 report, since tests/test_audit_release_assets.py covers the real audit.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -20,6 +22,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_publish_release import asset_audit, draft
 
@@ -116,6 +119,26 @@ SIGNED_IN = ("[2026-12-11 11:43:33] [Logged On, 4, 407] [U:1:42] RecvMsgClientLo
 SIGNED_OUT = ("[2026-12-09 10:00:00] [Logged On, 4, 407] [U:1:42] RecvMsgClientLogOnResponse()\n"
               "[2026-12-10 15:36:34] [Logged Off, 4, 0] [U:1:42] ConnectionDisconnected('Disconnected "
               "By Remote Host') : 'Access Denied'\n")
+SIGNAL_AT_RELEASE = r'''"""Run the qualifier with one SIGTERM at the start of release_stranded."""
+import os, runpy, signal, sys
+qualifier = sys.argv.pop(1)
+module = runpy.run_path(qualifier, run_name="release_qualifier")
+original = module["Qualifier"].release_stranded
+
+
+def release_stranded(self, *args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return original(self, *args, **kwargs)
+
+
+module["Qualifier"].release_stranded = release_stranded
+try:
+    sys.exit(module["Qualifier"](module["parse_args"](sys.argv[1:])).main())
+except module["Interrupted"] as stop:
+    module["log"](f"stopped: {stop}; no status posted")
+    sys.exit(130)
+'''
+
 STANDBY = {"activity": 3, "proximity": [2.3125], "battery": [88]}
 
 
@@ -520,6 +543,55 @@ class ReleaseQualifier(unittest.TestCase):
         output, _ = child.communicate(timeout=60)
         self.assertEqual(child.returncode, 130, "".join(seen) + output)
         self.assertFalse(self.lock.exists(), output)
+        self.assertEqual(self.statuses(), [])
+
+    def test_stop_signal_during_a_stdout_write_does_not_break_the_write(self):
+        # The race from CI, forced: the signal arrives inside a write to the real
+        # buffered stdout, so its handler runs while that buffer's lock is held.
+        # A handler that writes there raises "reentrant call inside BufferedWriter".
+        qualifier_module = runpy.run_path(str(QUALIFIER), run_name="release_qualifier")
+        q = qualifier_module["Qualifier"](qualifier_module["parse_args"](["--state-dir", str(self.state)]))
+
+        class SignalDuringWrite(io.RawIOBase):
+            sent = False
+            written = b""
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                if not self.sent:
+                    self.sent = True
+                    os.kill(os.getpid(), signal.SIGTERM)   # handled before this write returns
+                self.written += bytes(data)
+                return len(data)
+
+        raw = SignalDuringWrite()
+        stdout = io.TextIOWrapper(io.BufferedWriter(raw), write_through=True)
+        q.in_smoke = True   # the smoke runs, or a lock it left is being released
+        previous = signal.signal(signal.SIGTERM, q.on_signal)
+        try:
+            with mock.patch.object(sys, "stdout", stdout):
+                qualifier_module["log"]("the smoke left its own headset lock; releasing it")
+                stdout.flush()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertTrue(raw.sent)
+        self.assertEqual(q.stopping, signal.SIGTERM)
+        self.assertIn(b"releasing it", raw.written)
+
+    def test_stop_signal_after_the_smoke_exits_still_releases_its_lock(self):
+        # The smoke has exited holding its lock; the signal lands as the qualifier
+        # starts to release it, after self.child is reset.
+        wrapper = self.dir / "signal_at_release.py"
+        wrapper.write_text(SIGNAL_AT_RELEASE)
+        self.extra_env = {"FAKE_SMOKE": "strand"}
+        command = [sys.executable, str(wrapper), str(QUALIFIER)] + self.command()[2:]
+        result = subprocess.run(command, env=self.environment(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertIn("the smoke left its own headset lock", result.stdout)
+        self.assertIn("stop signal 15 received during the smoke", result.stdout)
+        self.assertFalse(self.lock.exists(), result.stdout)
         self.assertEqual(self.statuses(), [])
 
     def test_smoke_killed_after_the_grace_still_has_its_lock_released(self):
