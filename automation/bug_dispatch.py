@@ -63,10 +63,17 @@ def load_key(path):
     return key
 
 
+def hmac_key_block(key):
+    # HMAC-SHA256 hashes keys over 64 bytes and zero-pads shorter ones, so keys that differ
+    # only that way sign identically.
+    return (hashlib.sha256(key).digest() if len(key) > 64 else key).ljust(64, b'\0')
+
+
 def load_fallback_key(path, primary_key):
-    # Compare bytes, not paths: a copied or hard-linked primary key must not sign fallback wakes.
+    # Compare what HMAC signs with, not paths: a copied, hard-linked or HMAC-equivalent
+    # primary key must not sign fallback wakes.
     key = load_key(path)
-    if hmac.compare_digest(key, primary_key):
+    if hmac.compare_digest(hmac_key_block(key), hmac_key_block(primary_key)):
         raise ValueError('fallback must have its own key')
     return key
 
@@ -152,6 +159,11 @@ def main():
     os.umask(0o077)
     try:
         config = load_config(args.config)
+        # Bad keys refuse before the lock, checkout or database is touched.
+        key = load_key(config['key_file'])
+        fallback = None
+        if 'fallback_webhook_url' in config:
+            fallback = (config['fallback_webhook_url'], load_fallback_key(config['fallback_key_file'], key))
         # The lock covers checkout checks, claim, journal and the entire bounded network request.
         with open(config['lock'], 'a') as lock:
             try:
@@ -160,10 +172,6 @@ def main():
                 return
             verify_checkout(config['checkout'])
             queue = Queue(config['database'])
-            key = load_key(config['key_file'])
-            fallback = None
-            if 'fallback_webhook_url' in config:
-                fallback = (config['fallback_webhook_url'], load_fallback_key(config['fallback_key_file'], key))
             dispatch(queue, config['webhook_url'], key, fallback=fallback)
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
         # URLs, credentials, reports, and exception strings must never enter journal logs.

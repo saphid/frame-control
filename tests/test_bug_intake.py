@@ -603,10 +603,34 @@ class Intake(unittest.TestCase):
         own.write_bytes(b'g'*32)
         with mock.patch.object(dispatcher, 'private_file', side_effect=lambda p: Path(p)):
             key = dispatcher.load_key(primary)
-            for same in (primary, copy):
+            padded, hashed = Path(self.tmp.name) / 'padded.key', Path(self.tmp.name) / 'hashed.key'
+            padded.write_bytes(self.key + b'\0')
+            hashed.write_bytes(hashlib.sha256(b'q'*80).digest())
+            for same in (primary, copy, padded):
                 with self.assertRaisesRegex(ValueError, 'own key'):
                     dispatcher.load_fallback_key(same, key)
+            with self.assertRaisesRegex(ValueError, 'own key'):
+                dispatcher.load_fallback_key(hashed, b'q'*80)
             self.assertEqual(dispatcher.load_fallback_key(own, key), b'g'*32)
+
+    @unittest.skipUnless(hasattr(__import__('os'), 'getuid'), 'POSIX dispatcher')
+    def test_bad_fallback_key_refuses_before_lock_or_database(self):
+        from unittest import mock
+        root = Path(self.tmp.name)
+        (root / 'key').write_bytes(self.key)
+        (root / 'key').chmod(0o600)
+        config = {'repository': m.REPO, 'checkout': str(root), 'database': str(root / 'fresh.db'),
+                  'lock': str(root / 'dispatch.lock'), 'webhook_url': 'https://example.invalid/hook',
+                  'key_file': str(root / 'key'), 'fallback_webhook_url': 'https://example.invalid/fallback',
+                  'fallback_key_file': str(root / 'key')}
+        (root / 'dispatch.json').write_text(json.dumps(config), encoding='utf-8')
+        (root / 'dispatch.json').chmod(0o600)
+        with mock.patch.object(sys, 'argv', ['bug_dispatch.py', '--config', str(root / 'dispatch.json')]):
+            with self.assertRaises(SystemExit) as stop:
+                dispatcher.main()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertFalse((root / 'dispatch.lock').exists())
+        self.assertFalse((root / 'fresh.db').exists())
 
     def test_route_cli_rejects_unknown_route(self):
         self.send(self.body())
