@@ -764,30 +764,35 @@ class ShepherdTest(unittest.TestCase):
         finally:
             self.sh.gh_json = real
 
-    def test_reply_drafts_never_name_people(self):  # PM: Alex's no-names rule
+    def test_reply_drafts_are_kept_byte_for_byte_and_names_are_flagged(self):  # PM: no-names rule; reviews: never rewrite
+        draft = "Thank you for this, @someone-else. Someone-Else did careful work; cc @other-dev. Keep `@property`."
         self.outside_pr(1010, SHA_A, GREEN)
-        self.run_triage(1010, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"],
-                        replyDraft="Thank you for this, @someone-else. someone-else did careful work; cc @other-dev. Keep `@property`.")
+        self.run_triage(1010, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"], replyDraft=draft)
         self.tick()
-        draft = self.messages()[-1]
-        self.assertNotIn("@someone-else", draft)
-        self.assertNotIn("@other-dev", draft)
-        self.assertIn("Thank you for this. someone-else did careful work; cc.", draft)
-        self.assertIn("`@property`", draft)  # code spans are left alone
-        self.assertIn("Note: the draft uses the contributor's login as a word", draft)  # flagged, not rewritten
+        msg = self.messages()[-1]
+        self.assertIn(draft, msg)  # the draft itself is never edited
+        note = [ln for ln in msg.splitlines() if ln.startswith("Note: before posting")][0]
+        for name in ("@someone-else", "Someone-Else", "@other-dev", "someone-else"):
+            self.assertIn(name, note)
 
-    def test_sanitizer_leaves_text_without_mentions_alone(self):  # review finding: it rewrote commands, paths, URLs
-        same = ["Run ./gradlew test and it printed FAIL.", "The file .github/workflows/ci.yml changed.",
-                "Findings:\n- a\n    - nested detail\n", "Use `x = [1,.5]` here.", "Then cd .. and retry.",
-                "Your commit email is octocat@users.noreply.github.com.", "Write to jane-doe@example.com for access.",
-                "See https://github.com/saphid/frame-control/compare/main...octocat:fix-x for the diff.",
-                "Open https://example.com/search?user=octocat to see it.", "See https://github.com/@octocat/repo.",
-                "Thanks! The test suite fails: 1 failure in the test for Stop."]
-        for text in same:
-            self.assertEqual(fp.no_handles(text), text)
-        self.assertEqual(fp.no_handles("Thanks @octocat, and cc @a-b!\n@octocat thanks"), "Thanks, and cc!\nthanks")
-        self.assertFalse(fp.names_login("Your email is octocat@x.com; see https://x.io/?u=octocat", "octocat"))
-        self.assertTrue(fp.names_login("Thanks octocat!", "octocat"))
+    def test_names_in_finds_every_name_and_nothing_is_rewritten(self):  # review rounds 1 and 2
+        cases = {
+            "Run npm i @types/node and retry.": ["@types/node"],
+            "cc @saphid/maintainers for a look.": ["@saphid/maintainers"],
+            "- item\n  @octocat can you check this?\n": ["@octocat"],
+            "Wrap it as ``a`b`` then @bob can check `@Override` usage.": ["@Override", "@bob"],
+            "See [@bob](https://github.com/bob) and thanks.": ["@bob"],
+            "Thanks Saphid, nice work.": ["Saphid"],
+            "Thanks [octocat](https://github.com/octocat) for this.": ["octocat"],
+            "Your commit email is octocat@users.noreply.github.com.": ["octocat"],
+            "Thanks jd for this.": ["jd"],
+            "Run ./gradlew test and it printed FAIL. Then cd .. and retry.": [],
+            "Write to jane-doe@example.com for access.": [],
+        }
+        logins = {"Thanks Saphid, nice work.": "saphid", "Thanks jd for this.": "jd"}
+        for text, want in cases.items():
+            got = fp.names_in(text, logins.get(text, "octocat"))
+            self.assertEqual(sorted(set(got)), sorted(set(want)), text)
 
     def test_owner_replies_on_the_head_go_to_the_triage(self):
         (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")

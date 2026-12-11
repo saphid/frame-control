@@ -439,38 +439,17 @@ def real_text(value: Any) -> bool:
     return isinstance(value, str) and any(ch.isascii() and ch.isalnum() for ch in value[:600])
 
 
-_URLISH_RE = re.compile(r"\S*(?:://|www\.)\S*|\S+@\S+\.\S+")  # URLs and emails: never touched
-_LEADING_MENTION_RE = re.compile(r"(?m)^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?![\w@-])[ \t,]*")
-_MENTION_RE = re.compile(r"(?:,[ \t]*|[ \t]+)?(?<![\w.@/+:=-])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?![\w@-])")
+_ANY_MENTION_RE = re.compile(r"(?<![\w.+-])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
 
 
-def _outside_code_and_urls(text: str, fix: Any) -> str:
-    """Apply `fix` only to prose: code spans in backticks, URLs and emails pass through unchanged."""
-    out = []
-    for i, part in enumerate(re.split(r"(`[^`]*`)", text)):
-        if i % 2:  # a code span
-            out.append(part)
-            continue
-        pieces = _URLISH_RE.split(part)
-        keep = _URLISH_RE.findall(part)
-        out.append("".join(fix(pc) + (keep[j] if j < len(keep) else "") for j, pc in enumerate(pieces)))
-    return "".join(out)
-
-
-def no_handles(text: str) -> str:
-    """Alex's rule: nothing we write on GitHub names people. Remove @mentions from prose, with the comma or
-    space right before each one. Nothing else changes: code, URLs, emails, paths and commands stay as they are."""
-    return _outside_code_and_urls(text, lambda t: _MENTION_RE.sub("", _LEADING_MENTION_RE.sub("", t)))
-
-
-def names_login(text: str, login: str) -> bool:
-    """True if the prose uses the author's login as a word (outside code, URLs and emails). It is not rewritten,
-    because a login can be an ordinary word; the PM message asks for an edit instead."""
-    if len(login) < 3:
-        return False
-    found: List[bool] = []
-    _outside_code_and_urls(text, lambda t: found.append(bool(re.search(rf"(?<![\w@/.:=-]){re.escape(login)}(?![\w@-])", t))) or t)
-    return any(found)
+def names_in(text: str, login: str) -> List[str]:
+    """Alex's rule: nothing we write on GitHub names people. List every @mention, and every use of the author's
+    login in any case, anywhere in the text (code and links included). The draft is never rewritten (markdown
+    is too irregular to edit safely); the PM message names what to remove before posting."""
+    found = {m.group(0) for m in _ANY_MENTION_RE.finditer(text)}
+    if login:
+        found |= {m.group(0) for m in re.finditer(rf"(?<![A-Za-z0-9@-]){re.escape(login)}(?![A-Za-z0-9-])", text, re.I)}
+    return sorted(found)
 
 
 def blocked_message(text: str, decision: str) -> str:
@@ -1044,8 +1023,10 @@ class Shepherd:
             lines.append(f"Class: {tri['classification']}. Review: {tri['verdict']}; {tri['summary'][:300]}")
             lines += [f"- finding: {f}" for f in json.loads(tri["findings"] or "[]")[:8]]
             lines += ["Reply draft for the contributor (post it yourself after review):", tri["reply_draft"] or "(none)"]
-            if names_login(tri["reply_draft"] or "", pr["author"]):
-                lines.append(f"Note: the draft uses the contributor's login as a word; edit it to say \"you\" before posting.")
+            names = names_in(tri["reply_draft"] or "", pr["author"])
+            if names:
+                lines.append(f"Note: before posting, remove the names in the draft ({', '.join(names[:8])}) and say "
+                             f"\"you\": nothing we post on GitHub names people. (Code such as `@Override` may be a false alarm.)")
         if gate == "pr:ready":
             lines.append(f"HANDBACK: ready-to-land — {pr['url']}, head {head} (outside PR: merge by a person with "
                          f"gh pr merge {num} --match-head-commit {head}) — proof: CI green on the head and the "
@@ -1352,13 +1333,13 @@ class Shepherd:
         if pr["head_sha"] != head:
             raise Refused(f"head_moved: triage is for {head[:12]}, PR head is {pr['head_sha'][:12]}")
         with self.db() as conn:
-            draft = no_handles(str(data.get("replyDraft") or ""))[:4000]
+            draft = str(data.get("replyDraft") or "")[:4000]
             conn.execute("INSERT OR REPLACE INTO triage(pr_number, head_sha, classification, verdict, open_findings, findings, "
                          "needs_device, product_call, safe_to_run_ci, reply_draft, summary, recorded_at, already_answered) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (pr_number, head, cls, verdict, max(len(findings), int(data.get("openFindings") or 0)),
                           json.dumps(findings), int(bool(data.get("needsDevice"))), int(bool(data.get("productCall"))),
-                          int(bool(data.get("safeToRunCi"))), draft, no_handles(str(data.get("summary") or ""))[:1000],
+                          int(bool(data.get("safeToRunCi"))), draft, str(data.get("summary") or "")[:1000],
                           now_ts(), int(bool(data.get("alreadyAnswered")))))
         self.audit("triage", pr=pr_number, head=head, verdict=verdict, classification=cls)
         return {"ok": True, "pr": pr_number, "head": head}
