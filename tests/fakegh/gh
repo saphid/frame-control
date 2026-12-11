@@ -4,7 +4,8 @@ tests/test_release_workflow.py. Serves the releases in $FAKEGH_RELEASES (a JSON 
 drafts included) and the tags in $FAKEGH_TAGS (space-separated); an upload's body is
 written to $FAKEGH_UPLOAD. Commit statuses are kept in $FAKEGH_STATUSES (a JSON list,
 newest first). $FAKEGH_FAIL_ONCE makes the $FAKEGH_FAIL_AT-th (default first) call naming that
-text fail with HTTP 502, and $FAKEGH_FAIL_ALL every read naming that text.
+text fail with HTTP 502, and $FAKEGH_FAIL_ALL every read naming that text. With
+$FAKEGH_SWAP_ON_UPLOAD=1 an upload also replaces the .exe and SHA256SUMS digests.
 Every call is appended to $FAKEGH_LOG as a JSON line.
 Anything else fails; `gh release upload` works only when a release-workflow test
 explicitly sets FAKEGH_ALLOW_RELEASE_UPLOAD=1. POST .../releases (release.yml's draft step) answers as release
@@ -225,7 +226,21 @@ elif method == "GET" and endpoint == repo + "releases/assets/901":
     if os.environ.get("FAKEGH_CORRUPT_MANIFEST_READBACK") == "1":
         data += b" "
     sys.stdout.buffer.write(data)
+elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[len(repo + "releases/"):].isdigit():
+    rid = int(endpoint[len(repo + "releases/"):])
+    found = [r for r in releases if r.get("id") == rid]
+    if not found:
+        sys.exit("gh: Not Found (HTTP 404)")
+    print(json.dumps(found[0]))
 elif method == "POST" and endpoint.startswith("https://uploads.github.com/" + repo + "releases/"):
+    if os.environ.get("FAKEGH_SWAP_ON_UPLOAD") == "1":
+        # A release.yml re-run replacing an installer (and SHA256SUMS) mid-publish.
+        for r in releases:
+            for a in r.get("assets", []):
+                if a["name"] in ("Frame-Control-Setup-x64.exe", "SHA256SUMS"):
+                    a["digest"] = "sha256:" + "e" * 64
+        with open(os.environ["FAKEGH_RELEASES"], "w") as f:
+            json.dump(releases, f)
     data = open(inp, "rb").read()
     with open(os.environ["FAKEGH_UPLOAD"], "wb") as dst:
         dst.write(data)

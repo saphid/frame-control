@@ -66,7 +66,7 @@ def asset_audit(release, tag="v9.8.7"):
 
 class PublishRelease(unittest.TestCase):
     def run_script(self, releases, *args, tags="v9.8.7", gates=None,
-                   corrupt_manifest_readback=False, smoke=None, audit=None,
+                   corrupt_manifest_readback=False, smoke=None, audit=None, swap_on_upload=False,
                    local_head=None, local_dirty=False, local_status_fail=False, qualified=None,
                    local_version="9.8.7"):
         d = Path(tempfile.mkdtemp())
@@ -129,7 +129,8 @@ class PublishRelease(unittest.TestCase):
                    FAKEGH_RELEASES=str(d / "releases.json"), FAKEGH_TAGS=tags,
                    FAKEGH_LOG=str(d / "log"), FAKEGH_UPLOAD=str(d / "upload.json"),
                    FAKEGH_GATES=str(d / "gates.json"), FAKEGH_STATUSES=str(d / "statuses.json"),
-                   FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0")
+                   FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0",
+                   FAKEGH_SWAP_ON_UPLOAD="1" if swap_on_upload else "0")
         env.pop("FRAME_SMOKE_RESULT", None)
         if smoke is not False:
             env["FRAME_SMOKE_RESULT"] = str(d / "smoke.json")
@@ -193,6 +194,14 @@ class PublishRelease(unittest.TestCase):
                                          qualified=[self.qualified_status(draft(), sums="f" * 64)])
         self.assert_refused_before_any_change(p, log, upload, "re-run scripts/release-qualifier.py")
         self.assertIn("SHA256SUMS " + "f" * 64, p.stderr)
+
+    def test_refuses_installers_replaced_while_publishing(self):
+        # The draft is checked, then an installer and SHA256SUMS are replaced
+        # (release.yml re-run with --clobber) before the publishing PATCH.
+        p, log, upload = self.run_script([draft()], "v9.8.7", swap_on_upload=True)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("the draft's assets changed while publishing", p.stderr)
+        self.assertFalse(any("PATCH" in call for call in log), log)
 
     def test_refuses_without_a_qualifying_status(self):
         p, log, upload = self.run_script([draft()], "v9.8.7", qualified=[])

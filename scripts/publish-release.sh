@@ -191,6 +191,19 @@ cmp -s "$tmp/update.json" "$tmp/update-readback.json" || {
 }
 echo "ok       update.json"
 
+# Every check above read one copy of the draft. Read it again just before
+# publishing and refuse if any other asset changed meanwhile (a re-run of
+# release.yml uploads with --clobber), so only checked, qualified bytes go out.
+gh api "repos/$repo/releases/$id" > "$tmp/release-now.json"
+python3 - "$tmp/release.json" "$tmp/release-now.json" <<'EOF2'
+import json, sys
+def assets(path):
+    return sorted((a["name"], a["id"], a["size"], a.get("digest"))
+                  for a in json.load(open(path))["assets"] if a["name"] != "update.json")
+if assets(sys.argv[1]) != assets(sys.argv[2]):
+    sys.exit("not publishing: the draft's assets changed while publishing; qualify the release again")
+EOF2
+
 gh api -X PATCH "repos/$repo/releases/$id" -f tag_name="$tag" -f body="$(cat "$tmp/release-body.txt")" -F draft=false -F prerelease=false \
   -f make_latest=true --jq '"published " + .tag_name + " at " + .html_url'
 echo "running copies will offer $tag at their next check"

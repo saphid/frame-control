@@ -133,7 +133,9 @@ count. So a build reaches people only when you publish it, after testing it.
    release id and the SHA-256 of its current `SHA256SUMS` asset
    (`scripts/verify-release-qualified.py`). `SHA256SUMS` lists every
    installer's digest, so installers rebuilt or replaced after qualification
-   are refused until the qualifier runs again (see below).
+   are refused until the qualifier runs again (see below). Just before
+   publishing, the script reads the draft again and refuses if any asset
+   changed after its checks.
 
    The script checks that the tag is on GitHub, that exact-commit main CI
    (including e2e), native amd64/ARM64 Decky runtime and ownership/watchdog checks, signed Syncthing
