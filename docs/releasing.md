@@ -161,10 +161,11 @@ count. So a build reaches people only when you publish it, after testing it.
    installer names, sizes, and digests match that release. This checks the
    updater channel's published bytes, which the draft audit cannot inspect.
 
-To pull a bad release, mark the previous one as latest
-(`gh release edit v0.3.9 --latest`) or turn the bad one back into a draft.
-Copies that already updated stay on it until their users roll back; see
-[Rolling back](#rolling-back) and [Health after an update](#health-after-an-update).
+To pull a bad release, withdraw it with `scripts/withdraw-release.py`; see
+[Release health and withdrawal](#release-health-and-withdrawal). Don't turn a
+published release back into a draft: that breaks its download links, including
+the ones the app's rollback uses. Copies that already updated stay on it until
+their users roll back; see [Rolling back](#rolling-back).
 
 ## Unattended qualification on lxso2
 
@@ -349,6 +350,74 @@ A copy running a withdrawn release finds that out from its own release's
 `update.json` (`"withdrawn": true`, optional `"rollback_to": "x.y.z"`) at each
 update check, and shows the rollback banner. A withdrawn release is never
 offered as an update.
+
+## Release health and withdrawal
+
+After publishing, check how the release is doing against the previous published
+release. The script only reads from PostHog, and every query is limited to
+`properties.$lib = 'frame-control'`. It needs a personal API key with query read
+access for project 343535 in `POSTHOG_PERSONAL_API_KEY`:
+
+```sh
+scripts/release-health.py v0.4.68                 # baseline: the previous published release
+scripts/release-health.py v0.4.68 --baseline v0.4.66 --json /tmp/health.json --save-metrics /tmp/counts.json
+scripts/release-health.py v0.4.68 --metrics /tmp/counts.json   # judge saved counts again, offline
+```
+
+It compares these signals. Each one needs a minimum sample before it counts:
+
+| Signal | From | Minimum |
+|---|---|---|
+| Crash loops, updates that didn't stay up, rollbacks, headsets that stopped connecting, installs that got worse | `update_health` for the version | 20 reports (20 with `connected_ok` or `installs_ok`) |
+| Copies that went back to an older version | `app_updated` from this version to an older one | 30 copies on the version |
+| Copies not opened again within 3 days of first running the version | `app_opened` (any version) | 30 copies first seen 3+ days ago, on both versions |
+| Installs that failed, except expected causes (headset asleep or not set up, cancelled, too-old Android) | `install_finished` | 50 installs from 10 copies, on both versions |
+
+A rate counts as worse than the baseline only when the rise is large and
+clear (two-proportion z ≥ 2), so a few failures in a small group don't trip
+it. Crash loops, failed starts, rollbacks and downgrades also have fixed limits,
+because the baseline may be too old to send `update_health`. `frame_connected`
+isn't used: it is sent once per headset and SteamOS build, not per app version.
+
+The verdict is `healthy`, `degraded`, `bad` or `unknown`. `healthy` needs the
+crash and start counts from `update_health`, or both retention and install
+failures; with less data the verdict is `unknown`, even if what is known looks
+fine. It is printed with reasons on stderr. The JSON result goes to stdout or
+`--json`: `schema`, `version`, `baseline`, `verdict`, `reasons`, `signals` (status,
+rate, sample size and baseline for each), `action`, and for `degraded` or `bad`
+the `withdraw_dry_run` command. Exit status: 0 healthy, 10 unknown, 11
+degraded, 12 bad, 1 error. Update-health signals stay `unknown` until a release
+that sends `update_health` has been updated to by enough people.
+
+**Nothing withdraws a release automatically.** A `bad` or `degraded` verdict
+goes to the maintainer, who decides. To withdraw:
+
+```sh
+scripts/withdraw-release.py v0.4.68 --reason "installs fail on Windows"   # dry run: changes nothing
+scripts/withdraw-release.py v0.4.68 --rollback-to v0.4.67 --execute --confirm v0.4.68
+```
+
+The dry run shows the whole plan (`--json` for the release train). The rollback
+target defaults to the newest published release that is older and not
+withdrawn, and whose `update.json` (for that version, not marked withdrawn)
+and `SHA256SUMS` let the app roll back to it. `--execute` saves the original `update.json` and notes in
+`--backup-dir`, then:
+
+1. makes the rollback release GitHub's latest, if the bad one is latest. Copies
+   on older versions read `latest/download/update.json`, so they stop being
+   offered it, even 0.4.67 and earlier;
+2. replaces the bad release's `update.json` with the same manifest plus
+   `"withdrawn": true` and `"rollback_to"`. It uploads it as
+   `update-withdrawn.json`, reads it back, then deletes the old manifest and
+   renames the new one. If a step fails, run the same command again to finish. Copies running the bad release show the rollback banner at their
+   next update check (within 6 hours, or at the next start). They roll back
+   only when the user clicks;
+3. puts a `> **WITHDRAWN` notice first in its notes. The app's release list
+   skips it as a rollback target, and `publish-release.sh` refuses such a draft.
+
+Installers are not deleted. To undo a withdrawal, upload the saved
+`update.json` over the withdrawn one, restore the saved notes, and mark the
+release latest again (`gh release edit v0.4.68 --latest`).
 
 ## Website (framecontrol.fun)
 
