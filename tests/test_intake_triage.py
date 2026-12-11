@@ -1025,6 +1025,57 @@ class Output(Base):
                 self.assertNotIn(n.lower(), text.lower())
 
 
+class Round9(Base):
+    outsider, write_cfg = Output.outsider, Output.write_cfg
+
+    def test_A_frame_control_is_on_version(self):
+        self.assertEqual(cases.extract_version('Frame Control is on 0.5.0'), '0.5.0')
+
+    def test_B_other_products_version(self):
+        got = {t: cases.extract_version(t) for t in (
+            'Steam Link stuck on 1.3.9', 'my headset firmware is now on 1.0.5', 'SteamVR still on 1.0.4')}
+        self.assertEqual(got, {t: '' for t in got})
+
+    def test_C_dismiss_after_report_changed_keeps_owned_agent_fix(self):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))           # +bug,agent:fix,route:ui (owned)
+        # The reporter edits the body; the PM dismisses the case before the next run.
+        gh._issues = [dict(issue, body='Frame Control 0.5.0 on Windows. more detail',
+                           labels=['bug', 'agent:fix', 'route:ui'])]
+        tri.main(['--config', str(self.write_cfg()), 'dismiss', self.by_title('Keyboard')['id']])
+        n = len(gh.writes)
+        for _ in range(2):
+            self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes[n:], [('label', 2, (), ('-', 'agent:fix'))])
+
+    def test_D_person_removal_reverted_when_first_verdict_changed_nothing(self):
+        # A person already put the fix-lane labels on; triage's verdict agrees, so it writes nothing.
+        issue = self.outsider(2, 'Keyboard input lost', ['bug', 'agent:fix', 'route:ui'])
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        n = len(gh.writes)
+        # Same report; a person takes agent:fix off.
+        gh._issues = [dict(issue, labels=['bug', 'route:ui'])]
+        for _ in range(2):
+            self.run_triage(gh, ScriptedJudge({}))
+        self.assertEqual(gh.writes[n:], [])
+
+class Round9b(Base):
+    outsider = Output.outsider
+
+    def test_E_changed_report_held_by_model_failures_keeps_owned_agent_fix(self):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))           # +bug,agent:fix,route:ui (owned)
+        gh._issues = [dict(issue, body='Frame Control 0.5.0 on Windows. now it is fine actually',
+                           labels=['bug', 'agent:fix', 'route:ui'])]
+        for _ in range(4):
+            self.run_triage(gh, ScriptedJudge({'keyboard': tri.ModelError('bad answer')}))
+        c = self.by_title('Keyboard')
+        self.assertNotIn('agent:fix', self.store.labels_added(c['id'], 2))
+
+
 class Guard(unittest.TestCase):
     def test_each_kind_of_personal_data_is_caught(self):
         cases_ = {

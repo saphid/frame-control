@@ -98,11 +98,13 @@ LABEL_WORDS = {'version', 'ver', 'v', 'app', 'release', 'the', 'my', 'current', 
 PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
 # What may come before "version N" when the version is ours: nothing, or a joining word.
 JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
-SUBJECTS = {'i', 'we', 'fc', 'app', 'control', 'still', 'now', 'currently', 'and', 'but', 'also',
-            # failure verbs: "crashes on 0.4.9", "upload stalls on 0.4.0"
-            'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
-            'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works',
-            'worked', 'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'stuck', 'errors'}
+# "<subject> on/is N": the subject must be a person or the app itself, or a failure verb whose
+# own subject is not a product ("upload stalls on 0.4.0", not "Steam Link crashes on 1.3.9").
+SELF = {'i', 'we', 'fc', 'app', 'control'}
+ADVERBS = {'still', 'now', 'currently', 'also', 'just', 'stuck', 'and', 'but'}
+VERBS = {'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
+         'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works', 'worked',
+         'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'errors'}
 # Lower-case subjects that are never Frame Control ("headset firmware on 1.0.3").
 OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'bios', 'os', 'sdk', 'api', 'plugin',
                 'mod', 'game', 'client', 'proton', 'mesa', 'link', 'headset', 'steam', 'steamvr', 'python', 'node',
@@ -136,14 +138,17 @@ def _ours(text, m):
             if words and words[-1].lower() not in JOINERS:
                 return False
         elif words:
-            # "<subject> is/on N": only a person, the app or a verb ("crashes on", "stalls on")
-            # can stand there; any other noun ("my virtual desktop is on 1.33.4") owns the number.
-            w = words[-1]
-            low = w.lower()
-            if any(ch.isupper() for ch in w[1:]) or low in OTHER_OWNERS:
-                return False
-            if low not in SUBJECTS or (w[0].isupper() and len(words) > 1 and w != 'I'):
-                return False
+            while words and words[-1].lower() in ADVERBS | PREPS:   # "still on", "is now on", "stuck on"
+                words.pop()
+            if words and words[-1].lower() not in SELF:
+                if words[-1].lower() not in VERBS:
+                    return False   # any other noun owns it: "my virtual desktop is on 1.33.4"
+                words.pop()
+                if words:   # the verb's own subject: "upload stalls" yes, "Steam Link crashes" no
+                    w = words[-1]
+                    if any(ch.isupper() for ch in w[1:]) or w.lower() in OTHER_OWNERS or \
+                            (w[0].isupper() and len(words) > 1 and w != 'I'):
+                        return False
     elif words and words[-1].lower() not in JOINERS:
         return False
     return not re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?[A-Z]', text[m.end():])
@@ -157,7 +162,8 @@ def extract_version(text):
     "app"/"version" between; "updated [Frame Control|the app] [from X] to Y"; then a bare
     0.x/1.x number that passes the ownership check in `_ours`."""
     text = text or ''
-    m = re.search(APP_NAME + r'\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?(?:is\W{1,3}|on\W{1,3})?' + VERSION.pattern,
+    m = re.search(APP_NAME + r'\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?(?:is\W{1,3})?(?:now\W{1,3})?(?:on\W{1,3})?'
+                  + VERSION.pattern,
                   text, re.I)
     if m:
         return m.group(1)

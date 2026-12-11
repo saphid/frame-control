@@ -461,17 +461,23 @@ class Triage:
         """GitHub writes for every case whose current triage asks for one and that is not done yet.
 
         Adds what the verdict asks for, and takes off the labels triage itself added once a
-        case leaves the fix lane (fixed, duplicate, closed, needs-info, PM review)."""
+        case leaves the fix lane (fixed, duplicate, closed, held, needs-info, PM review)."""
         plan = []
         open_labels = {i['number']: set(i['labels']) for i in self.issues}
-        for c in self.store.cases("triaged_hash=content_hash AND source<>'github-pr'"):
+        for c in self.store.cases("source<>'github-pr'"):
             public = c['source'] in ('github-issue', 'feedback-form')
+            current = c['triaged_hash'] == c['content_hash'] and c['triaged_hash'] != ''
+            # Closed, held and merged cases are out of the lane whatever their report says now;
+            # any other case is planned only on a verdict for its current content.
+            out = bool(c['parent']) or c['status'] in ('closed', 'held', 'duplicate')
+            if not current and not out:
+                continue
             if c['status'] == 'held':
                 # Only the issue cap holds for approval, and only new private-source issues.
-                if not public and not c['parent'] and c['approved'] and c['note'].startswith(CAP_NOTE):
+                if current and not public and not c['parent'] and c['approved'] and c['note'].startswith(CAP_NOTE):
                     plan.append({'case': c, 'kind': 'create', 'labels': issue_labels(c)})
-                continue
-            if not public and not c['parent'] and c['status'] == 'actionable' and not c['issue']:
+                    continue
+            elif current and not public and not c['parent'] and c['status'] == 'actionable' and not c['issue']:
                 plan.append({'case': c, 'kind': 'create', 'labels': issue_labels(c)})
                 continue
             if not c['issue']:
@@ -484,10 +490,11 @@ class Triage:
             gone = self.store.labels_added(c['id'], c['issue']) - have
             if gone:
                 self.store.labels_gone(c['id'], c['issue'], gone)
-            in_lane = not c['parent'] and c['status'] in ('actionable', 'published')
-            if public:
-                want = issue_labels(c) if not c['parent'] and \
-                    c['status'] in ('actionable', 'published', 'needs-info') else []
+            in_lane = not out and c['status'] in ('actionable', 'published')
+            if out:
+                want = []
+            elif public:
+                want = issue_labels(c) if c['status'] in ('actionable', 'published', 'needs-info') else []
             else:   # an issue triage opened: back into the lane when its case is confirmed again
                 want = issue_labels(c) if in_lane else []
             own = self.store.labels_added(c['id'], c['issue'])
@@ -498,15 +505,17 @@ class Triage:
             if not in_lane:
                 leaving |= {cases.AGENT_FIX}
             remove = sorted(have & own & leaving)
-            # At most one round of additions per issue per verdict: a label a person removes since
-            # is not put back. Taking off a label triage still owns, when the case leaves the
-            # lane (including a PM dismiss), is always allowed.
+            # At most one look per issue per verdict: once triage has seen a verdict's labels (and
+            # changed them or found nothing to change), a label a person removes is not put back.
+            # Taking off a label triage still owns when the case leaves the lane is always allowed.
             if any(self.store.done(c['id'], k, str(c['issue']), c['triaged_hash'])
                    for k in ('label-verdict', 'label', 'create-labels')):
                 add = []
+            elif current and not add and not remove:
+                self.store.record_action(c['id'], 'label-verdict', str(c['issue']), 'no change', c['triaged_hash'])
             if add or remove:
                 plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
-            elif public and c['status'] == 'actionable' and not add:
+            elif public and c['status'] == 'actionable':
                 self.store.update(c['id'], status='published')
         return plan
 
