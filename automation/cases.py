@@ -94,31 +94,43 @@ APP_MAJORS = (0, 1)   # Frame Control is 0.x; macOS, Node, SteamOS, Electron... 
 APP_NAME = r'(?:frame[ -]?control|\bfc\b)'
 # Words that may stand right before a bare version number of Frame Control.
 NEUTRAL = {'on', 'is', 'am', 'using', 'running', 'with', 'version', 'ver', 'v', 'app', 'release', 'at'}
-# Words skipped when looking for whose version it is ("my current app version 0.4.8").
-FILLER = NEUTRAL | {'the', 'my', 'current', 'latest', 'newest', 'of', 'im', "i'm"}
-# Lower-case owners that are never Frame Control ("headset firmware version 1.0.3").
+LABEL_WORDS = {'version', 'ver', 'v', 'app', 'release', 'the', 'my', 'current', 'latest', 'newest'}
+PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
+# What may come before "version N" when the version is ours: nothing, or a joining word.
+JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
+# Lower-case subjects that are never Frame Control ("headset firmware on 1.0.3").
 OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'bios', 'os', 'sdk', 'api', 'plugin',
                 'mod', 'game', 'client', 'proton', 'mesa', 'link', 'headset', 'steam', 'steamvr', 'python', 'node',
                 'electron', 'chrome', 'obs', 'windows', 'macos', 'linux', 'ios', 'android', 'steamos', 'alvr',
                 'wivrn', 'quest', 'openxr', 'vulkan', 'gpu', 'nvidia', 'amd', 'intel', 'controller', 'browser'}
-CLAUSE = re.compile(r'[.!?;|(,]\s|\n')
 
 
 def _ours(text, m):
-    """Whether a bare 0.x/1.x number looks like Frame Control's: the word right before it is
-    neutral (or a clause starts there), no product name owns it ("Steam Link on 1.3.9",
-    "SteamVR version 1.2.3") and nothing after names another one ("1.0.2 of ALVR")."""
-    clause = CLAUSE.split(text[max(0, m.start() - 80):m.start()])[-1]
-    words = re.findall(r"[A-Za-z][A-Za-z0-9']*", clause)
-    if words and words[-1].lower() not in NEUTRAL:
+    """Whether a bare 0.x/1.x number looks like Frame Control's. It must follow a neutral word
+    on its own line (never a number alone on a line, never a table cell). "<X> version N" is
+    ours only when X is nothing or a joining word ("protocol version 1.0.2", "Steam Link
+    version 1.3.9" are not); "<subject> on N" only when the subject is not a product
+    ("Steam Link on 1.3.9", "SteamVR on 1.0.4"); and nothing after it names another product
+    ("1.0.2 of ALVR")."""
+    line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
+    clause = re.split(r'[.!?;(,]\s', line)[-1]
+    if '|' in clause:
         return False
-    while words and words[-1].lower() in FILLER:
+    words = re.findall(r"[A-Za-z][A-Za-z0-9']*", clause)
+    if not words or words[-1].lower() not in NEUTRAL:
+        return False
+    while words and words[-1].lower() in LABEL_WORDS:
         words.pop()
-    if words:
-        w = words[-1]
-        if any(ch.isupper() for ch in w[1:]) or (w[0].isupper() and len(words) > 1 and w != 'I') \
-                or w.lower() in OTHER_OWNERS:
-            return False
+    if words and words[-1].lower() in PREPS:
+        while words and words[-1].lower() in PREPS:
+            words.pop()
+        if words:
+            w = words[-1]
+            if any(ch.isupper() for ch in w[1:]) or (w[0].isupper() and len(words) > 1 and w != 'I') \
+                    or w.lower() in OTHER_OWNERS:
+                return False
+    elif words and words[-1].lower() not in JOINERS:
+        return False
     return not re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?[A-Z]', text[m.end():])
 
 
@@ -269,6 +281,16 @@ class Store:
                 if name == 'reported_hash':
                     # Older versions reported every verdict in the run that made it.
                     self.db.execute('UPDATE cases SET reported_hash=triaged_hash')
+        # Issues opened before 'create-labels' was recorded: they were opened with the fix-lane
+        # labels for a bug (enhancement for an idea), so triage owns those.
+        for r in self.db.execute("SELECT a.case_id, a.target, a.content_hash, a.at, c.kind, c.area FROM actions a "
+                                 "JOIN cases c ON c.id=a.case_id WHERE a.kind='create' AND NOT EXISTS (SELECT 1 FROM "
+                                 "actions b WHERE b.case_id=a.case_id AND b.kind='create-labels' AND b.target=a.target)"
+                                 ).fetchall():
+            route = ROUTES.get(r['area'], (None,))[0]
+            labels = (['bug', AGENT_FIX] if r['kind'] == 'bug' else ['enhancement']) + ([route] if route else [])
+            self.db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,?,?,?)',
+                            (r['case_id'], 'create-labels', r['target'], ','.join(labels), r['content_hash'], r['at']))
         self.db.commit()
 
     def scratch_copy(self):

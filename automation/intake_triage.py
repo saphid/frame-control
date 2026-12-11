@@ -474,8 +474,9 @@ class Triage:
                 continue
             if not c['issue']:
                 continue
-            # Labels now on the issue: the outsider's issue as read this run, or the open issue we opened.
-            have = set(c['extra'].get('labels', [])) if public else open_labels.get(c['issue'])
+            # Labels on the issue as read this run. An issue not read as open (closed, or the read
+            # failed) is left alone: stale labels must not count as gone.
+            have = open_labels.get(c['issue'])
             if have is None:
                 continue
             gone = self.store.labels_added(c['id'], c['issue']) - have
@@ -495,7 +496,9 @@ class Triage:
             if not in_lane:
                 leaving |= {cases.AGENT_FIX}
             remove = sorted(have & own & leaving)
-            if (add or remove) and not self.store.done(c['id'], 'label', str(c['issue']), c['triaged_hash']):
+            # One label change per issue per verdict: a label a person removes since is not put back.
+            acted = any(self.store.done(c['id'], k, str(c['issue']), c['triaged_hash']) for k in ('label', 'create-labels'))
+            if (add or remove) and not acted:
                 plan.append({'case': c, 'kind': 'label', 'issue': c['issue'], 'labels': add, 'remove': remove})
             elif public and c['status'] == 'actionable' and not add:
                 self.store.update(c['id'], status='published')

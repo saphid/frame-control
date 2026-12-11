@@ -869,6 +869,42 @@ class Output(Base):
         self.addCleanup(old.close)
         self.assertEqual(old.unreported(), [])
 
+    def test_round5_person_removed_agent_fix_on_triage_issue_stays_off(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        gh = FakeGitHub()
+        judge = ScriptedJudge({'transfer': {'title': 'Transfers drop', 'summary': 'Transfers drop.'}})
+        self.run_triage(gh, judge)
+        gh._issues = [own_issue(901, ['bug', 'route:ui'])]   # a person took agent:fix off
+        n = len(gh.writes)
+        self.run_triage(gh, judge)
+        self.assertEqual(gh.writes[n:], [])
+
+    def test_round5_unread_issue_labels_do_not_count_as_gone(self):
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        gh._issues = []                                        # closed for a while, or the read failed
+        self.run_triage(gh, ScriptedJudge({}))
+        gh._issues = [dict(issue, labels=['bug', 'agent:fix', 'route:ui'], body=issue['body'] + ' (edited)')]
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({'keyboard': {'evidence': 'missing-steps'}}))
+        self.assertEqual(gh.writes[n:], [('label', 2, ('needs-info',), ('-', 'agent:fix'))])
+
+    def test_round5_issue_opened_by_an_older_version_is_owned_after_migration(self):
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.0')])
+        gh = FakeGitHub()
+        self.run_triage(gh, ScriptedJudge({'transfer': {'title': 'Transfers drop', 'summary': 'Transfers drop.'}}))
+        self.store.db.execute("DELETE FROM actions WHERE kind='create-labels'")   # as an older version stored it
+        self.store.db.commit()
+        self.store.close()
+        self.store = cases.Store(self.dir / 'state/cases.sqlite')                 # every run opens it afresh
+        gh._issues = [own_issue(901, ['bug', 'agent:fix', 'route:ui'])]
+        os.remove(self.cfg['intake_db'])
+        intake_db(self.cfg['intake_db'], [exception('TransferError', 'transfer dropped', '0.5.1')])
+        n = len(gh.writes)
+        self.run_triage(gh, ScriptedJudge({'transfer': {'evidence': 'missing-steps'}}))
+        self.assertIn(('label', 901, (), ('-', 'agent:fix')), gh.writes[n:])
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -929,6 +965,11 @@ class Guard(unittest.TestCase):
                            ('Crashes when I press Pair.\nVersion: 0.4.8', '0.4.8'),
                            ('Black screen on mirror\nVersion 0.4.8\nOS: Windows 11', '0.4.8'),
                            ('App crashes. Version: 0.5.0', '0.5.0'),
+                           ('Pairing fails: Error: unsupported protocol version 1.0.2\n\n### Frame Control version\n\n'
+                            '_No response_', ''),
+                           ('Error: unsupported manifest version 1.0.0', ''), ('| Steam Link | 1.3.9 |', ''),
+                           ('### Steam Link version\n\n1.3.9', ''), ('Steam Link version\n1.3.9', ''),
+                           ('Steam Link:\n1.3.9', ''), ('im on 0.4.8', '0.4.8'), ('running 0.5.0, steamvr 2.8', '0.5.0'),
                            ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
                            ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
                            ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
