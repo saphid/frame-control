@@ -20,6 +20,28 @@ local MPEG-TS stream; no port is opened to the LAN or internet.
    carries video and AAC audio. Use OBS's audio mixer to choose monitoring and
    recording levels.
 
+**Windows needs Frame Control 0.4.67 or later.** Earlier Windows versions do
+not show **Start OBS source**, so nothing is sent and an OBS Media Source stays
+blank. Check your version in **Privacy & updates** and update there.
+
+### If the OBS source is blank
+
+1. Check the status next to **Start OBS source**. It must say **Sending … to
+   udp://127.0.0.1:15099** (or your port). If it shows an error, fix that
+   first; OBS cannot show anything until this says Sending.
+2. Use a **Media Source**, not a Browser Source. A Browser Source cannot open
+   Frame Control's live view. In the Media Source, **Local File** must be
+   cleared, **Input** must match the port in **OBS setup** exactly, and
+   **Input Format** must be `mpegts`.
+3. Start Frame Control's source first. Then hide and show the Media Source, or
+   open its properties and click OK, so that OBS opens the stream again.
+4. Look at Frame Control's live view. If it is black too, the headset is idle
+   or unworn; wake it and wear it.
+5. If you use **Window Capture** of the Frame Control window instead, set
+   **Capture Method** to **Windows 10 (1903 and up)** and do not minimize the
+   window. The older BitBlt method shows a black window. Window Capture has no
+   headset sound and shows the app around the view.
+
 From a source checkout, you can instead install `python3` on the computer and
 run:
 
