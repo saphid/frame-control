@@ -73,7 +73,7 @@ test("voice input turns speech into text on this computer, with the downloaded m
 
   const wav = path.join(ROOT, "tests", "fixtures", "voice", "ask-not.wav");
   const resultFile = path.join(data, "result.json");
-  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr",
+  const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), "--enable-logging=stderr", "--disable-gpu",
                 path.join(__dirname, "electron", "voice-input-e2e.js"), `http://127.0.0.1:${port}/`, wav, KEY, resultFile];
   const out = await new Promise((resolve, reject) => {
     const electronEnv = { ...process.env, ELECTRON_ENABLE_LOGGING: "1" };

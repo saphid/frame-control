@@ -123,10 +123,24 @@ jobs:
       - name: Electron
         working-directory: app
         run: npm ci
+      - name: Electron starts on this runner
+        working-directory: app
+        shell: pwsh
+        run: |
+          $exe = node -e "process.stdout.write(require('electron'))"
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          "electron --version exited $($p.ExitCode)"
       - name: Voice input end to end
         env:
           FRAME_VOICE_E2E: "1"
         run: node --test --test-force-exit --test-timeout=600000 app/test/voice-input-e2e.test.js
+      - name: Windows crash records
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-30) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -in 'Application Error', 'Windows Error Reporting' } |
+            Select-Object -First 10 | Format-List TimeCreated, ProviderName, Message
 
   # The iPhone app: builds for the Simulator and runs its unit tests.
   ios:
