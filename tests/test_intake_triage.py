@@ -676,6 +676,40 @@ class Output(Base):
         self.run_triage(FakeGitHub(), ScriptedJudge({'a:': tri.ModelOutage('model HTTP 503')}))
         self.assertEqual(len(self.sent), 1, 'a change waiting for the model is not a verdict')
 
+    def test_a_needs_info_a_person_sets_after_triage_removed_its_own_is_a_hold(self):
+        issue = self.outsider(2, 'Crash somewhere', [], body='it crashed')
+        gh = FakeGitHub(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'crash': {'evidence': 'missing-version'}}))
+        gh._issues = [dict(issue, labels=['needs-info'], body='Frame Control 0.5.0 Windows: crashes')]
+        self.run_triage(gh, ScriptedJudge({'crash': {}}))
+        before = list(gh.writes)
+        gh._issues = [dict(issue, labels=['bug', 'route:ui', 'needs-info'], body='Frame Control 0.5.0 Windows: crashes!')]
+        self.run_triage(gh, ScriptedJudge({'crash': {}}))
+        self.assertEqual(gh.writes, before)
+
+    def test_a_retried_write_sees_labels_added_since(self):
+        class FlakyOnce(FakeGitHub):
+            fail = True
+
+            def add_labels(self, *a, **k):
+                if self.fail:
+                    self.fail = False
+                    raise src.SourceError('HTTP 502')
+                super().add_labels(*a, **k)
+        issue = self.outsider(2, 'Keyboard input lost')
+        gh = FlakyOnce(issues=[issue])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        gh._issues = [dict(issue, labels=['wontfix'])]
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        self.assertEqual([w for w in gh.writes if w[0] == 'label'], [])
+
+    def test_dry_run_keeps_no_verdicts(self):
+        discord_db(self.cfg['discord_db'], [('bug', 'Token exploit in pairing', 'exploit 0.5.0', '')])
+        self.run_triage(FakeGitHub(), ScriptedJudge({}), dry_run=True)
+        self.assertEqual(self.store.cases(), [])
+        self.run_triage(FakeGitHub(), ScriptedJudge({}))
+        self.assertIn('Token exploit', self.sent[-1])
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))

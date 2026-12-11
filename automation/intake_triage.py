@@ -682,6 +682,8 @@ def collect_all(cfg, github, run=subprocess.run):
 
 
 def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=False, log=print, run=subprocess.run):
+    if dry_run:
+        store = store.scratch_copy()
     errors_before = store.last_errors()
     run_id = store.start_run()
     observations, identities, errors, issues = collect_all(cfg, github, run=run)
@@ -700,7 +702,10 @@ def run_once(cfg, store, github, judge, index_factory, notify=None, dry_run=Fals
         notify(message)
     store.finish_run(run_id, 'dry-run' if dry_run else 'ok', {'new_or_changed': counts, 'errors': errors,
                                                               'github': done})
-    write_status(store, Path(cfg['state_dir']) / 'status.md')
+    if dry_run:
+        store.close()
+    else:
+        write_status(store, Path(cfg['state_dir']) / 'status.md')
     return message, done, errors
 
 

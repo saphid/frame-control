@@ -220,6 +220,15 @@ class Store:
     def close(self):
         self.db.close()
 
+    def scratch_copy(self):
+        """An in-memory copy for a dry run: it triages and plans, and nothing is kept."""
+        mem = sqlite3.connect(':memory:')
+        self.db.backup(mem)
+        mem.row_factory = sqlite3.Row
+        copy = Store.__new__(Store)
+        copy.db = mem
+        return copy
+
     def remember_identities(self, names):
         """Every name and handle any source ever showed, so the privacy guard still knows a
         member's name on a run where their source could not be read."""
@@ -278,6 +287,10 @@ class Store:
             self.db.commit()
             return cid, 'new'
         if prior['content_hash'] == h:
+            # Labels and links can change without the content: keep them current for the next plan.
+            self.db.execute('UPDATE cases SET links=?, extra=? WHERE id=?',
+                            (json.dumps(obs.get('links', [])), json.dumps(obs.get('extra', {})), cid))
+            self.db.commit()
             return cid, 'same'
         # A changed hash is what sends it back to triage (see Store.pending); status stays.
         self.db.execute(
@@ -363,8 +376,13 @@ class Store:
         """Labels triage itself put on this case's issue (so they are not mistaken for a
         maintainer's hold)."""
         out = set()
-        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind='label'", (cid,)):
-            out.update(x for x in r['detail'].split(',') if x and not x.startswith('-'))
+        for r in self.db.execute("SELECT detail FROM actions WHERE case_id=? AND kind='label' ORDER BY at, rowid",
+                                 (cid,)):
+            for x in filter(None, r['detail'].split(',')):
+                if x.startswith('-'):
+                    out.discard(x[1:])   # once triage took it off, a later one is a person's
+                else:
+                    out.add(x)
         return out
 
     def actions(self, since=0):
