@@ -298,3 +298,51 @@ digest is missing or doesn't match. Then:
 
 Version 0.3.1 and earlier have no updater, so people on them have to download
 the new version once by hand.
+
+## Website (framecontrol.fun)
+
+The website in `site/` is the Cloudflare Pages project `frame-control`. It has
+no build step. Deploy it from a clean checkout on lxso2 (or any host that can
+`ssh lxso1`):
+
+```sh
+scripts/deploy-site.sh                 # preview, checks, production, checks
+scripts/deploy-site.sh --preview-only  # stop after the preview and its checks
+```
+
+The script refuses uncommitted or ignored files among the deployed paths
+(`site/public`, `site/functions`, `site/lib`, `site/wrangler.toml`). It
+refuses production unless those paths match `origin/main`
+(`--allow-unmerged` overrides). It runs the site tests,
+then lists what production lacks compared with the checkout. It deploys a
+preview (branch `preview`) and runs `scripts/check-site.py` against that
+deployment's own URL. Only if the checks pass does it deploy production
+(branch `main`) and run the same checks on `https://framecontrol.fun`.
+
+`scripts/check-site.py BASE_URL --local site/public` checks the home page,
+the guides hub, every guide, `/feedback/` and `/privacy/`:
+
+- each page answers 200;
+- each page matches the checkout in title, visible text, element ids and
+  internal links, so a stale deployment fails;
+- every internal link and `#fragment` on those pages resolves;
+- the home page links the Discord invite and all eight desktop downloads, and
+  each download resolves on GitHub;
+- `GET /api/feedback` answers the function's 405, so Functions deployed. No
+  report is sent.
+
+The checker runs without deploying, for example to see what production lacks.
+
+The Cloudflare token is the 1Password item **Cloudflare API token -
+frame-control-pages-deploy** in the Agents vault (expires 2027-12-11). The
+script reads it through `op-agent` at run time and gives it only to
+wrangler's environment. Its only permission is **Account → Cloudflare Pages →
+Edit** on Alex's one account: no zone, DNS or other permissions. Cloudflare
+cannot scope Pages permissions to one project, so the token could also deploy
+the account's other Pages projects. The script pins
+`--project-name frame-control`. To replace the token, create one with the same
+permission in the dashboard (My Profile → API Tokens) and update that item.
+
+If production checks fail after a deploy, roll back in the Pages dashboard
+(Deployments → the previous production deployment → Rollback) or redeploy a
+known-good commit.
