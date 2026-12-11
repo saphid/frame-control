@@ -242,23 +242,19 @@ class ServerPanelErrors(unittest.TestCase):
         self.assertFalse(reported)
 
     def test_ssh_failures_and_other_helper_errors_stay_502(self):
-        with tempfile.TemporaryDirectory() as home:
-            for script, words in (('echo "ssh: connect to host frame port 22: Connection timed out" >&2; exit 255',
-                                   'Connection timed out'),
-                                  ('echo \'{"error": "The headset switcher could not start."}\'; exit 1',
-                                   'The headset switcher could not start.'),
-                                  # the link dropped after the helper spoke: ssh's failure, mark kept
-                                  ('echo \'{"error": "The headset switcher could not start."}\'; '
-                                   'echo "client_loop: send disconnect: Broken pipe" >&2; exit 255',
-                                   'client_loop: send disconnect')):
-                fake = Path(home) / 'fake-ssh'
-                fake.write_text(f'#!/bin/bash\ncat >/dev/null\n{script}\n')
-                fake.chmod(0o755)
-                with self.subTest(script=script):
-                    (status, message), reported = self.post_open([str(fake)])
-                    self.assertIn(status, (502, 503), message)
-                    self.assertIn(words, message)
-                    self.assertNotIn('{"error"', message)
+        fake_ssh = ('import sys; sys.stdin.buffer.read(); sys.stdout.write(sys.argv[1]); '
+                    'sys.stderr.write(sys.argv[2]); sys.exit(int(sys.argv[3]))')
+        error = 'The headset switcher could not start.'
+        reply = json.dumps({'error': error})
+        for stdout, stderr, code, words in (
+                ('', 'ssh: connect to host frame port 22: Connection timed out', 255, 'Connection timed out'),
+                (reply, '', 1, error),
+                (reply, 'client_loop: send disconnect: Broken pipe', 255, 'client_loop: send disconnect')):
+            with self.subTest(stderr=stderr, code=code):
+                (status, message), _ = self.post_open([sys.executable, '-c', fake_ssh, stdout, stderr, str(code)])
+                self.assertIn(status, (502, 503), message)
+                self.assertIn(words, message)
+                self.assertNotIn('{"error"', message)
 
     def test_missing_chromium_is_not_sent_as_a_diagnostic(self):
         s = self.server
