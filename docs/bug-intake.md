@@ -79,7 +79,7 @@ A T3 webhook task stores one model, and T3 answers the webhook before the model 
 - On each tick, before claiming, the dispatcher looks for a primary delivery on an active lease that T3 rejected, or that T3 accepted but no worker inspected within 10 minutes (`FALLBACK_AFTER`). In one transaction it moves that row to `route='fallback'`, `outcome='uncertain'`, sets `fallback_started`, and commits before the signed POST to the fallback URL, which then records `accepted`/`rejected`/`uncertain` as usual. A rejected primary wake falls back in the same tick.
 - `inspect`, `context`, `investigate` and `finish` take `--route` (default `primary`) and accept only the dispatch row's current route. After a fallback, a late Sol worker cannot use the lease.
 - There is at most one fallback per lease. No fallback follows an `uncertain` primary delivery (T3 may have it), a primary worker that has already inspected, or an expired lease. If the fallback also fails, the lease expires to `held` as before.
-- The fallback has its own signing key (`fallback_key_file`), so creating the second T3 task never exposes or changes the primary key.
+- The fallback has its own signing key (`fallback_key_file`), so creating the second T3 task never exposes or changes the primary key. The dispatcher refuses to run if the two key files hold the same bytes.
 - A Sol error after the worker has inspected does not switch models mid-run. The worker records the provider blocker, and the lease is held for an operator.
 - On upgrade, existing dispatch rows are migrated as `primary` and already inspected, so pre-upgrade deliveries never fall back.
 

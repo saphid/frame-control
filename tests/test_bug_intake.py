@@ -595,6 +595,19 @@ class Intake(unittest.TestCase):
         self.q = m.Queue(self.path)
         self.assertIsNone(self.q.begin_fallback(self.now + 3600, dispatcher.FALLBACK_AFTER))
 
+    def test_fallback_key_must_differ_from_primary_key_bytes(self):
+        from unittest import mock
+        primary, copy, own = (Path(self.tmp.name) / name for name in ('key', 'copy.key', 'own.key'))
+        primary.write_bytes(self.key + b'\n')
+        copy.write_bytes(self.key)
+        own.write_bytes(b'g'*32)
+        with mock.patch.object(dispatcher, 'private_file', side_effect=lambda p: Path(p)):
+            key = dispatcher.load_key(primary)
+            for same in (primary, copy):
+                with self.assertRaisesRegex(ValueError, 'own key'):
+                    dispatcher.load_fallback_key(same, key)
+            self.assertEqual(dispatcher.load_fallback_key(own, key), b'g'*32)
+
     def test_route_cli_rejects_unknown_route(self):
         self.send(self.body())
         job = self.q.claim(self.now)
@@ -851,8 +864,6 @@ class Intake(unittest.TestCase):
                 {'fallback_webhook_url': 'https://example.invalid/fallback', 'fallback_key_file': 'k'},
                 {'fallback_webhook_url': 'https://example.invalid/hook', 'fallback_key_file': '/k'},
                 {'fallback_webhook_url': 'https://EXAMPLE.invalid:443/hook/', 'fallback_key_file': '/k'},
-                {'fallback_webhook_url': 'https://example.invalid/fallback',
-                 'fallback_key_file': str(Path(self.tmp.name).resolve() / 'key')},
             ):
                 cfg_file.write_text(json.dumps({**base_cfg, **override}), encoding='utf-8')
                 with self.subTest(override=override), self.assertRaises(ValueError):

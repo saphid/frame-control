@@ -53,8 +53,6 @@ def load_config(path):
             return url.hostname.lower(), url.port or 443, url.path.rstrip('/') or '/', url.query
         if endpoint(config['fallback_webhook_url']) == endpoint(config['webhook_url']):
             raise ValueError('fallback must be a different webhook')
-        if os.path.normpath(config['fallback_key_file']) == os.path.normpath(config['key_file']):
-            raise ValueError('fallback must have its own key')
     return config
 
 
@@ -62,6 +60,14 @@ def load_key(path):
     key = private_file(path).read_bytes().strip()
     if len(key) < 32:
         raise ValueError('operator key is too short')
+    return key
+
+
+def load_fallback_key(path, primary_key):
+    # Compare bytes, not paths: a copied or hard-linked primary key must not sign fallback wakes.
+    key = load_key(path)
+    if hmac.compare_digest(key, primary_key):
+        raise ValueError('fallback must have its own key')
     return key
 
 
@@ -157,7 +163,7 @@ def main():
             key = load_key(config['key_file'])
             fallback = None
             if 'fallback_webhook_url' in config:
-                fallback = (config['fallback_webhook_url'], load_key(config['fallback_key_file']))
+                fallback = (config['fallback_webhook_url'], load_fallback_key(config['fallback_key_file'], key))
             dispatch(queue, config['webhook_url'], key, fallback=fallback)
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
         # URLs, credentials, reports, and exception strings must never enter journal logs.
