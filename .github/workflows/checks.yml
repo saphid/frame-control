@@ -127,9 +127,16 @@ jobs:
         working-directory: app
         shell: pwsh
         run: |
-          $exe = node -e "process.stdout.write(require('electron'))"
+          # The first require downloads Electron and says so on stdout: the path is the last line.
+          $exe = node -e "process.stdout.write(require('electron'))" | Select-Object -Last 1
           $p = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
           "electron --version exited $($p.ExitCode)"
+          $dir = Join-Path $env:RUNNER_TEMP 'electron-hello'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Set-Content (Join-Path $dir 'main.js') "require('fs').writeFileSync(process.argv[process.argv.length - 1], 'ran ' + process.versions.electron); require('electron').app.exit(0)"
+          $out = Join-Path $dir 'out.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList @((Join-Path $dir 'main.js'), $out) -Wait -PassThru -NoNewWindow
+          "electron main.js exited $($p.ExitCode); wrote: $(if (Test-Path $out) { Get-Content $out } else { 'nothing' })"
       - name: Voice input end to end
         env:
           FRAME_VOICE_E2E: "1"
