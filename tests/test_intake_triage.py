@@ -995,20 +995,21 @@ class Output(Base):
         self.assertEqual((self.by_title('Wifi')['status'], judge.calls, gh.writes), ('new', [], []))
 
     def test_round8_label_history_is_kept_and_one_change_per_verdict(self):
-        issue = self.outsider(2, 'Keyboard input lost', body='it fails')
+        issue = self.outsider(2, 'Keyboard input lost')
         gh = FakeGitHub(issues=[issue])
-        self.run_triage(gh, ScriptedJudge({'keyboard': {'evidence': 'missing-steps'}}))      # +needs-info
-        gh._issues = [dict(issue, labels=['needs-info'], body='Frame Control 0.5.0 Windows fails')]
-        self.run_triage(gh, ScriptedJudge({'keyboard': {'kind': 'question'}}))              # -needs-info only
+        self.run_triage(gh, ScriptedJudge({'keyboard': {'evidence': 'missing-steps'}}))    # +needs-info (owned)
+        # The reporter adds steps (new verdict); a person already put bug, agent:fix, route:ui on.
+        gh._issues = [dict(issue, body='Frame Control 0.5.0 on Windows. steps',
+                           labels=['needs-info', 'bug', 'agent:fix', 'route:ui'])]
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))                               # removal-only: -needs-info
+        gh._issues = [dict(gh._issues[0], labels=['bug', 'route:ui'])]                     # a person takes agent:fix off
         n = len(gh.writes)
-        gh._issues = [dict(gh._issues[0], labels=[])]
         self.run_triage(gh, ScriptedJudge({}))
-        self.assertEqual(gh.writes[n:], [], 'no second change for the same verdict')
-        gh._issues = [dict(gh._issues[0], labels=['needs-info'])]                           # a person adds it
-        tri.main(['--config', str(self.write_cfg()), 'dismiss', self.by_title('Keyboard')['id']])
+        self.assertEqual(gh.writes[n:], [], 'one change per verdict: the person\'s removal stands')
+        gh._issues = [dict(gh._issues[0], labels=['bug', 'route:ui', 'agent:fix'])]        # ...and puts it back
         for _ in range(2):
             self.run_triage(gh, ScriptedJudge({}))
-        self.assertEqual(gh.writes[n:], [], "the needs-info a person put back is theirs")
+        self.assertEqual(gh.writes[n:], [], 'the agent:fix a person put back is theirs')
 
     def write_cfg(self):
         p = self.dir / 'config.json'
