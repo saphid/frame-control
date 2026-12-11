@@ -239,12 +239,13 @@ deliberately.
 
 **Voice input** (the card's **Speak** button) turns speech into text on your
 computer with OpenAI's Whisper model. The page listens only between **Speak**
-and **Stop**, and the audio is never saved or sent anywhere: only the text you
-then choose to send is. The first press downloads the speech model (about
-44 MB) once from Hugging Face (`huggingface.co`, revision
-`ff4177021cc41f7db950912b73ea4fdf7d01d8e7` of `onnx-community/whisper-tiny`).
-That request carries no id, but like any download it shows Hugging Face your IP
-address. Every file is checked against a fixed SHA-256 before it's used, and it's
+and **Stop** (at most 2 minutes, and never once the card is closed), and the
+audio is never saved or sent anywhere: only the text you then choose to send
+is. The first press downloads the speech model (about 44 MB) once from Hugging
+Face: `huggingface.co` (revision `ff4177021cc41f7db950912b73ea4fdf7d01d8e7` of
+`onnx-community/whisper-tiny`), which hands the larger files to its download
+network on `*.hf.co`. Those requests carry no id, but like any download they
+show Hugging Face your IP address. Every file is checked against a fixed SHA-256 before it's used, and it's
 kept in Frame Control's data folder under `voice-model`. On macOS the system
 asks once whether Frame Control may use the microphone. On Windows it follows
 **Settings → Privacy & security → Microphone**.

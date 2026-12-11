@@ -53,10 +53,13 @@ test("first press downloads the model once, showing progress, then listens", asy
 test("Stop turns the speech into text and adds it where the cursor is", async () => {
   const t = setup({ value: "I'd like.", cursor: 8, words: "  more panels  " });
   await t.v.start();
-  assert.equal(t.button.disabled, false);
+  assert.equal(t.button.attrs["aria-disabled"], "false");
   t.button.onclick();  // Stop
   assert.equal(t.button.textContent, "Working…");
-  assert.equal(t.button.disabled, true);
+  assert.equal(t.button.attrs["aria-disabled"], "true");
+  assert.equal(t.button.disabled, false, "never disabled, so it keeps keyboard focus");
+  t.button.onclick();  // a second press while busy does nothing
+  assert.equal(t.v.state.phase, "transcribing");
   await new Promise(r => setImmediate(r));
   assert.equal(t.recorder().stopped, true);
   assert.equal(t.field.value, "I'd like more panels.");
@@ -72,7 +75,7 @@ test("no permission, no microphone, failed download: it says why and stays usabl
   await denied.v.start();
   assert.match(denied.status.textContent, /isn't allowed to use the microphone/);
   assert.equal(denied.v.state.phase, "idle");
-  assert.equal(denied.button.disabled, false);
+  assert.equal(denied.button.attrs["aria-disabled"], "false");
 
   const none = setup({ startError: Object.assign(new Error("Requested device not found"), { name: "NotFoundError" }) });
   await none.v.start();
@@ -116,6 +119,75 @@ test("closing the card stops listening and keeps nothing", async () => {
   assert.equal(t.v.state.phase, "idle");
   assert.equal(t.field.value, "");
   assert.equal(t.timer(), null);
+});
+
+test("closing the card while it gets ready or transcribes: no microphone, no timer, no words", async () => {
+  // Mid-download: the model arrives after the card closed.
+  let downloaded = false, opened = 0, timers = 0;
+  const button = el(), status = el();
+  const d = Voice.mount({
+    button, status, field: { value: "", selectionStart: 0, selectionEnd: 0, focus() {} },
+    api: async () => ({ status: downloaded ? "ready" : "downloading", bytes: 43613734, done: 1 }),
+    micAccess: async () => true,
+    startRecording: async () => { opened++; return { async stop() { return new Float32Array(0); } }; },
+    transcribe: async () => "never", sleep: () => new Promise(r => setTimeout(r, 5)),
+    setTimer: () => { timers++; return 1; }, clearTimer: () => {},
+  });
+  const started = d.start();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(d.state.phase, "preparing");
+  d.cancel();
+  assert.equal(button.textContent, "Speak");
+  downloaded = true;
+  await started;
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual([opened, timers, d.state.phase, button.textContent], [0, 0, "idle", "Speak"], "the microphone never opened");
+
+  // The microphone opening just as it closes: it's stopped straight away.
+  let release;
+  const late = {};
+  const gate = new Promise(r => { release = r; });
+  const s2 = Voice.mount({
+    button: el(), field: { value: "", focus() {} }, status: el(), api: async () => ({ status: "ready" }),
+    micAccess: async () => { await gate; return true; },
+    startRecording: async () => { const r = { stopped: false, async stop() { this.stopped = true; return new Float32Array(0); } }; late.opened = r; return r; },
+    transcribe: async () => "never", setTimer: () => 1, clearTimer: () => {},
+  });
+  const p = s2.start();
+  await new Promise(r => setImmediate(r));
+  s2.cancel();
+  release();
+  await p;
+  assert.equal(late.opened, undefined, "permission came after closing: never opened");
+
+  // A transcription that finishes after the card closed writes nothing.
+  let finish;
+  const slow = Voice.mount({
+    button: el(), status: el(), field: { value: "", selectionStart: 0, selectionEnd: 0, focus() {} },
+    api: async () => ({ status: "ready" }), micAccess: async () => true,
+    startRecording: async () => ({ async stop() { return new Float32Array(16000 * 2); } }),
+    transcribe: () => new Promise(r => { finish = r; }), setTimer: () => 1, clearTimer: () => {},
+  });
+  await slow.start();
+  const stopping = slow.stop();
+  await new Promise(r => setImmediate(r));
+  slow.cancel();
+  finish("too late");
+  await stopping;
+  assert.equal(slow.state.phase, "idle");
+});
+
+test("spoken words never push the field past its maxlength", async () => {
+  const t = setup({ value: "x".repeat(4990), words: "and a much longer sentence" });
+  t.field.maxLength = 5000;
+  await t.v.start(); await t.v.stop();
+  assert.equal(t.field.value.length, 5000);
+  assert.equal(t.field.value, "x".repeat(4990) + " and a muc");
+  assert.equal(t.status.textContent, "Not all of it fitted: the field holds 5000 characters.");
+  const full = setup({ value: "x".repeat(5000) });
+  full.field.maxLength = 5000;
+  await full.v.start(); await full.v.stop();
+  assert.equal(full.field.value.length, 5000);
 });
 
 test("the worker bridge starts one module worker, matches answers to requests, and survives a crash", async () => {

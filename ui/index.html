@@ -89,17 +89,17 @@
   </div>
   <form class="notice" id="thanksNotice" role="region" aria-labelledby="thanksTitle" hidden>
     <div class="grow">
-      <b id="thanksTitle">Thanks for using Frame Control!</b> I'd love to hear what you'd like to see or improve.
+      <b id="thanksTitle">Thanks for using Frame Control!</b> <span id="thanksAsk">I'd love to hear what you'd like to see or improve.</span>
       <div class="thanks-field">
-        <textarea id="thanksText" rows="3" maxlength="5000" aria-labelledby="thanksTitle" placeholder="What would make Frame Control better for you?"></textarea>
+        <textarea id="thanksText" rows="3" maxlength="5000" aria-labelledby="thanksAsk" placeholder="What would make Frame Control better for you?"></textarea>
         <button type="button" class="small" id="thanksMic" hidden aria-pressed="false" aria-describedby="thanksMicNote">Speak</button>
       </div>
       <div class="sub" id="thanksMicNote" hidden>Speak instead of typing: your voice is turned into text on this computer and never sent anywhere. The first time, it downloads a 44 MB speech model from Hugging Face.</div>
       <div class="sub" id="thanksVoiceMsg" role="status"></div>
+      <div class="sub" id="thanksMsg" role="status"></div>
       <div class="sub">Or later: <button type="button" class="linkish" data-report>Help → Report a Problem…</button>
         or the <a href="https://framecontrol.fun/feedback/" target="_blank" rel="noopener noreferrer">feedback form</a>.</div>
     </div>
-    <span class="sub" id="thanksMsg" role="status"></span>
     <button type="button" class="small" id="thanksLater">Not now</button>
     <button type="submit" class="action small" id="thanksSend">Send</button>
   </form>
@@ -3461,15 +3461,16 @@ async function loadContact() {
 let resolveCommunityShown;
 const communityShown = new Promise(resolve => { resolveCommunityShown = resolve; });
 let contactPromptShown = false;  // this visit: then the thank-you card waits for another one
+let oneOffCardShown = false;  // the thank-you card showed later in this visit (a new day while it ran)
 // One time only, only once the Frame has connected, and never in a visit that showed the privacy
 // notice (two asks in a row is nagging): checked at load and whenever the Frame connects.
 async function checkContactPrompt() {
   await telemetryLoaded;
-  if (await communityShown) return;  // the community card had this visit's ask
+  if (await communityShown || oneOffCardShown) return;  // a one-off card had this visit's ask
   if (privacyNoticeShown || !$("contactNotice").hidden) return;
   let s;
   try { s = await api("/api/contact"); } catch { return; }
-  if (!s.showPrompt || privacyNoticeShown || !$("contactNotice").hidden) return;
+  if (!s.showPrompt || privacyNoticeShown || oneOffCardShown || !$("contactNotice").hidden) return;
   $("contactNotice").hidden = false;
   contactPromptShown = true;
   api("/api/contact/prompt", { prompt: "shown" }).catch(() => {});
@@ -4125,9 +4126,12 @@ try {
     askedElsewhere: async () => (await card.decided) || privacyNoticeShown || contactPromptShown,
     blocked: () => thanksBlockers.some(isOpen),
     onChange: watching(thanksBlockers),
-    onVisible: fn => document.addEventListener("visibilitychange", () => { if (!document.hidden) fn(); }),
+    // The window coming back (the app keeps running in the tray). Not visibilitychange: with
+    // backgroundThrottling off (app/main.js) the page never becomes hidden.
+    onVisible: fn => window.addEventListener("focus", fn),
     send: text => FrameThanksCard.sendReport(api, text),
     onShow: () => {
+      oneOffCardShown = true;
       if (voice || !window.frameApp.voice || typeof AudioWorkletNode === "undefined" || typeof WebAssembly === "undefined") return;
       $("thanksMic").hidden = $("thanksMicNote").hidden = false;
       voice = FrameVoiceInput.mount({

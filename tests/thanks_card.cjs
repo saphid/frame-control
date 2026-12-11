@@ -15,7 +15,8 @@ function makeDom() {
   for (const id of ids) {
     elements.set(id, { id, tagName: id === "thanksText" ? "TEXTAREA" : id === "thanksNotice" ? "FORM" : "BUTTON",
                        hidden: id === "thanksNotice", value: "", textContent: id === "thanksSend" ? "Send" : "", disabled: false,
-                       listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; }, focus() {} });
+                       listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; }, focus() {},
+                       attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } });
   }
   const card = elements.get("thanksNotice");
   card.contains = node => ids.some(id => elements.get(id) === node);
@@ -78,6 +79,13 @@ test("each distinct local day counts once", () => {
                    { activeDays: 3, changed: false });
   assert.deepEqual(Thanks.countDay({ activeDays: "junk" }, "2026-12-11").activeDays, 1);
   assert.equal(Thanks.countDay({ activeDays: "99999", lastActiveDay: "2026-12-10" }, "2026-12-11").activeDays, 99999);
+  // A clock going back and forth (travel, a wrong clock) counts each real day once.
+  let saved = {};
+  for (const day of ["2026-12-10", "2026-12-11", "2026-12-10", "2026-12-11", "2026-12-10"]) {
+    const c = Thanks.countDay(saved, day);
+    if (c.changed) saved = { activeDays: String(c.activeDays), lastActiveDay: c.lastActiveDay };
+  }
+  assert.deepEqual(saved, { activeDays: "2", lastActiveDay: "2026-12-11" });
   assert.equal(Thanks.localDay(new Date(2026, 0, 5, 23, 59)), "2026-01-05", "the person's own calendar day");
 });
 
@@ -98,14 +106,18 @@ test("it shows on the fifth distinct day, not before, and only once ever", async
 test("shown is saved before it appears; a failed save means it never appears", async () => {
   const t = mount({ saved: { activeDays: "4", lastActiveDay: "2026-12-10" } });
   assert.equal(await t.card.decided, true);
-  assert.deepEqual(t.preferences.writes.map(w => w[0]), ["activeDays", "lastActiveDay", "thanksCardShown"]);
+  assert.deepEqual(t.preferences.writes.map(w => w[0]), ["lastActiveDay", "activeDays", "thanksCardShown"]);
   assert.equal(t.el("thanksNotice").hidden, false);
 
   const failed = mount({ saved: { activeDays: "4", lastActiveDay: "2026-12-10" }, failOn: "thanksCardShown" });
   assert.equal(await failed.card.decided, false);
   assert.equal(failed.el("thanksNotice").hidden, true);
-  const noCount = mount({ saved: { activeDays: "4", lastActiveDay: "2026-12-10" }, failOn: "activeDays" });
+  const saved = { activeDays: "4", lastActiveDay: "2026-12-10" };
+  const noCount = mount({ saved, failOn: "activeDays" });
   assert.equal(await noCount.card.decided, false, "if the day can't be counted, nothing shows");
+  const again = mount({ saved });  // same day: a half-saved count never counts it twice
+  assert.equal(await again.card.decided, false);
+  assert.equal(saved.activeDays, "4");
 });
 
 test("a launch with another ask (community card, privacy notice, contact prompt) waits for a later one", async () => {
@@ -177,7 +189,7 @@ test("Send posts the answer, confirms, and keeps the words if it fails", async (
   t.el("thanksText").value = "  A way to sort my library by size, please.  ";
   await submit();
   assert.deepEqual(t.sent, ["A way to sort my library by size, please."]);
-  assert.match(t.el("thanksMsg").textContent, /Couldn't send it \(couldn't reach PostHog\)\..*Report a problem/);
+  assert.match(t.el("thanksMsg").textContent, /^Couldn't send it right now\. Check your internet connection.*Report a problem\. Your words are still here\.$/);
   assert.equal(t.el("thanksText").value, "  A way to sort my library by size, please.  ", "nothing typed is lost");
   assert.equal(t.el("thanksNotice").hidden, false);
 
@@ -186,11 +198,24 @@ test("Send posts the answer, confirms, and keeps the words if it fails", async (
   assert.match(t.el("thanksMsg").textContent, /Thank you! It went privately/);
   assert.equal(t.el("thanksSend").textContent, "Close");
   assert.equal(t.el("thanksLater").hidden, true);
-  assert.equal(t.el("thanksText").disabled, true);
+  assert.equal(t.el("thanksText").readOnly, true, "read-only, not disabled: focus stays put");
   assert.equal(t.sentHook(), 1, "the page hides voice input once it's sent");
   await submit();  // Close
   assert.equal(t.el("thanksNotice").hidden, true);
   assert.equal(t.sent.length, 2);
+});
+
+test("pressing Send (or Ctrl+Enter) again while it's sending sends it once", async () => {
+  let finish;
+  const t = mount({ saved: { activeDays: "4", lastActiveDay: "2026-12-10" }, send: () => new Promise(r => { finish = r; }) });
+  await t.card.decided;
+  t.el("thanksText").value = "Please add more panels to it.";
+  const a = t.el("thanksNotice").onsubmit({ preventDefault() {} });
+  const b = t.el("thanksNotice").onsubmit({ preventDefault() {} });
+  finish({});
+  await a; await b;
+  assert.equal(t.sent.length, 1);
+  assert.match(t.el("thanksMsg").textContent, /^Thank you!/);
 });
 
 test("the report goes as an idea through the existing report endpoint", async () => {
@@ -222,7 +247,10 @@ test("the page wires it on the desktop app with the voice button, the later rout
   for (const id of ["thanksNotice", "thanksText", "thanksMic", "thanksMicNote", "thanksVoiceMsg", "thanksMsg", "thanksLater", "thanksSend"]) {
     assert.ok(html.includes(`id="${id}"`), `markup has #${id}`);
   }
-  assert.match(html, /<b id="thanksTitle">Thanks for using Frame Control!<\/b> I'd love to hear what you'd like to see or improve\./);
+  assert.match(html, /<b id="thanksTitle">Thanks for using Frame Control!<\/b> <span id="thanksAsk">I'd love to hear what you'd like to see or improve\.<\/span>/);
+  assert.match(html, /<textarea id="thanksText"[^>]* aria-labelledby="thanksAsk"/, "the field is named by what to write");
+  assert.match(html, /onVisible: fn => window\.addEventListener\("focus", fn\)/, "visibilitychange never fires with backgroundThrottling off");
+  assert.match(html, /onShow: \(\) => \{\n      oneOffCardShown = true;/);
   assert.match(html, /Or later: <button type="button" class="linkish" data-report>Help → Report a Problem…<\/button>/);
   assert.ok(html.includes('href="https://framecontrol.fun/feedback/"'));
   assert.match(html, /never sent anywhere\. The first time, it downloads a 44 MB speech model from Hugging Face\./);

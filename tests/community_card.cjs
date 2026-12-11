@@ -242,7 +242,7 @@ test("the page loads it on the desktop app only, after first-run setup, and befo
   assert.match(wiring, /ready: Promise\.all\(\[setupFirstRun, telemetryLoaded\]\)/);
   assert.match(wiring, /\$\("setupWizardDlg"\), \$\("privacyNotice"\)/);
   assert.match(html, /const setupFirstRun = window\.frameSetupWizard\.checkFirstRun\(\);/);
-  assert.match(html, /if \(await communityShown\) return;/, "no contact prompt in a visit that showed the card");
+  assert.match(html, /if \(await communityShown \|\| oneOffCardShown\) return;/, "no contact prompt in a visit that showed the card");
   assert.match(wiring, /resolveCommunityShown\(Promise\.all\(\[card\.decided, thanks\.decided\]\)\.then\(\(\[a, b\]\) => a \|\| b\)\)/);
   assert.match(wiring, /catch \{ resolveCommunityShown\(false\); \}/);
 

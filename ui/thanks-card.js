@@ -27,7 +27,9 @@
   function countDay(saved, today) {
     const days = /^\d{1,5}$/.test(saved?.activeDays || '') ? Number(saved.activeDays) : 0;
     if (!DAY_RE.test(today)) return { activeDays: days, changed: false };
-    if (saved?.lastActiveDay === today) return { activeDays: days, changed: false };
+    // Only a later day counts: a clock set back (travel, a wrong clock) doesn't count old days again.
+    const last = DAY_RE.test(saved?.lastActiveDay || '') ? saved.lastActiveDay : '';
+    if (last && today <= last) return { activeDays: days, changed: false };
     return { activeDays: Math.min(days + 1, 99999), lastActiveDay: today, changed: true };
   }
 
@@ -54,7 +56,7 @@
     const card = get('thanksNotice');
     const field = get('thanksText');
     const msg = get('thanksMsg');
-    const state = { shown: false, sent: false, checking: null };
+    const state = { shown: false, sent: false, sending: false, checking: null };
     const escape = Community.escapeCloser(document, card, () => hide());
 
     function hide() {
@@ -79,8 +81,9 @@
       const count = countDay(saved, today());
       if (count.changed) {
         try {
-          if (await preferences.write('activeDays', String(count.activeDays)) !== true) return false;
+          // The day first: if the count then fails to save, a day goes uncounted rather than twice.
           if (await preferences.write('lastActiveDay', count.lastActiveDay) !== true) return false;
+          if (await preferences.write('activeDays', String(count.activeDays)) !== true) return false;
         } catch { return false; }
       }
       if (!due(count.activeDays, saved)) return false;
@@ -104,24 +107,29 @@
     get('thanksLater').onclick = hide;
     card.onsubmit = async e => {
       e.preventDefault();
+      if (state.sending) return;  // Ctrl+Enter again while it's on its way
       if (state.sent) { hide(); return; }
       const text = field.value.trim();
       if (text.length < MIN_TEXT) { msg.textContent = `Say a little more (at least ${MIN_TEXT} characters).`; field.focus?.(); return; }
       const button = get('thanksSend');
-      button.disabled = true;
+      state.sending = true;
+      button.setAttribute('aria-disabled', 'true');  // not disabled: that would drop focus
       msg.textContent = 'Sending…';
       try {
         await send(text);
         state.sent = true;
-        field.disabled = true;
+        field.readOnly = true;
         msg.textContent = 'Thank you! It went privately to the Frame Control developer.';
         button.textContent = 'Close';
         get('thanksLater').hidden = true;
         onSent();
+        button.focus?.();
       } catch (err) {
-        msg.textContent = `Couldn't send it (${(err && err.message) || err}). Your words are still here: try again, or send them later with Report a problem.`;
+        msg.textContent = "Couldn't send it right now. Check your internet connection and try again, or send it later with Report a problem. Your words are still here.";
+        msg.title = String((err && err.message) || err);
       } finally {
-        button.disabled = false;
+        state.sending = false;
+        button.setAttribute('aria-disabled', 'false');
       }
     };
     field.addEventListener?.('keydown', e => {
