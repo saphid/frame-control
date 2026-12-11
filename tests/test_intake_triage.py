@@ -242,7 +242,7 @@ class Adapters(Base):
         self.assertNotIn('phx', str(e.exception))
 
     def test_discord_maps_kinds_and_returns_names_for_the_guard(self):
-        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'I am on 0.4.0 windows; upload stalls', ''),
+        discord_db(self.cfg['discord_db'], [('bug', 'Upload stalls', 'Frame Control 0.4.0 on windows; upload stalls', ''),
                                             ('feature', 'Battery alerts', 'battery alert pls', 'battery_alerts'),
                                             ('other', 'hello', 'hi all', ''),
                                             ('feature', 'Battery alerts again', 'still want it', 'battery_alerts')])
@@ -479,9 +479,9 @@ class Output(Base):
 
     def test_privacy_guard_holds_leaky_output(self):
         discord_db(self.cfg['discord_db'], [
-            ('bug', 'Leaky one', SECRET_LINE + ' 0.5.0 windows', ''),
-            ('bug', 'Handle one', 'wifi drops 0.5.0 windows', ''),
-            ('bug', 'Email one', 'wifi drops 0.5.0 windows again', '')])
+            ('bug', 'Leaky one', SECRET_LINE + ' Frame Control 0.5.0 windows', ''),
+            ('bug', 'Handle one', 'wifi drops on Frame Control 0.5.0 windows', ''),
+            ('bug', 'Email one', 'wifi drops on Frame Control 0.5.0 windows again', '')])
         judge = ScriptedJudge({
             'leaky': {'summary': 'User says: ' + SECRET_LINE},
             'handle': {'summary': 'Reported by zephyrcat after an update.'},
@@ -604,7 +604,7 @@ class Output(Base):
         self.assertEqual(gh.writes, [])
 
     def test_names_from_earlier_runs_still_guard_when_a_source_is_down(self):
-        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
+        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops on Frame Control 0.5.0 windows', '')])
         self.cfg['max_judge_calls'] = 0
         self.run_triage(FakeGitHub(), ScriptedJudge({}))
         os.remove(self.cfg['discord_db'])
@@ -944,7 +944,7 @@ class Output(Base):
 
     def test_round6_a_broken_key_or_posthog_reply_only_fails_that_source(self):
         import http.client
-        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
+        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops on Frame Control 0.5.0 windows', '')])
         self.cfg['posthog_op'] = {'host': 'h', 'vault': 'v', 'document': 'd', 'member': 'keychain/x.json'}
         seen = []
 
@@ -985,7 +985,7 @@ class Output(Base):
         class Broken(FakeGitHub):
             def issues(self, state='open'):
                 raise subprocess.TimeoutExpired('gh', 180)
-        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops 0.5.0 windows', '')])
+        discord_db(self.cfg['discord_db'], [('bug', 'Wifi drops', 'wifi drops on Frame Control 0.5.0 windows', '')])
         gh = Broken()
         judge = ScriptedJudge({'wifi': {'evidence': 'missing-steps'}})
         self.run_triage(gh, judge)
@@ -1011,6 +1011,14 @@ class Output(Base):
             self.run_triage(gh, ScriptedJudge({}))
         self.assertEqual(gh.writes[n:], [], 'the agent:fix a person put back is theirs')
 
+    def test_a_bug_without_a_stated_version_asks_for_it(self):
+        gh = FakeGitHub(issues=[self.outsider(2, 'Keyboard input lost', body='it stopped working on Windows')])
+        self.run_triage(gh, ScriptedJudge({'keyboard': {}}))
+        case = self.by_title('Keyboard')
+        self.assertEqual((case['status'], case['evidence']), ('needs-info', 'missing-version'))
+        self.assertIn('Which version of Frame Control', case['draft'])
+        self.assertEqual([w for w in gh.writes if w[0] == 'label'], [('label', 2, ('needs-info',))])
+
     def write_cfg(self):
         p = self.dir / 'config.json'
         p.write_text(json.dumps(self.cfg))
@@ -1027,9 +1035,6 @@ class Output(Base):
 
 class Round9(Base):
     outsider, write_cfg = Output.outsider, Output.write_cfg
-
-    def test_A_frame_control_is_on_version(self):
-        self.assertEqual(cases.extract_version('Frame Control is on 0.5.0'), '0.5.0')
 
     def test_B_other_products_version(self):
         got = {t: cases.extract_version(t) for t in (
@@ -1146,48 +1151,22 @@ class Guard(unittest.TestCase):
         self.assertEqual(cases.extract_version('Windows 11, Frame Control version 0.4.62, python 3.12.1'), '0.4.62')
         self.assertEqual(cases.extract_platform('on my MacBook'), 'macOS')
         self.assertLess(cases.version_key('0.4.9'), cases.version_key('v0.4.10'))
-        for text, want in (('Frame Control 0.4.10.', '0.4.10'), ('Crashes on version 0.4.9.', '0.4.9'),
-                           ('The app crashes on SteamOS 3.7.13 every launch, Frame Control 0.4.0', '0.4.0'),
-                           ('python 3.12.1 and then 0.4.2', ''),
-                           ('I updated Virtual Desktop to 1.34.2 and now Frame Control fails (I am on 0.9.2).', '0.9.2'),
-                           ('Bazzite, WiVRn 0.22.1, Frame Control keeps losing the stream', ''),
-                           ('Steam Link 1.3.9 on the Frame; frame control app is the latest', ''),
-                           ('OpenXR runtime 1.0.34, frame-control v0.5.0', '0.5.0'),
-                           ('SteamVR version 1.2.3 and the latest version 0.5.0', '0.5.0'),
-                           ('Steam Link on 1.3.9, Frame Control on Windows', ''),
-                           ('ALVR on 1.0.2 and Frame Control latest', ''), ('using 1.0.2 of ALVR', ''),
-                           ('updated it to 1.0.2 today (WiVRn)', ''), ('headset firmware version 1.0.3', ''),
-                           ('Crashes when I press Pair.\nVersion: 0.4.8', '0.4.8'),
-                           ('Black screen on mirror\nVersion 0.4.8\nOS: Windows 11', '0.4.8'),
-                           ('App crashes. Version: 0.5.0', '0.5.0'),
-                           ('Pairing fails: Error: unsupported protocol version 1.0.2\n\n### Frame Control version\n\n'
-                            '_No response_', ''),
-                           ('Error: unsupported manifest version 1.0.0', ''), ('| Steam Link | 1.3.9 |', ''),
-                           ('### Steam Link version\n\n1.3.9', ''), ('Steam Link version\n1.3.9', ''),
-                           ('Steam Link:\n1.3.9', ''), ('im on 0.4.8', '0.4.8'), ('running 0.5.0, steamvr 2.8', '0.5.0'),
-                           ('SteamVR version is 1.2.3', ''), ('Steam Link app on 1.3.9', ''),
-                           ('my Quest firmware version is 1.0.3, Windows 11', ''), ('the app is on 0.5.0', '0.5.0'),
-                           ('my current app version is 0.4.8', '0.4.8'),
-                           ('SteamVR, version 1.2.3', ''), ('Using Steam Link, version is 1.3.9', ''),
-                           ('my virtual desktop is on 1.33.4', ''), ('I updated SteamVR and now it is on 1.0.3', ''),
-                           ('Vive Trackers on 1.0.4', ''), ('my Trackers is on 1.0.4', ''), ('Immersed is on 1.0.4', ''),
-                           ('my base stations on 1.0.2', ''), ('Index controllers on 1.0.3', ''),
-                           ('Crashes on 0.5.0', '0.5.0'),
-                           ('Steam Link keeps crashing on 1.3.9', ''), ('SteamVR still crashes on 1.0.4', ''),
-                           ('Steam Link app crashes on 1.3.9', ''), ('Immersed crashes on 1.0.4', ''),
-                           ('my virtual desktop crashes on 1.33.4', ''), ('my upload keeps failing on 0.4.2', ''), ('upload stalls on 0.4.0', ''),
-                           ('On Steam Link the stream keeps crashing on 1.3.9', ''),
-                           ('In Steam Link, the stream crashes on 1.3.9', ''), ('With WiVRn my streaming fails on 0.22.0', ''),
-                           ('the Steam Frame update fails on 1.0.2', ''), ('Frame Control app crashes on 0.5.0', '0.5.0'),
-                           ('Steam Link (version 1.3.9) crashes when I open the stream', ''),
-                           ('SteamVR (on 1.0.4) keeps losing tracking', ''), ('Steam Link (ver 1.3.9) drops frames', ''),
-                           ("I'm running version 1.0.4 of steamvr and the overlay is gone", ''),
-                           ('using 1.0.2 of alvr, streaming stutters', ''), ('my frame is on 1.0.3', ''),
-                           ('Frame Control (version 0.4.8) crashes', '0.4.8'),
-                           ('Frame Control broke after updating from 0.4.8 to 0.5.0', '0.5.0'),
-                           ('macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3, iPadOS 18.1.1', ''),
-                           ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'),
-                           ('| Frame Control version | 0.4.1 |', '0.4.1')):
+        labelled = (('Frame Control 0.4.10.', '0.4.10'), ('frame-control v0.5.0', '0.5.0'), ('FC 0.4.2 breaks', '0.4.2'),
+                    ('OpenXR runtime 1.0.34, frame-control v0.5.0', '0.5.0'),
+                    ('The app crashes on SteamOS 3.7.13 every launch, Frame Control 0.4.0', '0.4.0'),
+                    ('Frame Control (version 0.4.8) crashes', '0.4.8'), ('| Frame Control version | 0.4.1 |', '0.4.1'),
+                    ('### Frame Control version\n\n0.4.8\n\n### OS\n\nWindows 11', '0.4.8'),
+                    ('Crashes when I press Pair.\nVersion: 0.4.8', '0.4.8'),
+                    ('Black screen on mirror\nVersion 0.4.8\nOS: Windows 11', '0.4.8'),
+                    ('Electron version: 33.2.1\nApp version: 0.5.0', '0.5.0'))
+        # Free text is never guessed from: anything without a label is unknown.
+        unlabelled = ('I am on 0.9.2', 'Crashes on 0.5.0', 'the app is on 0.5.0', 'running 0.5.0, steamvr 2.8',
+                      'Frame Control broke after updating from 0.4.8 to 0.5.0', 'App crashes. Version: 0.5.0',
+                      'SteamVR version 1.2.3', 'Steam Link (version 1.3.9) crashes', 'using 1.0.2 of ALVR',
+                      'headset firmware version 1.0.3', '| Steam Link | 1.3.9 |', 'Steam Link version\n1.3.9',
+                      'my frame is on 1.0.3', 'macOS Sequoia 15.1.1, Node.js v20.11.1, SteamVR 2.8.3',
+                      'Pairing fails: unsupported protocol version 1.0.2\n\n### Frame Control version\n\n_No response_')
+        for text, want in labelled + tuple((t, '') for t in unlabelled):
             self.assertEqual(cases.extract_version(text), want, text)
 
 

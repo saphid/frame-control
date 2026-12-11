@@ -432,6 +432,12 @@ class Triage:
                      note=f'only seen on versions before {self.index.latest}; needs a report on the latest release')
         elif a['kind'] == 'bug' and a['evidence'] != 'sufficient':
             d.update(status='needs-info')
+        elif a['kind'] == 'bug' and not version:
+            # No labelled or structured version: ask for it instead of guessing one.
+            d.update(status='needs-info', evidence='missing-version', note='no Frame Control version stated',
+                     draft=a['draft'] if a['evidence'] == 'missing-version' and a['draft'] else
+                     f"Thanks for reporting this. Which version of Frame Control are you using? If it is older "
+                     f"than {self.index.latest.lstrip('v')}, could you update and tell us whether it still happens?")
         elif a['kind'] == 'bug':
             d.update(status='actionable')
         elif a['kind'] == 'idea':

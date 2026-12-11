@@ -90,122 +90,22 @@ PLATFORMS = (('Windows', r'\bwin(?:dows|10|11)?\b'), ('macOS', r'\bmac ?os\b|\bm
              ('Android', r'\bandroid phone\b|\bandroid app\b'), ('SteamOS', r'\bsteam ?os\b|\bsteam deck\b'))
 
 
-APP_MAJORS = (0, 1)   # Frame Control is 0.x; macOS, Node, SteamOS, Electron... are not
-APP_NAME = r'(?:frame[ -]?control|\bfc\b)'
-# Words that may stand right before a bare version number of Frame Control.
-NEUTRAL = {'on', 'is', 'am', 'using', 'running', 'with', 'version', 'ver', 'v', 'app', 'release', 'at'}
-LABEL_WORDS = {'version', 'ver', 'v', 'app', 'release', 'the', 'my', 'current', 'latest', 'newest'}
-PREPS = {'on', 'is', 'am', 'using', 'running', 'with', 'at', 'im', "i'm"}
-# What may come before "version N" when the version is ours: nothing, or a joining word.
-JOINERS = {'and', 'but', 'or', 'now', 'still', 'also', 'currently', 'installed', 'downloaded', 'got', 'have'}
-ADVERBS = {'still', 'now', 'currently', 'also', 'just', 'stuck', 'and', 'but', 'keeps', 'kept', 'always', 'often',
-           'sometimes', 'randomly', 'constantly'}
-SELF_WORDS = {'i', 'we', 'im', "i'm", 'the', 'my', 'a', 'an', 'fc', 'app'}
-VERBS = {'crash', 'crashes', 'crashed', 'crashing', 'fail', 'fails', 'failed', 'failing', 'stall', 'stalls',
-         'stalled', 'breaks', 'broke', 'broken', 'freezes', 'froze', 'frozen', 'hangs', 'hung', 'works', 'worked',
-         'working', 'happens', 'happened', 'disconnects', 'disconnected', 'loops', 'errors'}
-# Lower-case subjects that are never Frame Control ("headset firmware on 1.0.3").
-OTHER_OWNERS = {'firmware', 'driver', 'drivers', 'runtime', 'kernel', 'beta', 'bios', 'os', 'sdk', 'api', 'plugin',
-                'mod', 'game', 'client', 'proton', 'mesa', 'link', 'headset', 'steam', 'steamvr', 'python', 'node',
-                'electron', 'chrome', 'obs', 'windows', 'macos', 'linux', 'ios', 'android', 'steamos', 'alvr',
-                'wivrn', 'quest', 'openxr', 'vulkan', 'gpu', 'nvidia', 'amd', 'intel', 'controller', 'browser'}
-
-
-def _clause_words(text):
-    """Words of a clause, with "Frame Control" folded into one app word ("FC"): a bare "frame"
-    is the Steam Frame headset, not the app."""
-    words = re.findall(r"[A-Za-z][A-Za-z0-9']*", text)
-    out = []
-    for w in words:
-        if out and out[-1].lower() == 'frame' and w.lower() == 'control':
-            out[-1] = 'FC'
-        else:
-            out.append(w)
-    return out
-
-
-def _names_a_product(words):
-    """Whether a clause names a product other than Frame Control: a mixed-case name (SteamVR,
-    WiVRn), a known other owner, or a capitalised word that does not start the clause."""
-    for i, w in enumerate(words):
-        if w in ('I', 'FC'):
-            continue
-        if any(ch.isupper() for ch in w[1:]) or w.lower() in OTHER_OWNERS or (w[0].isupper() and i > 0):
-            return True
-    return False
-
-
-def _ours(text, m):
-    """Whether a bare 0.x/1.x number looks like Frame Control's. A miss is fine; another
-    product's version is not. It must follow a neutral word on its own line (never a number
-    alone on a line, never a table cell). "<X> version N" is ours only when X is nothing or a
-    joining word ("protocol version 1.0.2" is not). "<subject> on/is N" is ours only when the
-    clause names no other product and the subject is made of allowlisted words: the reporter,
-    the app's own name, articles and one failure verb. Nothing after it may name another
-    product ("1.0.2 of ALVR")."""
-    line = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-    parts = re.split(r'[.!?;]\s|\(', line)   # not at commas: "SteamVR, version 1.2.3" is SteamVR's
-    clause = parts[-1]
-    if '|' in clause:
-        return False
-    if len(parts) > 1 and line.rstrip().rfind('(') > -1 and line.rfind('(') > max(line.rfind('. '), line.rfind('; ')):
-        # A bracket right after a product is that product's: "Steam Link (version 1.3.9)".
-        before = _clause_words(line[:line.rfind('(')])[-3:]
-        if before and _names_a_product(before):
-            return False
-    words = _clause_words(clause)
-    if not words or words[-1].lower() not in NEUTRAL:
-        return False
-    while words and words[-1].lower() in LABEL_WORDS:
-        words.pop()
-    if words and words[-1].lower() in PREPS:
-        if _names_a_product(words):
-            return False   # "On Steam Link the stream crashes on 1.3.9", "With WiVRn my streaming fails"
-        while words and words[-1].lower() in PREPS | ADVERBS:
-            words.pop()
-        if words and words[-1].lower() in LABEL_WORDS - {'the', 'my'}:
-            # "<X> version is N", "<X> app on N": X owns it, so X must be nothing or a joining word.
-            while words and words[-1].lower() in LABEL_WORDS:
-                words.pop()
-            if words and words[-1].lower() not in JOINERS:
-                return False
-        else:
-            # Allowlist only: the reporter, the app's own name, an article, and at most one
-            # failure verb. "Crashes on 0.4.9", "I am on 0.9.2", "the app is on 0.5.0",
-            # "Frame Control app crashes on 0.5.0". Anything else ("upload stalls", "my virtual
-            # desktop", "Steam Frame update") is a miss, never another product's version.
-            if words and words[-1].lower() in VERBS:
-                words.pop()
-                while words and words[-1].lower() in ADVERBS:
-                    words.pop()
-            if any(w.lower() not in SELF_WORDS for w in words):
-                return False
-    elif words and words[-1].lower() not in JOINERS:
-        return False
-    after = re.match(r'\s+(?:of|for|in|from)\s+(?:the\s+)?([A-Za-z][\w.-]*)', text[m.end():])
-    # "1.0.2 of ALVR", "version 1.0.4 of steamvr": the version belongs to what follows.
-    return not (after and (after.group(1)[0].isupper() or after.group(1).lower() in OTHER_OWNERS))
+# A Frame Control version is taken only from a label, never guessed from free text (a wrong
+# version hides the releases the reporter is missing from the already-fixed check):
+#   "Frame Control 0.4.8", "frame-control v0.5.0", "FC 0.4.2", "Frame Control version: 0.4.8",
+#   the issue form's "### Frame Control version" and the website form's table row, and
+#   "Version: 0.4.8" / "App version 0.4.8" at the start of a line.
+LABELLED_VERSION = (
+    re.compile(r'(?:frame[ -]?control|\bfc\b)\W{0,4}(?:app\W{0,3})?(?:version\W{0,4})?' + VERSION.pattern, re.I),
+    re.compile(r'^[\s#*>|-]*(?:app(?:lication)?\s+)?version\b\W{0,4}' + VERSION.pattern, re.I | re.M),
+)
 
 
 def extract_version(text):
-    """The Frame Control version a report names, or ''. A wrong version is worse than none:
-    it hides the releases the reporter is missing from the already-fixed check.
-
-    In order: a number labelled "Frame Control" (or "frame-control", "FC"), optionally with
-    "app"/"version" between; "updated [Frame Control|the app] [from X] to Y"; then a bare
-    0.x/1.x number that passes the ownership check in `_ours`."""
-    text = text or ''
-    m = re.search(APP_NAME + r'\W{0,4}(?:app\W{0,3})?(?:version\W{0,3})?(?:is\W{1,3})?(?:now\W{1,3})?(?:on\W{1,3})?'
-                  + VERSION.pattern,
-                  text, re.I)
-    if m:
-        return m.group(1)
-    m = re.search(r'\b(?:updat|upgrad)\w*\s+(?:(?:' + APP_NAME + r'|the app)\s+)?(?:from\s+v?[\d.]+\s+)?to\s+'
-                  + VERSION.pattern, text, re.I)
-    if m:
-        return m.group(1)
-    for m in VERSION.finditer(text):
-        if version_key(m.group(1))[:1] in [(v,) for v in APP_MAJORS] and _ours(text, m):
+    """The Frame Control version a report states with a label, or '' (unknown)."""
+    for pattern in LABELLED_VERSION:
+        m = pattern.search(text or '')
+        if m:
             return m.group(1)
     return ''
 
