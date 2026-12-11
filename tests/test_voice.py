@@ -147,7 +147,7 @@ class Pins(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "Node checks the page modules")
 class PageModules(unittest.TestCase):
     def test_voice_input_and_thanks_card(self):
-        for name in ("voice_input.cjs", "thanks_card.cjs"):
+        for name in ("voice_input.cjs", "thanks_card.cjs", "what_next_card.cjs"):
             with self.subTest(name=name):
                 result = subprocess.run(["node", "--test", str(ROOT / "tests" / name)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

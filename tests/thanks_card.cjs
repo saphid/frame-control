@@ -165,6 +165,15 @@ test("it claims the visit before saving, so a prompt checking meanwhile stands b
   assert.equal(await card.decided, true);
 });
 
+test("a claim another card already took (the what-next card) keeps it due for a later visit", async () => {
+  const document = makeDom();
+  const preferences = makePrefs({ activeDays: "4", lastActiveDay: "2026-12-10" });
+  const card = Thanks.mount({ document, preferences, today: () => "2026-12-11", send: async () => ({}), onClaim: () => false });
+  assert.equal(await card.decided, false);
+  assert.equal(document.el("thanksNotice").hidden, true);
+  assert.equal(preferences.saved.thanksCardShown, undefined);
+});
+
 test("it waits for the first-run checks and for the Setup Wizard or notices to close", async () => {
   let release;
   const ready = new Promise(resolve => { release = resolve; });
@@ -286,7 +295,7 @@ test("the page wires it on the desktop app with the voice button, the later rout
   assert.match(html, /<b id="thanksTitle">Thanks for using Frame Control!<\/b> <span id="thanksAsk">I'd love to hear what you'd like to see or improve\.<\/span>/);
   assert.match(html, /<textarea id="thanksText"[^>]* aria-labelledby="thanksAsk"/, "the field is named by what to write");
   assert.match(html, /onVisible: fn => window\.addEventListener\("focus", fn\)/, "visibilitychange never fires with backgroundThrottling off");
-  assert.match(html, /onClaim: \(\) => \{ oneOffCardShown = true; \},/);
+  assert.match(html, /onClaim: claimAsk,/);
   assert.match(html, /Or later: <button type="button" class="linkish" data-report>Help → Report a Problem…<\/button>/);
   assert.ok(html.includes('href="https://framecontrol.fun/feedback/"'));
   assert.match(html, /never sent anywhere\. The first time, it downloads a 44 MB speech model from Hugging Face\./);

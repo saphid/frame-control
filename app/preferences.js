@@ -9,8 +9,10 @@ const version = value => typeof value === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4
 // one counted, and whether it has shown.
 const count = value => typeof value === "string" && /^\d{1,5}$/.test(value);
 const day = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+// The what-next card (ui/what-next-card.js): still waiting for the first connection, or done.
+const whatNext = value => value === "pending" || value === "done";
 const VALIDATORS = { mvSeparate: binary, padUsed: binary, pcView: binary, communityCardSeen: version,
-                     activeDays: count, lastActiveDay: day, thanksCardShown: binary };
+                     activeDays: count, lastActiveDay: day, thanksCardShown: binary, whatNextCard: whatNext };
 const KEYS = Object.keys(VALIDATORS);
 const valid = (key, value) => Object.hasOwn(VALIDATORS, key) && VALIDATORS[key](value);
 

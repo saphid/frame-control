@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- After your headset first connects, the desktop app suggests what to do next:
+  install a game or app, send a file, or get help on Discord (or Report a
+  problem). It shows once, never on top of Set Up Connection, and not at all
+  if you've already installed something or sent a file. The Discord and
+  thank-you cards never share a launch with it.
+
 - A one-time thank-you in the desktop app on the fifth day you use it, asking
   what you'd like to see or improve. Answer there and then, typed or spoken
   (voice input turns speech into text on your computer; the first use downloads
