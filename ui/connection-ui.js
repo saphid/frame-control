@@ -204,6 +204,7 @@
     function setOnline(ok, why) {
       const was = shared.online;
       shared.online = ok;
+      if (link.s?.phase === 'connected') win.frameSetupWizard?.connectionChanged(link.s, ok);
       win.frameControlCenter?.connection(ok);
       renderHome();
       if (hooks.renderFirstDay) hooks.renderFirstDay();
@@ -261,6 +262,7 @@
           desktopBattery.invalidate();
           renderPerformance(null);
           if (!e.stale) shared.stateRead = { valid: false, error: e };
+          if (!e.stale && !e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
           renderHome();
           win.frameControlCenter?.unavailable(e);
           if (!e.offline) { setConn(false, "Error"); log("Status failed: " + e.message, "e"); }
@@ -1007,6 +1009,7 @@
       }
       // After the other headset's status is cleared: the dialog's offer reads it.
       renderPill(); renderConnDlg();
+      win.frameSetupWizard?.connectionChanged(s);
       if (s.phase !== link.phase || devId !== link.device) {
         if (s.phase === "connected") {
           log(`Connected to ${s.device.name} via ${viaText(s.via)} on ${netLabel(s)}`, "ok");

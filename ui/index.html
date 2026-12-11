@@ -4122,11 +4122,12 @@ window.frameSetupWizard = FrameSetupWizard.mount({
   document,
   api,
   mobile: () => !!HOST.mobile,
-  onPaired: async (res) => {
+  onCheckKey: id => connUI.openTrust(id),
+  onLatePair: message => { log(message); toast(message); },
+  onPaired: async (res, stillCurrent) => {
     log(res.message || "Paired Steam Frame", "ok");
-    toast(res.message || "Paired Steam Frame");
     await loadDevices();
-    retryNow();
+    if (stillCurrent() && res.device?.id === connUI.dv.data?.active) retryNow();
   },
   onTerminalFallback: async ({ alias, host }) => {
     log(`Set Up Connection for ${alias}…`);

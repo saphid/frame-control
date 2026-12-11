@@ -5,6 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const wizard = require("../ui/setup-wizard.js");
+const connection = require("../ui/connection-ui.js");
 
 function makeDom() {
   const elements = new Map();
@@ -127,7 +128,7 @@ test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and compl
       if (pairCount === 1) {
         return { ok: false, status: "waiting_for_pairing_mode", retry_after_ms: 10, message: "Open Pair new host" };
       }
-      return { ok: true, status: "paired", alias: body.alias, host: body.host, message: "Paired!" };
+      return { ok: true, status: "paired", alias: body.alias, host: body.host, device: { id: "new" }, ssh_verified: true };
     }
     throw new Error("unexpected endpoint " + endpoint);
   };
@@ -151,8 +152,172 @@ test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and compl
   assert.equal(res.ok, true);
   assert.equal(pairCount, 2);
   assert.equal(pairedResult.alias, "frame");
+  assert.equal(document.getElementById("setupDoneBtn").textContent, "Later");
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" } }, true);
   assert.equal(document.getElementById("setupStep2Badge").textContent, "✓");
   assert.equal(document.getElementById("setupDoneBtn").textContent, "Done");
+});
+
+test("paired but asleep: retry the connection without another registration, finish only after status", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const device = { id: "new", name: "Steam Frame" };
+  const calls = [];
+  const ctrl = wizard.mount({ document, api: async (path, body) => {
+    calls.push(body.action || path);
+    return { ok: true, device, ssh_verified: false };
+  }});
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  await get("setupPairBtn").onclick();
+  assert.equal(get("setupStep2Badge").textContent, "2");
+  assert.notEqual(get("setupPairStatus").className, "sw-status ok");
+  ctrl.connectionChanged({ phase: "failed", device, error: { message: "No response." } });
+  assert.match(get("setupPairStatus").textContent, /wake/i);
+  assert.equal(get("setupPairBtn").textContent, "Retry connection");
+  await get("setupPairBtn").onclick();
+  assert.deepEqual(calls, ["/api/setup/pair-devkit", "retry"]);
+  assert.equal(get("setupHost").value, "192.0.2.40");
+  ctrl.connectionChanged({ phase: "connected", device: { id: "old" } }, true);
+  assert.notEqual(get("setupDoneBtn").textContent, "Done");
+  ctrl.connectionChanged({ phase: "connected", device });
+  assert.notEqual(get("setupDoneBtn").textContent, "Done");
+  ctrl.connectionChanged({ phase: "connected", device }, true);
+  assert.equal(get("setupDoneBtn").textContent, "Done");
+  ctrl.connectionChanged({ phase: "failed", device, error: { message: "Disconnected" } });
+  assert.equal(get("setupDoneBtn").textContent, "Later");
+});
+
+test("a key warning opens the existing review for that headset only, without losing setup", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const checked = [];
+  const device = { id: "new" };
+  const failed = { phase: "failed", device, error: { hostkey: { state: "changed" }, message: "Key changed" } };
+  const ctrl = wizard.mount({ document, api: async () => ({ ok: true, device }), onCheckKey: id => checked.push(id) });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  await ctrl.pair();
+  ctrl.connectionChanged({ ...failed, device: { id: "other" } });
+  assert.equal(get("setupCheckKeyBtn").hidden, true);
+  ctrl.connectionChanged(failed);
+  assert.equal(get("setupCheckKeyBtn").hidden, false);
+  await get("setupCheckKeyBtn").onclick();
+  assert.deepEqual(checked, ["new"]);
+  assert.equal(get("setupWizardDlg").open, true);
+  get("setupHost").value = "192.0.2.41";
+  get("setupHost").oninput();
+  ctrl.connectionChanged(failed);
+  assert.equal(get("setupCheckKeyBtn").hidden, true);
+  assert.equal(get("setupPairBtn").textContent, "Pair with Headset");
+  assert.equal(get("setupPairStatus").hidden, true);
+});
+
+test("a live link alone is not a usable connection; the page must read headset status", async () => {
+  const { document } = makeDom();
+  const device = { id: "new", name: "Steam Frame" };
+  const ctrl = wizard.mount({ document, api: async () => ({ ok: true, device }) });
+  const get = id => document.getElementById(id);
+  let available = false;
+  const ui = connection.mount({ document, window: { frameSetupWizard: ctrl }, bind: false,
+    api: async path => {
+      if (path === "/api/devices") return { devices: [], networks: [] };
+      if (!available) throw Error("Headset not ready");
+      return { hostname: "steamframe" };
+    } });
+  try {
+    await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+    await ctrl.pair();
+    ui.onConnection({ device, phase: "failed", error: { auth: "denied" } });
+    assert.equal(get("setupPairAgainBtn").hidden, false);
+    ui.onConnection({ device, phase: "connected" });
+    await ui.refresh();
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+    assert.equal(get("setupPairBtn").textContent, "Retry connection");
+    available = true;
+    await ui.refresh();
+    assert.equal(get("setupDoneBtn").textContent, "Done");
+    ui.onConnection({ device, phase: "failed", error: { hostkey: { state: "missing" } } });
+    assert.equal(get("setupCheckKeyBtn").hidden, false);
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+  } finally {
+    ui.destroy();
+  }
+});
+
+test("stop ends the wait, not headset approval; reconcile late answers without reconnecting", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const paired = [];
+  let finish;
+  const ctrl = wizard.mount({ document, api: () => new Promise(resolve => { finish = resolve; }), onPaired: res => paired.push(res) });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  assert.match(get("setupWizardDlg").innerHTML, /passwordless SSH access/i);
+  assert.match(get("setupWizardDlg").innerHTML, /Remove.*does not revoke/i);
+  assert.match(get("setupWizardDlg").innerHTML, /authorized_keys/);
+  for (const [result, wording] of [
+    [{ ok: true, device: { id: "new" } }, /approved.*saved/i],
+    [{ ok: false, status: "refused" }, /refused/i],
+    [{ ok: false, status: "timeout" }, /could not confirm/i],
+  ]) {
+    const pending = get("setupPairBtn").onclick();
+    assert.equal(get("setupHost").disabled, true);
+    get("setupCancelPairBtn").onclick();
+    assert.match(get("setupPairStatus").textContent, /stopped waiting.*decline/i);
+    assert.doesNotMatch(get("setupPairStatus").textContent, /cancelled/i);
+    finish(result);
+    await pending;
+    ctrl.connectionChanged({ phase: "connected", device: { id: "new" } }, true);
+    assert.match(get("setupPairStatus").textContent, wording);
+    assert.equal(get("setupHost").value, "192.0.2.40");
+    assert.equal(get("setupHost").disabled, false);
+    assert.equal(get("setupPairBtn").disabled, false);
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+  }
+  assert.deepEqual(paired, []);
+});
+
+test("a late approval cannot reopen setup or take over a newer headset's result", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const pending = [], paired = [], notices = [];
+  const ctrl = wizard.mount({ document, api: () => new Promise(resolve => pending.push(resolve)),
+    onPaired: res => paired.push(res.device.id), onLatePair: text => notices.push(text) });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  const first = ctrl.pair();
+  get("setupCancelPairBtn").onclick();
+  await ctrl.open({ host: "192.0.2.41", autoDiscover: false });
+  const second = ctrl.pair();
+  pending[1]({ ok: true, device: { id: "new" } });
+  await second;
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" } }, true);
+  pending[0]({ ok: false, status: "superseded" });
+  await first;
+  assert.match(notices[0], /192\.0\.2\.40.*approved/i);
+  assert.equal(get("setupHost").value, "192.0.2.41");
+  assert.equal(get("setupDoneBtn").textContent, "Done");
+  const third = ctrl.pair();
+  ctrl.close();
+  pending[2]({ ok: true, device: { id: "late" } });
+  await third;
+  assert.match(notices[1], /approved.*saved/i);
+  assert.equal(get("setupWizardDlg").open, false);
+  assert.deepEqual(paired, ["new"]);
+});
+
+test("stopping between approval polls does not send another request when the timer fires", async () => {
+  const { document } = makeDom();
+  let wake, requests = 0;
+  const ctrl = wizard.mount({ document, sleep: () => new Promise(resolve => { wake = resolve; }),
+    api: async () => ++requests === 1 ? { status: "waiting_for_pairing_mode" } : { ok: true } });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  const first = ctrl.pair();
+  await Promise.resolve();
+  ctrl.cancelPairing();
+  wake();
+  await first;
+  assert.equal(requests, 1);
+  assert.match(document.getElementById("setupPairStatus").textContent, /Stopped waiting/);
+  await ctrl.pair();
+  assert.equal(requests, 2);
 });
 
 test("unreachable devkit recommends terminal fallback and fallback button invokes callback", async () => {

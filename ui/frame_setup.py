@@ -683,6 +683,25 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
     poll_interval = _validate_duration(poll_interval, "poll_interval", allow_zero=True, maximum=MAX_PAIRING_WAIT)
     register_timeout = _validate_duration(register_timeout, "register_timeout", allow_zero=False, maximum=60.0)
 
+    lock = work_lock if work_lock is not None else contextlib.nullcontext()
+    attempt = object()
+    if link is not None:
+        with lock:
+            link.setup_attempt = attempt
+            initial_id = link.active_device()["id"]
+
+    def superseded(*, config_written=False):
+        if link is None:
+            return False
+        active = link.active_device()
+        imported_own_config = config_written and active["alias"] == alias
+        return link.setup_attempt is not attempt or (active["id"] != initial_id and not imported_own_config)
+
+    def late_approval():
+        return {"ok": False, "status": "superseded", "fallback_recommended": False,
+                "error": "The headset approved access, but another setup or headset selection took priority. "
+                         "Check Devices for saved headsets. This did not revoke access on the headset."}
+
     directory = _ssh_dir(ssh_dir)
     config_path = directory / "config"
     keys = ensure_keys(ssh_dir=directory, node=node)
@@ -760,13 +779,19 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
             "fallback_recommended": True,
         }
 
-    try:
-        write_managed_config(alias, clean_host, clean_port, effective_user, config_path=config_path)
-    except OSError as exc:
-        raise SetupError(f"Paired with headset, but couldn't update ~/.ssh/config: {exc}") from None
+    with lock:
+        if superseded():
+            return late_approval()
+        try:
+            write_managed_config(alias, clean_host, clean_port, effective_user, config_path=config_path)
+        except OSError as exc:
+            raise SetupError(f"Paired with headset, but couldn't update ~/.ssh/config: {exc}") from None
 
     ssh_verified = verify_key_login(alias, config_path=config_path) if verify_ssh else False
-    device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy, work_lock=work_lock)
+    with lock:
+        if superseded(config_written=True):
+            return late_approval()
+        device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy)
 
     return {
         "ok": True,

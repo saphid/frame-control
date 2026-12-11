@@ -523,6 +523,55 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
             self.assertIsNotNone(dev2)
             self.assertEqual(link.used, [dev2["id"]])
 
+    def test_late_approval_cannot_replace_a_newer_pairing_or_selection(self):
+        for interruption in ("same alias", "other headset", "switch during approval", "switch during verification"):
+            with self.subTest(interruption=interruption), tempfile.TemporaryDirectory() as directory:
+                ssh_dir = Path(directory) / "ssh"
+                config = ssh_dir / "config"
+                reg = fd.Registry(path=Path(directory) / "devices.json", config=config)
+                link = FakeLink(reg)
+                reg.add_device("original")
+                other = reg.add_device("other")
+                lock = threading.Lock()
+
+                def pair(host, alias):
+                    return fs.pair_devkit(host, alias=alias, link=link, work_lock=lock, ssh_dir=ssh_dir)
+
+                def approve(host, *args, **kwargs):
+                    self.assertFalse(lock.locked())
+                    if host == "192.0.2.40":
+                        if interruption == "switch during approval":
+                            link.use(other["id"])
+                        elif interruption != "switch during verification":
+                            newer = pair("192.0.2.41", "frame" if interruption == "same alias" else "second")
+                            self.assertTrue(newer["ok"])
+                    return True, "Registered"
+
+                def verify(*args, **kwargs):
+                    self.assertFalse(lock.locked())
+                    if interruption == "switch during verification":
+                        link.use(other["id"])
+                    return True
+
+                with mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": str(ssh_dir)}), \
+                     mock.patch.object(fs, "ensure_keys", return_value={"devkit_pub": "ssh-rsa fixture", "comment": "fixture"}), \
+                     mock.patch.object(fc, "fetch_login", return_value="steamos"), \
+                     mock.patch.object(fc, "register", side_effect=approve), \
+                     mock.patch.object(fs, "verify_key_login", side_effect=verify):
+                    result = pair("192.0.2.40", "frame")
+                if interruption.startswith("switch"):
+                    self.assertEqual(reg.active(), other["id"])
+                    if interruption == "switch during approval":
+                        self.assertFalse(config.exists())
+                else:
+                    self.assertNotIn("192.0.2.40", config.read_text())
+                    self.assertEqual(link.active_device()["addresses"][0]["host"], "192.0.2.41")
+                self.assertEqual(len(link.used), 1)
+                self.assertEqual(result["status"], "superseded")
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["fallback_recommended"])
+                self.assertIn("approved", result["error"])
+
     def test_sync_paired_device_holds_work_lock_and_respects_busy(self):
         with tempfile.TemporaryDirectory() as d:
             ssh_dir = Path(d) / "ssh"
