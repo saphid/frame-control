@@ -77,6 +77,17 @@
             <li><strong>Add a Media Source in OBS.</strong> Clear <strong>Local File</strong>, set <strong>Input</strong> to <code>udp://127.0.0.1:15099</code>, and set <strong>Input Format</strong> to <code>mpegts</code>. The source carries H.264 video and AAC audio; use OBS’s audio mixer for monitoring and recording levels.</li>
           </ol>
 
+          <p><strong>Windows needs Frame Control 0.4.67 or later.</strong> Earlier Windows versions do not show <strong>Start OBS source</strong>, so nothing is sent and an OBS Media Source stays blank. Check your version in <strong>Privacy &amp; updates</strong> and update there.</p>
+
+          <h3 id="blank-source">If the OBS source is blank</h3>
+          <ol>
+            <li>Check the status next to <strong>Start OBS source</strong>. It must say <strong>Sending … to udp://127.0.0.1:15099</strong> (or your port). If it shows an error, fix that first; OBS cannot show anything until this says Sending.</li>
+            <li>Use a <strong>Media Source</strong>, not a Browser Source. A Browser Source would show the whole app, and the app’s local address changes each time it starts. In the Media Source, <strong>Local File</strong> must be cleared, <strong>Input</strong> must match the port in <strong>OBS setup</strong> exactly, and <strong>Input Format</strong> must be <code>mpegts</code>.</li>
+            <li>Start Frame Control’s source first. Then hide and show the Media Source, or open its properties and click OK, so that OBS opens the stream again.</li>
+            <li>Look at Frame Control’s live view. If it is black too, the headset is idle or unworn; wake it and wear it.</li>
+            <li>If you use <strong>Window Capture</strong> of the Frame Control window instead, set <strong>Capture Method</strong> to <strong>Modern (WGC)</strong> (called <strong>Windows 10 (1903 and up)</strong> before OBS 33) and do not minimize the window. <strong>Legacy (BitBlt)</strong> can show a black window. Window Capture has no headset sound and shows the app around the view.</li>
+          </ol>
+
           <p>To share the OBS view in a call, see the short <a href="https://github.com/saphid/frame-control/blob/main/docs/streaming-to-discord.md">Discord setup guide on GitHub</a>.</p>
 
           <h3>Running from a source checkout (CLI options)</h3>
@@ -184,6 +195,7 @@ python3 scripts/obs-headset-source.py --port 15100 --no-audio</code></pre>
           <h2>On this page</h2>
           <ul>
             <li><a href="#setup">Quick setup in OBS</a></li>
+            <li><a href="#blank-source">Blank OBS source</a></li>
             <li><a href="#what-is-captured">What is captured &amp; evidence</a></li>
             <li><a href="#steamos-pc-host">SteamOS / Steam Machine host</a></li>
             <li><a href="#game-audio-in-obs">Game audio known issue</a></li>

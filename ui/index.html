@@ -247,7 +247,7 @@
         <span id="obsStatus" role="status"></span>
         <details style="margin-top:8px">
           <summary>OBS setup</summary>
-          <p>Start the source here, then add a Media Source in OBS and clear <strong>Local File</strong>.</p>
+          <p>Start the source here, then add a Media Source in OBS and clear <strong>Local File</strong>. OBS stays blank until the status above says <strong>Sending</strong>. Use a Media Source, not a Browser Source.</p>
           <label>Local UDP port <input id="obsPort" type="number" min="1024" max="65535" step="1" value="15099" style="width:100px"></label>
           <p>Input: <input id="obsUrl" readonly value="udp://127.0.0.1:15099" aria-label="OBS input URL" style="width:260px"> <button class="small" id="obsCopyUrl">Copy URL</button></p>
           <p>Input Format: <code>mpegts</code> <button class="small" id="obsCopyFormat">Copy format</button></p>
