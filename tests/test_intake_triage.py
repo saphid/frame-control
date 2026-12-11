@@ -17,6 +17,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'automation'))
@@ -235,6 +236,29 @@ class ModelHub(Base):
             response['output'][-1]['content'] = [{'type': 'output_text', **fields}]
             with self.subTest(fields=fields), self.assertRaises(tri.ModelError):
                 self.judge(lambda body: response)(tri.INSTRUCTIONS, {}, tri.judge_schema([], []), 'case_triage')
+
+    def test_wire_response_rejects_duplicate_fields_and_missing_final_phase(self):
+        raw = json.dumps(self.response())
+        conflicting = self.response()
+        part = conflicting['output'][-1]['content'][0]
+        part['text'] = '{"kind":"security",' + part['text'][1:]
+        unphased = self.response()
+        del unphased['output'][-1]['phase']
+        judge = self.judge(None, model_key_file=os.devnull)
+
+        def parse(wire):
+            with patch('urllib.request.build_opener') as build:
+                build.return_value.open.return_value = io.BytesIO(wire.encode())
+                return judge(tri.INSTRUCTIONS, {}, tri.judge_schema([], []), 'case_triage')
+
+        self.assertEqual(parse(raw)['kind'], 'bug')
+        for variant, wire in [('model', '{"model":"other",' + raw[1:]),
+                              ('effort', raw.replace('"effort":', '"effort":"low","effort":')),
+                              ('kind', json.dumps(conflicting)), ('phase', json.dumps(unphased))]:
+            with self.subTest(variant=variant):
+                with self.assertRaises(tri.ModelError) as error:
+                    parse(wire)
+                self.assertNotIsInstance(error.exception, tri.ModelOutage)
 
     def test_wrong_effort_cannot_publish_and_only_the_hold_notifies_once(self):
         intake_db(self.cfg['intake_db'], [exception('TransferError', 'Connection interrupted', '0.5.0')])

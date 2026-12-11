@@ -150,6 +150,13 @@ class ModelOutage(ModelError):
     """Unreachable or overloaded: retry next run, charge no attempt."""
 
 
+def unique_model_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ModelError('model response contains duplicate JSON fields')
+    return fields
+
+
 class Judge:
     """Model Hub Responses API with a pinned model and effort (the same route the Discord
     and X monitors use). The key is read in process and never logged."""
@@ -179,7 +186,7 @@ class Judge:
                     def redirect_request(self, *a, **k):
                         return None
                 with urllib.request.build_opener(NoRedirect).open(req, timeout=self.timeout) as resp:
-                    result = json.load(resp)
+                    result = json.load(resp, object_pairs_hook=unique_model_fields)
         except urllib.error.HTTPError as exc:
             if exc.code == 429 or exc.code >= 500:
                 raise ModelOutage(f'model HTTP {exc.code}') from None
@@ -201,14 +208,14 @@ class Judge:
             raise ModelError('model returned no single message')
         message = messages[0]
         if (message.get('type') != 'message' or message.get('role') != 'assistant'
-                or message.get('status') != 'completed' or message.get('phase', 'final_answer') != 'final_answer'):
+                or message.get('status') != 'completed' or message.get('phase') != 'final_answer'):
             raise ModelError('model returned no completed assistant answer')
         content = message.get('content')
         if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
                 or content[0].get('type') != 'output_text'):
             raise ModelError('model returned no single JSON answer')
         try:
-            return json.loads(content[0].get('text'))
+            return json.loads(content[0].get('text'), object_pairs_hook=unique_model_fields)
         except (TypeError, ValueError):
             raise ModelError('model answer is not JSON') from None
 

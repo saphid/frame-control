@@ -79,7 +79,7 @@ A systemd user timer on lxso2 (`automation/systemd/frame-intake-triage.timer`) r
 
 Judgements use Codex `gpt-6.3-astra` with `reasoning.effort` set to `high` and `store: false` through the fleet Model Hub Responses API. Omit `model` and `effort` from `~/.config/frame-control-cases/config.json`. Conflicting values stop the run before collection. There is no fallback.
 
-The completed response must confirm both the exact model and high effort. Reasoning items are ignored. The classifier accepts one completed assistant message with a single `output_text` JSON answer. Missing or mismatched metadata, refusals and ambiguous answers count as malformed answers, not verdicts. They cannot authorize a write. After three failures, the existing hold appears once in the PM delta.
+The completed response must confirm both the exact model and high effort. Reasoning items are ignored. The classifier accepts one completed assistant message with `phase: final_answer` and a single `output_text` JSON answer. It rejects duplicate JSON fields in either the response or the answer. Missing or mismatched metadata, refusals and ambiguous answers count as malformed answers, not verdicts. They cannot authorize a write. After three failures, the existing hold appears once in the PM delta.
 
 ## Deploy and operate (lxso2)
 
