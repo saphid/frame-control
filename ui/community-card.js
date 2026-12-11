@@ -1,0 +1,151 @@
+// Frame Control community card: once per app version, invite people to the
+// Discord and to star the repo on GitHub.
+//
+// Desktop app only. It shows after a new user's first run (once the Setup
+// Wizard and the privacy notice are out of the way, so connecting the headset
+// comes first) and on the first launch after each update. The version it was
+// shown for is saved in the desktop app's preferences (app/preferences.js)
+// before it appears, so it shows at most once per version and never nags.
+// No telemetry. Other one-off cards (issue #946) can reuse the same pattern.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.FrameCommunityCard = factory();
+})(typeof window === 'object' ? window : globalThis, function () {
+  const DISCORD_URL = 'https://discord.gg/eq8VMhqGYw';  // permanent invite
+  const GITHUB_URL = 'https://github.com/saphid/frame-control';
+  const PREF_KEY = 'communityCardSeen';
+  // The same shape app/preferences.js accepts for PREF_KEY.
+  const VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,32})?$/;
+
+  const validVersion = v => typeof v === 'string' && VERSION_RE.test(v);
+
+  // a newer than b, ordered as app/updater.js isNewer orders releases.
+  function newer(a, b) {
+    const parse = v => { const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/); return { nums: [+m[1], +m[2], +m[3]], pre: m[4] || null }; };
+    const x = parse(a), y = parse(b);
+    for (let i = 0; i < 3; i++) if (x.nums[i] !== y.nums[i]) return x.nums[i] > y.nums[i];
+    if (x.pre === y.pre) return false;
+    if (!x.pre) return true;   // 1.0.0 is newer than 1.0.0-beta
+    if (!y.pre) return false;
+    return x.pre > y.pre;
+  }
+
+  // null: don't show. 'welcome': never shown before (a new user, or the first
+  // version with this card). 'update': shown only for an older version. Going back
+  // to an older build shows nothing, so the saved version only ever goes up.
+  function cardMode(seen, current) {
+    if (!validVersion(current)) return null;
+    if (!validVersion(seen)) return 'welcome';
+    return newer(current, seen) ? 'update' : null;
+  }
+
+  function releasePage(version) {
+    return `${GITHUB_URL}/releases/tag/v${version}`;
+  }
+
+  function esc(value) {
+    return String(value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+  }
+
+  function message(mode, version) {
+    const ask = 'Questions, tips or something to show off? Come and chat in the Discord. '
+      + 'If Frame Control is useful to you, a star on GitHub helps others find it.';
+    return mode === 'update'
+      ? `<b>Frame Control is now ${esc(version)}.</b> ${ask}`
+      : `<b>Say hi to other Steam Frame owners.</b> ${ask}`;
+  }
+
+  // ready: resolves once the first-run checks (Setup Wizard, privacy notice) have run.
+  // blocked(): true while something the user should deal with first is on screen.
+  // onChange(fn): calls fn whenever that might have changed; may return a function that stops it.
+  function mount({
+    document,
+    preferences,
+    version,
+    ready = Promise.resolve(),
+    blocked = () => false,
+    onChange = () => {},
+    openExternal,
+  }) {
+    const get = id => document.getElementById(id);
+    const card = get('communityNotice');
+    const state = { mode: null, version: null, shown: false };
+
+    // Escape closes it from inside the card, or when nothing has focus (it never takes
+    // focus itself). Escape in a text field, or while a dialog or a popover such as the
+    // headset details is open (even one that lost focus to the page), keeps its usual
+    // meaning. Manual popovers (the toast) don't take Escape, so they don't count.
+    const OVERLAY = 'dialog[open], [popover]:not([popover="manual"]):popover-open';
+    function onKey(e) {
+      if (e.key !== 'Escape' || card.hidden || e.defaultPrevented) return;
+      if (document.querySelector(OVERLAY)) return;
+      const t = e.target;
+      if (!(card.contains(t) || t === document.body || t === document.documentElement || t === document)) return;
+      e.preventDefault();
+      hide();
+    }
+
+    function hide() {
+      card.hidden = true;
+      document.removeEventListener('keydown', onKey);
+    }
+
+    function whenClear() {
+      return new Promise(resolve => {
+        let done = false, stop = null;
+        const check = () => {
+          if (done || blocked()) return;
+          done = true;
+          if (stop) stop();
+          resolve();
+        };
+        stop = onChange(check) || null;
+        check();
+      });
+    }
+
+    function show(mode, current) {
+      state.mode = mode;
+      state.version = current;
+      state.shown = true;
+      get('communityText').innerHTML = message(mode, current);
+      get('communityNotes').hidden = mode !== 'update';
+      get('communityLater').textContent = 'Not now';
+      card.hidden = false;
+      document.addEventListener('keydown', onKey);
+    }
+
+    const opened = url => {
+      openExternal(url);
+      get('communityLater').textContent = 'Close';
+    };
+    get('communityDiscord').onclick = () => opened(DISCORD_URL);
+    get('communityStar').onclick = () => opened(GITHUB_URL);
+    get('communityNotes').onclick = () => openExternal(releasePage(state.version));
+    get('communityLater').onclick = hide;
+
+    async function run() {
+      if (!preferences || !version) return false;
+      await ready;
+      const current = await version();
+      let saved;
+      try { saved = await preferences.read(); } catch { return false; }
+      const mode = cardMode(saved && saved[PREF_KEY], current);
+      if (!mode) return false;
+      await whenClear();
+      // Saved before it shows: if saving fails, it never shows (so it can't repeat).
+      try {
+        if (await preferences.write(PREF_KEY, current) !== true) return false;
+      } catch { return false; }
+      show(mode, current);
+      return true;
+    }
+
+    // Resolves true if the card showed in this visit, false if it won't.
+    const decided = run().catch(() => false);
+
+    return { decided, state, hide };
+  }
+
+  return { mount, cardMode, releasePage, message, validVersion, DISCORD_URL, GITHUB_URL, PREF_KEY };
+});

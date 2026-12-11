@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The desktop app invites you to the Frame Control Discord and to star the
+  project on GitHub, once per version: after first-run setup (never on top of
+  the Setup Wizard or the privacy notice) and on the first launch after an
+  update, with a What's new link. Not now closes it for that version.
+
 - OBS guide, website guide and the app's **OBS setup** now say that Windows needs
   Frame Control 0.4.67 or later for **Start OBS source**, and list checks for a
   blank OBS source: the Sending status, Media Source settings, reopening the

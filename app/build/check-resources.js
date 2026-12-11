@@ -49,6 +49,7 @@ const REQUIRED = [
   "ui/nxnative.js",
   "ui/frame_setup.py",
   "ui/setup-wizard.js",
+  "ui/community-card.js",
   "ui/custom-artwork.js",
   "ui/app.css",
   "ui/connection-ui.js",

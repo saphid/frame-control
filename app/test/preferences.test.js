@@ -72,6 +72,21 @@ test("the PC in the headset opt-in is remembered and off unless saved", t => {
   assert.throws(() => store.write("pcView", "on"), /Invalid preference/);
 });
 
+test("the community card remembers the version it last showed for, and nothing else", t => {
+  const file = fixture(t), store = preferenceStore(file);
+  assert.equal(store.read().communityCardSeen, undefined);
+  store.write("communityCardSeen", "0.4.67");
+  store.write("padUsed", "1");
+  assert.deepEqual(preferenceStore(file).read(), { communityCardSeen: "0.4.67", padUsed: "1" });
+  store.write("communityCardSeen", "0.5.0-beta.2");
+  assert.equal(preferenceStore(file).read().communityCardSeen, "0.5.0-beta.2");
+  for (const bad of ["1", "", "v0.4.67", "0.4", "0.4.67<script>", 467, null, "0.4.67-" + "x".repeat(40)]) {
+    assert.throws(() => store.write("communityCardSeen", bad), /Invalid preference/);
+  }
+  fs.writeFileSync(file, JSON.stringify({ communityCardSeen: "../../etc", padUsed: "1" }));
+  assert.deepEqual(store.read(), { padUsed: "1" });
+});
+
 test("window bounds persist alongside binary preferences without leaking to renderer read()", t => {
   const file = fixture(t), store = preferenceStore(file);
   assert.equal(store.readWindowBounds(), null);
