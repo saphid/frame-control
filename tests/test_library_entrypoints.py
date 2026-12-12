@@ -280,6 +280,11 @@ class EntryPoints(unittest.TestCase):
 
     def test_native_retry_only_removes_a_new_shortcut_on_artwork_failure(self):
         self.assertEqual(self.failed_native_artwork(has_files=True), ['3346865537'])
+        self.assertEqual(self.failed_native_artwork(has_files=True, prior='[{"appid":7}]'), ['3346865537'])
+        for appid in (True, 7.5, None, 0, -1, 2**32, '3346865537'):
+            with self.subTest(appid=appid):
+                prior = json.dumps([{'devkit_gameid': 'Example', 'appid': appid}])
+                self.assertEqual(self.failed_native_artwork(has_files=True, prior=prior), [])
         for has_files in (False, True):
             for prior in ('[{"appid":3346865537,"name":"Renamed"}]', None, 'not json', '[{}]'):
                 with self.subTest(has_files=has_files, prior=prior):

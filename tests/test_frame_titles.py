@@ -656,10 +656,11 @@ class Parms(unittest.TestCase):
         with mock.patch.object(frame_titles.frame_android, 'shortcut_tool',
                                return_value=json.dumps(['bad', {'appid': 7, 'devkit_gameid': 'Game'}])):
             self.assertEqual(frame_titles._library_shortcut('Game', '/home/steamos/devkit-game/Game'), 7)
-        with mock.patch.object(frame_titles.frame_android, 'shortcut_tool',
-                               return_value=json.dumps([{'appid': True, 'devkit_gameid': 'Game'}])):
-            with self.assertRaisesRegex(FrameError, 'invalid Steam shortcut'):
-                frame_titles._library_shortcut('Game', '/home/steamos/devkit-game/Game')
+        for appid in (True, 7.5, None, 0, -1, 2**32):
+            payload = json.dumps([{'appid': appid, 'devkit_gameid': 'Game'}])
+            with self.subTest(appid=appid), mock.patch.object(frame_titles.frame_android, 'shortcut_tool', return_value=payload):
+                with self.assertRaisesRegex(FrameError, 'invalid Steam shortcut'):
+                    frame_titles._library_shortcut('Game', '/home/steamos/devkit-game/Game')
 
     def test_list_titles_handles_non_dict_rows_and_corrupt_metadata(self):
         payload = json.dumps([

@@ -792,8 +792,8 @@ def _install(plan, step, artwork=None):
         published = True
         step('Registering with Steam', 0.9)
         try:
-            prior_shortcuts = {int(entry['appid']) for entry in _steam_shortcuts()}
-        except (FrameError, KeyError, TypeError, ValueError, OverflowError):
+            prior_shortcuts = {_shortcut_id(entry) for entry in _steam_shortcuts()}
+        except FrameError:
             prior_shortcuts = None
         parms = shortcut_parms(gid, directory, launch_target, plan['runtime'])
         reply = _json_out(ssh(f'{PY}steam-client-create-shortcut --parms {shlex.quote(json.dumps(parms))}',
@@ -849,6 +849,15 @@ def _steam_shortcuts():
     return raw_shortcuts
 
 
+def _shortcut_id(entry):
+    appid = entry.get('appid') if isinstance(entry, dict) else None
+    if isinstance(appid, str) and re.fullmatch(r'[0-9]{1,10}', appid):
+        appid = int(appid)
+    if type(appid) is not int or not 0 < appid < 2**32:
+        raise FrameError('invalid Steam shortcut id')
+    return appid
+
+
 def _library_shortcut(gid, directory):
     """The Steam shortcut of title gid, only ever one that is provably this title's.
 
@@ -876,13 +885,7 @@ def _library_shortcut(gid, directory):
         raise FrameError('ambiguous Steam shortcut for ' + gid)
     if not matches:
         return None
-    appid = matches[0].get('appid')
-    if isinstance(appid, bool):
-        raise FrameError('invalid Steam shortcut id for ' + gid)
-    try:
-        return int(appid)
-    except (TypeError, ValueError):
-        raise FrameError('invalid Steam shortcut id for ' + gid)
+    return _shortcut_id(matches[0])
 
 
 def _home():
