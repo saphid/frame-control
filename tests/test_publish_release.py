@@ -72,7 +72,7 @@ class PublishRelease(unittest.TestCase):
                    corrupt_manifest_readback=False, smoke=None, audit=None, swap_on_upload=(),
                    local_head=None, local_dirty=False, local_status_fail=False, qualified=None,
                    local_version="9.8.7", overlap=None, ambiguous_patch=False, occupied=False,
-                   cancelled_retry=False):
+                   cancelled_retry=False, after_readback=""):
         d = Path(tempfile.mkdtemp())
         self.fixture = d
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
@@ -135,7 +135,8 @@ class PublishRelease(unittest.TestCase):
                    FAKEGH_LOG=str(d / "log"), FAKEGH_UPLOAD=str(d / "upload.json"),
                    FAKEGH_GATES=str(d / "gates.json"), FAKEGH_STATUSES=str(d / "statuses.json"),
                    FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0",
-                   FAKEGH_SWAP_ON_UPLOAD=",".join(swap_on_upload), **writer_remote(d))
+                   FAKEGH_SWAP_ON_UPLOAD=",".join(swap_on_upload),
+                   FAKEGH_AFTER_READBACK=after_readback, **writer_remote(d))
         env.pop("FRAME_SMOKE_RESULT", None)
         if cancelled_retry:
             hook = d / "writer.git/hooks/post-receive"
@@ -189,7 +190,8 @@ class PublishRelease(unittest.TestCase):
                 code, error = json.loads((self.fixture / "worker/upload.json").read_text())
                 [published] = json.loads((self.fixture / "releases.json").read_text())
                 self.assertIs(published["draft"], False)
-                self.assertEqual(published["assets"], original["assets"], (target, code, error))
+                self.assertEqual(published["assets"][:-1], original["assets"], (target, code, error))
+                self.assertEqual(published["assets"][-1]["name"], "update.json")
                 self.assertNotEqual(code, 0, error)
                 self.assertIn(REF, error)
                 self.assertFalse(any(call[:2] == ["release", "upload"] or "DELETE" in call for call in log))
@@ -238,6 +240,27 @@ class PublishRelease(unittest.TestCase):
         self.assertIsNotNone(upload)
         self.assertFalse(any("PATCH" in call for call in log))
 
+    def test_late_gate_or_qualification_failure_alone_blocks_publication(self):
+        for change, error in (("ci", "release.yml run 502 is completed/failure"),
+                              ("status", "is failure: qualification revoked")):
+            with self.subTest(change=change):
+                result, log, upload = self.run_script([draft()], "v9.8.7", after_readback=change)
+                self.assertIsNotNone(upload)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(any("PATCH" in call for call in log))
+                self.assertEqual(self.writer_refs(), [])
+
+    def test_final_draft_requires_the_single_verified_manifest(self):
+        for change in ("missing", "duplicate", "id", "size", "digest"):
+            with self.subTest(change=change):
+                result, log, upload = self.run_script([draft()], "v9.8.7", after_readback=change)
+                self.assertIsNotNone(upload)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("assets changed while publishing", result.stderr)
+                self.assertFalse(any("PATCH" in call for call in log))
+                self.assertEqual(self.writer_refs(), [])
+
     def qualified_status(self, release, state="success", sums=None, rid=None):
         sums = sums or next(a["digest"][7:] for a in release["assets"] if a["name"] == "SHA256SUMS")
         return {"state": state, "description":
@@ -277,9 +300,11 @@ class PublishRelease(unittest.TestCase):
     def test_accepts_only_the_manifest_changing_while_publishing(self):
         release = draft()
         release["assets"].append({"id": 7, "name": "update.json", "size": 1, "digest": None})
-        result, log, upload = self.run_script([release], "v9.8.7", swap_on_upload=("update.json",))
+        result, log, upload = self.run_script([release], "v9.8.7")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNotNone(upload)
+        [updated] = json.loads((self.fixture / "releases.json").read_text())
+        self.assertEqual([asset["id"] for asset in updated["assets"] if asset["name"] == "update.json"], [901])
         self.assertTrue(any("PATCH" in call for call in log), log)
 
     def test_refuses_without_a_qualifying_status(self):
@@ -602,6 +627,15 @@ class PublishRelease(unittest.TestCase):
         self.assertIn('outside the audited installer set', p.stderr)
         self.assertIsNone(upload)
         self.assertFalse(any('-X' in call for call in log))
+
+    def test_leftover_manifest_cannot_alias_an_installer_or_repeat(self):
+        release = draft()
+        manifest = {"name": "update.json", "id": 7, "size": 1, "digest": None}
+        for extras in ([dict(manifest, id=release["assets"][0]["id"])],
+                       [manifest, dict(manifest, id=8)]):
+            with self.subTest(extras=extras):
+                result, log, upload = self.run_script([draft(assets=release["assets"] + extras)], "v9.8.7")
+                self.assert_refused_before_any_change(result, log, upload, "duplicate")
 
     def test_refuses_a_prior_cancelled_installer_after_successful_rerun(self):
         gates = {"release_attempts": 2,

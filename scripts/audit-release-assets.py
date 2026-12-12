@@ -69,25 +69,30 @@ def validate_assets(release):
     expected = set(INSTALLERS) | {"SHA256SUMS"}
     if release.get("draft") is False:
         expected.add("update.json")
-    if not isinstance(assets, list) or len(assets) != len(expected):
-        raise AuditError(f"expected exactly {len(expected)} release assets")
+    if not isinstance(assets, list):
+        raise AuditError("release assets are missing")
     by_name = {}
+    ids = set()
     for asset in assets:
         if not isinstance(asset, dict):
             raise AuditError("release has invalid asset entry")
         name = asset.get("name")
         if not isinstance(name, str) or name in by_name:
             raise AuditError("release has missing, duplicate, or unexpected assets")
+        if type(asset.get("id")) is not int or asset["id"] <= 0 or asset["id"] in ids:
+            raise AuditError("release has invalid or duplicate asset IDs")
+        ids.add(asset["id"])
         by_name[name] = asset
+    if release.get("draft") is True:
+        by_name.pop("update.json", None)
     if set(by_name) != expected:
         raise AuditError("release has missing, duplicate, or unexpected assets")
     for name, asset in by_name.items():
         digest = asset.get("digest")
-        if (type(asset.get("id")) is not int or asset["id"] <= 0
-                or type(asset.get("size")) is not int or asset["size"] <= 0
+        if (type(asset.get("size")) is not int or asset["size"] <= 0
                 or not isinstance(digest, str)
                 or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
-            raise AuditError(f"{name} has no valid ID, size, or SHA-256 digest")
+            raise AuditError(f"{name} has no valid size or SHA-256 digest")
     try:
         expected_sums = CHECKSUMS["checksums"](release).encode("ascii")
     except ValueError as error:

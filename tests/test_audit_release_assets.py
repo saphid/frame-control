@@ -110,6 +110,23 @@ class AssetAudit(unittest.TestCase):
         self.assertEqual(len(by_name), 12)
         self.assertEqual(expected, sums)
 
+    def test_draft_audit_ignores_only_one_leftover_manifest(self):
+        assets, sums = release_assets()
+        manifest = {"id": 100, "name": "update.json", "size": 1, "digest": None}
+        selected, expected = audit.validate_assets({"draft": True, "assets": [manifest, *assets]})
+        self.assertEqual(set(selected), set(audit.INSTALLERS) | {"SHA256SUMS"})
+        self.assertEqual(expected, sums)
+        for invalid in ([manifest, *assets, dict(manifest, id=101)],
+                        [manifest, *assets, dict(manifest, name="extra")],
+                        [manifest, *assets[1:]], [manifest, *assets[:-1]],
+                        [manifest, assets[1], *assets[1:]],
+                        [manifest, dict(assets[0], digest=None), *assets[1:]],
+                        [dict(manifest, id=assets[0]["id"]), *assets]):
+            with self.subTest(invalid=invalid), self.assertRaises(audit.AuditError):
+                audit.validate_assets({"draft": True, "assets": invalid})
+        with self.assertRaises(audit.AuditError):
+            audit.validate_assets({"draft": False, "assets": [manifest, *assets]})
+
     def test_missing_duplicate_and_unhashed_assets_fail(self):
         assets, _ = release_assets()
         variants = (

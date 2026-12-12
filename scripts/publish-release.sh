@@ -157,8 +157,8 @@ import hashlib, json, pathlib, sys
 asset = json.load(open(sys.argv[1], encoding="utf-8"))
 body = pathlib.Path(sys.argv[2]).read_bytes()
 digest = "sha256:" + hashlib.sha256(body).hexdigest()
-if (asset.get("name") != "update.json" or not isinstance(asset.get("id"), int)
-        or asset["id"] <= 0 or asset.get("size") != len(body)
+if (asset.get("name") != "update.json" or type(asset.get("id")) is not int
+        or asset["id"] <= 0 or type(asset.get("size")) is not int or asset["size"] != len(body)
         or asset.get("digest") != digest):
     sys.exit("not publishing: uploaded update.json metadata differs from its source bytes")
 print(asset["id"])
@@ -170,23 +170,24 @@ cmp -s "$tmp/update.json" "$tmp/update-readback.json" || {
 }
 echo "ok       update.json"
 
-# Every check above read one copy of the draft. Read it again just before
-# publishing and refuse if any other asset changed meanwhile (a re-run of
-# release.yml uploads with --clobber), so only checked, qualified bytes go out.
+check_release_gates
 gh api "repos/$repo/releases/$id" > "$tmp/release-now.json"
-python3 - "$tmp/release.json" "$tmp/release-now.json" <<'EOF2'
+python3 - "$tmp/release.json" "$tmp/release-now.json" "$tmp/uploaded-manifest.json" <<'EOF2'
 import json, sys
-def assets(release):
-    return sorted((a["name"], a["id"], a["size"], a.get("digest"))
-                  for a in release["assets"] if a["name"] != "update.json")
-before, now = (json.load(open(path)) for path in sys.argv[1:])
-if (now.get("draft") is not True or now.get("id") != before["id"]
+def assets(items):
+    return sorted((item["name"], item["id"], item["size"], item["digest"]) for item in items)
+before, now, manifest = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:])
+if (now.get("draft") is not True or type(now.get("id")) is not int or now.get("id") != before["id"]
         or now.get("tag_name") != before["tag_name"] or now.get("name") != before["name"]
         or (now.get("body") or "").lstrip().startswith("> **WITHDRAWN")):
     sys.exit("not publishing: draft identity or state changed while publishing")
-if assets(before) != assets(now):
+expected = [item for item in before["assets"] if item["name"] != "update.json"] + [manifest]
+if (any(type(item["id"]) is not int or type(item["size"]) is not int for item in now["assets"])
+        or len({item["id"] for item in now["assets"]}) != len(expected)
+        or assets(expected) != assets(now["assets"])):
     sys.exit("not publishing: the draft's assets changed while publishing; qualify the release again")
 EOF2
+python3 "$checkout/scripts/verify-release-qualified.py" "$release_commit" "$tmp/release-now.json"
 
 writer_pending=true
 gh api -X PATCH "repos/$repo/releases/$id" -f tag_name="$tag" -f body="$(cat "$tmp/release-body.txt")" -F draft=false -F prerelease=false \

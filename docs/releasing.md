@@ -144,14 +144,21 @@ verdict afterward. Stop on missing or conflicting evidence.
    **Writer exclusion.** The draft, installer and checksum steps (including
    retries) and the live publisher take the same [per-tag lease](#release-writer-recovery).
    The publisher holds it from draft selection through the final asset read
-   and confirmed publishing `PATCH`. It rechecks the tag, CI attempts and
-   smoke result under the lease before replacing `update.json`, so a retry
-   during preflight cannot rely on earlier results. Matrix uploads wait for each other;
-   no writer cancels the publisher. Each retry checks that the release is
-   still a unique, writable draft after acquiring the lease. The dry run
-   never takes a lease. Manual UI/API edits and old workflow revisions do
-   not participate: exclude those before starting. The final read catches
-   earlier asset changes, not an out-of-band write between that read and `PATCH`.
+   and confirmed publishing `PATCH`. Matrix uploads wait for each other;
+   no writer cancels the publisher. Each retry checks for a unique, writable
+   draft after acquiring the lease. The dry run never takes a lease.
+
+   The publisher checks the exact tag, CI attempts, smoke result and newest
+   qualification under the lease before replacing `update.json`, then checks
+   them again after downloading and comparing the uploaded bytes. The final
+   draft must still contain the same ten installers and `SHA256SUMS`, plus
+   exactly the verified manifest, matching by name, asset ID, size and digest.
+   A failed check leaves the release in draft.
+
+   GitHub cannot make these reads and the publishing `PATCH` atomic. The
+   lease does not freeze CI, tags or statuses. A change after its last read
+   can go undetected. Avoid retries and forced qualification during publication;
+   exclude manual UI/API edits and old workflows that bypass the lease.
 
    The script checks that the tag is on GitHub, that exact-commit main CI
    (including e2e), native amd64/ARM64 Decky runtime and ownership/watchdog checks, signed Syncthing
@@ -204,9 +211,13 @@ settled, and reconcile the release by ID, draft state and asset digests. If
 uncertain, stop. Only then remove the observed owner with a conditional Git
 deletion (`--force-with-lease="$ref:$owner"` and refspec `:$ref`, using the
 full ref and inspected commit SHA on the release repository). If it changed,
-stop. For a draft, rerun the necessary checks and qualification before retrying;
-an existing `update.json` alone does not invalidate qualification. If already
-published, verify the public release instead of retrying publication.
+stop. For a draft, rerun the necessary checks and qualification before retrying.
+One leftover `update.json` does not invalidate qualification. The draft audit
+ignores its contents, even when rebuilding requires a fresh installer audit.
+The publisher replaces it; duplicate names or IDs and extra assets still fail.
+After a rebuild, require success for the current draft ID and new `SHA256SUMS`
+digest. If already published, verify the public release, including the live
+manifest, instead of retrying publication.
 
 ## Unattended qualification on lxso2
 

@@ -34,12 +34,16 @@ def verify(report, release, tag):
     if not isinstance(assets, list):
         raise ValueError('release assets are missing')
     by_name = {}
+    ids = set()
     for asset in assets:
         if not isinstance(asset, dict):
             raise ValueError('release assets have duplicate or invalid names')
         name = asset.get('name')
         if not isinstance(name, str) or not name or name in by_name:
             raise ValueError('release assets have duplicate or invalid names')
+        if type(asset.get('id')) is not int or asset['id'] <= 0 or asset['id'] in ids:
+            raise ValueError('release assets have duplicate or invalid IDs')
+        ids.add(asset['id'])
         by_name[name] = asset
     if set(by_name) - set(INSTALLERS) - {'SHA256SUMS', 'update.json'}:
         raise ValueError('release has assets outside the audited installer set')

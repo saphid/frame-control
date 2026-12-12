@@ -231,12 +231,34 @@ elif method == "POST" and endpoint == repo + "releases":
            "html_url": "https://github.com/saphid/frame-control/releases/tag/untagged-be29e900f7855d794136"}
     answer(new, json.dumps(new))
 elif method == "DELETE" and endpoint.startswith(repo + "releases/assets/"):
-    pass
+    asset_id = int(endpoint.rsplit("/", 1)[1])
+    for release in releases:
+        release["assets"] = [asset for asset in release["assets"] if asset["id"] != asset_id]
+    Path(os.environ["FAKEGH_RELEASES"]).write_text(json.dumps(releases))
 elif method == "GET" and endpoint == repo + "releases/assets/901":
     data = open(os.environ["FAKEGH_UPLOAD"], "rb").read()
     if os.environ.get("FAKEGH_CORRUPT_MANIFEST_READBACK") == "1":
         data += b" "
     sys.stdout.buffer.write(data)
+    change = os.environ.get("FAKEGH_AFTER_READBACK")
+    if change == "ci":
+        gate.update(release_attempts=2, release_conclusion="failure")
+        Path(os.environ["FAKEGH_GATES"]).write_text(json.dumps(gate))
+    elif change == "status":
+        path = Path(os.environ["FAKEGH_STATUSES"])
+        statuses = json.loads(path.read_text())
+        statuses.insert(0, dict(statuses[0], state="failure", description="qualification revoked"))
+        path.write_text(json.dumps(statuses))
+    elif change:
+        assets = next(item["assets"] for item in releases if any(asset["id"] == 901 for asset in item["assets"]))
+        manifest = next(asset for asset in assets if asset["id"] == 901)
+        if change == "missing":
+            assets.remove(manifest)
+        elif change == "duplicate":
+            assets.append(dict(manifest, id=902))
+        else:
+            manifest[change] = {"id": 902, "size": 1, "digest": "sha256:" + "e" * 64}[change]
+        Path(os.environ["FAKEGH_RELEASES"]).write_text(json.dumps(releases))
 elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[len(repo + "releases/"):].isdigit():
     rid = int(endpoint[len(repo + "releases/"):])
     found = [r for r in releases if r.get("id") == rid]
@@ -251,9 +273,9 @@ elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[le
                                 capture_output=True, text=True, timeout=15)
         step.with_suffix(".json").write_text(json.dumps([result.returncode, result.stderr]))
 elif method == "POST" and endpoint.startswith("https://uploads.github.com/" + repo + "releases/"):
+    release_id = int(endpoint.split("/releases/")[1].split("/")[0])
+    release = next(item for item in releases if item["id"] == release_id)
     if endpoint.endswith("?name=SHA256SUMS"):
-        release_id = int(endpoint.split("/releases/")[1].split("/")[0])
-        release = next(item for item in releases if item["id"] == release_id)
         release["assets"] = [asset for asset in release["assets"] if asset["name"] != "SHA256SUMS"]
         data = Path(inp).read_bytes()
         release["assets"].append(dict(name="SHA256SUMS", id=999, size=len(data),
@@ -262,18 +284,17 @@ elif method == "POST" and endpoint.startswith("https://uploads.github.com/" + re
         sys.exit(0)
     if os.environ.get("FAKEGH_SWAP_ON_UPLOAD"):
         names = os.environ["FAKEGH_SWAP_ON_UPLOAD"].split(",")
-        release_id = int(endpoint.split("/releases/")[1].split("/")[0])
-        release = next(item for item in releases if item["id"] == release_id)
         for asset in release["assets"]:
             if asset["name"] in names:
                 asset["digest"] = "sha256:" + "e" * 64
-        with open(os.environ["FAKEGH_RELEASES"], "w") as target:
-            json.dump(releases, target)
     data = open(inp, "rb").read()
     with open(os.environ["FAKEGH_UPLOAD"], "wb") as dst:
         dst.write(data)
-    print(json.dumps({"id": 901, "name": "update.json", "size": len(data),
-                      "digest": "sha256:" + hashlib.sha256(data).hexdigest()}))
+    manifest = {"id": 901, "name": "update.json", "size": len(data),
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+    release["assets"].append(manifest)
+    Path(os.environ["FAKEGH_RELEASES"]).write_text(json.dumps(releases))
+    print(json.dumps(manifest))
 elif method == "PATCH" and endpoint.startswith(repo + "releases/"):
     rid = endpoint[len(repo + "releases/"):]
     if not rid.isdigit():  # what GitHub said to v0.4.2's PATCH of releases/ (an empty id)
