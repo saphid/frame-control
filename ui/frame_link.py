@@ -33,6 +33,7 @@ import ipaddress
 import os
 import queue
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -609,6 +610,7 @@ class Link:
         self.control = control          # ControlPath, or None where ssh can't share connections
         self._apply = apply             # apply(alias, host_opts): point every ssh command at the headset
         self.applied = (None, [])       # what it was last given
+        self.connected_route = None
         self.explain = explain          # ssh error text -> plain reason, or None
         self.cond = threading.Condition()
         self.version = 0
@@ -789,6 +791,17 @@ class Link:
             device = self.active_device()
             alias, opts = device["alias"], self.first_route(device)
         return alias, list(opts)
+
+    def status_route(self, device_id, status_id):
+        """Freeze the command destination for one connected attempt, or reject an obsolete read."""
+        with self.route_lock, self.cond:
+            state = self.state
+            if (not status_id or self.stopped or self.kicks or state["phase"] != "connected"
+                    or state.get("status_id") != status_id or state["route_generation"] != self.gen
+                    or not state["via"] or state["device"]["id"] != device_id or self.applied != self.connected_route):
+                return None
+            alias, opts = self.applied
+            return alias, tuple(opts)
 
     def first_route(self, device):
         """Where commands go before any address has answered: the first one, with the
@@ -1043,6 +1056,8 @@ class Link:
     def connect(self, reasons):
         why = self.describe(reasons)
         self.last_attempt = now()
+        with self.cond:
+            self.state["status_id"] = None
         self.close_master()
         with self.work_lock, self.route_lock:
             gen = self.attempt_gen = self.gen
@@ -1089,7 +1104,8 @@ class Link:
                 self.state["phase"] = "connecting"
             elif ok:
                 self.fails = 0
-                self.state.update(phase="connected", retry_at=None, error=None)
+                self.connected_route = self.applied
+                self.state.update(phase="connected", retry_at=None, error=None, status_id=secrets.token_hex(16))
             else:
                 self.fails += 1
                 self.state.update(phase="failed", retry_at=None if device.get("none") or not (device.get("transient") or device["addresses"]) else

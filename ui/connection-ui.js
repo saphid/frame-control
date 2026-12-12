@@ -267,7 +267,10 @@
     function pairedDevice(id, generation) {
       if (link.s?.route_generation >= generation) {
         win.frameSetupWizard?.connectionChanged(link.s);
-        if (link.s.route_generation === generation && link.s.device?.id === id && link.s.phase === 'connected') refresh();
+        if (link.s.route_generation === generation && link.s.device?.id === id && link.s.phase === 'connected') {
+          if (refreshing) invalidateStatus();
+          refresh();
+        }
         return;
       }
       closeTrust();
@@ -278,20 +281,30 @@
       if (refreshing) return refreshing;
       const generation = shared.devGen;
       const route = link.s;
+      const setup = win.frameSetupWizard?.state;
+      const verify = setup?.open && setup.connection?.generation != null && route?.phase === 'connected';
       if ($("refreshAll")) $("refreshAll").disabled = true;
       if ($("offRetry")) $("offRetry").disabled = true;
       refreshing = (async () => {
         try {
-          const sample = await api("/api/status");
+          const result = verify
+            ? await api("/api/status", undefined, route.device.id, route.status_id)
+            : await api("/api/status");
           if (generation !== shared.devGen) return;
+          if (verify && (!route.status_id || result?.status_id !== route.status_id ||
+              link.s?.status_id !== route.status_id || !result.sample)) {
+            win.frameSetupWizard?.connectionChanged(route, null);
+            return;
+          }
+          const sample = verify ? result.sample : result;
           shared.state = sample;
           shared.stateReceivedAt = Date.now();
           shared.stateRead = { valid: true, error: null };
           renderStatus(shared.state);
           setConn(true, shared.state.hostname);
           setOnline(true);
-          if (route?.phase === 'connected' && link.s?.phase === 'connected' && route.attempt === link.s.attempt) {
-            win.frameSetupWizard?.connectionChanged(route, true);
+          if (verify && link.s?.phase === 'connected' && route.attempt === link.s.attempt) {
+            win.frameSetupWizard?.connectionChanged(route, result);
           }
           syncComfortPolling(shared.state);
         } catch (e) {
@@ -991,7 +1004,7 @@
       if (!link.live) return;
       const devId = s.device && s.device.id;
       const routeChanged = prev && s.route_generation !== prev.route_generation;
-      const newAttempt = win.frameSetupWizard?.state?.open && s.attempt !== prev?.attempt;
+      const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
       const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;

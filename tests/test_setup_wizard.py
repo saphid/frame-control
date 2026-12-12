@@ -959,6 +959,81 @@ class SetupServerEndpointsTests(unittest.TestCase):
         conn.close()
         return res.status, dict(res.getheaders()), payload
 
+    def test_setup_status_requires_the_same_connection_before_and_after_ssh(self):
+        server = self.srv
+        target, old = '192.0.2.41', '192.0.2.10'
+        device = self.reg.add_device('existing', hosts=[target, old])
+        link = frame_link.Link(self.reg, env_alias=None, mux_base=[], control=None,
+                               apply=lambda alias, opts: None, explain=str)
+        server.LINK = link
+        headers = {'X-Frame-UI': '1', 'X-Frame-Device': device['id']}
+        calls = []
+
+        def connect(host):
+            def attempt(current):
+                link.apply(current['alias'], link.host_opts(current, host))
+                link.publish(via={'host': host, 'ip': host})
+                return True
+
+            link.attempt = attempt
+            link.connect(['network'])
+            return link.snapshot()['status_id']
+
+        def read(attempt=None, **changes):
+            request = {**headers, **changes}
+            if attempt is not None:
+                request['X-Frame-Attempt'] = attempt
+            code, _, raw = self.request('GET', '/api/status', headers=request)
+            self.assertEqual(code, 200, raw)
+            return json.loads(raw)
+
+        def transport(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"hostname":"fixture"}', stderr='')
+
+        with mock.patch.object(server.frame_host, 'run_ssh', side_effect=transport) as run:
+            first = connect(target)
+            self.assertEqual(read(first, **{'X-Frame-Device': 'different'}), {'stale': True})
+            link.apply(device['alias'], link.host_opts(device, old))
+            self.assertEqual(read(first), {'stale': True})
+            second = connect(old)
+            self.assertEqual(read(first), {'stale': True})
+            self.assertFalse(calls)
+            self.assertEqual(read(second), {'status_id': second, 'sample': {'hostname': 'fixture'}})
+            self.assertIn('HostName=' + old, calls[-1])
+            self.assertIn('ControlPath=none', calls[-1])
+            self.assertEqual(read(), {'hostname': 'fixture'})
+            with mock.patch.object(server, 'ssh', return_value='{"os":{"headset":"private"}}'), \
+                 mock.patch.object(server.frame_telemetry, 'frame_seen'), mock.patch.dict(server.frame_report.frame):
+                self.assertEqual(read(second), {'status_id': second, 'sample': {'os': {}}})
+                self.assertEqual(read(), {'os': {}})
+            link.invalidate()
+            self.assertEqual(read(second), {'stale': True})
+            link.kicks.clear()
+
+            for destination, fail in ((old, False), (target, False), (old, True)):
+                with self.subTest(destination=destination, fail=fail):
+                    original = connect(target)
+
+                    def change_during_read(argv, **kwargs):
+                        self.assertIn('HostName=' + target, argv)
+                        self.assertTrue(link.route_lock.acquire(blocking=False))
+                        link.route_lock.release()
+                        self.assertTrue(link.work_lock.acquire(blocking=False))
+                        link.work_lock.release()
+                        current = connect(destination)
+                        self.assertNotEqual(original, current)
+                        if fail:
+                            raise server.Failure('late failure')
+                        return transport(argv, **kwargs)
+
+                    run.side_effect = change_during_read
+                    self.assertEqual(read(original), {'stale': True})
+                    run.side_effect = transport
+                    recovered = connect(target)
+                    self.assertEqual(read(recovered), {'status_id': recovered, 'sample': {'hostname': 'fixture'}})
+                    self.assertIn('HostName=' + target, calls[-1])
+
     def test_setup_wizard_script_served_and_api_guarded(self):
         code, headers, body = self.request("GET", "/setup-wizard.js")
         self.assertEqual(code, 200)

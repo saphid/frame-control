@@ -338,7 +338,7 @@
       updateSteps();
     }
 
-    function connectionChanged(snapshot, online) {
+    function connectionChanged(snapshot, read) {
       const target = state.connection;
       if (!target || !dlg.open || !snapshot?.device || target.generation == null || target.phase === 'superseded') return;
       if (snapshot.route_generation < target.generation) return;
@@ -349,17 +349,21 @@
         showConnection('key', `${reason} Compare it with the key on your headset before trusting it.`, 'warn');
       } else if (snapshot.phase === 'failed' && snapshot.error?.auth === 'denied') {
         showConnection('denied', 'The headset didn’t accept this computer’s key. Open Steam Settings → Developer → Pair new host on the headset, then pair again.', 'warn');
-      } else if (snapshot.phase === 'failed' || online === false) {
+      } else if (snapshot.phase === 'failed' || read === false) {
         const reason = snapshot.error?.message || 'No response from the headset.';
         showConnection('failed', `Paired, but not connected. ${reason} Wake your headset and check that it’s on the same network, then retry.`, 'warn');
       } else if (snapshot.phase === 'connected' &&
           ((snapshot.via?.host !== target.host && snapshot.via?.ip !== target.host) ||
            snapshot.device.port !== target.port || snapshot.device.user !== target.user)) {
         showConnection('failed', 'Connected at a different address. Check that your headset is awake and retry the connection.', 'warn');
-      } else if (snapshot.phase === 'connected' && online === true) {
+      } else if (read !== undefined && (!snapshot.status_id || read?.status_id !== snapshot.status_id)) {
+        showConnection('waiting', 'Paired. Could not confirm this connection yet. Retry the connection.', 'warn');
+      } else if (snapshot.phase === 'connected' && read) {
         target.verifiedAttempt = snapshot.attempt;
+        target.verifiedStatusId = read.status_id;
         showConnection('connected', `${target.name} is connected.`, 'ok');
-      } else if (snapshot.phase !== 'connected' || target.phase !== 'connected' || target.verifiedAttempt !== snapshot.attempt) {
+      } else if (snapshot.phase !== 'connected' || target.phase !== 'connected' || target.verifiedAttempt !== snapshot.attempt ||
+          target.verifiedStatusId !== snapshot.status_id) {
         showConnection('waiting', 'Paired. Waiting for your headset to respond…');
       }
     }
