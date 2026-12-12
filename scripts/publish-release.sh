@@ -33,16 +33,19 @@ gh api "repos/$repo/git/ref/tags/$tag" >/dev/null 2>&1 \
 # A complete asset list is insufficient: a cancelled installer build can leave
 # old uploaded bytes behind. Check the exact tagged commit's main/e2e jobs and
 # every exact-tag push run and attempt before any release mutation.
-gate_output=$(python3 "$(dirname "$0")/verify-release-gates.py" "$tag" "${FRAME_SMOKE_RESULT:-}")
-printf '%s\n' "$gate_output"
-release_commit=$(printf '%s\n' "$gate_output" | sed -n 's/^exact release commit: \([0-9a-f]\{40\}\)$/\1/p')
-[ -n "$release_commit" ] || { echo "not publishing: release gate did not report an exact commit" >&2; exit 1; }
+check_release_gates() {
+  gate_output=$(python3 "$checkout/scripts/verify-release-gates.py" "$tag" "${FRAME_SMOKE_RESULT:-}")
+  release_commit=$(printf '%s\n' "$gate_output" | sed -n 's/^exact release commit: \([0-9a-f]\{40\}\)$/\1/p')
+  [ -n "$release_commit" ] || { echo "not publishing: release gate did not report an exact commit" >&2; exit 1; }
+  [ "$local_commit" = "$release_commit" ] || {
+    echo "not publishing: local checkout $local_commit differs from release commit $release_commit" >&2; exit 1;
+  }
+}
 local_commit=$(git -C "$checkout" rev-parse --verify HEAD) || {
   echo "not publishing: publisher is not running from a git checkout" >&2; exit 1;
 }
-[ "$local_commit" = "$release_commit" ] || {
-  echo "not publishing: local checkout $local_commit differs from release commit $release_commit" >&2; exit 1;
-}
+check_release_gates
+printf '%s\n' "$gate_output"
 local_status=$(git -C "$checkout" status --porcelain --untracked-files=normal) || {
   echo "not publishing: could not inspect local release checkout" >&2; exit 1;
 }
@@ -132,6 +135,7 @@ print(" ".join(str(a["id"]) for a in d["assets"] if a["name"]=="update.json"))' 
 # and SHA256SUMS digest (scripts/verify-release-qualified.py). The qualifier runs
 # this dry run itself before posting that status, so only a publish checks it.
 if [ -z "$dry" ]; then
+  check_release_gates
   python3 "$(dirname "$0")/verify-release-qualified.py" "$release_commit" "$tmp/release.json"
 fi
 

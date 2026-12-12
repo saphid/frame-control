@@ -71,7 +71,8 @@ class PublishRelease(unittest.TestCase):
     def run_script(self, releases, *args, tags="v9.8.7", gates=None,
                    corrupt_manifest_readback=False, smoke=None, audit=None, swap_on_upload=(),
                    local_head=None, local_dirty=False, local_status_fail=False, qualified=None,
-                   local_version="9.8.7", overlap=None, ambiguous_patch=False, occupied=False):
+                   local_version="9.8.7", overlap=None, ambiguous_patch=False, occupied=False,
+                   cancelled_retry=False):
         d = Path(tempfile.mkdtemp())
         self.fixture = d
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
@@ -136,6 +137,12 @@ class PublishRelease(unittest.TestCase):
                    FAKEGH_CORRUPT_MANIFEST_READBACK="1" if corrupt_manifest_readback else "0",
                    FAKEGH_SWAP_ON_UPLOAD=",".join(swap_on_upload), **writer_remote(d))
         env.pop("FRAME_SMOKE_RESULT", None)
+        if cancelled_retry:
+            hook = d / "writer.git/hooks/post-receive"
+            hook.write_text('#!/bin/sh\ncat ../cancelled.json > "$FAKEGH_GATES"\n')
+            hook.chmod(0o755)
+            (d / "cancelled.json").write_text(json.dumps({
+                "tag_commit": tag_commit, "release_attempts": 2, "release_conclusion": "cancelled"}))
         if occupied:
             subprocess.run(["git", "-C", str(checkout), "push", "-q", str(d / "writer.git"),
                             f"HEAD:{REF}"], check=True)
@@ -165,6 +172,12 @@ class PublishRelease(unittest.TestCase):
     def writer_refs(self):
         return subprocess.check_output(["git", "-C", str(self.fixture / "writer.git"),
                                         "for-each-ref", "--format=%(refname)"], text=True).splitlines()
+
+    @unittest.skipUnless(os.name == "posix", "uses a shell hook in the disposable Git remote")
+    def test_retry_cancelled_at_lease_acquisition_blocks_manifest_and_publication(self):
+        result, log, upload = self.run_script([draft()], "v9.8.7", cancelled_retry=True)
+        self.assert_refused_before_any_change(result, log, upload, "completed/cancelled")
+        self.assertEqual(self.writer_refs(), [])
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("jq"), "workflow needs bash and jq")
     def test_workflow_cannot_replace_assets_between_final_get_and_patch(self):

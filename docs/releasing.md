@@ -144,7 +144,9 @@ verdict afterward. Stop on missing or conflicting evidence.
    **Writer exclusion.** The draft, installer and checksum steps (including
    retries) and the live publisher take the same [per-tag lease](#release-writer-recovery).
    The publisher holds it from draft selection through the final asset read
-   and confirmed publishing `PATCH`. Matrix uploads wait for each other;
+   and confirmed publishing `PATCH`. It rechecks the tag, CI attempts and
+   smoke result under the lease before replacing `update.json`, so a retry
+   during preflight cannot rely on earlier results. Matrix uploads wait for each other;
    no writer cancels the publisher. Each retry checks that the release is
    still a unique, writable draft after acquiring the lease. The dry run
    never takes a lease. Manual UI/API edits and old workflow revisions do
