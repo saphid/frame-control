@@ -363,6 +363,7 @@ class ReleaseQualifier(unittest.TestCase):
     # --- success and idempotence
 
     def test_success_posts_qualified_status_with_an_accepted_smoke_result(self):
+        self.releases[0]["body"] = "earlier\u0085release\u2028notes\u2029end"
         result = self.qualify()
         status = self.assert_one_status("success", "headset smoke 13/13")
         self.assertEqual(status["description"],

@@ -273,7 +273,7 @@ def gh_json(path):
 
 def releases():
     lines = gh("api", "--paginate", f"repos/{REPO}/releases?per_page=100", "--jq", ".[]")
-    return [json.loads(line) for line in lines.splitlines() if line.strip()]
+    return [json.loads(line) for line in lines.split("\n") if line.strip()]
 
 
 def version_of(release):

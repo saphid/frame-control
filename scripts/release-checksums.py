@@ -77,13 +77,13 @@ def main():
     parser.add_argument("--id", action="store_true", help="print the selected release id")
     parser.add_argument("--draft-id", choices=("optional", "required"), help="require a unique writable draft")
     args = parser.parse_args()
-    data = sys.stdin.read()
+    data = sys.stdin.buffer.read().decode("utf-8")
     if args.draft_id:
-        release = find_release(data.splitlines(), args.tag, args.draft_id)
+        release = find_release(data.split("\n"), args.tag, args.draft_id)
         if release:
             sys.stdout.buffer.write(str(release["id"]).encode("ascii"))
         return
-    release = find_release(data.splitlines(), args.tag) if args.tag else json.loads(data)
+    release = find_release(data.split("\n"), args.tag) if args.tag else json.loads(data)
     if args.id:
         print(int(release["id"]))
     else:
