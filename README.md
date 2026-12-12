@@ -136,17 +136,29 @@ Choose the operating system and processor of the computer you will use.
 
 ### Is it safe? Check your download
 
-Starting with **v0.4.26**, get the installer and [SHA256SUMS](https://github.com/saphid/frame-control/releases/latest/download/SHA256SUMS) from the **same release**. Earlier releases do not have this file. A matching SHA-256 means your file matches that release asset. It does not prove the app is free of malware. Use the command for your downloaded file, then compare all 64 characters with its line in `SHA256SUMS`:
+If you used a download link above, get [SHA256SUMS](https://github.com/saphid/frame-control/releases/latest/download/SHA256SUMS) from the [latest release](https://github.com/saphid/frame-control/releases/latest). For an older installer, open [its release](https://github.com/saphid/frame-control/releases) and get `SHA256SUMS` under **Assets**. Releases before v0.4.26 have no checksum file.
+
+Open a terminal in the download folder. Run the command for your system, replacing the example filename with the file you downloaded.
+
+**Windows PowerShell**
 
 ```powershell
-# Windows PowerShell
 Get-FileHash .\Frame-Control-Setup-x64.exe -Algorithm SHA256
 ```
 
+**macOS**
+
 ```sh
-# macOS: shasum -a 256 Frame-Control-mac-arm64.dmg
-# Linux: sha256sum Frame-Control-linux-x86_64.AppImage
+shasum -a 256 Frame-Control-mac-arm64.dmg
 ```
+
+**Linux**
+
+```sh
+sha256sum Frame-Control-linux-x86_64.AppImage
+```
+
+Find the same filename in `SHA256SUMS`. Compare all 64 characters of the hash, ignoring letter case. **If the filename is missing or the hashes differ, do not open the installer.** Download both files again from the same release. A match confirms that you have the published file. It does not prove the app is free of malware.
 
 The [source](https://github.com/saphid/frame-control) and [release build workflow](.github/workflows/release.yml) are public. The Windows installer is **not code-signed**, so SmartScreen may warn. The macOS app has only an **ad hoc signature**, not an Apple Developer ID signature; the DMG is **unsigned and not notarized**, so Gatekeeper may warn or block it. Only follow the opening steps below if you trust the download.
 
