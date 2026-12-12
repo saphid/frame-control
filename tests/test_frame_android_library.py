@@ -3,7 +3,7 @@ import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import runpy
 import select
 import signal
@@ -522,7 +522,7 @@ class InstallTests(unittest.TestCase):
             if args[0] == 'add':
                 return '3346865537'
             if args[0] == 'render':
-                return json.dumps({'paths': {slot: '/home/steamos/Applications/Android/org.test.vr/artwork/' + slot + '.png' for slot in art.SLOTS}})
+                return json.dumps({'paths': {slot: str(PurePosixPath(args[1]).with_name(slot + '.png')) for slot in art.SLOTS}})
             if args[0] == 'list':
                 return json.dumps(self.responses['shortcuts'])
             return json.dumps(self.responses['configure'])
@@ -644,6 +644,93 @@ class InstallTests(unittest.TestCase):
                 if scenario == 'first':
                     self.assertFalse(directory.exists())
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs Frame shell commands in an isolated home')
+    def test_failed_first_install_retries_or_preserves_other_writers(self):
+        package = self.info['package']
+        for flatscreen in (True, False):
+            for failure in ('add', 'render', 'configure', 'metadata', 'registration', 'replaced', 'changed'):
+                with self.subTest(failure=failure, flatscreen=flatscreen), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    directory = root / android.APPS_DIR / package
+                    registered = set()
+                    failing = True
+
+                    def ssh(command, input=None, **kwargs):
+                        result = subprocess.run(['sh', '-c', command], cwd=root, capture_output=True,
+                                                input=input.encode() if isinstance(input, str) else input,
+                                                env=dict(os.environ, HOME=tmp))
+                        if result.returncode:
+                            raise android.FrameError(result.stderr.decode())
+                        if failing and failure == 'metadata' and '/meta.json.tmp' in command:
+                            raise android.FrameError('injected metadata response loss')
+                        if failing and failure == 'registration' and (directory / 'meta.json').is_file():
+                            raise android.FrameError('injected registration response loss')
+                        return result.stdout.decode()
+
+                    def copy(src, dest, **kwargs):
+                        (root / dest).write_bytes(b'launcher' if kwargs.get('executable') else b'apk')
+
+                    def shortcut(action, *args, **kwargs):
+                        if action == 'render':
+                            folder = Path(args[0]).parent
+                            paths = {slot: str(folder / (slot + '.png')) for slot in art.SLOTS}
+                            for path in paths.values():
+                                Path(path).write_bytes(b'rendered')
+                            if not (failing and failure == action):
+                                return json.dumps({'paths': paths})
+                        if action == 'configure':
+                            self.assertEqual(Path(args[4]), directory / 'artwork/icon.png')
+                            self.assertEqual(Path(args[4]).read_bytes(), b'rendered')
+                            if failing and failure in ('replaced', 'changed'):
+                                for name in ('instance.id', 'launch.sh', 'lepton-show-flatscreen', 'artwork/icon.png'):
+                                    other = directory / 'replacement'
+                                    other.write_bytes(b'concurrent edit')
+                                    other.replace(directory / name)
+                                (directory / 'artwork/note').write_bytes(b'new file')
+                                if failure == 'replaced':
+                                    raise android.FrameError('injected replacement')
+                        if failing and failure == action:
+                            raise android.FrameError('injected ' + action)
+                        if action == 'add':
+                            self.assertFalse(registered)
+                            registered.add('42')
+                            return '42'
+                        if action == 'remove':
+                            registered.remove(args[0])
+                        return '{}'
+
+                    def install():
+                        return android._install('unused.apk', self.info, package, flatscreen, None, None)
+
+                    with patch.object(android, 'ssh', side_effect=ssh), patch.object(android, '_copy', side_effect=copy), \
+                            patch.object(art, 'prepare', return_value=(self.images, [])), \
+                            patch.object(android, 'shortcut_tool', side_effect=shortcut):
+                        expected = 'Inspect' if failure == 'changed' else 'injected'
+                        with self.assertRaisesRegex(android.FrameError, expected) as error:
+                            install()
+                        self.assertFalse(registered)
+                        failing = False
+                        if failure in ('replaced', 'changed'):
+                            self.assertIn('retry', str(error.exception))
+                            with self.assertRaisesRegex(android.FrameError, 'Cannot confirm'):
+                                install()
+                            remaining = {str(path.relative_to(directory)): path.read_bytes()
+                                         for path in directory.rglob('*') if path.is_file()}
+                            self.assertEqual(remaining, {'instance.id': b'concurrent edit', 'launch.sh': b'concurrent edit',
+                                                         'lepton-show-flatscreen': b'concurrent edit',
+                                                         'artwork/icon.png': b'concurrent edit', 'artwork/note': b'new file'})
+                            continue
+                        self.assertFalse(directory.exists(), list(directory.rglob('*')))
+                        self.assertEqual(install()['shortcut'], 42)
+                        self.assertEqual(registered, {'42'})
+                        self.assertEqual(android._meta_or_fail(package, private_data=True)['shortcut'], 42)
+                        self.assertEqual((directory / 'shortcut.id').read_text(), '42')
+                        self.assertEqual((directory / 'lepton-show-flatscreen').exists(), flatscreen)
+                        self.assertFalse(list(directory.glob('.install-*')))
+                        plan = json.loads((directory / 'artwork/input.json').read_text())
+                        for slot, path in plan['images'].items():
+                            self.assertEqual(Path(path).read_bytes(), self.images[slot][1])
+
     def test_artwork_forwarded_through_patch(self):
         artwork = {'hero': b'provided'}
         with patch.object(android, 'apk_info', return_value={**self.info, 'repairable': True}), \
@@ -658,7 +745,7 @@ class InstallTests(unittest.TestCase):
             if args[0] == 'add':
                 return '3346865537'
             if args[0] == 'render':
-                return json.dumps({'paths': {slot: '/tmp/' + slot + '.png' for slot in art.SLOTS}})
+                return json.dumps({'paths': {slot: str(PurePosixPath(args[1]).with_name(slot + '.png')) for slot in art.SLOTS}})
             if args[0] == 'configure':
                 raise android.FrameError('write failed')
             return '{}'

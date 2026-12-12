@@ -576,8 +576,11 @@ class UpdateTests(unittest.TestCase):
             files = {'app.apk': b'old APK', 'launch.sh': b'old launcher', 'instance.id': b'2800000001',
                      'meta.json': json.dumps(old).encode(), 'shortcut.id': b'42', 'user-save': b'precious data'}
             if existing_art:
-                (d / 'artwork').mkdir()
+                (d / 'artwork/custom').mkdir(parents=True)
                 files['artwork/icon.png'] = b'old icon'
+                files['artwork/custom/grid.jpg'] = b'custom grid'
+                files['artwork/source-banner.png'] = b'old banner'
+                (d / 'artwork/prior-note.txt').write_bytes(b'original note')
             for name, data in files.items():
                 (d / name).write_bytes(data)
             (d / 'launch.sh').chmod(0o755)
@@ -588,6 +591,7 @@ class UpdateTests(unittest.TestCase):
             apk.write_bytes(b'new APK')
             info = {'package': 'org.test.app', 'version': '2', 'label': 'New', 'vr': False}
             writes = []
+            copied_notes = []
             repairing = [False]
             repair_failure_pending = [False]
             cleanup_attempts = []
@@ -658,6 +662,14 @@ class UpdateTests(unittest.TestCase):
                 (d / 'artwork').mkdir(exist_ok=True)
                 if existing_art:
                     (d / 'artwork/icon.png').write_bytes(b'new icon')
+                    (d / 'artwork/custom/grid.jpg').write_bytes(b'changed custom grid')
+                    (d / 'artwork/source-banner.png').write_bytes(b'new banner')
+                    (d / 'artwork/replacement').write_bytes(b'concurrent edit')
+                    (d / 'artwork/replacement').replace(d / 'artwork/prior-note.txt')
+                    snapshot = d / '.frame-update-backup/artwork/prior-note.txt'
+                    copied_notes.append(snapshot.exists())
+                    if failure == 'rollback':
+                        snapshot.write_bytes(b'legacy stale note')
                 (d / 'artwork/user-note.txt').write_bytes(b'other writer')
                 if failure in ('library', 'rollback', 'orphan'):
                     writes.append('library failed')
@@ -691,6 +703,8 @@ class UpdateTests(unittest.TestCase):
                 self.assertFalse((d / 'meta.json.tmp').exists())
             self.assertEqual((d / 'user-save').read_bytes(), b'precious data')
             self.assertEqual((d / 'artwork/user-note.txt').read_bytes(), b'other writer')
+            if existing_art and failure != 'rollback':
+                self.assertEqual((d / 'artwork/prior-note.txt').read_bytes(), b'concurrent edit')
             self.assertEqual(save.read_bytes(), b'Android saved data')
             # Steam's API cannot guarantee a full rollback. Never hide that residual state.
             self.assertIn('repair', str(error.exception).lower())
@@ -749,6 +763,9 @@ class UpdateTests(unittest.TestCase):
                 if name != 'meta.json':
                     self.assertEqual((d / name).read_bytes(), data, name)
             self.assertEqual((d / 'artwork/user-note.txt').read_bytes(), b'other writer')
+            if existing_art:
+                self.assertEqual((d / 'artwork/prior-note.txt').read_bytes(), b'concurrent edit')
+                self.assertEqual(copied_notes, [False])
             self.assertFalse((d / 'update-recovery.json').exists())
             self.assertFalse((d / '.frame-update-backup').exists())
             self.assertFalse((d / 'lepton-show-flatscreen').exists())
@@ -760,6 +777,9 @@ class UpdateTests(unittest.TestCase):
 
     def test_rollback_restores_existing_artwork_without_deleting_new_files(self):
         self.exercise('library', existing_art=True)
+
+    def test_repair_of_legacy_snapshot_ignores_unmanaged_artwork(self):
+        self.exercise('rollback', existing_art=True)
 
     def test_meta_write_failure_restores_executable_metadata_and_preserves_data(self):
         self.exercise('meta')

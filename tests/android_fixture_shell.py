@@ -15,6 +15,4 @@ def fixture_command(command):
         if command.startswith(f'mv -T {app}/.install-'):
             command = (f'test ! -d {app}/app.apk && test ! -d {app}/launch.sh && ' +
                        command.replace('mv -T ', 'mv '))
-        artwork = f'{app}/.frame-update-backup/artwork'
-        command = command.replace(f'cp -pRT {artwork} {app}/artwork', f'cp -pR {artwork}/. {app}/artwork')
     return command
