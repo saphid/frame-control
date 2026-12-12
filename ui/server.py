@@ -356,15 +356,42 @@ def _parse_remote_dict(raw, what="headset"):
     return parsed
 
 
-def status(_body):
-    s = _parse_remote_dict(ssh("python3 -", stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"), timeout=20))
-    osr = s.get("os")
+def _read_status(**options):
+    return _parse_remote_dict(ssh("python3 -", stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
+                                  timeout=20, **options))
+
+
+def _public_status(sample):
+    osr = sample.get("os")
     if isinstance(osr, dict):
         # The headset's hash is for usage statistics only; the page and MCP clients don't get it.
         frame_telemetry.frame_seen(osr.get("build"), osr.get("version"), osr.pop("headset", None),
                                    len(LINK.reg.devices()) if LINK else None)
         frame_report.frame.update(build=osr.get("build"), version=osr.get("version"))
-    return s
+    return sample
+
+
+def status(_body):
+    return _public_status(_read_status())
+
+
+def attempt_status(device_id, status_id):
+    """Read on the requested attempt without borrowing a later attempt's SSH master."""
+    link = LINK
+    route = link.status_route(device_id, status_id) if link else None
+    if not route:
+        return {"stale": True}
+    alias, opts = route
+    command = (*MUX_BASE, "-o", "ControlPath=none", *opts, *SSH_TAIL, alias)
+    try:
+        sample = _read_status(route=command)
+    except Failure:
+        if link is LINK and link.status_route(device_id, status_id) == route:
+            raise
+        return {"stale": True}
+    if link is not LINK or link.status_route(device_id, status_id) != route:
+        return {"stale": True}
+    return {"status_id": status_id, "sample": _public_status(sample)}
 
 
 def decky(body):
@@ -2739,6 +2766,8 @@ def setup_pair_devkit(body):
     wait_mode = body.get("wait_for_pairing_mode") is True
     pairing_wait = body.get("pairing_wait", frame_setup.MAX_PAIRING_WAIT if wait_mode else 0)
     try:
+        if "approval" in body:
+            return frame_setup.activate_pairing(body["approval"], LINK, _work_lock, busy=lambda: _work[0])
         return frame_setup.pair_devkit(
             host=body.get("host"),
             alias=body.get("alias"),
@@ -2746,6 +2775,7 @@ def setup_pair_devkit(body):
             user=body.get("user"),
             devkit_port=frame_setup.DEVKIT_PORT,
             wait_for_pairing_mode=wait_mode,
+            defer_activation=body.get("defer_activation") is True,
             pairing_wait=pairing_wait,
             link=LINK,
             busy=lambda: _work[0],
@@ -3086,7 +3116,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Failure("Unexpected response from Frame", 502)
                 self.send_json(state_data)
             elif path == "/api/status":
-                self.send_json(status({}))
+                attempt = self.headers.get("X-Frame-Attempt")
+                self.send_json(status({}) if attempt is None else attempt_status(self.headers.get("X-Frame-Device"), attempt))
             elif path == "/api/storage":
                 with working(self.headers.get("X-Frame-Device")):
                     try:

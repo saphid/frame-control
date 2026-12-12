@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -626,7 +627,7 @@ def verify_key_login(alias, config_path=None, attempts=SSH_VERIFY_ATTEMPTS, dela
     return False
 
 
-def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambda: 0, work_lock=None):
+def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambda: 0, work_lock=None, pairing_id=None):
     """Import/update the newly paired headset in Frame Control's device registry."""
     if link is None:
         return None
@@ -649,12 +650,18 @@ def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambd
             if dev.get("user") != user or dev.get("port") != port:
                 link.reg.update_device(dev["id"], user=user, port=port)
         dev = link.reg.get(dev["id"])
+        pairing = None
+        if pairing_id:
+            pairing = {"token": pairing_id, "id": dev["id"], "alias": alias, "host": host, "user": user,
+                       "port": port, "hosts": {row["host"] for row in dev["addresses"]},
+                       "expected_block": {"hostname": host, "user": user, "port": port}}
+        link.setup_pairing = pairing
         if not busy():
             active = link.active_device()
             if not active or active.get("id") != dev["id"]:
-                link.use(dev["id"])
+                link.use(dev["id"], pairing=pairing)
             else:
-                link.invalidate()
+                link.invalidate(pairing=pairing)
         link.devices_changed()
     return {
         "id": dev["id"],
@@ -666,11 +673,41 @@ def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambd
     }
 
 
+def _superseded():
+    return {"ok": False, "status": "superseded", "fallback_recommended": False,
+            "error": "The headset approved access, but another setup or headset selection took priority. "
+                     "Check Devices for saved headsets. This did not revoke access on the headset."}
+
+
+def _save_config(alias, host, port, user, config_path):
+    try:
+        write_managed_config(alias, host, port, user, config_path=config_path)
+    except OSError as exc:
+        raise SetupError(f"Paired with headset, but couldn't update ~/.ssh/config: {exc}") from None
+
+
+def activate_pairing(approval, link, work_lock, busy=lambda: 0):
+    with work_lock:
+        pending = getattr(link, "setup_approval", None)
+        if not pending or pending["token"] != approval:
+            return _superseded()
+        link.setup_approval = None
+        if (time.monotonic() > pending["expires"] or link.active_device()["id"] != pending["active"]
+                or getattr(link, "gen", None) != pending["generation"]):
+            return _superseded()
+        target = pending["target"]
+        _save_config(**target, config_path=pending["config_path"])
+        pairing_id = secrets.token_urlsafe(24)
+        device = sync_paired_device(link, **target, busy=busy, pairing_id=pairing_id)
+        return {"ok": True, "status": "paired", "device": device, **target, "pairing_id": pairing_id,
+                "route_generation": link.gen if link.gen != pending["generation"] else None}
+
+
 def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEVKIT_PORT,
                 wait_for_pairing_mode=False, pairing_wait=MAX_PAIRING_WAIT,
                 poll_interval=PAIRING_POLL_INTERVAL, register_timeout=REGISTER_TIMEOUT,
                 verify_ssh=True, ssh_dir=None, link=None, busy=lambda: 0, node=None,
-                work_lock=None):
+                work_lock=None, defer_activation=False):
     """Generate/reuse keys and pair with SteamOS's Devkit HTTP /register service.
 
     Only writes ~/.ssh/config and updates saved devices after /register succeeds.
@@ -682,6 +719,22 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
     pairing_wait = _validate_duration(pairing_wait, "pairing_wait", allow_zero=True, maximum=MAX_PAIRING_WAIT)
     poll_interval = _validate_duration(poll_interval, "poll_interval", allow_zero=True, maximum=MAX_PAIRING_WAIT)
     register_timeout = _validate_duration(register_timeout, "register_timeout", allow_zero=False, maximum=60.0)
+
+    lock = work_lock if work_lock is not None else contextlib.nullcontext()
+    attempt = object()
+    if link is not None:
+        with lock:
+            link.setup_attempt = attempt
+            link.setup_approval = None
+            initial_id = link.active_device()["id"]
+            generation = getattr(link, "gen", None)
+
+    def superseded(*, config_written=False):
+        if link is None:
+            return False
+        active = link.active_device()
+        imported_own_config = config_written and active["alias"] == alias
+        return link.setup_attempt is not attempt or (active["id"] != initial_id and not imported_own_config)
 
     directory = _ssh_dir(ssh_dir)
     config_path = directory / "config"
@@ -760,13 +813,24 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
             "fallback_recommended": True,
         }
 
-    try:
-        write_managed_config(alias, clean_host, clean_port, effective_user, config_path=config_path)
-    except OSError as exc:
-        raise SetupError(f"Paired with headset, but couldn't update ~/.ssh/config: {exc}") from None
+    with lock:
+        if superseded():
+            return _superseded()
+        if defer_activation:
+            token = secrets.token_urlsafe(24)
+            link.setup_approval = {
+                "token": token, "expires": time.monotonic() + MAX_PAIRING_WAIT,
+                "active": initial_id, "generation": generation, "config_path": config_path,
+                "target": {"alias": alias, "host": clean_host, "port": clean_port, "user": effective_user},
+            }
+            return {"ok": True, "status": "approved", "approval": token}
+        _save_config(alias, clean_host, clean_port, effective_user, config_path)
 
     ssh_verified = verify_key_login(alias, config_path=config_path) if verify_ssh else False
-    device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy, work_lock=work_lock)
+    with lock:
+        if superseded(config_written=True):
+            return _superseded()
+        device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy)
 
     return {
         "ok": True,

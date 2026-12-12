@@ -1722,7 +1722,7 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
 const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
-async function api(path, body, device = window.connDevice) {
+async function api(path, body, device = window.connDevice, statusId) {
   const gen = devGen;
   const checkGeneration = () => {
     if (gen !== devGen && !HEADSET_FREE.test(path)) {
@@ -1734,6 +1734,7 @@ async function api(path, body, device = window.connDevice) {
   // Requests name the headset the page was showing, including GETs that start
   // input helpers, so the server can refuse a stale target before starting work.
   const dev = device ? { "X-Frame-Device": device } : {};
+  if (statusId) dev["X-Frame-Attempt"] = statusId;
   const opts = body === undefined ? { headers: {"X-Frame-UI": UI_KEY, ...dev} } : {
     method: "POST", headers: {"Content-Type": "application/json", "X-Frame-UI": UI_KEY, ...dev}, body: JSON.stringify(body) };
   let r;
@@ -4167,11 +4168,13 @@ window.frameSetupWizard = FrameSetupWizard.mount({
   document,
   api,
   mobile: () => !!HOST.mobile,
+  onCheckKey: id => connUI.openTrust(id),
+  onCloseKey: () => connUI.closeTrust(),
+  onLatePair: message => { log(message); toast(message); },
+  onActivated: (id, generation) => connUI.pairedDevice(id, generation),
   onPaired: async (res) => {
-    log(res.message || "Paired Steam Frame", "ok");
-    toast(res.message || "Paired Steam Frame");
+    log(res.message || "Saved paired headset", "ok");
     await loadDevices();
-    retryNow();
   },
   onTerminalFallback: async ({ alias, host }) => {
     log(`Set Up Connection for ${alias}…`);
