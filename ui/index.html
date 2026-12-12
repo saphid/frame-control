@@ -4125,11 +4125,10 @@ window.frameSetupWizard = FrameSetupWizard.mount({
   onCheckKey: id => connUI.openTrust(id),
   onCloseKey: () => connUI.closeTrust(),
   onLatePair: message => { log(message); toast(message); },
-  onPaired: async (res, stillCurrent) => {
-    connUI.pairedDevice(res.device?.id);
-    log(res.message || "Paired Steam Frame", "ok");
+  onActivated: (id, generation) => connUI.pairedDevice(id, generation),
+  onPaired: async (res) => {
+    log(res.message || "Saved paired headset", "ok");
     await loadDevices();
-    if (stillCurrent() && res.device?.id === connUI.dv.data?.active) retryNow();
   },
   onTerminalFallback: async ({ alias, host }) => {
     log(`Set Up Connection for ${alias}…`);

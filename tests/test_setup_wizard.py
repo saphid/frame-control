@@ -65,6 +65,7 @@ class FakeLink:
         self.used = []
         self.kicked = []
         self.invalidated = 0
+        self.gen = 0
         self.changed = 0
 
     def active_device(self):
@@ -76,12 +77,14 @@ class FakeLink:
 
     def use(self, did):
         self.reg.set_active(did)
+        self.gen += 1
         self.used.append(did)
 
     def kick(self, reason):
         self.kicked.append(reason)
 
     def invalidate(self):
+        self.gen += 1
         self.invalidated += 1
 
     def devices_changed(self):
@@ -565,6 +568,45 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
                 self.assertFalse(activate(pending)['ok'])
                 self.assertEqual(link.active_device()['alias'], 'other')
                 self.assertNotIn('192.0.2.40', config.read_text())
+
+    def test_busy_pairing_saves_without_moving_work_then_activates_on_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ssh_dir = Path(directory) / 'ssh'
+            reg = fd.Registry(path=Path(directory) / 'devices.json', config=ssh_dir / 'config')
+            device = reg.add_device('existing', hosts=['192.0.2.10'])
+            link = frame_link.Link(reg, env_alias=None, mux_base=[], control=None,
+                                   apply=lambda alias, opts: None, explain=str)
+            link.attempt = lambda device: True
+            link.connect(['start'])
+            old = link.snapshot()
+            link.work = lambda: 1
+            with mock.patch.object(fs, 'ensure_keys', return_value={'devkit_pub': 'ssh-rsa fixture', 'comment': 'fixture'}), \
+                 mock.patch.object(fc, 'fetch_login', return_value='steamos'), \
+                 mock.patch.object(fc, 'register', return_value=(True, 'Registered')) as register, \
+                 mock.patch.object(fd, 'seed_pin', return_value=False):
+                approved = fs.pair_devkit('192.0.2.41', alias='existing', port=2222, defer_activation=True,
+                                          link=link, work_lock=link.work_lock, ssh_dir=ssh_dir, busy=link.work)
+                saved = fs.activate_pairing(approved['approval'], link, link.work_lock, busy=link.work)
+                self.assertIsNone(saved['route_generation'])
+                self.assertEqual(saved['device']['id'], device['id'])
+                self.assertEqual(saved['device']['addresses'][0], '192.0.2.41')
+                use = {'action': 'use', 'id': device['id']}
+                with self.assertRaises(fd.DeviceError):
+                    frame_link.devices_action(link, use, None, busy=link.work)
+                link.connect(['dropped'])
+                self.assertIn('HostName=192.0.2.10', link.applied[1])
+                self.assertEqual(link.kicks, [])
+                link.work = lambda: 0
+                activated = frame_link.devices_action(link, use, None, busy=link.work)
+                self.assertNotEqual(activated['route_generation'], old['route_generation'])
+                self.assertEqual(link.snapshot()['phase'], 'connecting')
+                link.watch_config()
+                link.connect(['switch'])
+                self.assertEqual(link.snapshot()['route_generation'], activated['route_generation'])
+                self.assertEqual(link.snapshot()['phase'], 'connected')
+                self.assertIn('HostName=192.0.2.41', link.applied[1])
+                self.assertIn('Port=2222', link.applied[1])
+                register.assert_called_once()
 
     def test_late_approval_cannot_replace_a_newer_pairing_or_selection(self):
         for interruption in ("same alias", "other headset", "switch during approval", "switch during verification"):

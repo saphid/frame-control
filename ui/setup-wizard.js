@@ -244,6 +244,7 @@
     api,
     mobile = () => false,
     onPaired = () => {},
+    onActivated = () => {},
     onCheckKey = () => {},
     onCloseKey = () => {},
     onLatePair = () => {},
@@ -339,8 +340,9 @@
 
     function connectionChanged(snapshot, online) {
       const target = state.connection;
-      if (!target || !dlg.open || !snapshot?.device) return;
-      if (!target.id || snapshot.device.id !== target.id) {
+      if (!target || !dlg.open || !snapshot?.device || target.generation == null) return;
+      if (snapshot.route_generation < target.generation) return;
+      if (!target.id || snapshot.device.id !== target.id || snapshot.route_generation !== target.generation) {
         showConnection('inactive', `Paired. Select ${target.name} in Devices to connect to it.`, 'warn');
       } else if (snapshot.phase === 'failed' && snapshot.error?.hostkey) {
         const reason = snapshot.error.hostkey.state === 'missing' ? 'The saved key is missing.' : 'The headset’s key has changed.';
@@ -357,13 +359,29 @@
       }
     }
 
+    function activated(target, generation) {
+      target.generation = generation;
+      showConnection('waiting', 'Paired. Waiting for your headset to respond…');
+      onActivated(target.id, generation);
+    }
+
     async function retryConnection() {
       const target = state.connection;
       if (!target || target.retrying || target.phase === 'inactive' || target.phase === 'connected') return;
       target.retrying = true;
       showConnection('waiting', 'Paired. Retrying the connection…');
       try {
-        await api('/api/devices', { action: 'retry' });
+        if (target.generation == null) {
+          const result = await api('/api/devices', { action: 'use', id: target.id });
+          if (state.connection !== target || !dlg.open) return;
+          if (result.active !== target.id || !Number.isSafeInteger(result.route_generation)) {
+            showConnection('deferred', 'Headset saved, but not active. Check Devices and retry the connection.', 'warn');
+            return;
+          }
+          activated(target, result.route_generation);
+        } else {
+          await api('/api/devices', { action: 'retry' });
+        }
       } catch (err) {
         if (state.connection === target && dlg.open && target.phase === 'waiting') {
           showConnection('failed', `Paired, but could not retry. ${err.message}`, 'warn');
@@ -508,8 +526,12 @@
             state.connection = { id: res.device?.id, name: res.device?.name || 'Steam Frame' };
             state.fallbackRecommended = false;
             writeStorage(storage, DISMISSED_KEY, null);
-            showConnection('waiting', 'Paired. Waiting for your headset to respond…');
-            await onPaired(res, () => dlg.open && runId === state.pairRunId);
+            if (Number.isSafeInteger(res.route_generation)) {
+              activated(state.connection, res.route_generation);
+            } else {
+              showConnection('deferred', 'Headset saved. Wait for the current task to finish, then retry the connection.', 'warn');
+            }
+            await onPaired(res);
             return res;
           }
 

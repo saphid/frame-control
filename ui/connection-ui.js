@@ -204,7 +204,7 @@
     function setOnline(ok, why) {
       const was = shared.online;
       shared.online = ok;
-      if (link.phase === 'connected') win.frameSetupWizard?.connectionChanged(link.s, ok);
+      if (!ok && link.phase === 'connected') win.frameSetupWizard?.connectionChanged(link.s, false);
       win.frameControlCenter?.connection(ok);
       renderHome();
       if (hooks.renderFirstDay) hooks.renderFirstDay();
@@ -264,16 +264,20 @@
       win.frameControlCenter?.reset();
     }
 
-    function pairedDevice(id) {
-      if (id !== link.device) return;
+    function pairedDevice(id, generation) {
+      if (link.s?.route_generation >= generation) {
+        win.frameSetupWizard?.connectionChanged(link.s);
+        if (link.s.route_generation === generation && link.s.device?.id === id && link.s.phase === 'connected') refresh();
+        return;
+      }
       closeTrust();
       invalidateStatus();
-      link.phase = null;
     }
 
     function refresh() {
       if (refreshing) return refreshing;
       const generation = shared.devGen;
+      const route = link.s;
       if ($("refreshAll")) $("refreshAll").disabled = true;
       if ($("offRetry")) $("offRetry").disabled = true;
       refreshing = (async () => {
@@ -286,6 +290,9 @@
           renderStatus(shared.state);
           setConn(true, shared.state.hostname);
           setOnline(true);
+          if (route?.phase === 'connected' && link.s?.phase === 'connected' && route.attempt === link.s.attempt) {
+            win.frameSetupWizard?.connectionChanged(route, true);
+          }
           syncComfortPolling(shared.state);
         } catch (e) {
           if (generation !== shared.devGen || e.stale) return;
@@ -983,6 +990,9 @@
       link.offset = Date.now() / 1000 - s.now;
       if (!link.live) return;
       const devId = s.device && s.device.id;
+      const routeChanged = prev && s.route_generation !== prev.route_generation;
+      const newAttempt = win.frameSetupWizard?.state?.open && s.attempt !== prev?.attempt;
+      const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
       if (link.device !== null && devId !== link.device) {
@@ -1026,11 +1036,14 @@
         link.reload = true;     // everything on the page was the other headset's
         if ($("battChip")) $("battChip").hidden = true;
         closeDevPop();
+      } else if (routeChanged || (refreshing && changed && win.frameSetupWizard?.state?.open)) {
+        if (routeChanged) closeTrust();
+        invalidateStatus();
       }
       // After the other headset's status is cleared: the dialog's offer reads it.
       renderPill(); renderConnDlg();
       win.frameSetupWizard?.connectionChanged(s);
-      if (s.phase !== link.phase || devId !== link.device) {
+      if (changed) {
         if (s.phase === "connected") {
           log(`Connected to ${s.device.name} via ${viaText(s.via)} on ${netLabel(s)}`, "ok");
           if ($("offline")) $("offline").hidden = true;

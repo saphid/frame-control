@@ -618,7 +618,7 @@ class Link:
         self.busy = False               # the loop is handling kicks
         self.state = {"phase": "idle", "reason": None, "device": None, "network": None, "stages": [],
                       "probes": [], "via": None, "error": None, "retry_at": None, "attempt": 0,
-                      "started": None, "finished": None, "tests": {}, "devices_rev": 0}
+                      "started": None, "finished": None, "tests": {}, "devices_rev": 0, "route_generation": 0}
         self.master = None              # the ssh ControlMaster process, if we started it
         self.opts = []                  # host options of the current connection
         self.alias = None
@@ -752,11 +752,12 @@ class Link:
         with self.route_lock:
             self.gen += 1
             self.apply(device["alias"], self.first_route(device))
+            self.deferred = False
             self.routed = None  # the next attempt routes again
         with self.cond:
             # Say so at once: the page clears the old headset's panels when the device changes.
-            self.state.update(phase="connecting", device=self.public_device(device), via=None, error=None,
-                              retry_at=None, probes=[], stages=[])
+            self.state.update(phase="connecting", device=self.public_device(device), route_generation=self.gen,
+                              via=None, error=None, retry_at=None, probes=[], stages=[])
             self.kicks.append("switch")
             self.version += 1
             self.cond.notify_all()
@@ -988,8 +989,7 @@ class Link:
                     self.deferred = True  # Set Up Connection changed the active headset's login
         if self.deferred:
             with self.work_lock:  # not while an install runs: it reads the route step by step
-                if not self.work():
-                    self.deferred = False
+                if self.deferred and not self.work():
                     self.invalidate()
 
     def refresh_network(self):
@@ -1028,8 +1028,8 @@ class Link:
                 self.routed = self.route_key(device)
                 self.routed_device = device
         with self.cond:
-            self.state.update(phase="connecting", reason=why, device=self.public_device(device), via=None,
-                              error=None, retry_at=None, attempt=self.state["attempt"] + 1, started=now(),
+            self.state.update(phase="connecting", reason=why, device=self.public_device(device), route_generation=gen,
+                              via=None, error=None, retry_at=None, attempt=self.state["attempt"] + 1, started=now(),
                               finished=None, probes=[],
                               stages=[{"id": i, "label": label, "state": "pending", "detail": "",
                                        "started": None, "ended": None} for i, label in STAGES])
@@ -1045,19 +1045,12 @@ class Link:
     def finish(self, gen, ok, device):
         """Publish how an attempt ended (connected, or failed with a retry time)."""
         with self.cond:
-            if gen != self.gen:
+            stale = gen != self.gen
+            if stale:
                 # The headset changed meanwhile: this attempt's result is about the
                 # old one. Leave "connecting"; the queued switch starts the next.
                 self.state["phase"] = "connecting"
-                self.version += 1
-                self.cond.notify_all()
-                ok = None
-        if ok is None:
-            self.close_master()
-            return
-        with self.cond:
-            self.state["finished"] = now()
-            if ok:
+            elif ok:
                 self.fails = 0
                 self.state.update(phase="connected", retry_at=None, error=None)
             else:
@@ -1067,8 +1060,12 @@ class Link:
                 if not self.state["error"]:
                     self.state["error"] = {"stage": "find", "message": "Couldn't connect", "raw": ""}
                     self.note_failure("find", "Couldn't connect", "", self.state["probes"])
+            if not stale:
+                self.state["finished"] = now()
             self.version += 1
             self.cond.notify_all()
+        if stale:
+            self.close_master()
 
     @staticmethod
     def describe(reasons):
@@ -1981,7 +1978,10 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
     else:
         raise frame_devices.DeviceError("unknown action")
     link.devices_changed()
-    return dict(devices_view(link), message=msg)
+    result = dict(devices_view(link), message=msg)
+    if action == "use":
+        result["route_generation"] = link.gen
+    return result
 
 
 def next_alias(link):

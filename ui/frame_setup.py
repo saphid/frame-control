@@ -692,7 +692,8 @@ def activate_pairing(approval, link, work_lock, busy=lambda: 0):
         target = pending["target"]
         _save_config(**target, config_path=pending["config_path"])
         device = sync_paired_device(link, **target, busy=busy)
-        return {"ok": True, "status": "paired", "device": device, **target}
+        return {"ok": True, "status": "paired", "device": device, **target,
+                "route_generation": link.gen if link.gen != pending["generation"] else None}
 
 
 def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEVKIT_PORT,
