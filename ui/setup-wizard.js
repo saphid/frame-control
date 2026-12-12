@@ -245,6 +245,7 @@
     mobile = () => false,
     onPaired = () => {},
     onCheckKey = () => {},
+    onCloseKey = () => {},
     onLatePair = () => {},
     onTerminalFallback = () => {},
     sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -431,13 +432,14 @@
     function cancelPairing(silent = false) {
       if (!state.pairing) return;
       state.pairing = false;
-      if (!silent) setPairStatus('Stopped waiting. Decline any pending request on the headset. An approval can still save this pairing.', 'warn');
+      if (!silent) setPairStatus('Stopped waiting. Decline any pending request on the headset. An approval can still save this computer’s key on the headset.', 'warn');
       updateSteps();
     }
 
     function stoppedResult(runId, host, result) {
       let message;
-      if (result?.ok) message = 'Pairing was approved. The headset was saved in Devices. Stopping the wait did not revoke access.';
+      if (result?.status === 'approved') message = 'Access was approved on the headset. This pairing was not saved here. Stopping the wait did not revoke access.';
+      else if (result?.ok) message = 'Pairing was approved. The headset was saved in Devices. Stopping the wait did not revoke access.';
       else if (result?.status === 'superseded') message = 'Access was approved, but a newer setup or selection took priority. Check Devices for saved headsets.';
       else if (result?.status === 'refused') message = 'The headset refused this request. No pairing was saved.';
       else message = 'Frame Control could not confirm pairing. Decline any pending request on the headset and check Devices.';
@@ -490,9 +492,16 @@
             port: effectivePort,
             ...(userVal ? { user: userVal } : {}),
             wait_for_pairing_mode: false,
+            defer_activation: true,
           };
-          const res = await api('/api/setup/pair-devkit', payload);
+          let res = await api('/api/setup/pair-devkit', payload);
           if (!state.pairing || !dlg.open || runId !== state.pairRunId) return stoppedResult(runId, hostCheck.host, res);
+          if (res.status === 'approved') {
+            get('setupCancelPairBtn').hidden = true;
+            setPairStatus('Approved. Saving this headset…');
+            res = await api('/api/setup/pair-devkit', { approval: res.approval });
+            if (!state.pairing || !dlg.open || runId !== state.pairRunId) return stoppedResult(runId, hostCheck.host, res);
+          }
 
           if (res.ok) {
             state.pairing = false;
@@ -551,6 +560,7 @@
       }
       cancelDiscovery();
       cancelPairing(true);
+      if (state.connection) onCloseKey();
       state.pairRunId += 1;
       state.openedReason = reason;
       state.connection = null;
@@ -625,6 +635,8 @@
     get('setupCheckKeyBtn').onclick = () => onCheckKey(state.connection.id);
     get('setupCancelPairBtn').onclick = () => cancelPairing(false);
     function targetChanged() {
+      if (state.connection) onCloseKey();
+      cancelPairing(true);
       state.pairRunId += 1;
       state.connection = null;
       state.fallbackRecommended = false;
@@ -689,6 +701,7 @@
     };
     dlg.addEventListener?.('close', () => {
       if (dlg.open) return;
+      if (state.connection) onCloseKey();
       cancelDiscovery();
       cancelPairing(true);
       if (state.openedReason === 'first-run' && !state.paired) {

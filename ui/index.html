@@ -4123,8 +4123,10 @@ window.frameSetupWizard = FrameSetupWizard.mount({
   api,
   mobile: () => !!HOST.mobile,
   onCheckKey: id => connUI.openTrust(id),
+  onCloseKey: () => connUI.closeTrust(),
   onLatePair: message => { log(message); toast(message); },
   onPaired: async (res, stillCurrent) => {
+    connUI.pairedDevice(res.device?.id);
     log(res.message || "Paired Steam Frame", "ok");
     await loadDevices();
     if (stillCurrent() && res.device?.id === connUI.dv.data?.active) retryNow();

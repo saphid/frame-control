@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "ui"))
 
 import frame_connect as fc  # noqa: E402
 import frame_devices as fd  # noqa: E402
+import frame_link
 import frame_setup as fs  # noqa: E402
 
 
@@ -523,6 +524,48 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
             self.assertIsNotNone(dev2)
             self.assertEqual(link.used, [dev2["id"]])
 
+    def test_approval_alone_never_changes_a_real_link_or_its_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ssh_dir = Path(directory) / 'ssh'
+            config = ssh_dir / 'config'
+            fs.write_managed_config('existing', '192.0.2.10', config_path=config)
+            original = config.read_bytes()
+            reg = fd.Registry(path=Path(directory) / 'devices.json', config=config)
+            reg.sync_from_config(seed=False)
+            routes = []
+            link = frame_link.Link(reg, env_alias=None, mux_base=[], control=None,
+                                   apply=lambda alias, opts: routes.append(alias), explain=str)
+            def approve(alias, host):
+                return fs.pair_devkit(host, alias=alias, defer_activation=True, link=link,
+                                      work_lock=link.work_lock, ssh_dir=ssh_dir)
+
+            def activate(result):
+                return fs.activate_pairing(result['approval'], link, link.work_lock)
+
+            with mock.patch.object(fs, 'ensure_keys', return_value={'devkit_pub': 'ssh-rsa fixture', 'comment': 'fixture'}), \
+                 mock.patch.object(fc, 'fetch_login', return_value='steamos'), \
+                 mock.patch.object(fc, 'register', return_value=(True, 'Registered')) as register, \
+                 mock.patch.object(fd, 'seed_pin', return_value=False):
+                for alias in ('headset-a', 'existing'):
+                    stopped = approve(alias, '192.0.2.40')
+                    self.assertEqual(stopped['status'], 'approved')
+                    self.assertEqual(config.read_bytes(), original)
+                    self.assertEqual(link.active_device()['addresses'][0]['host'], '192.0.2.10')
+                    self.assertEqual(link.snapshot()['phase'], 'idle')
+                    self.assertEqual((routes, link.kicks), ([], []))
+                newer = approve('existing', '192.0.2.41')
+                self.assertFalse(activate(stopped)['ok'])
+                self.assertTrue(activate(newer)['ok'])
+                self.assertEqual(register.call_count, 3)
+                self.assertEqual(link.active_device()['addresses'][0]['host'], '192.0.2.41')
+                self.assertFalse(activate(newer)['ok'])
+                self.assertEqual((routes, link.kicks), (['existing'], ['switch']))
+                pending = approve('headset-a', '192.0.2.40')
+                link.use(reg.add_device('other')['id'])
+                self.assertFalse(activate(pending)['ok'])
+                self.assertEqual(link.active_device()['alias'], 'other')
+                self.assertNotIn('192.0.2.40', config.read_text())
+
     def test_late_approval_cannot_replace_a_newer_pairing_or_selection(self):
         for interruption in ("same alias", "other headset", "switch during approval", "switch during verification"):
             with self.subTest(interruption=interruption), tempfile.TemporaryDirectory() as directory:
@@ -817,6 +860,24 @@ class SetupServerEndpointsTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual(res["status"], "unreachable")
             self.assertEqual(res["devkit_port"], closed_port)
+
+    def test_wizard_activates_only_the_approved_target_once(self):
+        def post(body):
+            code, _, raw = self.request('POST', '/api/setup/pair-devkit', body,
+                                        headers={'X-Frame-UI': '1', 'Content-Type': 'application/json'})
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        result = post({'host': '127.0.0.1', 'defer_activation': True})
+        self.assertEqual(result['status'], 'approved')
+        self.assertFalse((self.ssh_dir / 'config').exists())
+        self.assertEqual(self.link.invalidated, 0)
+        self.assertFalse(post({'approval': 'unknown'})['ok'])
+        activation = {'approval': result['approval'], 'host': '192.0.2.99'}
+        self.assertEqual(post(activation)['device']['addresses'], ['127.0.0.1'])
+        self.assertFalse(post(activation)['ok'])
+        self.assertEqual(len(StubDevkitHandler.bodies), 1)
+        self.assertEqual(self.link.invalidated, 1)
 
     def test_setup_status_discover_and_pair_devkit_endpoints(self):
         hdrs = {"X-Frame-UI": "1", "Content-Type": "application/json"}

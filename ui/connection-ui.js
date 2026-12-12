@@ -204,7 +204,7 @@
     function setOnline(ok, why) {
       const was = shared.online;
       shared.online = ok;
-      if (link.s?.phase === 'connected') win.frameSetupWizard?.connectionChanged(link.s, ok);
+      if (link.phase === 'connected') win.frameSetupWizard?.connectionChanged(link.s, ok);
       win.frameControlCenter?.connection(ok);
       renderHome();
       if (hooks.renderFirstDay) hooks.renderFirstDay();
@@ -245,13 +245,42 @@
       if (pollTimer && typeof pollTimer.unref === "function") pollTimer.unref();
     }
 
+    function finishRefresh() {
+      refreshing = null;
+      if ($("refreshAll")) $("refreshAll").disabled = false;
+      if ($("offRetry")) $("offRetry").disabled = false;
+      schedule();
+    }
+
+    function invalidateStatus() {
+      shared.devGen++;
+      shared.state = null;
+      shared.stateReceivedAt = null;
+      shared.stateRead = { valid: false, error: null };
+      shared.online = null;
+      if (refreshing) finishRefresh();
+      resetComfort();
+      desktopBattery.invalidate();
+      win.frameControlCenter?.reset();
+    }
+
+    function pairedDevice(id) {
+      if (id !== link.device) return;
+      closeTrust();
+      invalidateStatus();
+      link.phase = null;
+    }
+
     function refresh() {
       if (refreshing) return refreshing;
+      const generation = shared.devGen;
       if ($("refreshAll")) $("refreshAll").disabled = true;
       if ($("offRetry")) $("offRetry").disabled = true;
       refreshing = (async () => {
         try {
-          shared.state = await api("/api/status");
+          const sample = await api("/api/status");
+          if (generation !== shared.devGen) return;
+          shared.state = sample;
           shared.stateReceivedAt = Date.now();
           shared.stateRead = { valid: true, error: null };
           renderStatus(shared.state);
@@ -259,19 +288,17 @@
           setOnline(true);
           syncComfortPolling(shared.state);
         } catch (e) {
+          if (generation !== shared.devGen || e.stale) return;
           desktopBattery.invalidate();
           renderPerformance(null);
-          if (!e.stale) shared.stateRead = { valid: false, error: e };
-          if (!e.stale && !e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
+          shared.stateRead = { valid: false, error: e };
+          if (!e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
           renderHome();
           win.frameControlCenter?.unavailable(e);
           if (!e.offline) { setConn(false, "Error"); log("Status failed: " + e.message, "e"); }
           if (!shared.state) ["games", "flatpaks"].forEach(id => { if ($(id)) failed($(id), e); });
         } finally {
-          if ($("refreshAll")) $("refreshAll").disabled = false;
-          if ($("offRetry")) $("offRetry").disabled = false;
-          refreshing = null;
-          schedule();
+          if (generation === shared.devGen) finishRefresh();
         }
       })();
       return refreshing;
@@ -959,23 +986,16 @@
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
       if (link.device !== null && devId !== link.device) {
+        closeTrust();
         log(`Now using ${s.device.name}`, "ok");
-        shared.state = null;
-        shared.stateReceivedAt = null;
-        shared.stateRead = { valid: false, error: null };
-        shared.online = null;
+        invalidateStatus();
         if ($("desktopBatteryAlert")) $("desktopBatteryAlert").checked = false;
-        desktopBattery.invalidate();
         // Keep the cooldown across switches, but a new headset can start its own charge episode.
         desktopBattery.latched = false;
         if ($("desktopBatteryStatus")) $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
-        shared.devGen++;               // answers still on their way are about the other headset
-        resetComfort();
         markTabsDirty();
         if (hooks.padReset) hooks.padReset();
         if (hooks.ctrlReset) hooks.ctrlReset();
-        win.frameControlCenter?.reset();
-        refreshing = null;      // and the next status check must be a new one
         if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
         clearTimer(shared.volTimer); shared.volTimer = null;
         if (hooks.clearViewerState) hooks.clearViewerState();
@@ -1016,7 +1036,12 @@
           if ($("offline")) $("offline").hidden = true;
           const reload = link.reload;
           link.reload = false;
-          refresh().then(() => { if (reload) reloadAll(); checkContactPrompt(); });
+          const generation = shared.devGen;
+          refresh().then(() => {
+            if (generation !== shared.devGen) return;
+            if (reload) reloadAll();
+            checkContactPrompt();
+          });
         } else if (s.phase === "failed" && s.error) {
           setOnline(false, s.error.message);
         } else if (s.phase === "connecting" && prev && prev.phase === "connected") {
@@ -1096,6 +1121,7 @@
       if (seq !== devicesSeq) return;
       dv.data = data;
       dv.list = dv.data.devices;
+      if (trustReview && trustReview.target !== trustTarget(trustReview.id)) closeTrust();
       if (!dv.list.some(d => d.id === dv.sel)) dv.sel = dv.data.active;
       const sel = $("devSel");
       if (sel) {
@@ -1339,20 +1365,42 @@
       });
     }
 
+    let trustReview = null;
+
+    function trustTarget(id) {
+      const device = dv.list.find(item => item.id === id);
+      return device && JSON.stringify([device.user, device.port, device.addresses?.map(address => address.host)]);
+    }
+
+    function closeTrust() {
+      if (!trustReview) return;
+      trustReview = null;
+      $("trustGo").disabled = true;
+      if ($("trustDlg").open) $("trustDlg").close();
+    }
+
     async function openTrust(id) {
+      const dialog = $("trustDlg");
+      const review = { id, target: trustTarget(id) };
+      trustReview = review;
+      const current = () => trustReview === review && dialog.open && review.target === trustTarget(id);
       const d = dv.list.find(x => x.id === id);
       const name = d ? d.name : "the headset";
       $("trustTitle").textContent = `Check ${name}'s key`;
       $("trustText").textContent = "Asking the headset for its key…";
       $("trustKeys").innerHTML = ""; $("trustMsg").textContent = "";
       $("trustHow").hidden = true; $("trustGo").disabled = true;
-      $("trustCancel").onclick = () => $("trustDlg").close();
+      $("trustCancel").onclick = closeTrust;
+      dialog.oncancel = closeTrust;
+      dialog.onclose = () => { if (!dialog.open) closeTrust(); };
       $("trustForm").onsubmit = e => e.preventDefault();
-      if (!$("trustDlg").open) $("trustDlg").showModal();
+      if (!dialog.open) dialog.showModal();
       let res;
       try { res = await api("/api/devices", { action: "identity-scan", id }); }
-      catch (e) { $("trustText").textContent = e.message; return; }
+      catch (e) { if (current()) $("trustText").textContent = e.message; return; }
+      if (!current()) return;
       const scan = res.scan;
+      const fingerprint = scan.fingerprint;
       const saved = (scan.saved || []).map(k => `${k.type} ${k.fingerprint}`).join("\n")
         || ((scan.recorded || []).length ? `${scan.recorded.join("\n")}\n(recorded; the saved file is missing or unreadable)` : "None");
       $("trustKeys").innerHTML = [["Saved key", saved], ["It shows now", `${scan.type} ${scan.fingerprint}`], ["At", scan.host]]
@@ -1371,9 +1419,17 @@
       $("trustGo").disabled = false;
       $("trustForm").onsubmit = async e => {
         e.preventDefault();
-        const ok = await devAction(`Trust ${name}'s new key`, { action: "identity-trust", id, fingerprint: scan.fingerprint }, $("trustGo"));
-        if (ok) $("trustDlg").close();
-        else $("trustMsg").textContent = "Not saved. Close this and check the key again.";
+        if (!current() || $("trustGo").disabled) return;
+        $("trustGo").disabled = true;
+        try {
+          const result = await api("/api/devices", { action: "identity-trust", id, fingerprint });
+          if (!current()) return;
+          closeTrust();
+          log(result.message, "ok"); toast(result.message);
+          loadDevices();
+        } catch (error) {
+          if (current()) $("trustMsg").textContent = `Not saved. ${error.message} Close this and check the key again.`;
+        }
       };
     }
 
@@ -1544,6 +1600,7 @@
     }
 
     function destroy() {
+      closeTrust();
       clearTimer(pollTimer); pollTimer = null;
       clearTimer(comfortTimer); comfortTimer = null;
       clearInt(retryInterval); retryInterval = null;
@@ -1572,9 +1629,9 @@
       saveWorkspaceScroll, restoreWorkspaceScroll, selectLibrary, selectApps, selectDiscover,
       showPage, showNow, typeOnHeadset, renderHome,
       renderPill, renderBanner, renderConnDlg, renderConnAddrs, lanOffer, activeDevice, testQuietly,
-      onConnection, watchConnection, retryNow, setUpHeadset, openSetupWizard, setUpActive,
+      onConnection, watchConnection, pairedDevice, retryNow, setUpHeadset, openSetupWizard, setUpActive,
       loadDevices, useDevice, devAction, deviceStatus, renderDevices, renderDetail, renderTests,
-      findOn, renderFound, openTrust, askRemove,
+      findOn, renderFound, openTrust, closeTrust, askRemove,
       destroy,
     };
   }

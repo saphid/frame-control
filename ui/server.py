@@ -2711,6 +2711,8 @@ def setup_pair_devkit(body):
     wait_mode = body.get("wait_for_pairing_mode") is True
     pairing_wait = body.get("pairing_wait", frame_setup.MAX_PAIRING_WAIT if wait_mode else 0)
     try:
+        if "approval" in body:
+            return frame_setup.activate_pairing(body["approval"], LINK, _work_lock, busy=lambda: _work[0])
         return frame_setup.pair_devkit(
             host=body.get("host"),
             alias=body.get("alias"),
@@ -2718,6 +2720,7 @@ def setup_pair_devkit(body):
             user=body.get("user"),
             devkit_port=frame_setup.DEVKIT_PORT,
             wait_for_pairing_mode=wait_mode,
+            defer_activation=body.get("defer_activation") is True,
             pairing_wait=pairing_wait,
             link=LINK,
             busy=lambda: _work[0],

@@ -211,6 +211,53 @@ test("a key warning opens the existing review for that headset only, without los
   assert.equal(get("setupPairStatus").hidden, true);
 });
 
+test("key review ignores a replaced scan, stale submit, Escape and a late trust response", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById('trust' + id);
+  document.body.innerHTML = ['Title', 'Text', 'Keys', 'Msg', 'How', 'Go', 'Cancel', 'Form', 'Dlg', 'Cmd']
+    .map(id => `<div id="trust${id}"></div>`).join('');
+  const scans = [], submissions = [];
+  const ui = connection.mount({ document, window: {}, bind: false, api: async (path, body) => {
+    if (!body) return { devices: ui.dv.list, active: 'B', networks: [] };
+    if (body.action === 'identity-scan') return new Promise((resolve, reject) => scans.push({
+      finish: () => resolve({ scan: { type: 'ssh-ed25519', host: body.id, fingerprint: `key-${body.id}` } }), reject,
+    }));
+    return new Promise(resolve => submissions.push({ body, resolve }));
+  } });
+  ui.dv.list = ['A', 'B'].map(id => ({ id, name: `Headset ${id}` }));
+  const event = { preventDefault() {} };
+  try {
+    const first = ui.openTrust('A');
+    get('Cancel').onclick();
+    const second = ui.openTrust('B');
+    scans[1].finish(); await second;
+    scans[0].finish(); await first;
+    assert.match(get('Keys').innerHTML, /key-B/);
+    const oldSubmit = get('Form').onsubmit;
+    const saving = oldSubmit(event);
+    assert.deepEqual(submissions[0].body, { action: 'identity-trust', id: 'B', fingerprint: 'key-B' });
+    const replaced = ui.openTrust('A');
+    submissions[0].resolve({ ok: true }); await saving;
+    assert.equal(get('Dlg').open, true);
+    assert.equal(get('Go').disabled, true);
+    const current = ui.openTrust('B');
+    scans[3].finish(); await current;
+    scans[2].reject(Error('stale error')); await replaced;
+    assert.doesNotMatch(get('Text').textContent, /stale error/);
+    await oldSubmit(event);
+    const escaped = get('Form').onsubmit;
+    get('Dlg').close();
+    await escaped(event);
+    assert.equal(submissions.length, 1);
+    const changed = ui.openTrust('B');
+    ui.onConnection({ phase: 'failed', device: { id: 'B' } });
+    ui.onConnection({ phase: 'failed', device: { id: 'A' } });
+    scans[4].finish(); await changed;
+    assert.equal(get('Dlg').open, false);
+    assert.equal(get('Go').disabled, true);
+  } finally { ui.destroy(); }
+});
+
 test("a live link alone is not a usable connection; the page must read headset status", async () => {
   const { document } = makeDom();
   const device = { id: "new", name: "Steam Frame" };
@@ -240,6 +287,90 @@ test("a live link alone is not a usable connection; the page must read headset s
     assert.equal(get("setupDoneBtn").textContent, "Later");
   } finally {
     ui.destroy();
+  }
+});
+
+test("re-pairing the same device ID needs its own status and ignores stale success and failure", async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../ui/index.html'), 'utf8');
+  const start = html.indexOf('window.frameSetupWizard = FrameSetupWizard.mount(');
+  for (const late of ['success', 'failure']) {
+    const { document } = makeDom();
+    const window = {}, reads = [], rendered = [];
+    document.body.innerHTML = '<button id="offRetry"></button>';
+    const retry = document.getElementById('offRetry');
+    const device = { id: 'existing', name: 'Frame' };
+    const done = () => document.getElementById('setupDoneBtn').textContent;
+    let address = '192.0.2.10';
+    const api = async (path, body) => {
+      if (path === '/api/status') return new Promise((resolve, reject) => reads.push({ address, resolve, reject }));
+      if (path === '/api/setup/pair-devkit') {
+        address = body.host;
+        return { ok: true, device };
+      }
+      return { active: device.id, devices: [device], networks: [] };
+    };
+    const ui = connection.mount({ document, window, api, bind: false, render: sample => rendered.push(sample.hostname) });
+    try {
+      vm.runInNewContext(html.slice(start, html.indexOf('\n});', start) + 4), {
+        document, window, api, FrameSetupWizard: wizard, connUI: ui, HOST: {}, log() {},
+        loadDevices: ui.loadDevices, retryNow: ui.retryNow,
+      });
+      ui.onConnection({ device, phase: 'connected', attempt: 1 });
+      const old = ui.refresh();
+      await window.frameSetupWizard.open({ host: '192.0.2.41', autoDiscover: false });
+      await window.frameSetupWizard.pair();
+      ui.onConnection({ device, phase: 'connecting', attempt: 2 });
+      assert.equal(retry.disabled, false);
+      ui.onConnection({ device, phase: 'connected', attempt: 2 });
+      const fresh = ui.refresh();
+      assert.deepEqual(reads.map(read => read.address), ['192.0.2.10', '192.0.2.41']);
+      if (late === 'success') {
+        reads[0].resolve({ hostname: 'OLD-HEADSET' }); await old;
+        assert.equal(done(), 'Later');
+        assert.equal(ui.refresh(), fresh);
+        assert.equal(retry.disabled, true);
+      }
+      reads[1].resolve({ hostname: 'NEW-HEADSET' }); await fresh;
+      if (late === 'failure') {
+        reads[0].reject(Error('stale failure')); await old;
+      }
+      assert.deepEqual(rendered, ['NEW-HEADSET']);
+      assert.equal(retry.disabled, false);
+      assert.equal(ui.shared.stateRead.valid, true);
+      assert.equal(done(), 'Done');
+    } finally { ui.destroy(); }
+  }
+});
+
+test("only an open, current wizard commits an approval, never a stopped, closed or edited request", async () => {
+  for (const action of ["stop", "close", "edit", "continue"]) {
+    const { document } = makeDom();
+    const get = id => document.getElementById(id);
+    const calls = [], notices = [];
+    let approve;
+    const ctrl = wizard.mount({ document, onLatePair: text => notices.push(text), api: async (path, body) => {
+      calls.push(body);
+      if (body.approval) return { ok: true, device: { id: "saved" } };
+      return new Promise(resolve => { approve = resolve; });
+    } });
+    await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+    const pending = ctrl.pair();
+    if (action === "stop") ctrl.cancelPairing();
+    if (action === "close") ctrl.close();
+    if (action === "edit") {
+      get("setupHost").value = "192.0.2.41";
+      get("setupHost").oninput();
+    }
+    approve({ ok: true, status: "approved", approval: "one-use" });
+    await pending;
+    assert.equal(calls[0].defer_activation, true);
+    assert.equal(get("setupHost").disabled, false);
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+    if (action === "continue") assert.deepEqual(calls.slice(1), [{ approval: "one-use" }]);
+    else {
+      assert.equal(calls.length, 1);
+      assert.match(notices[0] || get("setupPairStatus").textContent, /approved.*not saved.*revoke/i);
+    }
   }
 });
 
@@ -371,6 +502,7 @@ test("embedded host:port and [ipv6]:port send embeddedPort without colliding wit
     alias: "frame",
     port: 2222,
     wait_for_pairing_mode: false,
+    defer_activation: true,
   }]);
 
   document.getElementById("setupHost").value = "[fe80::1]:2200";
@@ -380,6 +512,7 @@ test("embedded host:port and [ipv6]:port send embeddedPort without colliding wit
     alias: "frame",
     port: 2200,
     wait_for_pairing_mode: false,
+    defer_activation: true,
   }]);
 });
 
