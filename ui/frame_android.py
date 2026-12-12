@@ -1397,19 +1397,29 @@ def read_meta(pkg):
     if not _valid_pkg(pkg):
         return None
     try:
-        m = json.loads(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true') or 'null')
-    except (ValueError, FrameError):
+        return _parse_meta(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true'))
+    except FrameError:
         return None
-    return _clean_meta(m)
+
+
+def _parse_meta(text):
+    try:
+        return _clean_meta(json.loads(text)) if isinstance(text, str) else None
+    except (ValueError, OverflowError, RecursionError):
+        return None
 
 
 def _clean_meta(m):
     """A usable meta dict with integer ids, or None if it's missing what we need."""
     if not isinstance(m, dict) or not _valid_pkg(m.get('package')):
         return None
-    iid, shortcut = _int(m.get('instance')), _int(m.get('shortcut'))
+    instance = m.get('instance')
+    if type(instance) is not int and not (isinstance(instance, str) and re.fullmatch(r'[0-9]+', instance)):
+        return None
+    iid = _int(instance)
     if not iid:
         return None
+    shortcut = _int(m.get('shortcut'))
     m.update(instance=iid, shortcut=shortcut, game_id=game_id(shortcut) if shortcut else None,
              label=str(m.get('label') or m['package']), version=str(m.get('version') or ''))
     return m
@@ -1433,33 +1443,46 @@ def running_instances(strict=False):
     return found
 
 
-def list_apps(issues=None):
-    """List canonical installs, optionally recording folders we could not identify."""
-    out = ssh('python3 - ' + shlex.quote(APPS_DIR), input="""
-import json, stat, sys
+def _metadata_records(*, private_data, package=None):
+    """The library supports links. Private data requires a non-linked installation at every level."""
+    command = shlex.join(['python3', '-', APPS_DIR, 'private' if private_data else 'library', package or ''])
+    out = ssh(command, input="""
+import json, os, stat, sys
 from pathlib import Path
 
-root = Path(sys.argv[1])
+path, mode, package = sys.argv[1:]
+flags = os.O_RDONLY | (0 if mode == 'library' else os.O_NOFOLLOW)
 records = []
 try:
-    for directory in (root.parent, root):
-        if not stat.S_ISDIR(directory.lstat().st_mode):
-            sys.exit('Cannot safely list Android app folders')
-    folders = sorted(root.iterdir())
+    root = None
+    for component in Path(path).parts:
+        parent = root
+        root = os.open(component, flags | os.O_DIRECTORY, dir_fd=parent)
+        if parent is not None:
+            os.close(parent)
+    folders = [package] if package else sorted(os.listdir(root))
 except FileNotFoundError:
     folders = []
+except OSError:
+    sys.exit('Cannot safely read Android app folders. Check the installation and retry')
 for folder in folders:
     text = None
     try:
-        mode = folder.lstat().st_mode
-        if stat.S_ISREG(mode):
+        if stat.S_ISREG(os.stat(folder, dir_fd=root, follow_symlinks=False).st_mode):
             continue
-        meta = folder / 'meta.json'
-        if stat.S_ISDIR(mode) and stat.S_ISREG(meta.lstat().st_mode):
-            text = meta.read_text(encoding='utf-8')
+        directory = os.open(folder, flags | os.O_DIRECTORY, dir_fd=root)
+        try:
+            info = os.stat('meta.json', dir_fd=directory, follow_symlinks=mode == 'library')
+            if stat.S_ISREG(info.st_mode):
+                fd = os.open('meta.json', flags | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, encoding='utf-8') as meta:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        text = meta.read()
+        finally:
+            os.close(directory)
     except (OSError, UnicodeError):
         pass
-    records.append((folder.name, text))
+    records.append((folder, text))
 print(json.dumps(records))
 """)
     try:
@@ -1469,13 +1492,16 @@ print(json.dumps(records))
     if not isinstance(records, list) or not all(isinstance(row, list) and len(row) == 2 and
                                                 isinstance(row[0], str) for row in records):
         raise FrameError('Incomplete Android app list. Check the connection and retry')
+    return records
+
+
+def list_apps(issues=None):
+    """Supplying an issues list requests strict discovery for private backup or restore."""
+    records = _metadata_records(private_data=issues is not None)
     running = running_instances()
     apps = []
     for folder, text in records:
-        try:
-            m = _clean_meta(json.loads(text)) if isinstance(text, str) else None
-        except (ValueError, OverflowError, RecursionError):
-            m = None
+        m = _parse_meta(text)
         if not m or m['package'] != folder:
             if issues is not None:
                 reason = ('App metadata does not match its folder. Check for duplicate installs' if m else
@@ -1490,10 +1516,16 @@ print(json.dumps(records))
     return sorted(apps, key=lambda m: m['label'].lower())
 
 
-def _meta_or_fail(pkg):
+def _meta_or_fail(pkg, *, private_data=False):
     if not _valid_pkg(pkg):
         raise FrameError(f'bad package name {pkg!r}')
-    m = read_meta(pkg)
+    if private_data:
+        records = _metadata_records(private_data=True, package=pkg)
+        m = _parse_meta(records[0][1]) if len(records) == 1 and records[0][0] == pkg else None
+        if not m:
+            raise FrameError(f'Cannot safely identify {pkg}. Check the app installation and retry')
+    else:
+        m = read_meta(pkg)
     if not m:
         raise FrameError(f'{pkg} is not installed')
     return m

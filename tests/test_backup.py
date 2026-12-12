@@ -579,7 +579,8 @@ class Local(unittest.TestCase):
 
     def make(self):
         apps = [{'package': 'org.example.open', 'label': 'Open app', 'running': True},
-                {'package': 'org.example.game', 'label': 'Game', 'running': False}]
+                {'package': 'org.example.game', 'label': 'Game', 'running': False,
+                 'instance': android.instance_id('org.example.game')}]
         with patch.object(android, 'list_apps', return_value=apps), \
                 patch.object(android, 'backup_data', side_effect=self.android_backup) as data, \
                 patch.object(backup.time, 'strftime', side_effect=lambda f: '2026-10-23-120000' if f == '%Y-%m-%d-%H%M%S'
@@ -625,14 +626,16 @@ class Local(unittest.TestCase):
 
     def test_empty_private_directory_does_not_become_a_restore_point(self):
         (self.home / 'private/org.example.game/session.db').unlink()
-        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game'}]), \
+        app = {'package': 'org.example.game', 'instance': android.instance_id('org.example.game')}
+        with patch.object(android, 'list_apps', return_value=[app]), \
                 patch.object(android, 'backup_data', side_effect=self.android_backup):
             result = backup.backup(kinds=['android'])
         self.assertEqual(result['coverage'], 'empty')
         self.assertFalse(list(self.store.rglob('*.tar.gz')))
 
     def android_receipt(self):
-        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game'}]), \
+        app = {'package': 'org.example.game', 'instance': android.instance_id('org.example.game')}
+        with patch.object(android, 'list_apps', return_value=[app]), \
                 patch.object(android, 'backup_data', side_effect=self.android_backup):
             result = backup.backup(kinds=['android'])
         path = Path(result['path']) / 'manifest.json'
@@ -649,6 +652,101 @@ class Local(unittest.TestCase):
         meta = dict(package=package, instance=android.instance_id(package))
         meta.update(fields)
         return write(self.home, android.APPS_DIR + '/' + (folder or package) + '/meta.json', json.dumps(meta))
+
+    def app_transport(self, argv, **kwargs):
+        command = argv[-1]
+        if command.startswith('podman ps '):
+            return subprocess.CompletedProcess([], 0, '', '')
+        if command.startswith('running=$(podman ps '):
+            command = command.split('fi; podman unshare ', 1)[1]
+        self.assertTrue(command.startswith(('python3 ', 'cat Applications/Android/')))
+        return subprocess.run(['/bin/sh', '-c', command], cwd=self.home,
+                              env=dict(os.environ, HOME=str(self.home)), **kwargs)
+
+    def test_installed_identity_requires_positive_exact_integer(self):
+        package = 'org.example.game'
+        for value in (True, False, 0, -2, None, [], {}, 7.0, 7.5, float('inf'), float('-inf'), float('nan'),
+                      '7.5', '7e0', '7_0', '7\n', '７', 'n/a'):
+            with self.subTest(value=value), patch.object(android, 'ssh', return_value=json.dumps(
+                    {'package': package, 'instance': value})):
+                self.assertIsNone(android.read_meta(package))
+        for value in (7, '7', '007'):
+            with self.subTest(value=value), patch.object(android, 'ssh', return_value=json.dumps(
+                    {'package': package, 'instance': value, 'shortcut': '12345'})):
+                meta = android.read_meta(package)
+                self.assertEqual((meta['instance'], meta['shortcut']), (7, 12345))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the stopped-app helper locally')
+    def test_installed_identity_rechecked_after_planning_before_replacement(self):
+        package = 'org.example.game'
+        instance = android.instance_id(package)
+        name, _, _ = self.android_receipt()
+        target = write(self.home, f'{android.COMPAT}/{instance}/internal/{package}/session.db', b'live\x00data')
+        with patch.object(android.frame_host, 'run_ssh', side_effect=self.app_transport):
+            for value in (instance + 0.5, float(instance), True, float('inf'), 7, None, 'missing'):
+                with self.subTest(value=value):
+                    target.write_bytes(b'live\x00data')
+                    meta = self.app_metadata(package, instance=str(instance))
+
+                    def change(*args):
+                        if value == 'missing':
+                            meta.unlink()
+                        else:
+                            self.app_metadata(package, instance=value)
+
+                    result = backup.restore(name, ['android:' + package], confirmed=True, report=change)
+                    self.assertEqual(target.read_bytes(), b'live\x00data')
+                    self.assertFalse(result['restored'])
+                    self.assertNotEqual(backup.restore_plan(name)['parts'][0]['status'], 'ok')
+            self.app_metadata(package, instance=str(instance))
+            result = backup.restore(name, ['android:' + package], confirmed=True)
+            self.assertEqual(target.read_bytes(), b'synthetic-app-login')
+            self.assertEqual((Path(result['restored'][0]['previous']) / 'session.db').read_bytes(), b'live\x00data')
+
+    @unittest.skipUnless(os.name == 'posix', 'Runs headset discovery locally')
+    def test_installed_identity_invalid_source_is_durable(self):
+        package = 'org.example.game'
+        self.app_metadata(package, instance=android.instance_id(package) + 0.5)
+        with patch.object(android.frame_host, 'run_ssh', side_effect=self.app_transport), \
+                patch.object(android, 'backup_data', side_effect=self.android_backup) as copy:
+            result = backup.backup(kinds=['saves', 'android'])
+        copy.assert_not_called()
+        self.assertEqual(result['coverage'], 'partial')
+        self.assertEqual(result['unknown'][0]['id'], 'android:' + package)
+        self.assertEqual(backup.list_backups()['backups'][0]['unknown'], result['unknown'])
+        self.assertEqual(self.assert_verify_warning(result['name'])['unknown'], result['unknown'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the stopped-app helper locally')
+    def test_installed_identity_linked_library_is_readable_but_not_a_data_target(self):
+        package = 'org.example.game'
+        instance = android.instance_id(package)
+        name, path, manifest = self.android_receipt()
+        archive = path.parent / manifest['parts'][0]['archive']
+        meta = self.app_metadata(package, label='Another @@ Game')
+        target = write(self.home, f'{android.COMPAT}/{instance}/internal/{package}/session.db', b'live')
+        for entry in (meta.parents[2], meta.parents[1], meta.parent, meta):
+            with self.subTest(entry=entry), patch.object(android.frame_host, 'run_ssh', side_effect=self.app_transport):
+                moved = self.home / 'moved'
+                entry.rename(moved)
+                entry.symlink_to(moved)
+                try:
+                    self.assertEqual([app['label'] for app in android.list_apps()], ['Another @@ Game'])
+                    self.assertEqual(android.read_meta(package)['instance'], instance)
+                    self.assertNotEqual(backup.restore_plan(name)['parts'][0]['status'], 'ok')
+                    self.assertFalse(backup.restore(name, ['android:' + package], confirmed=True)['restored'])
+                    with self.assertRaises(android.FrameError):
+                        android.restore_data(package, archive)
+                    self.assertEqual(target.read_bytes(), b'live')
+                    with self.assertRaises(android.FrameError):
+                        android.backup_data(package, self.store / 'not-written.tar.gz')
+                    with tempfile.TemporaryDirectory() as store, patch.dict(os.environ, FRAME_BACKUP_DIR=store):
+                        result = backup.backup(kinds=['android'])
+                        self.assertEqual(result['coverage'], 'empty')
+                        self.assertTrue(result['unknown'])
+                        self.assertEqual(backup.verify(result['name'])['unknown'], result['unknown'])
+                finally:
+                    entry.unlink()
+                    moved.rename(entry)
 
     @unittest.skipUnless(os.name == 'posix', 'Runs headset discovery locally')
     def test_candidate_metadata_framing_and_bad_record_isolation(self):
@@ -692,20 +790,24 @@ class Local(unittest.TestCase):
                     self.assertEqual(archive.extractfile('data/session.db').read(), b'synthetic-app-login')
 
     def test_candidate_android_identity_change_during_copy_is_not_published(self):
-        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game', 'instance': 7}]), \
-                patch.object(android, 'backup_data', side_effect=self.android_backup):
-            result = backup.backup(kinds=['saves', 'android'])
-        self.assertEqual(result['coverage'], 'partial')
-        self.assertFalse(list(self.store.rglob('org.example.game.tar.gz')))
-        self.assert_verify_warning(result['name'])
+        for instance in (7, None, float(android.instance_id('org.example.game'))):
+            app = {'package': 'org.example.game', 'instance': instance}
+            with self.subTest(instance=instance), tempfile.TemporaryDirectory() as store, \
+                    patch.dict(os.environ, FRAME_BACKUP_DIR=store), patch.object(android, 'list_apps', return_value=[app]), \
+                    patch.object(android, 'backup_data', side_effect=self.android_backup):
+                result = backup.backup(kinds=['saves', 'android'])
+                self.assertEqual(result['coverage'], 'partial')
+                self.assertFalse(list(Path(store).rglob('org.example.game.tar.gz')))
+                self.assert_verify_warning(result['name'])
 
     def test_candidate_android_conflicting_target_is_not_offered_for_restore(self):
         name, _, _ = self.android_receipt()
-        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game', 'instance': 7}]), \
-                patch.object(android, 'restore_data') as restore:
-            result = backup.restore(name, ['android:org.example.game'], confirmed=True)
-        self.assertIn('instance', result['skipped'][0]['reason'])
-        restore.assert_not_called()
+        for instance in (7, None, float(android.instance_id('org.example.game'))):
+            with self.subTest(instance=instance), patch.object(android, 'restore_data') as restore, \
+                    patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game', 'instance': instance}]):
+                result = backup.restore(name, ['android:org.example.game'], confirmed=True)
+                self.assertIn('instance', result['skipped'][0]['reason'])
+                restore.assert_not_called()
 
     def test_android_count_disagreement_keeps_real_files_recoverable(self):
         name, path, data = self.android_receipt()
@@ -714,7 +816,8 @@ class Local(unittest.TestCase):
         verified = self.assert_verify_warning(name)
         self.assertEqual(verified['saved'][0]['files'], 1)
         self.assertIn('count', verified['unknown'][0]['reason'])
-        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game'}]):
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game',
+                                                               'instance': android.instance_id('org.example.game')}]):
             plan = backup.restore_plan(name)
         self.assertEqual(plan['coverage'], 'partial')
         self.assertEqual(plan['saved'], verified['saved'])
@@ -959,7 +1062,8 @@ class Local(unittest.TestCase):
         over = limit + 'a'
         for package in (limit, over):
             write(self.home, 'private/' + package + '/progress', b'progress')
-        with patch.object(android, 'list_apps', return_value=[{'package': limit}, {'package': over}]), \
+        apps = [{'package': package, 'instance': android.instance_id(package)} for package in (limit, over)]
+        with patch.object(android, 'list_apps', return_value=apps), \
                 patch.object(android, 'backup_data', side_effect=self.android_backup) as copy:
             result = backup.backup(kinds=['saves', 'android'])
         self.assertNotIn('error', backup.list_backups()['backups'][0])
@@ -1057,7 +1161,8 @@ class Local(unittest.TestCase):
 
     def test_android_data_goes_back_through_the_existing_helper(self):
         self.make()
-        apps = [{'package': 'org.example.game', 'label': 'Game', 'running': False}]
+        apps = [{'package': 'org.example.game', 'label': 'Game', 'running': False,
+                 'instance': android.instance_id('org.example.game')}]
         with patch.object(android, 'list_apps', return_value=apps), \
                 patch.object(android, 'restore_data', return_value={'previous': 'fixture-previous'}) as restore:
             result = backup.restore('2026-10-23-120000', ['android:org.example.game'], confirmed=True)
@@ -1164,7 +1269,8 @@ class Local(unittest.TestCase):
 
         with patch.object(backup.time, 'strftime', return_value='2026-10-23-120001'), \
                 patch.object(android, 'list_apps',
-                             return_value=[{'package': 'org.example.broken', 'label': 'Broken', 'running': False}]), \
+                             return_value=[{'package': 'org.example.broken', 'label': 'Broken', 'running': False,
+                                            'instance': android.instance_id('org.example.broken')}]), \
                 patch.object(android, 'backup_data', side_effect=partial_then_fail):
             result = backup.backup(kinds=['saves', 'android'])
         folder = Path(result['path'])

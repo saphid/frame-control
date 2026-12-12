@@ -331,6 +331,10 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
             if app['running']:
                 skipped.append({'id': part_id, 'label': app['label'], 'reason': 'It was open; close it and back up again'})
                 continue
+            if type(app['instance']) is not int or app['instance'] <= 0:
+                unknown.append({'id': part_id, 'label': app['label'],
+                                'reason': 'Cannot identify the app instance. Check the installation and retry'})
+                continue
             rel = archive_name(part_id)
             dest = staging / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -338,8 +342,8 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
                 with tempfile.TemporaryDirectory(dir=staging) as attempt:
                     temporary = Path(attempt) / dest.name
                     result = android.backup_data(app['package'], temporary)
-                    if result.get('package') != app['package'] or (
-                            app['instance'] is not None and result.get('instance') != app['instance']):
+                    if (result.get('package') != app['package'] or type(result.get('instance')) is not int or
+                            result['instance'] != app['instance']):
                         raise BackupError('App identity changed during the copy. Check the installation and retry')
                     count = _android_file_count(temporary)
                     if not count:
@@ -638,7 +642,7 @@ def restore_plan(name):
                 plan['status'] = 'not_installed' if not app else 'running' if app.get('running') else 'ok'
                 if plan['status'] == 'not_installed':
                     plan['reason'] = 'Install the app first, then restore its data'
-                elif app['instance'] is not None and app['instance'] != instances[plan['id']]:
+                elif type(app['instance']) is not int or app['instance'] != instances[plan['id']]:
                     plan['status'] = 'refused'
                     plan['reason'] = 'The installed app instance does not match this backup'
                 elif plan['status'] == 'ok':
