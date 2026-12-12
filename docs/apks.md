@@ -60,9 +60,14 @@ needs to be confirmed or started in the headset.
 
 ## When an app needs a newer Android
 
-Lepton is Android 11 (API 30), with arm64-v8a only. If Frame Control refuses
-an APK, it shows compatible versions from F-Droid's main and archive repos and
-IzzyOnDroid. It shows at most eight version names, newest first, preferring an
+Frame Control checks the APK's **minimum** Android version (`minSdkVersion`),
+not its target version, against Android 11 (API 30). The per-app launcher uses
+`steamapps/common/Lepton/lepton`. Frame Control does not detect or switch to
+Lepton 14. A refusal describes this install path, not every runtime on the Frame.
+
+To retry, choose a build with a minimum API of 30 or lower. The **Try another
+APK version** dialog looks for alternatives in F-Droid's main and archive repos
+and IzzyOnDroid. It shows at most eight version names, newest first, preferring an
 arm64-only build, and says how many compatible builds it found in total.
 Each index is reduced to its compatible builds once a day and cached (about
 16 MB). The first lookup takes about 30 s and 100 MB of memory; later ones are
