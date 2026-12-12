@@ -253,8 +253,26 @@ example `headset unreachable over SSH (frame)`, `Steam signed out on headset`,
 and the `SHA256SUMS` digest it qualified, which the publisher requires. A commit
 that already has `failure`, or a `success` that still names the draft's current
 id and `SHA256SUMS`, is left alone; `--force` re-qualifies it. A success for
-other artifacts, after a rebuild, is qualified again. A
-`pending` status is re-posted only when its cause changes. Passing audit
+other artifacts, after a rebuild, is qualified again.
+
+The timer selects drafts only. For a published `--tag`, even an existing
+success must pass the **current qualifier's** public audit checks, including
+on older tags. It checks the release ID and tag, all twelve asset records,
+and the saved package checks, sizes and digests for the ten installers.
+It downloads `SHA256SUMS` and `update.json` by ID, verifies both files against
+GitHub and the report, and checks the installer list, version, page and first
+4,000 characters of release notes. A full qualification repeats this check
+after the dry run, before recording success. A draft report never suffices
+for a published release.
+
+An unchanged public release needs only those two small downloads to reuse
+success. This trusts GitHub's current installer sizes and digests, not a
+fresh download of the installers. A missing, stale or incomplete report
+triggers the tag's full audit; the current verifier must accept the result.
+`--force` reruns qualification, not an accepted installer audit or smoke.
+Use the standalone post-publication audit for fresh installer bytes.
+
+A `pending` status is re-posted only when its cause changes. Passing audit
 reports and smoke results are kept per commit in
 `~/.local/state/frame-control-qualifier/runs/<commit>/` and reused when the
 verifiers accept them again, so a later run never repeats a passed smoke. A stop

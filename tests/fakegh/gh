@@ -259,6 +259,9 @@ elif method == "GET" and endpoint == repo + "releases/assets/901":
         else:
             manifest[change] = {"id": 902, "size": 1, "digest": "sha256:" + "e" * 64}[change]
         Path(os.environ["FAKEGH_RELEASES"]).write_text(json.dumps(releases))
+elif method == "GET" and endpoint.startswith(repo + "releases/assets/") and os.environ.get("FAKEGH_PUBLIC_ASSETS"):
+    asset_id = int(endpoint.rsplit("/", 1)[1])
+    sys.stdout.buffer.write((Path(os.environ["FAKEGH_PUBLIC_ASSETS"]) / str(asset_id)).read_bytes())
 elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[len(repo + "releases/"):].isdigit():
     rid = int(endpoint[len(repo + "releases/"):])
     found = [r for r in releases if r.get("id") == rid]
