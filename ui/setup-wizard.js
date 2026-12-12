@@ -319,11 +319,11 @@
         get(id).disabled = state.pairing;
       }
       get('setupCheckKeyBtn').hidden = phase !== 'key';
-      get('setupPairBtn').hidden = connected || phase === 'inactive';
+      get('setupPairBtn').hidden = connected || phase === 'inactive' || phase === 'superseded';
       get('setupPairBtn').disabled = state.pairing || !hostVal || !!state.connection?.retrying;
       get('setupPairBtn').classList.toggle('action', phase !== 'key');
       get('setupPairBtn').textContent = state.pairing ? 'Pairing…' : (state.paired ? 'Retry connection' : 'Pair with Headset');
-      get('setupPairAgainBtn').hidden = phase !== 'denied';
+      get('setupPairAgainBtn').hidden = phase !== 'denied' && phase !== 'superseded';
       get('setupCancelPairBtn').hidden = !state.pairing;
       get('setupRescanBtn').disabled = state.discovering || state.pairing;
       get('setupTerminalBtn').classList.toggle('highlight', state.fallbackRecommended && !state.paired);
@@ -340,7 +340,7 @@
 
     function connectionChanged(snapshot, online) {
       const target = state.connection;
-      if (!target || !dlg.open || !snapshot?.device || target.generation == null) return;
+      if (!target || !dlg.open || !snapshot?.device || target.generation == null || target.phase === 'superseded') return;
       if (snapshot.route_generation < target.generation) return;
       if (!target.id || snapshot.device.id !== target.id || snapshot.route_generation !== target.generation) {
         showConnection('inactive', `Paired. Select ${target.name} in Devices to connect to it.`, 'warn');
@@ -352,9 +352,14 @@
       } else if (snapshot.phase === 'failed' || online === false) {
         const reason = snapshot.error?.message || 'No response from the headset.';
         showConnection('failed', `Paired, but not connected. ${reason} Wake your headset and check that it’s on the same network, then retry.`, 'warn');
+      } else if (snapshot.phase === 'connected' &&
+          ((snapshot.via?.host !== target.host && snapshot.via?.ip !== target.host) ||
+           snapshot.device.port !== target.port || snapshot.device.user !== target.user)) {
+        showConnection('failed', 'Connected at a different address. Check that your headset is awake and retry the connection.', 'warn');
       } else if (snapshot.phase === 'connected' && online === true) {
+        target.verifiedAttempt = snapshot.attempt;
         showConnection('connected', `${target.name} is connected.`, 'ok');
-      } else if (snapshot.phase !== 'connected' || target.phase !== 'connected') {
+      } else if (snapshot.phase !== 'connected' || target.phase !== 'connected' || target.verifiedAttempt !== snapshot.attempt) {
         showConnection('waiting', 'Paired. Waiting for your headset to respond…');
       }
     }
@@ -367,20 +372,21 @@
 
     async function retryConnection() {
       const target = state.connection;
-      if (!target || target.retrying || target.phase === 'inactive' || target.phase === 'connected') return;
+      if (!target || target.retrying || ['inactive', 'connected', 'superseded'].includes(target.phase)) return;
       target.retrying = true;
       showConnection('waiting', 'Paired. Retrying the connection…');
       try {
-        if (target.generation == null) {
-          const result = await api('/api/devices', { action: 'use', id: target.id });
-          if (state.connection !== target || !dlg.open) return;
+        const action = target.generation == null ? 'use' : 'retry';
+        const result = await api('/api/devices', { action, id: target.id, pairing_id: target.pairingId ?? null });
+        if (state.connection !== target || !dlg.open) return;
+        if (result.status === 'superseded') {
+          showConnection('superseded', result.message, 'warn');
+        } else if (action === 'use') {
           if (result.active !== target.id || !Number.isSafeInteger(result.route_generation)) {
             showConnection('deferred', 'Headset saved, but not active. Check Devices and retry the connection.', 'warn');
             return;
           }
           activated(target, result.route_generation);
-        } else {
-          await api('/api/devices', { action: 'retry' });
         }
       } catch (err) {
         if (state.connection === target && dlg.open && target.phase === 'waiting') {
@@ -523,7 +529,8 @@
 
           if (res.ok) {
             state.pairing = false;
-            state.connection = { id: res.device?.id, name: res.device?.name || 'Steam Frame' };
+            state.connection = { id: res.device?.id, name: res.device?.name || 'Steam Frame',
+              pairingId: res.pairing_id, host: res.host || hostCheck.host, port: res.port, user: res.user };
             state.fallbackRecommended = false;
             writeStorage(storage, DISMISSED_KEY, null);
             if (Number.isSafeInteger(res.route_generation)) {

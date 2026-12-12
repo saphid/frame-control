@@ -153,7 +153,7 @@ test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and compl
   assert.equal(pairCount, 2);
   assert.equal(pairedResult.alias, "frame");
   assert.equal(document.getElementById("setupDoneBtn").textContent, "Later");
-  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, route_generation: 1 }, true);
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, via: { host: res.host }, route_generation: 1 }, true);
   assert.equal(document.getElementById("setupStep2Badge").textContent, "✓");
   assert.equal(document.getElementById("setupDoneBtn").textContent, "Done");
 });
@@ -181,7 +181,7 @@ test("paired but asleep: retry the connection without another registration, fini
   assert.notEqual(get("setupDoneBtn").textContent, "Done");
   ctrl.connectionChanged({ phase: "connected", device, route_generation: 1 });
   assert.notEqual(get("setupDoneBtn").textContent, "Done");
-  ctrl.connectionChanged({ phase: "connected", device, route_generation: 1 }, true);
+  ctrl.connectionChanged({ phase: "connected", device, via: { host: '192.0.2.40' }, route_generation: 1 }, true);
   assert.equal(get("setupDoneBtn").textContent, "Done");
   ctrl.connectionChanged({ phase: "failed", device, route_generation: 1, error: { message: "Disconnected" } });
   assert.equal(get("setupDoneBtn").textContent, "Later");
@@ -275,7 +275,7 @@ test("a live link alone is not a usable connection; the page must read headset s
     await ctrl.pair();
     ui.onConnection({ device, route_generation: 1, phase: "failed", error: { auth: "denied" } });
     assert.equal(get("setupPairAgainBtn").hidden, false);
-    ui.onConnection({ device, route_generation: 1, phase: "connected" });
+    ui.onConnection({ device, route_generation: 1, phase: "connected", via: { host: '192.0.2.40' } });
     await ui.refresh();
     assert.equal(get("setupDoneBtn").textContent, "Later");
     assert.equal(get("setupPairBtn").textContent, "Retry connection");
@@ -321,7 +321,7 @@ for (const startup of [true, false]) test(`re-pairing the same ID ignores stale 
       await window.frameSetupWizard.pair();
       ui.onConnection({ device, phase: 'connecting', attempt: 2, route_generation: 2 });
       assert.equal(retry.disabled, false);
-      ui.onConnection({ device, phase: 'connected', attempt: 2, route_generation: 2, via: { host: 'frame.local' } });
+      ui.onConnection({ device, phase: 'connected', attempt: 2, route_generation: 2, via: { host: 'frame.local', ip: address } });
       const fresh = ui.refresh();
       assert.deepEqual(reads.map(read => read.address), ['192.0.2.10', '192.0.2.41']);
       if (late === 'success') {
@@ -342,6 +342,43 @@ for (const startup of [true, false]) test(`re-pairing the same ID ignores stale 
   }
 });
 
+test('Done belongs to one successful attempt on the approved target, not a still-online alias', async () => {
+  const { document } = makeDom();
+  const window = {}, reads = [];
+  const device = { id: 'same', name: 'Frame', port: 22, user: 'steamos' };
+  const done = () => document.getElementById('setupDoneBtn').textContent;
+  const api = async path => {
+    if (path === '/api/setup/pair-devkit') return { ok: true, device, host: 'frame.local', port: 22, user: 'steamos', route_generation: 1 };
+    if (path === '/api/status') return new Promise((resolve, reject) => reads.push({ resolve, reject }));
+    return { active: device.id, devices: [device], networks: [] };
+  };
+  const ui = connection.mount({ document, window, api, bind: false });
+  const ctrl = window.frameSetupWizard = wizard.mount({ document, api, onActivated: ui.pairedDevice });
+  const event = (attempt, host = 'frame.local') => ui.onConnection({ device, phase: 'connected', attempt,
+    route_generation: 1, via: { host, ip: host === 'frame.local' ? '192.0.2.41' : host } });
+  try {
+    await ctrl.open({ host: 'frame.local', autoDiscover: false });
+    await ctrl.pair();
+    event(2);
+    reads[0].resolve({ hostname: 'Frame' }); await ui.refresh();
+    assert.equal(done(), 'Done');
+    event(3);
+    assert.equal(done(), 'Later');
+    const stale = ui.refresh();
+    event(4, '192.0.2.10');
+    reads[1].resolve({ hostname: 'Stale' }); await stale;
+    reads[2].resolve({ hostname: 'Old address' }); await ui.refresh();
+    assert.equal(done(), 'Later');
+    assert.match(document.getElementById('setupPairStatus').textContent, /retry/i);
+    event(5);
+    reads[3].reject(Error('not ready')); await ui.refresh();
+    assert.equal(done(), 'Later');
+    const fresh = ui.refresh();
+    reads[4].resolve({ hostname: 'Frame' }); await fresh;
+    assert.equal(done(), 'Done');
+  } finally { ui.destroy(); }
+});
+
 test('a saved pairing waits for activation, then a fresh sample from that route', async () => {
   const { document } = makeDom();
   const get = id => document.getElementById('setup' + id);
@@ -349,11 +386,11 @@ test('a saved pairing waits for activation, then a fresh sample from that route'
   const calls = [], attempts = [];
   const ctrl = wizard.mount({ document, api: async (path, body) => {
     calls.push(body.action || path);
-    if (path === '/api/setup/pair-devkit') return { ok: true, status: 'paired', device, route_generation: null };
-    assert.deepEqual(body, { action: 'use', id: device.id });
+    if (path === '/api/setup/pair-devkit') return { ok: true, status: 'paired', device, route_generation: null, pairing_id: 'saved' };
+    assert.deepEqual(body, { action: 'use', id: device.id, pairing_id: 'saved' });
     return new Promise((resolve, reject) => attempts.push({ resolve, reject }));
   } });
-  const connected = generation => ctrl.connectionChanged({ device, phase: 'connected', route_generation: generation }, true);
+  const connected = generation => ctrl.connectionChanged({ device, phase: 'connected', via: { host: 'frame.local' }, route_generation: generation }, true);
   await ctrl.open({ host: 'frame.local', autoDiscover: false });
   await ctrl.pair();
   connected(3);
@@ -402,7 +439,7 @@ test('a delayed activation rechecks an already connected route without clearing 
       await ctrl.open({ host: 'frame.local', autoDiscover: false });
       await ctrl.pair();
       const retry = get('PairBtn').onclick();
-      ui.onConnection({ device, phase: 'connected', attempt: 1, route_generation: 4 });
+      ui.onConnection({ device, phase: 'connected', attempt: 1, route_generation: 4, via: { host: 'frame.local' } });
       reads[0]({ hostname: 'Steam Frame' });
       await ui.refresh();
       assert.equal(get('DoneBtn').textContent, 'Later');
@@ -503,7 +540,7 @@ test("a late approval cannot reopen setup or take over a newer headset's result"
   const second = ctrl.pair();
   pending[1]({ ok: true, device: { id: "new" }, route_generation: 1 });
   await second;
-  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, route_generation: 1 }, true);
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, route_generation: 1, via: { host: '192.0.2.41' } }, true);
   pending[0]({ ok: false, status: "superseded" });
   await first;
   assert.match(notices[0], /192\.0\.2\.40.*approved/i);

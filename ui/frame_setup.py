@@ -627,7 +627,7 @@ def verify_key_login(alias, config_path=None, attempts=SSH_VERIFY_ATTEMPTS, dela
     return False
 
 
-def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambda: 0, work_lock=None):
+def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambda: 0, work_lock=None, pairing_id=None):
     """Import/update the newly paired headset in Frame Control's device registry."""
     if link is None:
         return None
@@ -650,12 +650,17 @@ def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambd
             if dev.get("user") != user or dev.get("port") != port:
                 link.reg.update_device(dev["id"], user=user, port=port)
         dev = link.reg.get(dev["id"])
+        pairing = None
+        if pairing_id:
+            pairing = {"token": pairing_id, "id": dev["id"], "alias": alias, "host": host, "user": user,
+                       "port": port, "hosts": {row["host"] for row in dev["addresses"]}}
+        link.setup_pairing = pairing
         if not busy():
             active = link.active_device()
             if not active or active.get("id") != dev["id"]:
-                link.use(dev["id"])
+                link.use(dev["id"], pairing=pairing)
             else:
-                link.invalidate()
+                link.invalidate(pairing=pairing)
         link.devices_changed()
     return {
         "id": dev["id"],
@@ -691,8 +696,9 @@ def activate_pairing(approval, link, work_lock, busy=lambda: 0):
             return _superseded()
         target = pending["target"]
         _save_config(**target, config_path=pending["config_path"])
-        device = sync_paired_device(link, **target, busy=busy)
-        return {"ok": True, "status": "paired", "device": device, **target,
+        pairing_id = secrets.token_urlsafe(24)
+        device = sync_paired_device(link, **target, busy=busy, pairing_id=pairing_id)
+        return {"ok": True, "status": "paired", "device": device, **target, "pairing_id": pairing_id,
                 "route_generation": link.gen if link.gen != pending["generation"] else None}
 
 
