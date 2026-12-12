@@ -67,8 +67,8 @@
   </div>
   <div class="notice" id="privacyNotice" hidden>
     <div class="grow">Frame Control sends anonymous usage statistics: that it was installed and opened, its version,
-      your operating system, your country (from the computer's time zone setting), which tabs you use, whether installs on the Frame worked, and how many headsets you use
-      (a one-way hash of each headset's machine ID, the same on every computer, so they're counted once). Never file names, paths,
+      your operating system, your country (from the computer's time zone setting), which tabs and features you use, whether installs on the Frame and those features worked, and how many headsets you use
+      (a one-way hash of a random ID Frame Control keeps on each headset, the same on every computer, so they're counted once). Never file names, paths,
       addresses or anything you've typed, and it isn't linked to you. You can also share whether Android apps
       worked and the details of errors, which helps fix problems faster.</div>
     <button class="small" id="noticeSettings">Privacy settings</button>
@@ -954,8 +954,9 @@
       <div class="shelf-head"><h2>Privacy &amp; updates</h2><span class="spacer"></span><span class="sub" id="appVersion"></span></div>
       <label class="popt"><input type="checkbox" id="tUsage"><b>Anonymous usage statistics</b>
         <span class="sub">Installs, opens, version, operating system, country (from the time zone setting, to see roughly where it's used), tabs used, whether installs on the Frame
-          worked (with an error category, never the message), and whether a new version started and kept working after an update. F-Droid package names only. Each headset's SteamOS
-          build, a one-way hash of its machine ID (to count headsets, not just installs), and how many you've set up.</span></label>
+          worked (with an error category, never the message), uses of OBS source, file copying, keyboard and trackpad, computer panels and Decky plugins (whether each worked, never
+          names), and whether a new version started and kept working after an update. F-Droid package names only. Each headset's SteamOS
+          build, a one-way hash of a random ID Frame Control keeps on it (to count headsets, not just installs), and how many you've set up.</span></label>
       <label class="popt"><input type="checkbox" id="tCompat"><b>Share compatibility results</b>
         <span class="sub">Your APK reports and tests (package, version, result, your notes) go to the shared
           compatibility database, so the verdicts get better for everyone.</span></label>
@@ -4059,7 +4060,7 @@ connUI = FrameConnectionUI.mount({
 });
 
 captureUI = FrameCaptureUI.mount({
-  document, window, location, $, esc, log, toast, api, act, failed,
+  document, window, location, $, esc, log, toast, api, act, failed, pageEvent,
   HOST, UI_KEY, savesToDevice, saveToDevice, shared: sharedState,
   hooks: {
     getPage: () => connUI.page,

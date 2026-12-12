@@ -41,11 +41,16 @@ computer, exactly as they were sent.
   Copies that showed the first-run notice before it mentioned this (before
   0.4.6) show it again, and don't send a country until it has been seen.
 - `frame_connected` carries `headset_id`: the first 16 hex digits of a
-  SHA-256 hash of the headset's `/etc/machine-id`, worked out on the headset,
-  so the machine-id itself never leaves it. It is the same for one headset on
-  every computer, which lets us count headsets rather than installs; it can't
-  be turned back into the machine-id or a serial number. `headsets_saved` is how
-  many headsets this copy of Frame Control has set up.
+  SHA-256 hash of a random id that Frame Control makes on the headset the
+  first time it connects, and keeps there in
+  `~/.config/frame-control/headset-id`. The hash is worked out on the
+  headset, so the id itself never leaves it. It is the same for one headset on
+  every computer, which lets us count headsets rather than installs. It isn't
+  made from a serial number or anything else about the headset, and deleting
+  that file gives the headset a new one. (Earlier versions hashed the
+  headset's `/etc/machine-id`, which many Frames share, so it couldn't tell
+  them apart.) `headsets_saved` is how many headsets this copy of Frame
+  Control has set up.
 
 ## Usage events
 
@@ -57,6 +62,7 @@ computer, exactly as they were sent.
 | `frame_connected` | The first time a SteamOS build is seen on each headset | `steamos_build`, `steamos_version`, `headset_id`, `headsets_saved` |
 | `tab_viewed` | The first visit to each view in a session | `tab` (`home`, `apps`, `games`, `tools`, `settings`, `capture`, `devices`, `control`, or `android` from older builds) |
 | `install_finished` | Any install finishes, working or not | `kind` (apk, flatpak, steam, title, web), `ok`, `seconds`, `error_category` (only when `ok` is false), `installer_code`, `xr_layer_missing`, and see below |
+| `feature_used` | Each use of a feature that has no event of its own | `feature`, `ok`, `error_category` (only when `ok` is false); see below |
 | `update_offered`, `update_started`, `update_failed` | The update banner | `to_version`, `error_category` |
 | `update_health` | Once per update, after the new version has had the page up for 5 minutes, or as soon as it fails to start twice in a row, or after rolling back | `from_version`, `to_version`, `started_ok`, `crash_loop`, `rolled_back`, `bad_launches`, `connected_ok`, `installs_ok` (see below) |
 
@@ -80,9 +86,29 @@ that's already public:
   catalogue app's package name
 - Flathub apps: `flatpak_id`
 - Steam games: `steam_appid`
-- A sideloaded title: only its runtime (Proton or Linux)
+- A sideloaded title: only its `runtime` (Proton or Linux)
 
-Any other APK is sent as `catalog: false`, with no name.
+Any other APK is sent as `catalog: false`, with no name (`catalog` is `true`
+for a catalogue app). An install from a web link (`kind: web`) also carries
+`kind_detail`, the kind of file (`apk` or `title`), and, if it failed,
+`stage`: whether that was while downloading (`download`) or installing
+(`install`).
+
+`feature_used` counts how often features are used and how often they fail.
+`feature` is one of:
+
+- `obs`: **Start OBS source** in the desktop app, `ok` when it reaches
+  "Sending"
+- `transfer`: copying a file to the Frame's Downloads folder
+- `input`: the keyboard and trackpad controls, once each time they connect
+  to the headset (if they can't, once until they do)
+- `panel`: showing a window or screen of this computer as a panel in the
+  headset (Mac or PC in the headset)
+- `plugin`: installing, updating or removing a Decky store plugin
+
+A failure carries an `error_category` from the same fixed list as
+`install_finished`. It never includes a file name, path, size, window title,
+plugin name or error message.
 
 `update_health` says whether a new version works about as well as the one
 before it, so a bad release can be found and withdrawn quickly

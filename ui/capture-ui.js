@@ -72,6 +72,7 @@
     const esc = deps.esc || defaultEsc;
     const log = deps.log || (() => {});
     const toast = deps.toast || (() => {});
+    const pageEvent = deps.pageEvent || (() => {});
     const api = deps.api || (async () => ({}));
     const act = deps.act || (async (_label, fn) => fn());
     const failed = deps.failed || ((el, e) => { if (el && !e?.stale) el.innerHTML = `<div class="sub">${esc(e?.message || e)}</div>`; });
@@ -905,7 +906,8 @@
       if (win.frameApp?.obs && $("obsControl")) {
         const obs = win.frameApp.obs;
         const wrap = $("obsControl"), button = $("obsBtn"), status = $("obsStatus");
-        let obsState = { state: "idle" };
+        // One usage event per Start: did it reach Sending (only its error's category is sent)?
+        let obsState = { state: "idle" }, obsPending = false;
         const port = $("obsPort"), input = $("obsUrl");
         port.oninput = () => { input.value = `udp://127.0.0.1:${port.value}`; };
         $("obsCopyUrl").onclick = e => act("Copy OBS URL", () => copyText(input.value), e.currentTarget);
@@ -913,6 +915,11 @@
         const showObs = next => {
           if (!next) return;
           obsState = next;
+          if (obsPending && (next.state === "running" || next.state === "failed")) {
+            obsPending = false;
+            pageEvent("feature_used", { feature: "obs", ok: next.state === "running",
+                                        ...(next.state === "failed" ? { error: String(next.error || "") } : {}) });
+          }
           wrap.hidden = !next.supported;
           const active = next.state === "starting" || next.state === "running";
           button.textContent = active ? "Stop OBS source" : "Start OBS source";
@@ -929,9 +936,10 @@
         button.onclick = async e => {
           const stopping = obsState.state === "starting" || obsState.state === "running";
           if (!stopping && !port.reportValidity()) return;
+          obsPending = !stopping;  // a Start stopped before Sending isn't counted
           const result = await act(stopping ? "Stop OBS source" : "Start OBS source",
             () => stopping ? obs.stop() : obs.start(Number(port.value)), e.currentTarget);
-          if (result) showObs(result);
+          if (result) showObs(result); else if (!stopping) obsPending = false;
         };
       }
       if ($("clipList")) {

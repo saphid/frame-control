@@ -4,13 +4,16 @@ what's scrubbed, and that nothing is sent without a key, the notice, or consent.
 Run: python3 -m unittest discover -s tests
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -249,14 +252,60 @@ class Lifecycle(Base):
 
 
 class HeadsetId(unittest.TestCase):
-    def test_hash_of_machine_id_and_none_without_one(self):
-        import hashlib
+    """Issue #945: a random id Frame Control keeps on the headset, not /etc/machine-id, which
+    Frame images share."""
+
+    def setUp(self):
         import frame_status
-        with mock.patch.object(frame_status, "read", return_value="abc123"):
-            self.assertEqual(frame_status.headset_id(),
-                             hashlib.sha256(b"frame-control-headset:abc123").hexdigest()[:16])
-        with mock.patch.object(frame_status, "read", return_value=None):
-            self.assertIsNone(frame_status.headset_id())
+        self.fs = frame_status
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / ".config" / "frame-control" / "headset-id"
+        p = mock.patch.object(frame_status, "HEADSET_ID_FILE", str(self.file))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_made_on_first_connect_then_kept(self):
+        import hashlib
+        first = self.fs.headset_id()
+        token = self.file.read_text().strip()
+        self.assertRegex(token, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(first, hashlib.sha256(("frame-control-headset:" + token).encode()).hexdigest()[:16])
+        self.assertEqual(self.fs.headset_id(), first)
+        if os.name == "posix":  # the helper only runs on the headset; Windows CI has no modes
+            self.assertEqual(oct(self.file.parent.stat().st_mode & 0o777), "0o700")
+        self.assertEqual(os.listdir(self.file.parent), ["headset-id"])  # no temp file left behind
+
+    def test_two_headsets_with_the_same_machine_id_differ(self):
+        with mock.patch.object(self.fs, "read", wraps=self.fs.read) as read:
+            a = self.fs.headset_id()
+            self.file.unlink()  # another headset from the same image
+            b = self.fs.headset_id()
+        self.assertNotEqual(a, b)
+        self.assertNotIn("/etc/machine-id", [c.args[0] for c in read.call_args_list])
+
+    def test_an_id_another_computer_just_made_wins(self):
+        theirs = "f" * 32
+        real_link = os.link
+
+        def raced(src, dst):
+            Path(dst).write_text(theirs + "\n")  # made between our read and our link
+            return real_link(src, dst)
+        with mock.patch.object(self.fs.os, "link", side_effect=raced):
+            self.assertEqual(self.fs.headset_token(), theirs)
+        self.assertEqual(self.file.read_text().strip(), theirs)
+        self.assertEqual(os.listdir(self.file.parent), ["headset-id"])
+
+    def test_a_damaged_id_is_replaced_and_none_if_it_cant_be_kept(self):
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text("not an id")
+        self.assertRegex(self.fs.headset_token(), r"\A[0-9a-f]{32}\Z")
+        self.file.unlink()
+        self.file.parent.chmod(0o500)
+        self.addCleanup(self.file.parent.chmod, 0o700)
+        if os.access(self.file.parent, os.W_OK):
+            self.skipTest("running as root")
+        self.assertIsNone(self.fs.headset_id())
 
 
 class Sending(Base):
@@ -1237,6 +1286,374 @@ class Hardening(Base):
             self.assertIsNone(tm._flusher)
         finally:
             tm._flusher = saved_flusher
+
+
+class FeatureUsed(Base):
+    """Issue #945: one coarse event per use of features that sent nothing before."""
+
+    def events(self):
+        return [e["properties"] for e in self.queued() if e["event"] == "feature_used"]
+
+    def test_a_use_is_its_feature_and_whether_it_worked(self):
+        self.assertTrue(tm.feature_used("transfer", True))
+        self.assertTrue(tm.feature_used("plugin", False, RuntimeError("ssh: connect to host frame port 22: Connection timed out")))
+        self.assertTrue(tm.feature_used("panel", False))
+        self.assertTrue(tm.feature_used("input", False, "anything", "frame_unreachable"))
+        self.assertEqual([(p["feature"], p["ok"], p.get("error_category")) for p in self.events()],
+                         [("transfer", True, None), ("plugin", False, "frame_unreachable"),
+                          ("panel", False, "other"), ("input", False, "frame_unreachable")])
+        self.assertTrue(all(p["level"] == "usage" for p in self.events()))
+
+    def test_only_the_fixed_features(self):
+        for name in ("my-plugin", "", None, "OBS", "transfer "):
+            self.assertFalse(tm.feature_used(name, True))
+        self.assertEqual(self.events(), [])
+
+    def test_off_with_usage_statistics(self):
+        tm.update_settings({"usage": False})
+        self.assertFalse(tm.feature_used("transfer", True))
+        self.assertEqual(self.queued(), [])
+
+    def test_using_counts_the_block(self):
+        with tm.using("transfer"):
+            pass
+        with self.assertRaises(OSError):
+            with tm.using("transfer"):
+                raise OSError("No space left on device: '/home/jane/Downloads/secret plans.pdf'")
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(RuntimeError):
+            with tm.using("transfer", stop):
+                raise RuntimeError("rsync exited 20")
+        self.assertEqual([(p["ok"], p.get("error_category")) for p in self.events()],
+                         [(True, None), (False, "frame_disk_full"), (False, "cancelled")])
+        self.assertNotIn("secret", json.dumps(self.queued()))
+
+    def test_the_page_reports_only_obs_and_never_its_error_text(self):
+        self.assertTrue(tm.page_event({"event": "feature_used", "properties": {"feature": "obs", "ok": True}})["queued"])
+        tm.page_event({"event": "feature_used", "properties": {
+            "feature": "obs", "ok": False, "error": "OBS source stopped (255). ssh: connect to host jane-pc.local port 22: Connection refused",
+            "window": "My secret window"}})
+        for bad in ({"feature": "transfer", "ok": True}, {"feature": "obs", "ok": "true"},
+                    {"feature": "obs"}, {"feature": "plugin-x", "ok": True}):
+            with self.assertRaises(ValueError):
+                tm.page_event({"event": "feature_used", "properties": bad})
+        self.assertEqual(self.events(), [
+            {**self.events()[0], "feature": "obs", "ok": True},
+            {**self.events()[1], "feature": "obs", "ok": False, "error_category": "frame_unreachable"}])
+        sent = json.dumps(self.queued())
+        for leak in ("jane", "secret", "connect to host", "error\""):
+            self.assertNotIn(leak, sent)
+
+
+class FeatureUsedFromTheServer(Base):
+    """Each feature's real call site sends one feature_used, without names or paths."""
+
+    def setUp(self):
+        super().setUp()
+        import server
+        import server_input
+        self.server, self.input = server, server_input
+
+    def events(self):
+        return [(e["properties"]["feature"], e["properties"]["ok"], e["properties"].get("error_category"))
+                for e in self.queued() if e["event"] == "feature_used"]
+
+    def run_job(self, start):
+        """Start a job with its worker captured, run it here, and return its final state."""
+        with mock.patch.object(self.server, "busy_thread") as worker:
+            job = start()["job"]
+        target, *args = worker.call_args.args
+        target(*args)
+        with self.server._jobs_lock:
+            return dict(self.server._jobs.pop(job))
+
+    def test_decky_plugin_jobs(self):
+        body = {"action": "install", "id": 2, "sha256": "a" * 64, "acknowledged": True}
+        with mock.patch.object(self.server.frame_decky_store, "change", return_value={"message": "Installed"}):
+            self.assertEqual(self.run_job(lambda: self.server.decky_plugin(body))["message"], "Installed")
+        with mock.patch.object(self.server.frame_decky_store, "change", side_effect=self.server.Failure("No space left on device")):
+            self.assertIn("No space", self.run_job(lambda: self.server.decky_plugin(body))["error"])
+        self.assertEqual(self.events(), [("plugin", True, None), ("plugin", False, "frame_disk_full")])
+
+    def test_copying_a_file_from_the_desktop_app(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "holiday photos.zip"
+            f.write_bytes(b"x")
+            body = {"action": "copy-local", "path": str(f)}
+            with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(self.server, "ensure_master"):
+                with mock.patch.object(self.server, "push_file", return_value="Copied"):
+                    self.run_job(lambda: self.server.transfer_local(body))
+                with mock.patch.object(self.server, "push_file", side_effect=self.server.Failure("copying it to the Frame timed out")):
+                    self.run_job(lambda: self.server.transfer_local(body))
+
+                def cancelled(path, report=None, cancel=None):
+                    cancel._event.set()
+                    raise self.server.JobCancelled()
+                with mock.patch.object(self.server, "push_file", side_effect=cancelled):
+                    self.assertTrue(self.run_job(lambda: self.server.transfer_local(body))["cancelled"])
+        self.assertEqual(self.events(), [("transfer", True, None), ("transfer", False, "copy_timeout"),
+                                         ("transfer", False, "cancelled")])
+        self.assertNotIn("holiday", json.dumps(self.queued()))
+
+    def test_a_computer_window_as_a_headset_panel(self):
+        class View:
+            def show(self, src, *a):
+                if src == "window:2":
+                    raise self.error("Frame Control needs Screen Recording permission first")
+                return {"message": "Showing"}
+        View.error = self.server.frame_macview.MacViewError
+        with mock.patch.object(self.server, "macview", View()), mock.patch.object(self.server, "LOCAL", False):
+            self.server.macview_action({"action": "show", "src": "window:1"})
+            with self.assertRaises(self.server.Failure):
+                self.server.macview_action({"action": "show", "src": "window:2"})
+            with self.assertRaises(self.server.Failure):  # refused before anything ran: not a use
+                self.server.macview_action({"action": "show", "src": "window:1", "w": "wide"})
+        self.assertEqual(self.events(), [("panel", True, None), ("panel", False, "other")])
+
+    # ---- input: counted per launch of the input helper on the headset ----
+
+    def wait_for(self, pred):
+        for _ in range(1000):
+            if pred():
+                return
+            time.sleep(0.005)
+        self.fail("timed out")
+
+    def launch(self, agent, procs, ensure=None):
+        """Run the real launch code with these fake helper processes, in order."""
+        queue_ = list(procs)
+
+        def popen(*args, **kwargs):
+            p = queue_.pop(0)
+            p.started.set()
+            p.connects.wait(5)
+            return p
+        for target, name, kw in ((self.server, "subprocess", {"new": types.SimpleNamespace(Popen=popen, PIPE=-1)}),
+                                 (self.server, "ensure_master", {"side_effect": ensure}),
+                                 (self.server, "_touch", {"new": agent})):
+            p = mock.patch.object(target, name, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def expect_events(self, expected):
+        """A failure is counted just after its status shows, so wait for the count first."""
+        self.wait_for(lambda: len(self.events()) >= len(expected))
+        time.sleep(0.05)  # and nothing more follows
+        self.assertEqual(self.events(), expected)
+
+    def touch(self, events=()):
+        return self.server.remote_touch({"events": list(events)})
+
+    def test_input_counts_each_launch_once(self):
+        agent = self.input.TouchAgent()
+        ok1, dropped, ok2 = Helper(), Helper(), Helper()
+        self.launch(agent, [ok1, dropped, ok2])
+        self.touch()
+        ok1.say("ready")
+        ok1.say("ready")  # said twice: still one use
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        ok1.end()  # a drop after it worked isn't a failure
+        self.wait_for(lambda: agent.status.get("state") == "error")
+        self.touch()
+        dropped.say("error", message="gamescope closed its input socket")
+        dropped.end()
+        self.wait_for(lambda: len(self.events()) == 2)
+        self.touch()  # the page retries: works this time
+        ok2.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready" and agent.proc is ok2)
+        stopped = Helper()
+        self.launch(agent, [stopped])
+        ok2.end()
+        self.wait_for(lambda: agent.status.get("state") == "error")
+        self.touch()
+        self.wait_for(stopped.started.is_set)
+        agent.stop()  # switching headsets before it said anything: not a use
+        stopped.connects.set()
+        stopped.end()
+        time.sleep(0.05)
+        self.expect_events([("input", True, None), ("input", False, "other"), ("input", True, None)])
+
+    def test_input_unreachable_while_the_page_retries_counts_once(self):
+        # Review round 1: the page re-sends a held button release every 2 s; each relaunched the agent.
+        agent = self.input.TouchAgent()
+        err = self.server.Failure("ssh: connect to host frame.local port 22: No route to host")
+        self.launch(agent, [], ensure=err)
+        for _ in range(10):
+            self.touch([{"button": "left", "down": False}])
+            self.wait_for(lambda: agent.status.get("state") == "error" and agent.launching is None)
+        agent.stop()  # another headset: its failures count afresh
+        self.touch()
+        self.wait_for(lambda: len(self.events()) == 2)  # counted just after the status changes
+        self.expect_events([("input", False, "frame_unreachable")] * 2)
+
+    def race(self, agent, a, b):
+        """a exits; the page's next send starts b's launch before a's watcher has seen a end."""
+        a.exited = True
+        self.touch([{"dx": 1, "dy": 0}])
+        self.assertEqual(agent.status.get("state"), "starting")
+        a.end()
+        self.wait_for(lambda: a not in self.server._live_tunnels)
+        self.assertEqual(agent.status.get("state"), "starting")  # b's launch, never a's end
+        b.connects.set()
+        self.wait_for(lambda: agent.proc is b)
+
+    def test_a_drop_racing_the_pages_next_send_counts_the_new_launch(self):
+        # Review round 2: a's end was taken as b's outcome, and b's success went uncounted.
+        agent, a, b = self.input.TouchAgent(), Helper(), Helper(hold=True)
+        self.launch(agent, [a, b])
+        self.touch()
+        a.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        self.race(agent, a, b)
+        b.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        b.end()
+        self.wait_for(lambda: agent.status.get("state") == "error")
+        err = self.server.Failure("ssh: connect to host frame.local port 22: No route to host")
+        with mock.patch.object(self.server, "ensure_master", side_effect=err):
+            for _ in range(5):
+                self.touch([{"button": "left", "down": False}])
+                self.wait_for(lambda: agent.status.get("state") == "error" and agent.launching is None)
+        self.expect_events([("input", True, None), ("input", True, None),
+                                         ("input", False, "frame_unreachable")])
+
+    def test_a_helper_error_line_racing_the_pages_next_send(self):
+        # Review round 3: frame_touch.py prints its error and exits; that line, read after the
+        # page's next send started b, replaced b's "starting" and was counted as b failing.
+        agent, a, b = self.input.TouchAgent(), Helper(), Helper(hold=True)
+        self.launch(agent, [a, b])
+        self.touch()
+        a.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        a.say("error", message="gamescope closed its input socket")
+        a.pause()  # a's watcher hasn't read that line yet
+        self.race(agent, a, b)
+        b.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        self.expect_events([("input", True, None), ("input", True, None)])
+
+    def test_a_launch_dying_before_ready_racing_the_pages_next_send(self):
+        # Review round 3: a never worked, so its launch failed, even though b started before
+        # a's watcher saw it end; b working is a second use.
+        agent, a, b = self.input.TouchAgent(), Helper(), Helper(hold=True)
+        self.launch(agent, [a, b])
+        self.touch()
+        self.wait_for(lambda: agent.proc is a)
+        self.race(agent, a, b)
+        b.say("ready")
+        self.wait_for(lambda: agent.status.get("state") == "ready")
+        self.expect_events([("input", False, "other"), ("input", True, None)])
+
+
+class Helper:
+    """A fake input helper process on the headset: its status lines, its exit, and when its
+    ssh connects (hold: not until connects is set)."""
+
+    def __init__(self, hold=False):
+        self.lines, self.exited, self.stdin = queue.Queue(), False, io.BytesIO()
+        self.started, self.connects, self.gate = threading.Event(), threading.Event(), threading.Event()
+        self.gate.set()
+        if not hold:
+            self.connects.set()
+        self.stdout = self._read()
+
+    def _read(self):
+        while True:
+            line = self.lines.get()
+            if line is None:
+                return
+            self.gate.wait(5)
+            yield line
+
+    def say(self, state, **more):
+        self.lines.put((json.dumps({"state": state, **more}) + "\n").encode())
+
+    def pause(self):
+        self.gate.clear()
+
+    def end(self):
+        self.exited = True
+        self.gate.set()
+        self.lines.put(None)
+
+    def alive(self):
+        return not self.exited
+
+    def poll(self):
+        return 0 if self.exited else None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def terminate(self):
+        self.end()
+
+# Every property each usage event may carry, besides the common ones. docs/privacy.md lists them;
+# test_every_usage_event_carries_only_its_listed_fields checks both against what is really sent.
+COMMON = {"app_version", "os", "arch", "python", "$lib", "$process_person_profile", "$geoip_disable", "$ip", "level"}
+ALLOWED = {
+    "app_installed": {"country"},
+    "app_updated": {"from_version", "country"},
+    "app_opened": {"country"},
+    "frame_connected": {"steamos_build", "steamos_version", "headset_id", "headsets_saved"},
+    "tab_viewed": {"tab"},
+    "install_finished": {"kind", "ok", "seconds", "error_category", "installer_code", "xr_layer_missing",
+                         "package", "flatpak_id", "steam_appid", "runtime", "catalog", "stage", "kind_detail"},
+    "update_offered": {"to_version"},
+    "update_started": {"to_version"},
+    "update_failed": {"to_version", "error_category"},
+    "update_health": {"from_version", "to_version", "started_ok", "crash_loop", "rolled_back",
+                      "bad_launches", "connected_ok", "installs_ok"},
+    "feature_used": {"feature", "ok", "error_category"},
+}
+
+
+class AllowedFields(Base):
+    def test_every_usage_event_carries_only_its_listed_fields(self):
+        import frame_update_health as uh
+        with mock.patch.dict(os.environ, {"FRAME_CONTROL_TIMEZONE": "Europe/Berlin"}):
+            tm.app_started()
+            s = tm.settings()
+            s["last_version"], s["last_open_day"] = "1.0.0", None
+            tm._save(s)
+            tm.app_started()
+        with mock.patch.object(tm, "_update_health"):
+            tm.frame_seen("20260922.1", "3.8", "0123456789abcdef", 1)
+            tm.install_finished("apk", False, 1.0, RuntimeError("INSTALL_FAILED_OLDER_SDK"), diagnose=False,
+                                catalog=True, package="org.example", xr_layer_missing=True)
+            tm.install_finished("flatpak", True, 2.0, flatpak_id="org.example.App")
+            tm.install_finished("steam", True, steam_appid=440)
+            tm.install_finished("title", True, runtime="proton")
+            tm.install_finished("web", False, error=RuntimeError("download failed: 404"), diagnose=False,
+                                stage="download", kind_detail="title")
+        for event, props in (("tab_viewed", {"tab": "apps"}), ("update_offered", {"to_version": "2.0.0"}),
+                             ("update_started", {"to_version": "2.0.0"}),
+                             ("update_failed", {"to_version": "2.0.0", "error_category": "download_failed",
+                                                "message": "not allowed"})):
+            tm.page_event({"event": event, "properties": props})
+        tm.capture("update_health", uh.payload({"from": "1.0.0", "to": "2.0.0", "crash_loop": False,
+                                                "rolled_back": False, "bad_launches": 0},
+                                               started_ok=True, connected=True, installs=True))
+        tm.feature_used("transfer", False, RuntimeError("boom"))
+        tm.page_event({"event": "feature_used", "properties": {"feature": "obs", "ok": False, "error": "x"}})
+        seen = {}
+        for e in self.queued():
+            seen.setdefault(e["event"], set()).update(e["properties"])
+        self.assertEqual(set(seen), set(ALLOWED))  # every usage event was exercised
+        for event, keys in seen.items():
+            with self.subTest(event=event):
+                self.assertLessEqual(keys - COMMON, ALLOWED[event])
+        # Every allowed field is listed in docs/privacy.md, in its event's row or the text after it.
+        doc = (ROOT / "docs" / "privacy.md").read_text(encoding="utf-8")
+        for event, keys in ALLOWED.items():
+            for key in keys:
+                with self.subTest(event=event, key=key):
+                    self.assertIn(f"`{key}`", doc)
+            self.assertIn(f"`{event}`", doc)
+        # The page can't add fields to its events either.
+        self.assertEqual(set(tm.PAGE_EVENTS) - set(ALLOWED), set())
 
 
 if __name__ == "__main__":

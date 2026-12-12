@@ -1396,7 +1396,8 @@ def transfer_local(body):
     path = Download(_validate_local_file(body), replace)
 
     def work(report, cancel):
-        _get("ensure_master")()
-        return {"message": _get("push_file")(path, report=report, cancel=cancel)}
+        with _get("frame_telemetry").using("transfer", cancel):
+            _get("ensure_master")()
+            return {"message": _get("push_file")(path, report=report, cancel=cancel)}
 
     return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True)

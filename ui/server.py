@@ -423,10 +423,12 @@ def decky_plugin(body):
                                    not re.fullmatch(r'[0-9a-f]{32}', request_id)):
         raise Failure('Invalid plugin request ID', 400)
     device = LINK.active_device()['id'] if LINK else FRAME
-    return start_job('Decky plugin ' + action,
-                     lambda report: frame_decky_store.change(ssh, action, plugin_id, report,
-                                                            reviewed_hash=reviewed_hash,
-                                                            installed_hash=installed_hash), progress=True,
+
+    def work(report):
+        with frame_telemetry.using('plugin'):
+            return frame_decky_store.change(ssh, action, plugin_id, report,
+                                            reviewed_hash=reviewed_hash, installed_hash=installed_hash)
+    return start_job('Decky plugin ' + action, work, progress=True,
                      request_id=request_id, request=(device, action, plugin_id, reviewed_hash, installed_hash))
 
 
@@ -2493,7 +2495,8 @@ def macview_action(body):
                     return int(val.strip()) or None
                 raise Failure("w and h must be integers", 400)
             w, h = opt_int(body.get("w")), opt_int(body.get("h"))
-            return macview.show(str(body.get("src") or ""), str(body.get("quality") or "balanced"), w, h)
+            with frame_telemetry.using("panel"):
+                return macview.show(str(body.get("src") or ""), str(body.get("quality") or "balanced"), w, h)
         if action == "stop":
             return macview.stop(body.get("src") or None)
         if action == "permissions":
@@ -3457,7 +3460,8 @@ class Handler(BaseHTTPRequestHandler):
                 kind = "VR app" if not m['flatscreen'] else "app"
                 notes = " ".join(m.get("vr_issues", []))
                 return {"message": f"Installed {m['label']} as its own {kind} in the Steam library. {notes}".strip(), "app": m}
-            return {"message": push_file(dest)}
+            with frame_telemetry.using("transfer"):
+                return {"message": push_file(dest)}
         finally:
             if not keep:
                 shutil.rmtree(tmp, ignore_errors=True)

@@ -285,7 +285,10 @@ class InputAgent:
     "starting" | "pairing" | "ready" | "error"}).
     """
 
+    FEATURE = None  # the usage event (frame_telemetry.feature_used) for a launch, if any
+
     def __init__(self, source=None, packages=None):
+        self._failing, self._count_lock = False, threading.Lock()
         resolved_source = (_get("HERE") / "frame_input_agent.py") if source is None else source
         self.source, self.proc, self.lock, self.write_lock = resolved_source, None, threading.Lock(), threading.Lock()
         self.packages = _get("kdeconnect_packages")() if packages is None else packages
@@ -294,6 +297,28 @@ class InputAgent:
         # Each launch thread retains its owner through delivery, retry and late
         # cleanup, even when a new generation starts concurrently.
         self._launch_local = threading.local()
+
+    def _count(self, ok, message="", offline=False):
+        """Count one launch for the usage statistics (frame_telemetry.feature_used): working
+        once its helper says it's ready, failing if it ends or can't start before that. The
+        page retries a failed one every few seconds, so a run of failures counts once, until
+        one works or the headset changes (stop)."""
+        if not self.FEATURE:
+            return
+        with self._count_lock:
+            if not ok and self._failing:
+                return
+            self._failing = not ok
+        _get("frame_telemetry").feature_used(self.FEATURE, ok, message,
+                                             "frame_unreachable" if offline else None)
+
+    def _current(self, generation=None):
+        """Whether this launch hasn't been stopped (stop() starts a new generation)."""
+        if generation is None:
+            context = getattr(self._launch_local, "context", None)
+            generation = context[0] if context else self.generation
+        with self.lock:
+            return self.generation == generation
 
     def delivery_ssh(self, command, **kwargs):
         context = getattr(self._launch_local, "context", None)
@@ -386,6 +411,7 @@ class InputAgent:
                     self.launching = None
                 if self.generation == generation:
                     self.status = {"state": "error", "message": "Couldn't start the input worker"}
+            self._count(False, "Couldn't start the input worker")
             raise
 
     def _launch(self, generation, force=False):
@@ -395,8 +421,11 @@ class InputAgent:
             with self.lock:
                 if self.launching == generation:
                     self.launching = None
-                if self.generation == generation and self.status.get("state") in ("starting", "installing"):
+                current = self.generation == generation
+                if current and self.status.get("state") in ("starting", "installing"):
                     self.status = {"state": "error", "message": f"Couldn't start the keyboard and trackpad: {e}"}
+            if current:
+                self._count(False, str(e))
 
     def _launch_once(self, generation, force):
         previous = getattr(self._launch_local, "context", None)
@@ -445,9 +474,12 @@ class InputAgent:
             with self.lock:
                 if self.launching == generation:
                     self.launching = None
-                if self.generation == generation:
+                current = self.generation == generation
+                if current:
                     self.status = {"state": "error", "message": friendly or message,
                                    **({"offline": True} if friendly else {})}
+            if current:
+                self._count(False, message, bool(friendly))
             return
         tunnels.add(proc)
         with self.lock:
@@ -479,7 +511,8 @@ class InputAgent:
         """Follow the agent's status until it exits. Returns whether it asked for the
         packages (`retry`: the caller will send them, so that isn't an error yet), and
         whether it said anything at all (then it holds its copy and tidies it up)."""
-        wanted = heard = False
+        wanted = heard = ready = False
+        said = ""  # the helper's own error, if it gave one before it was ready
         for line in proc.stdout:
             try:
                 status = json.loads(line)
@@ -490,8 +523,15 @@ class InputAgent:
                 if status["state"] == "need-packages":
                     wanted = True
                     continue
+                if status["state"] == "ready" and not ready:
+                    ready = True
+                    if self._current():
+                        self._count(True)
+                elif status["state"] == "error" and not ready:
+                    said = str(status.get("message") or "")
                 with self.lock:
-                    if self.proc is proc:
+                    # Not over a launch the page's next send already started (see below).
+                    if self.proc is proc and not self._relaunched():
                         self.status = status
         proc.wait()
         _get("_live_tunnels").discard(proc)
@@ -500,14 +540,23 @@ class InputAgent:
             detail = _get("strip_ansi")(errors.read().decode(errors="replace")).strip()
         except OSError:
             detail = ""
+        message = detail.splitlines()[-1] if detail else "The connection to the Frame ended"
+        if wanted:
+            message = "KDE Connect didn't reach the Frame"
+        friendly = _get("unreachable")(message)
         with self.lock:
-            if self.proc is proc and self.status.get("state") != "error" and not (wanted and retry):
-                message = detail.splitlines()[-1] if detail else "The connection to the Frame ended"
-                if wanted:
-                    message = "KDE Connect didn't reach the Frame"
-                friendly = _get("unreachable")(message)
+            # When the page's next send has already started a new launch (it can, once this
+            # helper has exited), that launch's own outcome follows: don't show this end over it.
+            if (self.proc is proc and self.status.get("state") != "error" and not (wanted and retry)
+                    and not self._relaunched()):
                 self.status = {"state": "error", "message": friendly or message, **({"offline": True} if friendly else {})}
+        if not ready and not (wanted and retry) and self._current():
+            self._count(False, said or message, not said and bool(friendly))
         return wanted, heard
+
+    def _relaunched(self):
+        """Under self.lock: a launch for the current generation is under way."""
+        return self.launching is not None and self.launching == self.generation
 
     def send(self, events):
         """Forward events if the agent is ready; start it if it isn't running.
@@ -539,6 +588,8 @@ class InputAgent:
             with self.lock:
                 proc, self.proc, self.status = self.proc, None, {"state": "off"}
                 self.generation += 1
+            with self._count_lock:
+                self._failing = False  # a new headset, or none: its failures count afresh
             if proc and proc.poll() is None:
                 self.close(proc)
 
@@ -904,6 +955,8 @@ def num_value(value, limit):
 class TouchAgent(InputAgent):
     """frame_touch.py on the Frame, fed events over one long-lived ssh. Nothing to install:
     it uses gamescope's own input socket and the libei that's on the image."""
+
+    FEATURE = "input"  # both controls use this agent; KDE Connect only adds Unicode typing
 
     def __init__(self):
         super().__init__(source=_get("HERE") / "frame_touch.py", packages=[])
