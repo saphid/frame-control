@@ -5,7 +5,7 @@ import io
 import json
 import shutil
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 import unittest
@@ -38,7 +38,9 @@ class EntryPoints(unittest.TestCase):
 
     def steam(self, *args, **kwargs):
         if args[0] == 'add': return '3346865537'
-        if args[0] == 'render': return json.dumps({'paths': {s:'/tmp/'+s+'.png' for s in artwork.SLOTS}})
+        if args[0] == 'render':
+            folder = PurePosixPath(args[1]).parent
+            return json.dumps({'paths': {slot: str(folder / (slot + '.png')) for slot in artwork.SLOTS}})
         if args[0] == 'list': return json.dumps([{'appid':3346865537,'name':'Example','devkit_gameid':'Example'}])
         return '{"warnings":[]}'
 
@@ -48,6 +50,7 @@ class EntryPoints(unittest.TestCase):
         configs = [c for c in calls if c[0] == 'configure']
         self.assertEqual(len(configs), 1)
         self.assertEqual(set(json.loads(configs[0][7])), set(artwork.SLOTS))
+        self.assertNotIn('.install-', configs[0][7])
 
     def test_cli_install(self):
         with patch.object(sys, 'argv', ['frame_android.py', 'install', 'game.apk']), patch('builtins.print'):
