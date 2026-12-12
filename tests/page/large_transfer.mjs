@@ -101,12 +101,27 @@ const { copyToDownloads, sendMedia } = new Function(
 
 const large = { name: "usb-file.bin", size: 27 * 1024 ** 3 };
 assert.deepEqual(await copyToDownloads(large, "/media/usb/usb-file.bin", "frame-a"), { message: "sent" });
-assert.deepEqual(calls.pop(), ["api", "/api/transfer", { action: "copy-local", path: "/media/usb/usb-file.bin" }, "frame-a"]);
+assert.deepEqual(calls.pop(), ["api", "/api/transfer", { action: "copy-local", path: "/media/usb/usb-file.bin", replace: false }, "frame-a"]);
 assert.equal($("transferProgressRow").hidden, true, "transfer progress row hides after completion");
 assert.equal($("prog").style.display, "none", "transfer progress bar hides after completion");
 
 assert.deepEqual(await copyToDownloads({ name: "small.bin", size: 100 }, "", "frame-a"), { message: "uploaded" });
 assert.deepEqual(calls.pop(), ["upload", { name: "small.bin", size: 100 }, "push", "frame-a"]);
+
+const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast",
+  src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick')) + "\nreturn sendFiles;"
+)($, { connDevice: "frame-a", frameApp: { pathForFile: file => file.path } }, copyToDownloads, () => {}, toast);
+const batch = [{ name: "note.txt", size: 8, path: "/drive/note.txt" }, { name: "other.txt", size: 8 }];
+$("fileConflict").value = "replace";
+const firstSend = sendFiles(batch);
+assert.equal($("fileConflict").value, "keep");
+await Promise.all([firstSend, sendFiles(batch)]);
+assert.deepEqual(calls.splice(-4), [
+  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: true }, "frame-a"],
+  ["upload", batch[1], "push-replace", "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: false }, "frame-a"],
+  ["upload", batch[1], "push", "frame-a"],
+]);
 
 // Desktop media direct-path copy bypasses /api/upload and returns media id
 const vrFilm = { name: "film_SBS.mp4", size: 20 * 1024 ** 3 };
