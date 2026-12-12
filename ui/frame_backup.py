@@ -175,6 +175,11 @@ def _android_file_count(path):
     return count if size else 0
 
 
+def _link_omission(part_id, label, count):
+    return {'id': part_id, 'label': label, 'skipped_links': count,
+            'reason': '%d symbolic link%s not copied' % (count, '' if count == 1 else 's')}
+
+
 def _discovery_issues(plan, kinds):
     return [issue for issue in plan.get('unknown', []) if issue['id'].partition(':')[0] in kinds]
 
@@ -306,8 +311,7 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
                 skipped.append({'id': part_id, 'label': app['label'], 'reason': str(error)})
                 continue
             if result.get('skipped_links'):
-                skipped.append({'id': part_id, 'label': app['label'],
-                                'reason': '%d symbolic links not copied' % result['skipped_links']})
+                skipped.append(_link_omission(part_id, app['label'], result['skipped_links']))
             entries.append({'id': part_id, 'kind': 'android', 'label': app['label'] + ' (Android app data)',
                             'package': app['package'], 'instance': result.get('instance'), 'archive': rel,
                             'sha256': result['sha256'], 'archive_bytes': dest.stat().st_size,
@@ -370,15 +374,23 @@ def _load_manifest(path):
     return manifest
 
 
-def _receipt(manifest):
+def _receipt(manifest, android_facts=None):
     saved, skipped, unknown = [], [], []
+    android_facts = android_facts or {}
+    recorded_links = {}
     for key, rows in (('skipped', skipped), ('unknown', unknown)):
         values = manifest.get(key)
         if isinstance(values, list):
-            valid = [row for row in values if isinstance(row, dict) and row.get('reason')]
-            rows.extend(valid)
-            if len(valid) != len(values):
-                unknown.append({'label': 'Receipt', 'reason': 'Some entries could not be read'})
+            for row in values:
+                if not isinstance(row, dict) or not row.get('reason'):
+                    unknown.append({'label': 'Receipt', 'reason': 'An entry could not be read'})
+                    continue
+                part_id = row.get('id')
+                if key == 'skipped' and isinstance(part_id, str) and part_id in android_facts and (
+                        'skipped_links' in row or android_facts[part_id]['skipped_links']):
+                    recorded_links.setdefault(part_id, []).append(row.get('skipped_links'))
+                else:
+                    rows.append(row)
     requested = manifest.get('requested')
     legacy = not (isinstance(requested, list) and requested and all(kind in KINDS for kind in requested)
                   and isinstance(manifest.get('unknown'), list) and isinstance(manifest.get('skipped'), list))
@@ -398,7 +410,18 @@ def _receipt(manifest):
         files = part.get('files')
         count = len(files) if isinstance(files, list) else files
         item = {'id': part['id'], 'label': part.get('label') or part['id']}
-        if type(count) is int and count > 0 and part.get('bytes') != 0:
+        facts = android_facts.get(part['id'])
+        if facts is not None:
+            count = facts['files']
+            if not legacy and (type(files) is not int or files != count):
+                unknown.append(dict(item, reason='File count differs from the receipt. Check another copy or back up again'))
+            links = facts['skipped_links']
+            recorded = recorded_links.get(part['id'], [])
+            if links:
+                skipped.append(_link_omission(part['id'], item['label'], links))
+            if not legacy and recorded != ([links] if links else []):
+                unknown.append(dict(item, reason='Skipped link count differs from the receipt. Check the original app data'))
+        if type(count) is int and count > 0 and (facts is not None or part.get('bytes') != 0):
             saved.append(dict(item, files=count))
             if not part.get('sha256'):
                 unknown.append(dict(item, reason='Missing archive checksum. Make a new copy'))
@@ -435,51 +458,55 @@ def list_backups():
 def _integrity(path, part):
     archive = path / part['archive']
     if not archive.is_file():
-        return 'missing'
+        return 'missing', None
     if not part.get('sha256'):
-        return 'unknown'
+        return 'unknown', None
     try:
         if _sha256(archive) != part['sha256']:
-            return 'damaged'
+            return 'damaged', None
         if part['kind'] == 'android':
             package = part['id'].split(':', 1)[1]
             instance = part.get('instance')
             if type(instance) is not int:
-                return 'unknown'
-            frame_android_data._inspect(archive, {'package': package, 'instance': instance})
-            return 'intact' if _android_file_count(archive) else 'empty'
+                return 'unknown', None
+            inspected = frame_android_data._inspect(archive, {'package': package, 'instance': instance})
+            count = _android_file_count(archive)
+            return ('intact' if count else 'empty'), {'files': count, 'skipped_links': inspected['skipped_links']}
         files = inspect_archive(archive)
         if not any(entry['bytes'] for entry in files):
-            return 'empty'
-        return 'intact' if files == part.get('files') else 'damaged'
+            return 'empty', None
+        return ('intact' if files == part.get('files') else 'damaged'), None
     except (android.FrameError, OSError, EOFError, tarfile.TarError, zlib.error):
-        return 'damaged'
+        return 'damaged', None
 
 
-def _verified_parts(path, manifest):
-    parts = []
+def _verified_copy(path, manifest):
+    parts, android_facts = [], {}
     for part in manifest['parts']:
-        status = _integrity(path, part)
+        status, facts = _integrity(path, part)
+        if facts is not None:
+            android_facts[part['id']] = facts
         parts.append({'id': part['id'], 'kind': part['kind'], 'label': part.get('label') or part['id'],
                       'bytes': part.get('bytes'), 'status': status, 'reason': REASONS.get(status)})
-    return parts
+    receipt = _receipt(manifest, android_facts)
+    intact = sum(part['status'] == 'intact' for part in parts)
+    if intact != len(parts) and receipt['coverage'] == 'saved':
+        receipt['coverage'] = 'partial'
+    return parts, dict(receipt, intact=intact)
 
 
 def verify(name):
     """Check the local archives, not the availability of a restore target."""
     path, manifest = read_manifest(name)
-    parts = _verified_parts(path, manifest)
-    intact = sum(part['status'] == 'intact' for part in parts)
-    receipt = _receipt(manifest)
-    if intact != len(parts) and receipt['coverage'] == 'saved':
-        receipt['coverage'] = 'partial'
-    return {'name': name, 'parts': parts, 'intact': intact, **receipt}
+    parts, receipt = _verified_copy(path, manifest)
+    return {'name': name, 'parts': parts, **receipt}
 
 
 def restore_plan(name):
     """Each part of a backup and whether it can go back now; reads only."""
     path, manifest = read_manifest(name)
-    plans = {part['id']: part for part in _verified_parts(path, manifest)}
+    parts, receipt = _verified_copy(path, manifest)
+    plans = {part['id']: part for part in parts}
     check = [{'id': part['id'], 'files': [entry['path'] for entry in part['files']]}
              for part in manifest['parts'] if part['kind'] != 'android' and plans[part['id']]['status'] == 'intact']
     if check:
@@ -515,7 +542,7 @@ def restore_plan(name):
         if plan['status'] == 'intact':
             plan['status'] = 'unknown'
         plan['reason'] = plan.get('reason') or REASONS.get(plan['status'])
-    return {'name': name, 'headset': manifest.get('headset'), 'parts': list(plans.values()), **_receipt(manifest)}
+    return {'name': name, 'headset': manifest.get('headset'), 'parts': parts, **receipt}
 
 
 def restore(name, ids, confirmed=False, report=lambda stage, percent=None: None):

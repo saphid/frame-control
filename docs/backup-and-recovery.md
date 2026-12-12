@@ -86,13 +86,17 @@ becomes visible only after the receipt is written.
    **Skipped** explains omissions. **Unknown** means coverage could not be
    established, for example because a folder was unreadable, a selected category
    is missing from the receipt or the copy predates receipts. If a path was
-   unreadable, check access on the headset and make a new backup.
+   unreadable, check access on the headset and make a new backup. For names
+   containing backslashes or control characters, the receipt identifies the
+   parent folder. Copy the affected files or folders separately.
    **Nothing saved** is a receipt only, not a restore point.
 2. For a partial copy, keep the files you have. Close busy apps, check missing
    files and back up again. If a game is absent, check where it stores progress.
    Do not reset while something you need is missing or uncertain.
 3. Choose **Verify** to read the local archives and check their integrity, even
-   without a headset. This does not prove that the game will load the save.
+   without a headset. Verify also checks Android file counts and skipped links
+   against the archives. An intact archive can still be a partial copy.
+   This does not prove that the game will load the save.
    Replace a damaged or missing archive from another copy, or back up again.
    Other intact parts remain available. After a restore, open the game to
    confirm your progress.

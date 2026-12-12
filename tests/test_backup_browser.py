@@ -29,7 +29,8 @@ class BackupBrowser(unittest.TestCase):
             calls.push(body.action);
             if (body.action === 'preview') return {parts:[], android:[], excluded:[], unknown:[{label:'Steam', path:'userdata', reason:'Check access'}]};
             if (body.action === 'list') return {backups:[receipt, {name:'empty', parts:0, coverage:'empty'}]};
-            if (body.action === 'verify' && onlyIntact) return {...receipt, intact:1, parts:[{label:'Game', status:'intact'}]};
+            if (body.action === 'verify' && onlyIntact) return {...receipt, intact:1, parts:[{label:'Game', status:'intact'}],
+              unknown:[{label:'Game', reason:'File count differs from the receipt'}]};
             if (body.action === 'verify') return {...receipt, intact:damaged ? 0 : 1, parts:[
               {label:'Game', status:damaged ? 'damaged' : 'intact'}, {label:'Lost', status:'damaged', reason:'Checksum mismatch'}]};
             if (body.action === 'plan') return {...receipt, parts:[
@@ -56,6 +57,7 @@ class BackupBrowser(unittest.TestCase):
             verify.click(); await Promise.resolve();
             const plan = $('restorePlan');
             if (!plan.textContent.includes('1 of 1') || !plan.querySelector('details').open || !/before resetting/i.test(plan.textContent)) throw Error('partial warning');
+            if (!plan.textContent.includes('File count differs') || /contents match/i.test(plan.textContent)) throw Error('misleading verification');
             onlyIntact = false;
             verify.click(); await Promise.resolve();
             if (!plan.textContent.includes('1 of 2') || !plan.textContent.includes('does not test recovery') || $('restoreStart')) throw Error('verification');

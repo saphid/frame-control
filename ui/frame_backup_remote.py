@@ -105,6 +105,10 @@ def _backup_stat(rel, issues=None, *, optional=False):
     HOME itself may use the host's normal home/temp-directory aliases.
     """
     if not safe_rel(rel):
+        if issues is not None:
+            issues.append({'path': rel.rpartition('/')[0],
+                           'reason': 'Unsupported file or folder name (backslash or control character). '
+                                     'Keep a separate copy before resetting'})
         return None
     path = HOME
     try:

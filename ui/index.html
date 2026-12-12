@@ -3126,7 +3126,7 @@ async function loadBackups() {
     $("backupList").innerHTML = r.backups.length ? r.backups.map(b => `<div class="item"><div class="grow">
         <div class="t">${esc(b.name)}</div><div class="s">${b.error ? `Unknown: ${esc(b.error)}. Choose another copy or back up again.` :
         esc([b.headset, b.build && `SteamOS build ${b.build}`, sizeText(b.bytes)].filter(Boolean).join(" · "))}</div>
-        ${b.error ? "" : backupReceipt(b)}</div>
+        ${b.error ? "" : backupReceipt(b) + (b.parts ? '<div class="sub">Recorded at copy time. Verify to check the archives and Android file counts.</div>' : "")}</div>
         ${b.error || !b.parts ? "" : `<button class="small" data-backup-verify="${esc(b.name)}">Verify</button>`}</div>`).join("")
       : `<div class="sub">No backups in ${esc(r.folder)} yet.</div>`;
   } catch (e) { if (seq === backupSeq) failed($("backupList"), e); }
@@ -3212,7 +3212,7 @@ $("backupList").onclick = async e => {
     $("restorePlan").innerHTML = `<h3>${esc(name)} · ${intact} of ${result.parts.length} listed archives intact</h3>` +
       (incomplete ? `<p class="sub"><strong>Coverage is incomplete or unknown.</strong> Check missing items and make another copy before resetting. You can still recover intact parts.</p>` : "") +
       `<p class="sub">This checks local files only. It does not test recovery or replace missing data.</p>` + backupReceipt(result) +
-      result.parts.map(part => `<div class="sub">${esc(part.label)}: ${part.status === "intact" ? "Checksum and contents match" : esc(part.reason || "Unknown")}</div>`).join("") +
+      result.parts.map(part => `<div class="sub">${esc(part.label)}: ${part.status === "intact" ? "Checksum matches; archive readable" : esc(part.reason || "Unknown")}</div>`).join("") +
       `<div class="row" style="margin-top:12px">${intact ? `<button class="small" data-backup-plan="${esc(name)}">Review restore…</button>` : "Make a new backup or choose another copy."}
        <button class="small" data-backup-open="${esc(name)}">Show files</button></div>`;
     $("restorePlan").querySelector("details").open = incomplete;

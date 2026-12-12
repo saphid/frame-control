@@ -631,6 +631,57 @@ class Local(unittest.TestCase):
         self.assertEqual(result['coverage'], 'empty')
         self.assertFalse(list(self.store.rglob('*.tar.gz')))
 
+    def android_receipt(self):
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game'}]), \
+                patch.object(android, 'backup_data', side_effect=self.android_backup):
+            result = backup.backup(kinds=['android'])
+        path = Path(result['path']) / 'manifest.json'
+        return result['name'], path, json.loads(path.read_text())
+
+    def test_android_count_disagreement_keeps_real_files_recoverable(self):
+        name, path, data = self.android_receipt()
+        data['parts'][0]['files'] = 9
+        path.write_text(json.dumps(data))
+        verified = self.assert_verify_warning(name)
+        self.assertEqual(verified['saved'][0]['files'], 1)
+        self.assertIn('count', verified['unknown'][0]['reason'])
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game'}]):
+            plan = backup.restore_plan(name)
+        self.assertEqual(plan['coverage'], 'partial')
+        self.assertEqual(plan['saved'], verified['saved'])
+        self.assertEqual(plan['parts'][0]['status'], 'ok')
+
+    @unittest.skipUnless(os.name == 'posix', 'Requires symlinks')
+    def test_android_link_omissions_come_from_archive_even_without_receipt_row(self):
+        (self.home / 'private/org.example.game/alias').symlink_to('session.db')
+        name, path, data = self.android_receipt()
+        untyped = {'id': 'android:org.example.game', 'reason': 'Earlier receipt without structured counts'}
+        for rows in ([], [untyped], [dict(untyped, skipped_links=9)], data['skipped']):
+            with self.subTest(rows=rows):
+                path.write_text(json.dumps(dict(data, skipped=rows)))
+                verified = self.assert_verify_warning(name)
+                self.assertEqual([row['skipped_links'] for row in verified['skipped']], [1])
+                self.assertIn('symbolic link', verified['skipped'][0]['reason'])
+                self.assertNotIn('alias', json.dumps(verified))
+                with patch.object(android, 'list_apps', return_value=[]):
+                    self.assertEqual(backup.restore_plan(name)['skipped'], verified['skipped'])
+
+    def test_legacy_android_empty_directory_is_not_a_saved_file(self):
+        package = 'org.example.game'
+        (self.home / 'private' / package / 'session.db').unlink()
+        name = '2026-10-23-120000'
+        folder = self.store / name
+        archive = 'android/' + package + '.tar.gz'
+        (folder / 'android').mkdir(parents=True)
+        part = self.android_backup(package, folder / archive)
+        part.update(id='android:' + package, kind='android', archive=archive)
+        (folder / 'manifest.json').write_text(json.dumps({'format': 1, 'parts': [part]}))
+        verified = backup.verify(name)
+        self.assertEqual(verified['parts'][0]['status'], 'empty')
+        self.assertEqual(verified['saved'], [])
+        self.assertEqual(verified['coverage'], 'empty')
+        self.assertEqual(backup.restore_plan(name)['saved'], [])
+
     def test_empty_file_alone_is_not_a_save(self):
         self.reset()
         write(self.home, '.config/unity3d/Game/progress', b'')
@@ -702,6 +753,41 @@ class Local(unittest.TestCase):
         self.assertEqual(verified['coverage'], coverage)
         self.assertGreater(verified['intact'], 0)
         self.assertEqual(verified['intact'], len(verified['parts']))
+        return verified
+
+    @unittest.skipUnless(os.name == 'posix', 'Requires Linux filenames')
+    def test_unsupported_names_are_durable_without_disclosing_or_copying_them(self):
+        root = '.local/share/godot/app_userdata/Team/'
+        save = root + 'profile.dat'
+        write(self.home, save, b'original\x00profile')
+        for suffix in ('private\\slot.sav', 'private\nfile', 'private\\dir/slot', 'private\x7fdir/slot'):
+            write(self.home, root + suffix, b'not copied')
+        write(self.home, root + 'private\\session.token', b'excluded')
+        with patch.object(sys, 'argv', ['frame_backup.py', 'backup']), \
+                patch.object(sys, 'stderr', io.StringIO()), patch.object(sys, 'stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(backup.main(), 1)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['coverage'], 'partial')
+        receipt = backup.list_backups()['backups'][0]
+        self.assertEqual(receipt['coverage'], 'partial')
+        self.assertEqual(len(receipt['unknown']), 4)
+        self.assertNotIn('private', json.dumps(receipt['unknown']))
+        self.assertEqual(self.assert_verify_warning(result['name'])['unknown'], receipt['unknown'])
+        self.reset()
+        restored = backup.restore(result['name'], ['saves:linux'], confirmed=True)
+        self.assertEqual(restored['restored'][0]['written'], 2)
+        self.assertEqual((self.home / save).read_bytes(), b'original\x00profile')
+        self.assertEqual(list((self.home / root).iterdir()), [self.home / save])
+
+    @unittest.skipUnless(os.name == 'posix', 'Requires Linux filenames')
+    def test_unsupported_only_has_an_actionable_empty_receipt(self):
+        self.reset()
+        write(self.home, '.config/unity3d/Game/hidden\tname/save')
+        result = backup.backup(kinds=['saves'])
+        self.assertEqual(result['coverage'], 'empty')
+        self.assertFalse(list(self.store.rglob('*.tar.gz')))
+        verified = backup.verify(result['name'])
+        self.assertTrue(any('unsupported' in row['reason'].lower() for row in verified['unknown']))
 
     @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'Requires Unix directory permissions')
     def test_discovery_denied_is_durable_and_scoped_to_selected_categories(self):
