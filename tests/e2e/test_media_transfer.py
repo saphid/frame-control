@@ -81,7 +81,7 @@ class Media(harness.FrameTestCase):
 
                 wait_for(finished, 20, 'desktop direct copy job to complete')
                 self.assertIsNone(final.get('error'), final)
-                self.assertEqual(final['message'], 'Sent movie sample.bin to ~/Downloads/')
+                self.assertEqual(final['message'], 'Sent to ~/Downloads/movie sample.bin')
                 self.assertEqual(ssh('cat ' + remote_file), source.read_text())
             finally:
                 if proc.poll() is None:

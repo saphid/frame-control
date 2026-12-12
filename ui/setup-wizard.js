@@ -155,7 +155,13 @@
       <div class="sw-head">
         <div>
           <h2 id="setupWizardTitle">Connect to your Steam Frame</h2>
-          <p class="sub">One time only. After pairing, Frame Control connects automatically whenever your headset is awake.</p>
+          <p class="sub">Approve only a request you started. Approval gives this computer passwordless SSH access to your headset.</p>
+          <details class="sub" style="margin-top:6px">
+            <summary style="cursor:pointer">What gets saved and how to revoke access</summary>
+            Frame Control creates or reuses SSH keys on this computer, updates <code>~/.ssh/config</code> after approval and saves the headset in Devices.
+            <strong>Devices → Remove</strong> forgets it here but does not revoke access.
+            To revoke this pairing, remove only the entry matching this computer’s <code>~/.ssh/id_rsa_frame_devkit.pub</code> from <code>~/.ssh/authorized_keys</code> on the headset.
+          </details>
         </div>
         <button type="button" id="setupCloseX" class="sw-x" aria-label="Close setup wizard">&times;</button>
       </div>
@@ -201,13 +207,15 @@
           <span class="sw-badge" id="setupStep2Badge">2</span>
           <h3 id="setupStep2Title">Pair with one click</h3>
         </div>
-        <p class="sub" style="margin:0 0 10px">On your Steam Frame, turn on <strong>Steam Settings → System → Enable Developer Mode</strong>, then open <strong>Steam Settings → Developer → Pair new host</strong>.</p>
+        <p id="setupPairHelp" class="sub" style="margin:0 0 10px">On your Steam Frame, turn on <strong>Steam Settings → System → Enable Developer Mode</strong>, then open <strong>Steam Settings → Developer → Pair new host</strong>.</p>
         <div class="row" style="gap:10px; align-items:center">
+          <button type="button" class="action" id="setupCheckKeyBtn" hidden>Check headset key…</button>
           <button type="button" class="action" id="setupPairBtn">Pair with Headset</button>
-          <button type="button" class="small" id="setupCancelPairBtn" hidden>Cancel</button>
+          <button type="button" class="small" id="setupPairAgainBtn" hidden>Pair again</button>
+          <button type="button" class="small" id="setupCancelPairBtn" hidden>Stop waiting</button>
         </div>
         <div class="sw-status" id="setupPairStatus" role="status" aria-live="polite" hidden></div>
-        <div class="sw-fallback">
+        <div class="sw-fallback" id="setupFallback">
           <span class="sub">Devkit pairing isn't turned on?</span>
           <button type="button" class="small" id="setupTerminalBtn">Pair with SSH password in Terminal instead</button>
         </div>
@@ -236,6 +244,10 @@
     api,
     mobile = () => false,
     onPaired = () => {},
+    onActivated = () => {},
+    onCheckKey = () => {},
+    onCloseKey = () => {},
+    onLatePair = () => {},
     onTerminalFallback = () => {},
     sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     now = () => Date.now(),
@@ -267,7 +279,8 @@
       candidates: [],
       pairing: false,
       pairRunId: 0,
-      paired: false,
+      connection: null,
+      get paired() { return !!state.connection; },
       fallbackRecommended: false,
       firstRunHandled: false,
       openedReason: 'manual',
@@ -294,16 +307,99 @@
       b1.classList.toggle('done', hostOk);
       b1.textContent = hostOk ? '✓' : '1';
 
+      const phase = state.connection?.phase;
+      const connected = phase === 'connected';
       const b2 = get('setupStep2Badge');
-      b2.classList.toggle('done', state.paired);
-      b2.textContent = state.paired ? '✓' : '2';
-
-      get('setupPairBtn').disabled = state.pairing || !hostVal;
-      get('setupPairBtn').textContent = state.pairing ? 'Pairing…' : (state.paired ? 'Pair Again' : 'Pair with Headset');
+      b2.classList.toggle('done', connected);
+      b2.textContent = connected ? '✓' : '2';
+      get('setupStep2Title').textContent = state.paired ? 'Connect to your headset' : 'Pair with one click';
+      get('setupPairHelp').hidden = state.paired;
+      get('setupFallback').hidden = state.paired;
+      for (const id of ['setupHost', 'setupAlias', 'setupPort', 'setupUser', 'setupTerminalBtn']) {
+        get(id).disabled = state.pairing;
+      }
+      get('setupCheckKeyBtn').hidden = phase !== 'key';
+      get('setupPairBtn').hidden = connected || phase === 'inactive' || phase === 'superseded';
+      get('setupPairBtn').disabled = state.pairing || !hostVal || !!state.connection?.retrying;
+      get('setupPairBtn').classList.toggle('action', phase !== 'key');
+      get('setupPairBtn').textContent = state.pairing ? 'Pairing…' : (state.paired ? 'Retry connection' : 'Pair with Headset');
+      get('setupPairAgainBtn').hidden = phase !== 'denied' && phase !== 'superseded';
       get('setupCancelPairBtn').hidden = !state.pairing;
       get('setupRescanBtn').disabled = state.discovering || state.pairing;
       get('setupTerminalBtn').classList.toggle('highlight', state.fallbackRecommended && !state.paired);
-      get('setupDoneBtn').textContent = state.paired ? 'Done' : 'Later';
+      get('setupDoneBtn').textContent = connected ? 'Done' : 'Later';
+      get('setupDoneBtn').classList.toggle('action', connected);
+    }
+
+    function showConnection(phase, message, tone = '') {
+      if (state.connection.phase === phase && get('setupPairStatus').textContent === message) return;
+      state.connection.phase = phase;
+      setPairStatus(message, tone);
+      updateSteps();
+    }
+
+    function connectionChanged(snapshot, read) {
+      const target = state.connection;
+      if (!target || !dlg.open || !snapshot?.device || target.generation == null || target.phase === 'superseded') return;
+      if (snapshot.route_generation < target.generation) return;
+      if (!target.id || snapshot.device.id !== target.id || snapshot.route_generation !== target.generation) {
+        showConnection('inactive', `Paired. Select ${target.name} in Devices to connect to it.`, 'warn');
+      } else if (snapshot.phase === 'failed' && snapshot.error?.hostkey) {
+        const reason = snapshot.error.hostkey.state === 'missing' ? 'The saved key is missing.' : 'The headset’s key has changed.';
+        showConnection('key', `${reason} Compare it with the key on your headset before trusting it.`, 'warn');
+      } else if (snapshot.phase === 'failed' && snapshot.error?.auth === 'denied') {
+        showConnection('denied', 'The headset didn’t accept this computer’s key. Open Steam Settings → Developer → Pair new host on the headset, then pair again.', 'warn');
+      } else if (snapshot.phase === 'failed' || read === false) {
+        const reason = snapshot.error?.message || 'No response from the headset.';
+        showConnection('failed', `Paired, but not connected. ${reason} Wake your headset and check that it’s on the same network, then retry.`, 'warn');
+      } else if (snapshot.phase === 'connected' &&
+          ((snapshot.via?.host !== target.host && snapshot.via?.ip !== target.host) ||
+           snapshot.device.port !== target.port || snapshot.device.user !== target.user)) {
+        showConnection('failed', 'Connected at a different address. Check that your headset is awake and retry the connection.', 'warn');
+      } else if (read !== undefined && (!snapshot.status_id || read?.status_id !== snapshot.status_id)) {
+        showConnection('waiting', 'Paired. Could not confirm this connection yet. Retry the connection.', 'warn');
+      } else if (snapshot.phase === 'connected' && read) {
+        target.verifiedAttempt = snapshot.attempt;
+        target.verifiedStatusId = read.status_id;
+        showConnection('connected', `${target.name} is connected.`, 'ok');
+      } else if (snapshot.phase !== 'connected' || target.phase !== 'connected' || target.verifiedAttempt !== snapshot.attempt ||
+          target.verifiedStatusId !== snapshot.status_id) {
+        showConnection('waiting', 'Paired. Waiting for your headset to respond…');
+      }
+    }
+
+    function activated(target, generation) {
+      target.generation = generation;
+      showConnection('waiting', 'Paired. Waiting for your headset to respond…');
+      onActivated(target.id, generation);
+    }
+
+    async function retryConnection() {
+      const target = state.connection;
+      if (!target || target.retrying || ['inactive', 'connected', 'superseded'].includes(target.phase)) return;
+      target.retrying = true;
+      showConnection('waiting', 'Paired. Retrying the connection…');
+      try {
+        const action = target.generation == null ? 'use' : 'retry';
+        const result = await api('/api/devices', { action, id: target.id, pairing_id: target.pairingId ?? null });
+        if (state.connection !== target || !dlg.open) return;
+        if (result.status === 'superseded') {
+          showConnection('superseded', result.message, 'warn');
+        } else if (action === 'use') {
+          if (result.active !== target.id || !Number.isSafeInteger(result.route_generation)) {
+            showConnection('deferred', 'Headset saved, but not active. Check Devices and retry the connection.', 'warn');
+            return;
+          }
+          activated(target, result.route_generation);
+        }
+      } catch (err) {
+        if (state.connection === target && dlg.open && target.phase === 'waiting') {
+          showConnection('failed', `Paired, but could not retry. ${err.message}`, 'warn');
+        }
+      } finally {
+        target.retrying = false;
+        if (state.connection === target && dlg.open) updateSteps();
+      }
     }
 
     function renderCandidates() {
@@ -363,10 +459,22 @@
 
     function cancelPairing(silent = false) {
       if (!state.pairing) return;
-      state.pairRunId += 1;
       state.pairing = false;
-      if (!silent) setPairStatus('Pairing cancelled.', 'warn');
+      if (!silent) setPairStatus('Stopped waiting. Decline any pending request on the headset. An approval can still save this computer’s key on the headset.', 'warn');
       updateSteps();
+    }
+
+    function stoppedResult(runId, host, result) {
+      let message;
+      if (result?.status === 'approved') message = 'Access was approved on the headset. This pairing was not saved here. Stopping the wait did not revoke access.';
+      else if (result?.ok) message = 'Pairing was approved. The headset was saved in Devices. Stopping the wait did not revoke access.';
+      else if (result?.status === 'superseded') message = 'Access was approved, but a newer setup or selection took priority. Check Devices for saved headsets.';
+      else if (result?.status === 'refused') message = 'The headset refused this request. No pairing was saved.';
+      else message = 'Frame Control could not confirm pairing. Decline any pending request on the headset and check Devices.';
+      const text = `${host}: ${message}`;
+      if (dlg.open && state.pairRunId === runId) setPairStatus(text, 'warn');
+      else onLatePair(text);
+      return { ok: false, stopped: true };
     }
 
     async function pair() {
@@ -398,31 +506,42 @@
 
       const runId = ++state.pairRunId;
       state.pairing = true;
-      state.paired = false;
+      state.connection = null;
       state.fallbackRecommended = false;
       setPairStatus(`Contacting Devkit service on ${hostCheck.host}…`);
       updateSteps();
 
       const deadline = now() + MAX_POLL_MS;
       try {
-        while (runId === state.pairRunId) {
+        while (state.pairing && runId === state.pairRunId) {
           const payload = {
             host: hostCheck.host,
             alias: aliasCheck.alias,
             port: effectivePort,
             ...(userVal ? { user: userVal } : {}),
             wait_for_pairing_mode: false,
+            defer_activation: true,
           };
-          const res = await api('/api/setup/pair-devkit', payload);
-          if (runId !== state.pairRunId) return { ok: false, cancelled: true };
+          let res = await api('/api/setup/pair-devkit', payload);
+          if (!state.pairing || !dlg.open || runId !== state.pairRunId) return stoppedResult(runId, hostCheck.host, res);
+          if (res.status === 'approved') {
+            get('setupCancelPairBtn').hidden = true;
+            setPairStatus('Approved. Saving this headset…');
+            res = await api('/api/setup/pair-devkit', { approval: res.approval });
+            if (!state.pairing || !dlg.open || runId !== state.pairRunId) return stoppedResult(runId, hostCheck.host, res);
+          }
 
           if (res.ok) {
             state.pairing = false;
-            state.paired = true;
+            state.connection = { id: res.device?.id, name: res.device?.name || 'Steam Frame',
+              pairingId: res.pairing_id, host: res.host || hostCheck.host, port: res.port, user: res.user };
             state.fallbackRecommended = false;
             writeStorage(storage, DISMISSED_KEY, null);
-            setPairStatus(res.message || `Paired '${res.alias || aliasCheck.alias}'! Connecting now…`, 'ok');
-            updateSteps();
+            if (Number.isSafeInteger(res.route_generation)) {
+              activated(state.connection, res.route_generation);
+            } else {
+              showConnection('deferred', 'Headset saved. Wait for the current task to finish, then retry the connection.', 'warn');
+            }
             await onPaired(res);
             return res;
           }
@@ -450,9 +569,13 @@
           updateSteps();
           return res;
         }
-        return { ok: false, cancelled: true };
+        return { ok: false, stopped: true };
       } catch (err) {
-        if (runId !== state.pairRunId) return { ok: false, cancelled: true };
+        if (runId === state.pairRunId && state.paired) {
+          showConnection('failed', `Paired, but the connection check failed. ${err.message}`, 'warn');
+          return { ok: false, error: err.message };
+        }
+        if (!state.pairing || !dlg.open || runId !== state.pairRunId) return stoppedResult(runId, hostCheck.host);
         state.pairing = false;
         state.fallbackRecommended = true;
         setPairStatus(err.message || 'Pairing failed. Try again or use Terminal setup below.', 'err');
@@ -470,8 +593,10 @@
       }
       cancelDiscovery();
       cancelPairing(true);
+      if (state.connection) onCloseKey();
+      state.pairRunId += 1;
       state.openedReason = reason;
-      state.paired = false;
+      state.connection = null;
       state.fallbackRecommended = false;
       state.candidates = [];
       setPairStatus('');
@@ -538,16 +663,24 @@
     get('setupCloseX').onclick = close;
     get('setupDoneBtn').onclick = close;
     get('setupRescanBtn').onclick = discover;
-    get('setupPairBtn').onclick = pair;
+    get('setupPairBtn').onclick = () => state.paired ? retryConnection() : pair();
+    get('setupPairAgainBtn').onclick = pair;
+    get('setupCheckKeyBtn').onclick = () => onCheckKey(state.connection.id);
     get('setupCancelPairBtn').onclick = () => cancelPairing(false);
-    get('setupHost').oninput = () => {
+    function targetChanged() {
+      if (state.connection) onCloseKey();
+      cancelPairing(true);
+      state.pairRunId += 1;
+      state.connection = null;
       state.fallbackRecommended = false;
+      setPairStatus('');
       renderCandidates();
-    };
+    }
+    for (const id of ['setupHost', 'setupAlias', 'setupPort', 'setupUser']) get(id).oninput = targetChanged;
     get('setupHost').onkeydown = e => {
       if (e.key === 'Enter' && !state.pairing && get('setupHost').value.trim()) {
         e.preventDefault();
-        pair();
+        get('setupPairBtn').click();
       }
     };
     get('setupCandidates').onclick = event => {
@@ -555,8 +688,7 @@
       if (!btn || state.pairing) return;
       get('setupHost').value = btn.dataset.swHost || '';
       get('setupPort').value = btn.dataset.swPort || '22';
-      state.fallbackRecommended = false;
-      renderCandidates();
+      targetChanged();
     };
     get('setupTerminalBtn').onclick = async () => {
       const aliasCheck = validateAlias(get('setupAlias').value);
@@ -582,6 +714,7 @@
         }
       }
       cancelPairing(true);
+      state.pairRunId += 1;
       try {
         const res = await onTerminalFallback({
           alias: aliasCheck.alias,
@@ -600,6 +733,8 @@
       }
     };
     dlg.addEventListener?.('close', () => {
+      if (dlg.open) return;
+      if (state.connection) onCloseKey();
       cancelDiscovery();
       cancelPairing(true);
       if (state.openedReason === 'first-run' && !state.paired) {
@@ -608,7 +743,7 @@
       state.open = false;
     });
 
-    return { open, close, discover, pair, cancelPairing, checkFirstRun, state };
+    return { open, close, discover, pair, cancelPairing, checkFirstRun, connectionChanged, state };
   }
 
   return { mount, validateAlias, validatePort, validateHost, candidateRows, DISMISSED_KEY };

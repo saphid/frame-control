@@ -5,6 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const wizard = require("../ui/setup-wizard.js");
+const connection = require("../ui/connection-ui.js");
 
 function makeDom() {
   const elements = new Map();
@@ -127,7 +128,7 @@ test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and compl
       if (pairCount === 1) {
         return { ok: false, status: "waiting_for_pairing_mode", retry_after_ms: 10, message: "Open Pair new host" };
       }
-      return { ok: true, status: "paired", alias: body.alias, host: body.host, message: "Paired!" };
+      return { ok: true, status: "paired", alias: body.alias, host: body.host, device: { id: "new" }, route_generation: 1, ssh_verified: true };
     }
     throw new Error("unexpected endpoint " + endpoint);
   };
@@ -151,8 +152,546 @@ test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and compl
   assert.equal(res.ok, true);
   assert.equal(pairCount, 2);
   assert.equal(pairedResult.alias, "frame");
+  assert.equal(document.getElementById("setupDoneBtn").textContent, "Later");
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, via: { host: res.host }, route_generation: 1 }, true);
+  assert.equal(document.getElementById("setupDoneBtn").textContent, "Later");
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, via: { host: res.host },
+    route_generation: 1, status_id: 'fresh' }, { status_id: 'fresh' });
   assert.equal(document.getElementById("setupStep2Badge").textContent, "✓");
   assert.equal(document.getElementById("setupDoneBtn").textContent, "Done");
+});
+
+test("paired but asleep: retry the connection without another registration, finish only after status", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const device = { id: "new", name: "Steam Frame" };
+  const calls = [];
+  const ctrl = wizard.mount({ document, api: async (path, body) => {
+    calls.push(body.action || path);
+    return { ok: true, device, route_generation: 1, ssh_verified: false };
+  }});
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  await get("setupPairBtn").onclick();
+  assert.equal(get("setupStep2Badge").textContent, "2");
+  assert.notEqual(get("setupPairStatus").className, "sw-status ok");
+  ctrl.connectionChanged({ phase: "failed", device, route_generation: 1, error: { message: "No response." } });
+  assert.match(get("setupPairStatus").textContent, /wake/i);
+  assert.equal(get("setupPairBtn").textContent, "Retry connection");
+  await get("setupPairBtn").onclick();
+  assert.deepEqual(calls, ["/api/setup/pair-devkit", "retry"]);
+  assert.equal(get("setupHost").value, "192.0.2.40");
+  ctrl.connectionChanged({ phase: "connected", device: { id: "old" }, route_generation: 1 }, true);
+  assert.notEqual(get("setupDoneBtn").textContent, "Done");
+  ctrl.connectionChanged({ phase: "connected", device, route_generation: 1 });
+  assert.notEqual(get("setupDoneBtn").textContent, "Done");
+  ctrl.connectionChanged({ phase: "connected", device, via: { host: '192.0.2.40' }, route_generation: 1,
+    status_id: 'live' }, { status_id: 'live' });
+  assert.equal(get("setupDoneBtn").textContent, "Done");
+  ctrl.connectionChanged({ phase: "failed", device, route_generation: 1, error: { message: "Disconnected" } });
+  assert.equal(get("setupDoneBtn").textContent, "Later");
+});
+
+test("a key warning opens the existing review for that headset only, without losing setup", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const checked = [];
+  const device = { id: "new" };
+  const failed = { phase: "failed", device, route_generation: 1, error: { hostkey: { state: "changed" }, message: "Key changed" } };
+  const ctrl = wizard.mount({ document, api: async () => ({ ok: true, device, route_generation: 1 }), onCheckKey: id => checked.push(id) });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  await ctrl.pair();
+  ctrl.connectionChanged({ ...failed, device: { id: "other" } });
+  assert.equal(get("setupCheckKeyBtn").hidden, true);
+  ctrl.connectionChanged(failed);
+  assert.equal(get("setupCheckKeyBtn").hidden, false);
+  await get("setupCheckKeyBtn").onclick();
+  assert.deepEqual(checked, ["new"]);
+  assert.equal(get("setupWizardDlg").open, true);
+  get("setupHost").value = "192.0.2.41";
+  get("setupHost").oninput();
+  ctrl.connectionChanged(failed);
+  assert.equal(get("setupCheckKeyBtn").hidden, true);
+  assert.equal(get("setupPairBtn").textContent, "Pair with Headset");
+  assert.equal(get("setupPairStatus").hidden, true);
+});
+
+test("key review ignores a replaced scan, stale submit, Escape and a late trust response", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById('trust' + id);
+  document.body.innerHTML = ['Title', 'Text', 'Keys', 'Msg', 'How', 'Go', 'Cancel', 'Form', 'Dlg', 'Cmd']
+    .map(id => `<div id="trust${id}"></div>`).join('');
+  const scans = [], submissions = [];
+  const ui = connection.mount({ document, window: {}, bind: false, api: async (path, body) => {
+    if (!body) return { devices: ui.dv.list, active: 'B', networks: [] };
+    if (body.action === 'identity-scan') return new Promise((resolve, reject) => scans.push({
+      finish: () => resolve({ scan: { type: 'ssh-ed25519', host: body.id, fingerprint: `key-${body.id}` } }), reject,
+    }));
+    return new Promise(resolve => submissions.push({ body, resolve }));
+  } });
+  ui.dv.list = ['A', 'B'].map(id => ({ id, name: `Headset ${id}` }));
+  const event = { preventDefault() {} };
+  try {
+    const first = ui.openTrust('A');
+    get('Cancel').onclick();
+    const second = ui.openTrust('B');
+    scans[1].finish(); await second;
+    scans[0].finish(); await first;
+    assert.match(get('Keys').innerHTML, /key-B/);
+    const oldSubmit = get('Form').onsubmit;
+    const saving = oldSubmit(event);
+    assert.deepEqual(submissions[0].body, { action: 'identity-trust', id: 'B', fingerprint: 'key-B' });
+    const replaced = ui.openTrust('A');
+    submissions[0].resolve({ ok: true }); await saving;
+    assert.equal(get('Dlg').open, true);
+    assert.equal(get('Go').disabled, true);
+    const current = ui.openTrust('B');
+    scans[3].finish(); await current;
+    scans[2].reject(Error('stale error')); await replaced;
+    assert.doesNotMatch(get('Text').textContent, /stale error/);
+    await oldSubmit(event);
+    const escaped = get('Form').onsubmit;
+    get('Dlg').close();
+    await escaped(event);
+    assert.equal(submissions.length, 1);
+    const changed = ui.openTrust('B');
+    ui.onConnection({ phase: 'failed', device: { id: 'B' } });
+    ui.onConnection({ phase: 'failed', device: { id: 'A' } });
+    scans[4].finish(); await changed;
+    assert.equal(get('Dlg').open, false);
+    assert.equal(get('Go').disabled, true);
+  } finally { ui.destroy(); }
+});
+
+test("a live link alone is not a usable connection; the page must read headset status", async () => {
+  const { document } = makeDom();
+  const device = { id: "new", name: "Steam Frame" };
+  const ctrl = wizard.mount({ document, api: async () => ({ ok: true, device, route_generation: 1 }) });
+  const get = id => document.getElementById(id);
+  let available = false;
+  const ui = connection.mount({ document, window: { frameSetupWizard: ctrl }, bind: false,
+    api: async path => {
+      if (path === "/api/devices") return { devices: [], networks: [] };
+      if (!available) throw Error("Headset not ready");
+      return { status_id: 'live', sample: { hostname: "steamframe" } };
+    } });
+  try {
+    await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+    await ctrl.pair();
+    ui.onConnection({ device, route_generation: 1, phase: "failed", error: { auth: "denied" } });
+    assert.equal(get("setupPairAgainBtn").hidden, false);
+    ui.onConnection({ device, route_generation: 1, phase: "connected", status_id: 'live', via: { host: '192.0.2.40' } });
+    await ui.refresh();
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+    assert.equal(get("setupPairBtn").textContent, "Retry connection");
+    available = true;
+    await ui.refresh();
+    assert.equal(get("setupDoneBtn").textContent, "Done");
+    ui.onConnection({ device, route_generation: 1, phase: "failed", error: { hostkey: { state: "missing" } } });
+    assert.equal(get("setupCheckKeyBtn").hidden, false);
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+  } finally {
+    ui.destroy();
+  }
+});
+
+for (const startup of [true, false]) test(`re-pairing the same ID ignores stale success and failure ${startup ? 'before' : 'after'} the first link event`, async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../ui/index.html'), 'utf8');
+  const start = html.indexOf('window.frameSetupWizard = FrameSetupWizard.mount(');
+  for (const late of ['success', 'failure']) {
+    const { document } = makeDom();
+    const window = {}, reads = [], rendered = [];
+    document.body.innerHTML = '<button id="offRetry"></button>';
+    const retry = document.getElementById('offRetry');
+    const device = { id: 'existing', name: 'Frame' };
+    const done = () => document.getElementById('setupDoneBtn').textContent;
+    let address = '192.0.2.10';
+    const api = async (path, body) => {
+      if (path === '/api/status') return new Promise((resolve, reject) => reads.push({ address, resolve, reject }));
+      if (path === '/api/setup/pair-devkit') {
+        address = body.host;
+        return { ok: true, device, route_generation: 2 };
+      }
+      return { active: device.id, devices: [device], networks: [] };
+    };
+    const ui = connection.mount({ document, window, api, bind: false, render: sample => rendered.push(sample.hostname) });
+    try {
+      vm.runInNewContext(html.slice(start, html.indexOf('\n});', start) + 4), {
+        document, window, api, FrameSetupWizard: wizard, connUI: ui, HOST: {}, log() {},
+        loadDevices: ui.loadDevices, retryNow: ui.retryNow,
+      });
+      if (!startup) ui.onConnection({ device, phase: 'connected', attempt: 1, route_generation: 1 });
+      const old = ui.refresh();
+      await window.frameSetupWizard.open({ host: '192.0.2.41', autoDiscover: false });
+      await window.frameSetupWizard.pair();
+      ui.onConnection({ device, phase: 'connecting', attempt: 2, route_generation: 2 });
+      assert.equal(retry.disabled, false);
+      ui.onConnection({ device, phase: 'connected', attempt: 2, status_id: 'fresh', route_generation: 2, via: { host: 'frame.local', ip: address } });
+      const fresh = ui.refresh();
+      assert.deepEqual(reads.map(read => read.address), ['192.0.2.10', '192.0.2.41']);
+      if (late === 'success') {
+        reads[0].resolve({ hostname: 'OLD-HEADSET' }); await old;
+        assert.equal(done(), 'Later');
+        assert.equal(ui.refresh(), fresh);
+        assert.equal(retry.disabled, true);
+      }
+      reads[1].resolve({ status_id: 'fresh', sample: { hostname: 'NEW-HEADSET' } }); await fresh;
+      if (late === 'failure') {
+        reads[0].reject(Error('stale failure')); await old;
+      }
+      assert.deepEqual(rendered, ['NEW-HEADSET']);
+      assert.equal(retry.disabled, false);
+      assert.equal(ui.shared.stateRead.valid, true);
+      assert.equal(done(), 'Done');
+    } finally { ui.destroy(); }
+  }
+});
+
+test('Done belongs to one successful attempt on the approved target, not a still-online alias', async () => {
+  const { document } = makeDom();
+  const window = {}, reads = [];
+  const device = { id: 'same', name: 'Frame', port: 22, user: 'steamos' };
+  const done = () => document.getElementById('setupDoneBtn').textContent;
+  const api = async path => {
+    if (path === '/api/setup/pair-devkit') return { ok: true, device, host: 'frame.local', port: 22, user: 'steamos', route_generation: 1 };
+    if (path === '/api/status') return new Promise((resolve, reject) => reads.push({ resolve, reject }));
+    return { active: device.id, devices: [device], networks: [] };
+  };
+  const ui = connection.mount({ document, window, api, bind: false });
+  const ctrl = window.frameSetupWizard = wizard.mount({ document, api, onActivated: ui.pairedDevice });
+  const event = (attempt, host = 'frame.local') => ui.onConnection({ device, phase: 'connected', attempt,
+    route_generation: 1, status_id: 'read-' + attempt, via: { host, ip: host === 'frame.local' ? '192.0.2.41' : host } });
+  try {
+    await ctrl.open({ host: 'frame.local', autoDiscover: false });
+    await ctrl.pair();
+    event(2);
+    reads[0].resolve({ status_id: 'read-2', sample: { hostname: 'Frame' } }); await ui.refresh();
+    assert.equal(done(), 'Done');
+    event(3);
+    assert.equal(done(), 'Later');
+    const stale = ui.refresh();
+    event(4, '192.0.2.10');
+    reads[1].resolve({ status_id: 'read-3', sample: { hostname: 'Stale' } }); await stale;
+    reads[2].resolve({ status_id: 'read-4', sample: { hostname: 'Old address' } }); await ui.refresh();
+    assert.equal(done(), 'Later');
+    assert.match(document.getElementById('setupPairStatus').textContent, /retry/i);
+    event(5);
+    reads[3].reject(Error('not ready')); await ui.refresh();
+    assert.equal(done(), 'Later');
+    const fresh = ui.refresh();
+    reads[4].resolve({ status_id: 'read-5', sample: { hostname: 'Frame' } }); await fresh;
+    assert.equal(done(), 'Done');
+  } finally { ui.destroy(); }
+});
+
+test('a gap in connection events cannot confirm setup with a different or unproven status', async () => {
+  const { document } = makeDom();
+  const device = { id: 'existing', name: 'Frame', port: 22, user: 'steamos' };
+  const window = {}, rendered = [], requests = [];
+  const get = id => document.getElementById('setup' + id);
+  const target = '192.0.2.41';
+  const snapshot = (attempt, host) => ({ device, phase: 'connected', route_generation: 1,
+    attempt, via: { host }, status_id: 'read-' + attempt });
+  let result = { status_id: 'read-4', sample: { hostname: 'wrong' } };
+  const api = async (path, body, id, attempt) => {
+    if (path === '/api/status') {
+      requests.push([id, attempt]);
+      return result;
+    }
+    if (path === '/api/setup/pair-devkit') return { ok: true, device, host: target,
+      user: device.user, port: device.port, route_generation: 1 };
+    return { active: device.id, devices: [device], networks: [] };
+  };
+  const ui = connection.mount({ document, window, api, bind: false, render: sample => rendered.push(sample.hostname) });
+  const ctrl = window.frameSetupWizard = wizard.mount({ document, api, onActivated: ui.pairedDevice });
+  try {
+    await ctrl.open({ host: target, autoDiscover: false });
+    await ctrl.pair();
+    ui.onConnection(snapshot(3, target));
+    await ui.refresh();
+    assert.equal(get('DoneBtn').textContent, 'Later');
+    assert.equal(get('WizardDlg').open, true);
+    assert.deepEqual(requests, [[device.id, 'read-3']]);
+    for (result of [{ hostname: 'no proof' }, { stale: true }]) {
+      await ui.refresh();
+      assert.equal(get('DoneBtn').textContent, 'Later');
+    }
+    assert.deepEqual(rendered, []);
+    result = { status_id: 'read-4', sample: { hostname: 'old' } };
+    ui.onConnection(snapshot(4, '192.0.2.10'));
+    await ui.refresh();
+    assert.equal(get('DoneBtn').textContent, 'Later');
+    result = { status_id: 'read-5', sample: { hostname: 'approved' } };
+    ui.onConnection(snapshot(5, target));
+    await ui.refresh();
+    assert.equal(get('DoneBtn').textContent, 'Done');
+    assert.deepEqual(rendered, ['old', 'approved']);
+    result = { stale: true };
+    await ui.refresh();
+    assert.equal(get('DoneBtn').textContent, 'Later');
+    get('DoneBtn').onclick();
+    assert.equal(get('WizardDlg').open, false);
+    assert.notEqual(ctrl.state.connection?.phase, 'connected');
+  } finally { ui.destroy(); }
+});
+
+test('activation replaces an ordinary in-flight poll and ignores its delayed error', async () => {
+  const { document } = makeDom();
+  const window = {}, reads = [];
+  const device = { id: 'same', name: 'Frame' };
+  let activate;
+  const api = async (path, body, id, proof) => {
+    if (path === '/api/setup/pair-devkit') return { ok: true, device, route_generation: null };
+    if (body?.action === 'use') return new Promise(resolve => { activate = resolve; });
+    if (path === '/api/status') return new Promise((resolve, reject) => reads.push({ resolve, reject, proof }));
+    return { active: device.id, devices: [device], networks: [] };
+  };
+  const ui = connection.mount({ document, window, api, bind: false });
+  const ctrl = window.frameSetupWizard = wizard.mount({ document, api, onActivated: ui.pairedDevice });
+  try {
+    await ctrl.open({ host: 'frame.local', autoDiscover: false });
+    await ctrl.pair();
+    const retry = document.getElementById('setupPairBtn').onclick();
+    ui.onConnection({ device, phase: 'connected', attempt: 3, route_generation: 2,
+      status_id: 'current', via: { host: 'frame.local' } });
+    const previous = ui.refresh();
+    activate({ active: device.id, route_generation: 2 });
+    await retry;
+    assert.deepEqual(reads.map(read => read.proof), [undefined, 'current']);
+    reads[1].resolve({ status_id: 'current', sample: { hostname: 'Frame' } });
+    await ui.refresh();
+    reads[0].reject(Error('obsolete failure'));
+    await previous;
+    assert.equal(ui.shared.state.hostname, 'Frame');
+    assert.equal(document.getElementById('setupDoneBtn').textContent, 'Done');
+  } finally { ui.destroy(); }
+});
+
+test('a saved pairing waits for activation, then a fresh sample from that route', async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById('setup' + id);
+  const device = { id: 'same-id', name: 'Frame' };
+  const calls = [], attempts = [];
+  const ctrl = wizard.mount({ document, api: async (path, body) => {
+    calls.push(body.action || path);
+    if (path === '/api/setup/pair-devkit') return { ok: true, status: 'paired', device, route_generation: null, pairing_id: 'saved' };
+    assert.deepEqual(body, { action: 'use', id: device.id, pairing_id: 'saved' });
+    return new Promise((resolve, reject) => attempts.push({ resolve, reject }));
+  } });
+  const connected = generation => ctrl.connectionChanged({ device, phase: 'connected', via: { host: 'frame.local' },
+    route_generation: generation, status_id: 'saved' }, { status_id: 'saved' });
+  await ctrl.open({ host: 'frame.local', autoDiscover: false });
+  await ctrl.pair();
+  connected(3);
+  assert.equal(get('DoneBtn').textContent, 'Later');
+  assert.match(get('PairStatus').textContent, /saved.*finish.*retry/i);
+  assert.equal(get('PairBtn').disabled, false);
+  const refused = get('PairBtn').onclick();
+  connected(3);
+  assert.equal(get('DoneBtn').textContent, 'Later');
+  attempts[0].reject(Error('Work in progress'));
+  await refused;
+  connected(3);
+  assert.match(get('PairStatus').textContent, /Work in progress/);
+  assert.equal(get('DoneBtn').textContent, 'Later');
+  const retry = get('PairBtn').onclick();
+  connected(4);
+  assert.equal(get('DoneBtn').textContent, 'Later');
+  attempts[1].resolve({ active: device.id, route_generation: 4 });
+  await retry;
+  connected(3);
+  ctrl.connectionChanged({ device, phase: 'connected', route_generation: 4 });
+  assert.equal(get('DoneBtn').textContent, 'Later');
+  connected(4);
+  assert.equal(get('DoneBtn').textContent, 'Done');
+  connected(5);
+  assert.equal(get('DoneBtn').textContent, 'Later');
+  assert.deepEqual(calls, ['/api/setup/pair-devkit', 'use', 'use']);
+});
+
+test('closing or editing a saved pairing leaves the next setup independent of its late retry', async () => {
+  for (const close of [true, false]) {
+    const { document } = makeDom();
+    const get = id => document.getElementById('setup' + id);
+    const device = { id: 'existing', name: 'Frame' };
+    const activations = [], requests = [];
+    let finish;
+    const ctrl = wizard.mount({ document, onActivated: (...args) => activations.push(args), api: async (path, body) => {
+      requests.push(body.pairing_id || body.host);
+      if (path === '/api/devices') return new Promise(resolve => { finish = resolve; });
+      return { ok: true, device, host: body.host, route_generation: null, pairing_id: 'saved-' + body.host };
+    } });
+    await ctrl.open({ host: '192.0.2.41', autoDiscover: false });
+    await ctrl.pair();
+    const retry = get('PairBtn').onclick();
+    if (close) {
+      ctrl.close();
+      await ctrl.open({ host: '192.0.2.80', autoDiscover: false });
+    } else {
+      get('Host').value = '192.0.2.80';
+      get('Host').oninput();
+    }
+    await ctrl.pair();
+    finish({ active: device.id, route_generation: 2 });
+    await retry;
+    ctrl.connectionChanged({ device, phase: 'connected', route_generation: 2, via: { host: '192.0.2.41' } }, true);
+    assert.deepEqual(activations, []);
+    assert.deepEqual(requests, ['192.0.2.41', 'saved-192.0.2.41', '192.0.2.80']);
+    assert.equal(get('DoneBtn').textContent, 'Later');
+    assert.match(get('PairStatus').textContent, /saved.*retry/i);
+  }
+});
+
+test('a delayed activation rechecks an already connected route without clearing a newer selection', async () => {
+  for (const switched of [false, true]) {
+    const { document } = makeDom();
+    const window = {}, reads = [];
+    const device = { id: 'saved', name: 'Frame' };
+    const get = id => document.getElementById('setup' + id);
+    let activate;
+    const api = async (path, body) => {
+      if (path === '/api/setup/pair-devkit') return { ok: true, device, route_generation: null };
+      if (body?.action === 'use') return new Promise(resolve => { activate = resolve; });
+      if (path === '/api/status') return new Promise(resolve => reads.push(resolve));
+      return { active: device.id, devices: [device], networks: [] };
+    };
+    const ui = connection.mount({ document, window, api, bind: false });
+    const ctrl = window.frameSetupWizard = wizard.mount({ document, api, onActivated: ui.pairedDevice });
+    try {
+      await ctrl.open({ host: 'frame.local', autoDiscover: false });
+      await ctrl.pair();
+      const retry = get('PairBtn').onclick();
+      ui.onConnection({ device, phase: 'connected', attempt: 1, status_id: 'active', route_generation: 4, via: { host: 'frame.local' } });
+      reads[0]({ hostname: 'Steam Frame' });
+      await ui.refresh();
+      assert.equal(get('DoneBtn').textContent, 'Later');
+      if (switched) {
+        ui.onConnection({ device: { id: 'other', name: 'Other' }, phase: 'connected', attempt: 2, status_id: 'other', route_generation: 5 });
+        reads[1]({ hostname: 'Other' });
+        await ui.refresh();
+      }
+      activate({ active: device.id, route_generation: 4 });
+      await retry;
+      assert.equal(get('DoneBtn').textContent, 'Later');
+      if (switched) {
+        assert.equal(ui.shared.state?.hostname, 'Other');
+        assert.match(get('PairStatus').textContent, /Select Frame in Devices/);
+      } else {
+        reads[1]({ status_id: 'active', sample: { hostname: 'Alternate route' } });
+        await ui.refresh();
+        assert.equal(get('DoneBtn').textContent, 'Done');
+      }
+    } finally { ui.destroy(); }
+  }
+});
+
+test("only an open, current wizard commits an approval, never a stopped, closed or edited request", async () => {
+  for (const action of ["stop", "close", "edit", "continue"]) {
+    const { document } = makeDom();
+    const get = id => document.getElementById(id);
+    const calls = [], notices = [];
+    let approve;
+    const ctrl = wizard.mount({ document, onLatePair: text => notices.push(text), api: async (path, body) => {
+      calls.push(body);
+      if (body.approval) return { ok: true, device: { id: "saved" } };
+      return new Promise(resolve => { approve = resolve; });
+    } });
+    await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+    const pending = ctrl.pair();
+    if (action === "stop") ctrl.cancelPairing();
+    if (action === "close") ctrl.close();
+    if (action === "edit") {
+      get("setupHost").value = "192.0.2.41";
+      get("setupHost").oninput();
+    }
+    approve({ ok: true, status: "approved", approval: "one-use" });
+    await pending;
+    assert.equal(calls[0].defer_activation, true);
+    assert.equal(get("setupHost").disabled, false);
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+    if (action === "continue") assert.deepEqual(calls.slice(1), [{ approval: "one-use" }]);
+    else {
+      assert.equal(calls.length, 1);
+      assert.match(notices[0] || get("setupPairStatus").textContent, /approved.*not saved.*revoke/i);
+    }
+  }
+});
+
+test("stop ends the wait, not headset approval; reconcile late answers without reconnecting", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const paired = [];
+  let finish;
+  const ctrl = wizard.mount({ document, api: () => new Promise(resolve => { finish = resolve; }), onPaired: res => paired.push(res) });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  assert.match(get("setupWizardDlg").innerHTML, /passwordless SSH access/i);
+  assert.match(get("setupWizardDlg").innerHTML, /Remove.*does not revoke/i);
+  assert.match(get("setupWizardDlg").innerHTML, /authorized_keys/);
+  for (const [result, wording] of [
+    [{ ok: true, device: { id: "new" } }, /approved.*saved/i],
+    [{ ok: false, status: "refused" }, /refused/i],
+    [{ ok: false, status: "timeout" }, /could not confirm/i],
+  ]) {
+    const pending = get("setupPairBtn").onclick();
+    assert.equal(get("setupHost").disabled, true);
+    get("setupCancelPairBtn").onclick();
+    assert.match(get("setupPairStatus").textContent, /stopped waiting.*decline/i);
+    assert.doesNotMatch(get("setupPairStatus").textContent, /cancelled/i);
+    finish(result);
+    await pending;
+    ctrl.connectionChanged({ phase: "connected", device: { id: "new" } }, true);
+    assert.match(get("setupPairStatus").textContent, wording);
+    assert.equal(get("setupHost").value, "192.0.2.40");
+    assert.equal(get("setupHost").disabled, false);
+    assert.equal(get("setupPairBtn").disabled, false);
+    assert.equal(get("setupDoneBtn").textContent, "Later");
+  }
+  assert.deepEqual(paired, []);
+});
+
+test("a late approval cannot reopen setup or take over a newer headset's result", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById(id);
+  const pending = [], paired = [], notices = [];
+  const ctrl = wizard.mount({ document, api: () => new Promise(resolve => pending.push(resolve)),
+    onPaired: res => paired.push(res.device.id), onLatePair: text => notices.push(text) });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  const first = ctrl.pair();
+  get("setupCancelPairBtn").onclick();
+  await ctrl.open({ host: "192.0.2.41", autoDiscover: false });
+  const second = ctrl.pair();
+  pending[1]({ ok: true, device: { id: "new" }, route_generation: 1 });
+  await second;
+  ctrl.connectionChanged({ phase: "connected", device: { id: "new" }, route_generation: 1,
+    via: { host: '192.0.2.41' }, status_id: 'second' }, { status_id: 'second' });
+  pending[0]({ ok: false, status: "superseded" });
+  await first;
+  assert.match(notices[0], /192\.0\.2\.40.*approved/i);
+  assert.equal(get("setupHost").value, "192.0.2.41");
+  assert.equal(get("setupDoneBtn").textContent, "Done");
+  const third = ctrl.pair();
+  ctrl.close();
+  pending[2]({ ok: true, device: { id: "late" } });
+  await third;
+  assert.match(notices[1], /approved.*saved/i);
+  assert.equal(get("setupWizardDlg").open, false);
+  assert.deepEqual(paired, ["new"]);
+});
+
+test("stopping between approval polls does not send another request when the timer fires", async () => {
+  const { document } = makeDom();
+  let wake, requests = 0;
+  const ctrl = wizard.mount({ document, sleep: () => new Promise(resolve => { wake = resolve; }),
+    api: async () => ++requests === 1 ? { status: "waiting_for_pairing_mode" } : { ok: true } });
+  await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  const first = ctrl.pair();
+  await Promise.resolve();
+  ctrl.cancelPairing();
+  wake();
+  await first;
+  assert.equal(requests, 1);
+  assert.match(document.getElementById("setupPairStatus").textContent, /Stopped waiting/);
+  await ctrl.pair();
+  assert.equal(requests, 2);
 });
 
 test("unreachable devkit recommends terminal fallback and fallback button invokes callback", async () => {
@@ -206,6 +745,7 @@ test("embedded host:port and [ipv6]:port send embeddedPort without colliding wit
     alias: "frame",
     port: 2222,
     wait_for_pairing_mode: false,
+    defer_activation: true,
   }]);
 
   document.getElementById("setupHost").value = "[fe80::1]:2200";
@@ -215,6 +755,7 @@ test("embedded host:port and [ipv6]:port send embeddedPort without colliding wit
     alias: "frame",
     port: 2200,
     wait_for_pairing_mode: false,
+    defer_activation: true,
   }]);
 });
 

@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+from android_fixture_shell import fixture_command
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'ui'))
 import frame_android as android  # noqa: E402
@@ -142,7 +144,7 @@ class FramePersistenceFlowTests(unittest.TestCase):
         env = {**os.environ, 'HOME': self.home}
         is_bytes = isinstance(input, (bytes, bytearray))
         proc = subprocess.run(
-            ['/bin/sh', '-c', cmd],
+            ['/bin/sh', '-c', fixture_command(cmd)],
             cwd=self.home,
             env=env,
             input=input,
