@@ -776,7 +776,7 @@ def _install(plan, step, artwork=None):
     if not DIR_RE.fullmatch(directory) or not directory.endswith(f'/{GAMES}/{gid}'):
         raise FrameError(f'steamos-prepare-upload returned an unexpected folder {directory!r}')
     published = library_ready = False
-    shortcut = None
+    new_shortcut = None
     part = f"{directory.rsplit('/', 1)[0]}/.{gid}.{os.urandom(8).hex()}.upload"
     try:
         step(f"Copying {plan['size'] / 1e6:.0f} MB to the Frame", 0.1)
@@ -791,6 +791,10 @@ def _install(plan, step, artwork=None):
         _publish_title(part, directory, existed)
         published = True
         step('Registering with Steam', 0.9)
+        try:
+            prior_shortcuts = {int(entry['appid']) for entry in _steam_shortcuts()}
+        except (FrameError, KeyError, TypeError, ValueError, OverflowError):
+            prior_shortcuts = None
         parms = shortcut_parms(gid, directory, launch_target, plan['runtime'])
         reply = _json_out(ssh(f'{PY}steam-client-create-shortcut --parms {shlex.quote(json.dumps(parms))}',
                               timeout=90), 'steam-client-create-shortcut', expect=dict)
@@ -807,6 +811,8 @@ def _install(plan, step, artwork=None):
         shortcut = _library_shortcut(gid, directory)
         if not shortcut:
             raise FrameError('Steam registered the title but its shortcut is not available for mandatory artwork; retry install')
+        if prior_shortcuts is not None and shortcut not in prior_shortcuts:
+            new_shortcut = shortcut
         result = frame_android.apply_library(shortcut, plan['name'], directory + '/.frame-artwork', images,
                                              category='Sideloaded', details={'source': plan['source']})
         meta.update(shortcut=shortcut, artwork=result.get('artwork', {}), art_pending=False,
@@ -821,9 +827,9 @@ def _install(plan, step, artwork=None):
             ssh(f'rm -rf {part}', timeout=120)
         except FrameError:
             pass
-        if shortcut and not library_ready and not existed:
+        if new_shortcut and not library_ready:
             try:
-                frame_android.shortcut_tool('remove', str(shortcut))
+                frame_android.shortcut_tool('remove', str(new_shortcut))
             except FrameError:
                 pass
         if not published and not existed:
@@ -833,6 +839,15 @@ def _install(plan, step, artwork=None):
                 pass
 
 
+def _steam_shortcuts():
+    try:
+        raw_shortcuts = json.loads(frame_android.shortcut_tool('list'))
+    except ValueError as e:
+        raise FrameError(f'shortcut list was not valid JSON: {e}')
+    if not isinstance(raw_shortcuts, list):
+        raise FrameError('shortcut list was not a list')
+    return raw_shortcuts
+
 
 def _library_shortcut(gid, directory):
     """The Steam shortcut of title gid, only ever one that is provably this title's.
@@ -841,13 +856,7 @@ def _library_shortcut(gid, directory):
     so after the saved id this matches the shortcut's executable or start folder inside directory.
     Never by display name: another non-Steam shortcut could share it and would be renamed or deleted.
     """
-    try:
-        raw_shortcuts = json.loads(frame_android.shortcut_tool('list'))
-    except ValueError as e:
-        raise FrameError(f'shortcut list was not valid JSON: {e}')
-    if not isinstance(raw_shortcuts, list):
-        raise FrameError('shortcut list was not a list')
-    shortcuts = [s for s in raw_shortcuts if isinstance(s, dict)]
+    shortcuts = [s for s in _steam_shortcuts() if isinstance(s, dict)]
     matches = [s for s in shortcuts if s.get('devkit_gameid') == gid]
     if not matches:
         try:

@@ -439,6 +439,7 @@ class TitleTransfer(unittest.TestCase):
 
             with mock.patch.object(frame_titles, 'ssh', remote), mock.patch.object(frame_titles, 'ensure_utils'), \
                     mock.patch.object(frame_titles, '_copy_tree', competing_copy), \
+                    mock.patch.object(frame_titles.frame_android, 'shortcut_tool', return_value='[]'), \
                     mock.patch.object(frame_titles.frame_android.frame_artwork, 'prepare', return_value=({}, [])):
                 with self.assertRaises(FrameError):
                     frame_titles.install(source)
@@ -482,7 +483,8 @@ class TitleTransfer(unittest.TestCase):
             with mock.patch.object(frame_titles, 'ssh', remote), mock.patch.object(frame_titles, 'ensure_utils'), \
                     mock.patch.object(frame_titles.frame_host, 'run_ssh', copy), \
                     mock.patch.object(frame_titles.frame_android.frame_artwork, 'prepare', return_value=({}, [])), \
-                    mock.patch.object(frame_titles, '_library_shortcut', return_value=7), \
+                    mock.patch.object(frame_titles.frame_android, 'shortcut_tool',
+                                      return_value='[{"appid":7,"devkit_gameid":"Game"}]'), \
                     mock.patch.object(frame_titles.frame_android, 'apply_library', return_value={}):
                 limit = 'ulimit -f 16;'
                 with self.assertRaisesRegex(FrameError, 'copying Game .* failed'):

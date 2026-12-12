@@ -189,23 +189,39 @@ class EntryPoints(unittest.TestCase):
             with self.assertRaisesRegex(android.FrameError, 'ambiguous'):
                 titles._library_shortcut('Game', d)
 
-    def test_native_cleanup_failure_keeps_original_error(self):
+    def failed_native_artwork(self, *, has_files=False, prior='[]', cleanup_fails=False):
         with tempfile.TemporaryDirectory() as root:
             plan = {'id':'Example','name':'Example','root':root,'size':3,'target':'game.exe',
                     'runtime':'proton-experimental','source':'example.zip'}
+            registered = False
+
             def ssh(cmd, **kwargs):
+                nonlocal registered
+                if cmd.startswith('test -d '): return 'yes' if has_files else ''
                 if 'steamos-prepare-upload' in cmd: return '{"directory":"/home/steamos/devkit-game/Example"}'
-                if 'steam-client-create-shortcut' in cmd: return '{"success":"registered"}'
+                if 'steam-client-create-shortcut' in cmd:
+                    registered = True
+                    return '{"success":"registered"}'
                 return ''
+
             def steam(*args, **kwargs):
-                if args[0] == 'remove': raise android.FrameError('Steam went away')
+                if args[0] == 'list' and not registered:
+                    if prior is None: raise android.FrameError('Steam unavailable')
+                    return prior
+                if args[0] == 'remove' and cleanup_fails: raise android.FrameError('Steam went away')
                 return self.steam(*args)
+
+            self.api.reset_mock()
             self.api.side_effect = steam
             with patch.object(titles, 'ssh', side_effect=ssh), patch.object(titles, 'ensure_utils'), \
                     patch.object(titles, '_copy_tree'), patch.object(titles, '_rsync', return_value=True), \
                     patch.object(android, 'apply_library', side_effect=android.FrameError('render failed')):
                 with self.assertRaisesRegex(android.FrameError, 'render failed'):
                     titles._install(plan, lambda *args: None)
+            return [call.args[1] for call in self.api.call_args_list if call.args[0] == 'remove']
+
+    def test_native_cleanup_failure_keeps_original_error(self):
+        self.assertEqual(self.failed_native_artwork(cleanup_fails=True), ['3346865537'])
 
     def test_native_remove_survives_steam_being_down(self):
         cmds = []
@@ -260,19 +276,14 @@ class EntryPoints(unittest.TestCase):
         self.assertIn("hasn't registered", results[0]['error'])
 
     def test_native_failure_removes_new_blank_shortcut(self):
-        with tempfile.TemporaryDirectory() as root:
-            plan = {'id':'Example','name':'Example','root':root,'size':3,'target':'game.exe',
-                    'runtime':'proton-experimental','source':'example.zip'}
-            def ssh(cmd, **kwargs):
-                if 'steamos-prepare-upload' in cmd: return '{"directory":"/home/steamos/devkit-game/Example"}'
-                if 'steam-client-create-shortcut' in cmd: return '{"success":"registered"}'
-                return ''
-            with patch.object(titles, 'ssh', side_effect=ssh), patch.object(titles, 'ensure_utils'), \
-                    patch.object(titles, '_copy_tree'), patch.object(titles, '_rsync', return_value=True), \
-                    patch.object(android, 'apply_library', side_effect=android.FrameError('render failed')):
-                with self.assertRaisesRegex(android.FrameError, 'render failed'):
-                    titles._install(plan, lambda *args: None)
-        self.assertIn(('remove', '3346865537'), [c.args for c in self.api.call_args_list])
+        self.assertEqual(self.failed_native_artwork(), ['3346865537'])
+
+    def test_native_retry_only_removes_a_new_shortcut_on_artwork_failure(self):
+        self.assertEqual(self.failed_native_artwork(has_files=True), ['3346865537'])
+        for has_files in (False, True):
+            for prior in ('[{"appid":3346865537,"name":"Renamed"}]', None, 'not json', '[{}]'):
+                with self.subTest(has_files=has_files, prior=prior):
+                    self.assertEqual(self.failed_native_artwork(has_files=has_files, prior=prior), [])
 
     def test_refresh_does_not_reinstall_or_stop(self):
         meta = {**self.info, 'instance':2800000001, 'shortcut':3346865537, 'flatscreen':False}
