@@ -6,7 +6,7 @@
 // comes first) and on the first launch after each update. The version it was
 // shown for is saved in the desktop app's preferences (app/preferences.js)
 // before it appears, so it shows at most once per version and never nags.
-// No telemetry. Other one-off cards (issue #946) can reuse the same pattern.
+// No telemetry. The other one-off cards (ui/thanks-card.js, ui/what-next-card.js) reuse its pattern.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.FrameCommunityCard = factory();
@@ -55,7 +55,7 @@
       : `<b>Say hi to other Steam Frame owners.</b> ${ask}`;
   }
 
-  // Shared by the app's one-off cards (this one, ui/thanks-card.js).
+  // Shared by the app's one-off cards (this one, ui/thanks-card.js, ui/what-next-card.js).
 
   // Resolves once blocked() is false: checked now and whenever onChange(fn) calls back.
   // onChange may return a function that stops it.
@@ -97,6 +97,8 @@
   // ready: resolves once the first-run checks (Setup Wizard, privacy notice) have run.
   // blocked(): true while something the user should deal with first is on screen.
   // onChange(fn): calls fn whenever that might have changed; may return a function that stops it.
+  // askedElsewhere(): resolves true when another card should have this launch (ui/what-next-card.js).
+  // onClaim(): takes this launch's ask; returns false if something else already has it.
   function mount({
     document,
     preferences,
@@ -104,6 +106,8 @@
     ready = Promise.resolve(),
     blocked = () => false,
     onChange = () => {},
+    askedElsewhere = async () => false,
+    onClaim = () => true,
     openExternal,
   }) {
     const get = id => document.getElementById(id);
@@ -146,6 +150,8 @@
       const mode = cardMode(saved && saved[PREF_KEY], current);
       if (!mode) return false;
       await whenClear(blocked, onChange);
+      // A launch that another card wants keeps this one for the next launch (not saved).
+      if (await askedElsewhere() || onClaim() === false) return false;
       // Saved before it shows: if saving fails, it never shows (so it can't repeat).
       try {
         if (await preferences.write(PREF_KEY, current) !== true) return false;

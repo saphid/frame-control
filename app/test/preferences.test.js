@@ -99,6 +99,19 @@ test("the thank-you card's day count stays local, plain and bounded", t => {
   }
 });
 
+test("the what-next card is only ever pending or done", t => {
+  const file = fixture(t), store = preferenceStore(file);
+  store.write("whatNextCard", "pending");
+  assert.deepEqual(preferenceStore(file).read(), { whatNextCard: "pending" });
+  store.write("whatNextCard", "done");
+  assert.deepEqual(preferenceStore(file).read(), { whatNextCard: "done" });
+  for (const bad of ["1", "", "shown", "Pending", null, 1]) {
+    assert.throws(() => store.write("whatNextCard", bad), /Invalid preference/, `whatNextCard=${bad}`);
+  }
+  fs.writeFileSync(file, JSON.stringify({ whatNextCard: "<b>", padUsed: "1" }));
+  assert.deepEqual(store.read(), { padUsed: "1" });
+});
+
 test("window bounds persist alongside binary preferences without leaking to renderer read()", t => {
   const file = fixture(t), store = preferenceStore(file);
   assert.equal(store.readWindowBounds(), null);

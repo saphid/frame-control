@@ -1499,8 +1499,15 @@ def _remove(pkg, keep_data):
         except (FrameError, ValueError, AttributeError) as e:
             m['library_warnings'] = [f'Steam shortcut not removed: {e}']
     iid = int(m['instance'])
-    extra = '' if keep_data else f' {COMPAT}/{iid} {SHADERS}/{iid}'
-    ssh(f'rm -rf {APPS_DIR}/{pkg}{extra}')
+    if keep_data:
+        ssh(f'rm -rf {APPS_DIR}/{pkg}')
+    else:
+        # Lepton's data overlay leaves a mode-000 work/ dir (overlayfs makes it so); left non-empty
+        # by an unclean stop, plain rm can't read it ("cannot remove .../data_workdir/work:
+        # Permission denied"), and anything a container wrote is owned by a subordinate uid.
+        # podman unshare is root over both in the user's own namespace, and nothing outside it.
+        paths = f'{APPS_DIR}/{pkg} {COMPAT}/{iid} {SHADERS}/{iid}'
+        ssh(f'rm -rf {paths} 2>/dev/null || podman unshare rm -rf {paths}')
     return m
 
 

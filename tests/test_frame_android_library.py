@@ -603,10 +603,50 @@ class InstallTests(unittest.TestCase):
             api.side_effect = android.FrameError('SharedJSContext not found: is the Steam client running?')
             ssh.reset_mock()
             result = android.remove('org.test.vr')
-            ssh.assert_called_once_with('rm -rf Applications/Android/org.test.vr '
-                                        '.local/share/Steam/steamapps/compatdata/2800000001 '
-                                        '.local/share/Steam/steamapps/shadercache/2800000001')
+            paths = ('Applications/Android/org.test.vr .local/share/Steam/steamapps/compatdata/2800000001 '
+                     '.local/share/Steam/steamapps/shadercache/2800000001')
+            ssh.assert_called_once_with(f'rm -rf {paths} 2>/dev/null || podman unshare rm -rf {paths}')
             self.assertIn('Steam client running', result['library_warnings'][0])
+
+    @unittest.skipIf(os.name == 'nt', 'the command runs on the Frame')
+    def test_remove_clears_a_non_empty_overlay_work_dir(self):
+        # Reported: "rm: cannot remove '.local/share/Steam/steamapps/compatdata/<id>/baked/data_workdir/work':
+        # Permission denied". overlayfs leaves work/ mode 000; once it isn't empty plain rm can't read it.
+        with patch.object(android, '_meta_or_fail', side_effect=lambda pkg: dict(self.existing)), \
+                patch.object(android, 'stop'), \
+                patch.object(android, 'shortcut_tool', return_value='{"warnings": []}'), \
+                patch.object(android, 'ssh') as ssh:
+            android.remove('org.test.vr')
+        command = ssh.call_args.args[0]
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            work = home / '.local/share/Steam/steamapps/compatdata/2800000001/baked/data_workdir/work'
+            (work / 'work').mkdir(parents=True)
+            (home / 'Applications/Android/org.test.vr').mkdir(parents=True)
+            (home / '.local/share/Steam/steamapps/shadercache/2800000001').mkdir(parents=True)
+            work.chmod(0)
+            bin_dir = home / 'bin'
+            bin_dir.mkdir()
+            # Stands in for podman unshare: root in the user's namespace reads mode-000 dirs.
+            (bin_dir / 'podman').write_text('#!/bin/sh\n[ "$1" = unshare ] || exit 125\nshift\n'
+                                           'for p; do case "$p" in -*) ;; *) chmod -R u+rwx "$p" 2>/dev/null;; esac; done\n'
+                                           'exec "$@"\n')
+            (bin_dir / 'podman').chmod(0o755)
+            env = {**os.environ, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+            try:
+                plain = subprocess.run(['sh', '-c', command.split(' 2>/dev/null || ')[0]], cwd=home, env=env,
+                                       capture_output=True, text=True, timeout=10)
+                if os.geteuid():  # root reads mode-000 dirs anyway
+                    self.assertNotEqual(plain.returncode, 0)  # the reported failure, without the fallback
+                    self.assertIn('data_workdir/work', plain.stderr)
+                result = subprocess.run(['sh', '-c', command], cwd=home, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((home / '.local/share/Steam/steamapps/compatdata/2800000001').exists())
+                self.assertFalse((home / 'Applications/Android/org.test.vr').exists())
+                self.assertFalse((home / '.local/share/Steam/steamapps/shadercache/2800000001').exists())
+            finally:
+                subprocess.run(['chmod', '-R', 'u+rwx', str(home)], capture_output=True)
 
     def test_remove_waits_for_refresh_and_is_never_undone(self):
         import threading

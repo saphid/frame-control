@@ -127,6 +127,17 @@ test("a new user sees it only after first-run setup is done or dismissed, then n
   assert.deepEqual(again.preferences.writes, []);
 });
 
+test("a launch another card wants or has claimed keeps it for the next launch, unsaved", async () => {
+  for (const [askedElsewhere, onClaim] of [[async () => true, () => true], [async () => false, () => false]]) {
+    const document = makeDom();
+    const preferences = makePrefs({});
+    const card = Card.mount({ document, preferences, version: async () => "0.4.68", askedElsewhere, onClaim, openExternal() {} });
+    assert.equal(await card.decided, false);
+    assert.equal(document.el("communityNotice").hidden, true);
+    assert.deepEqual(preferences.writes, [], "still 'welcome' next launch");
+  }
+});
+
 test("the first launch after an update shows it with What's new, once", async () => {
   const t = mount({ saved: { communityCardSeen: "0.4.67", padUsed: "1" }, current: "0.4.68" });
   assert.equal(await t.card.decided, true);

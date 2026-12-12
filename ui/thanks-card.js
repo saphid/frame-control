@@ -5,8 +5,9 @@
 // Desktop app only. It counts the distinct local calendar days the app is opened or
 // brought back, in the desktop app's own preferences (app/preferences.js): no telemetry.
 // On the fifth such day it shows once, ever: "shown" is saved before it appears. It never
-// appears in a launch that showed the community card (ui/community-card.js) or on top of
-// the Setup Wizard or the privacy notice; it waits for the next launch or for them to close.
+// appears in a launch that showed another one-off card (ui/community-card.js,
+// ui/what-next-card.js) or on top of the Setup Wizard or the privacy notice; it waits for
+// the next launch or for them to close.
 // The answer goes the same private way as Report a problem (POST /api/report, kind "idea").
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./community-card.js'));
@@ -37,7 +38,7 @@
 
   // askedElsewhere(): resolves true when another card or prompt had this visit's ask.
   // ready, blocked, onChange: as ui/community-card.js. send(text) posts the answer.
-  // onClaim(): called once it has taken this visit's ask, just before it saves and shows.
+  // onClaim(): takes this visit's ask just before it saves and shows; false if something else has it.
   // onVisible(fn): calls fn when the window is brought back (to count a new day then).
   function mount({
     document,
@@ -94,7 +95,9 @@
       await Community.whenClear(blocked, onChange);
       // Again after waiting: another ask (the contact prompt) may have come up meanwhile.
       if (state.shown || await askedElsewhere()) return false;
-      onClaim();  // this visit's ask is taken from here on, even while "shown" is being saved
+      // This visit's ask is taken from here on, even while "shown" is being saved. Checked and
+      // taken in one step, so another card can't slip in between.
+      if (onClaim() === false) return false;
       // Saved before it shows: if saving fails, it never shows (so it can't repeat).
       try {
         if (await preferences.write('thanksCardShown', '1') !== true) return false;
