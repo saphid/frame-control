@@ -17,6 +17,7 @@ import frame_apk
 import frame_artwork
 import frame_host
 import tempfile
+import uuid
 import zipfile
 from frame_apk_vr import add_launcher_category, drop_split_required
 from frame_apk_sign import repack
@@ -363,7 +364,7 @@ def _shortcut_ids():
 
 def _write_meta(d, meta):
     # Write then rename, so a dropped connection can't leave torn JSON behind.
-    ssh(f'cat > {d}/meta.json.tmp && mv {d}/meta.json.tmp {d}/meta.json', input=json.dumps(meta, indent=1))
+    ssh(f'cat > {d}/meta.json.tmp && flock -x {d} mv {d}/meta.json.tmp {d}/meta.json', input=json.dumps(meta, indent=1))
 
 
 # Only files this installer owns. Lepton compatdata and any other files beside
@@ -393,7 +394,8 @@ def _backup_update(d):
     files = ' '.join(UPDATE_FILES[1:])
     # The APK is only ever replaced by rename, so a hard link keeps its old bytes
     # without a second multi-gigabyte copy. Smaller mutable files need copies.
-    reply = ssh(_update_guard(d) + f'set -eu; mkdir {backup}; ln {d}/app.apk {backup}/app.apk; '
+    reply = ssh(_update_guard(d) + f'set -eu; exec 9< {d}; flock -x 9; ' + _update_guard(d) +
+        f'mkdir {backup}; ln {d}/app.apk {backup}/app.apk; '
         f'for f in {files}; do if [ -e {d}/"$f" ]; then cp -pR {d}/"$f" {backup}/"$f"; fi; done; '
         f'touch {backup}/ready', timeout=120)
     _check_update_guard(reply, d)
@@ -404,10 +406,11 @@ def _restore_update(d, keep_backup=False):
     # Retain the snapshot if any restore step fails, so refresh-art can retry.
     ssh(f'set -eu; test -f {backup}/ready; '
         f'for f in {" ".join(UPDATE_FILES)}; do '
-        f'if [ -e {backup}/"$f" ]; then '
-        f'rm -rf {d}/"$f"; cp -pR {backup}/"$f" {d}/"$f"; '
-        f'else rm -rf {d}/"$f"; fi; done; '
-        f'rm -f {d}/app.apk.part {d}/meta.json.tmp; '
+        f'if [ "$f" = artwork ]; then '
+        f'if [ -d {backup}/artwork ]; then test ! -L {d}/artwork; cp -pRT {backup}/artwork {d}/artwork; fi; '
+        f'else rm -f {d}/"$f"; '
+        f'if [ -e {backup}/"$f" ]; then cp -p {backup}/"$f" {d}/"$f"; fi; fi; done; '
+        f'rm -f {d}/meta.json.tmp; '
         + ('' if keep_backup else f'rm -rf {backup}'), timeout=120)
 
 
@@ -798,12 +801,15 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     d = f'{APPS_DIR}/{pkg}'
     # Outside this attempt's transaction/error handler: a refusal cannot replace
     # an earlier orphan ID, rollback uncertainty, snapshot or recovery record.
-    _check_update_guard(ssh(_update_guard(d)), d)
+    state = ssh(_update_guard(d) + f'if [ -e {d} ] || [ -L {d} ]; then echo FRAME_APP_PRESENT; fi')
+    _check_update_guard(state, d)
     apk_size = _local_file_size(apk_path)
     if apk_size:
         check_headset_space(apk_bytes=apk_size, label=name or info['label'], target=APPS_DIR)
-    iid = instance_id(pkg)
     existing = read_meta(pkg)
+    if (not existing and state.strip() == 'FRAME_APP_PRESENT') or (existing and existing['package'] != pkg):
+        raise FrameError(f'Cannot confirm the existing installation at {d}. Check its metadata before retrying')
+    iid = existing['instance'] if existing else instance_id(pkg)
     custom = _read_custom_art(d) if existing and existing.get('custom_artwork') else {}
     try:
         images, art_warnings = frame_artwork.prepare(
@@ -812,15 +818,30 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     except (ValueError, OSError) as e:
         raise FrameError(f'could not prepare artwork: {e}') from e
     ok, created, backed_up, library_started = False, None, False, False
+    if existing:
+        _check_update_guard(ssh(_update_guard(d) + f'test ! -L {d} && test -f {d}/app.apk && test ! -L {d}/app.apk && '
+                                f'test ! -L {d}/meta.json && test -f {d}/instance.id && test ! -L {d}/instance.id && '
+                                f'test "$(cat {d}/instance.id)" = {iid}'), d)
+    else:
+        try:
+            ssh(f'mkdir -p {APPS_DIR} && mkdir {d}')
+        except FrameError as error:
+            raise FrameError(f'Cannot claim a new app folder at {d}. Check the installation before retrying: {error}') from error
+    upload = f'{d}/.install-{uuid.uuid4().hex}'
+    launcher = upload + '.sh'
+    snapshot_started = False
     try:
-        ssh(f'mkdir -p {d}')
+        _copy(apk_path, upload)
+        _copy(LAUNCHER, launcher, executable=True, timeout=120)
+        marker = f'touch {d}/lepton-show-flatscreen' if flatscreen else f'rm -f {d}/lepton-show-flatscreen'
         if existing:
+            snapshot_started = True
             _backup_update(d)
             backed_up = True
-        _copy(apk_path, f'{d}/app.apk.part')
-        _copy(LAUNCHER, f'{d}/launch.sh', executable=True, timeout=120)
-        marker = f'touch {d}/lepton-show-flatscreen' if flatscreen else f'rm -f {d}/lepton-show-flatscreen'
-        ssh(f'mv {d}/app.apk.part {d}/app.apk && echo {iid} > {d}/instance.id && {marker}')
+            ssh(f'mv -T {upload} {d}/app.apk && mv -T {launcher} {d}/launch.sh && {marker}')
+        else:
+            ssh(f'set -euC; ln -T {upload} {d}/app.apk; ln -T {launcher} {d}/launch.sh; '
+                f'echo {iid} > {d}/instance.id; ' + (f': > {d}/lepton-show-flatscreen' if flatscreen else ':'))
         home = ssh('echo $HOME').strip()
         shortcut = _int((existing or {}).get('shortcut'))
         if not shortcut or shortcut not in _shortcut_ids():
@@ -856,7 +877,7 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     except UpdateRecoveryPending:
         raise  # a recovery appeared after preflight; this attempt still owns nothing
     except Exception as error:
-        if existing:
+        if snapshot_started:
             orphan, cleanup_error = None, None
             if created:
                 try:
@@ -903,17 +924,12 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                 shortcut_tool('remove', str(created))
             except Exception:
                 pass
-        if not ok and not existing:
-            # A first install that failed part-way: don't leave an orphan folder behind.
+        if not existing or not ok:
             try:
-                ssh(f'rm -rf {d}', timeout=30)
-            except Exception:
-                pass
-        elif not ok and backed_up:
-            # No executable files or backups are deleted here. Rollback above
-            # reports its own failure and retains the snapshot for repair.
-            try:
-                ssh(f'rm -f {d}/app.apk.part', timeout=30)
+                failed_first = not existing and not ok
+                cleanup = (f'if [ {upload} -ef {d}/app.apk ]; then rm -f {d}/app.apk; fi; '
+                           f'if [ {launcher} -ef {d}/launch.sh ]; then rm -f {d}/launch.sh; fi; ') if failed_first else ''
+                ssh(cleanup + f'rm -f {upload} {launcher}' + (f'; rmdir {d}' if failed_first else ''), timeout=30)
             except Exception:
                 pass
 
@@ -1445,46 +1461,9 @@ def running_instances(strict=False):
 
 def _metadata_records(*, private_data, package=None):
     """The library supports links. Private data requires a non-linked installation at every level."""
-    command = shlex.join(['python3', '-', APPS_DIR, 'private' if private_data else 'library', package or ''])
-    out = ssh(command, input="""
-import json, os, stat, sys
-from pathlib import Path
-
-path, mode, package = sys.argv[1:]
-flags = os.O_RDONLY | (0 if mode == 'library' else os.O_NOFOLLOW)
-records = []
-try:
-    root = None
-    for component in Path(path).parts:
-        parent = root
-        root = os.open(component, flags | os.O_DIRECTORY, dir_fd=parent)
-        if parent is not None:
-            os.close(parent)
-    folders = [package] if package else sorted(os.listdir(root))
-except FileNotFoundError:
-    folders = []
-except OSError:
-    sys.exit('Cannot safely read Android app folders. Check the installation and retry')
-for folder in folders:
-    text = None
-    try:
-        if stat.S_ISREG(os.stat(folder, dir_fd=root, follow_symlinks=False).st_mode):
-            continue
-        directory = os.open(folder, flags | os.O_DIRECTORY, dir_fd=root)
-        try:
-            info = os.stat('meta.json', dir_fd=directory, follow_symlinks=mode == 'library')
-            if stat.S_ISREG(info.st_mode):
-                fd = os.open('meta.json', flags | os.O_NONBLOCK, dir_fd=directory)
-                with os.fdopen(fd, encoding='utf-8') as meta:
-                    if stat.S_ISREG(os.fstat(fd).st_mode):
-                        text = meta.read()
-        finally:
-            os.close(directory)
-    except (OSError, UnicodeError):
-        pass
-    records.append((folder, text))
-print(json.dumps(records))
-""")
+    import frame_android_data
+    command = shlex.join(['python3', '-', 'metadata', package or '', 'private' if private_data else 'library'])
+    out = ssh(command, input=frame_android_data.REMOTE.read_text(encoding='utf-8'))
     try:
         records = json.loads(out)
     except (ValueError, RecursionError):
@@ -1505,7 +1484,7 @@ def list_apps(issues=None):
         if not m or m['package'] != folder:
             if issues is not None:
                 reason = ('App metadata does not match its folder. Check for duplicate installs' if m else
-                          'Missing, unreadable or invalid app metadata. Check the installation and retry')
+                          'Cannot confirm the app and launcher instance. Check meta.json and instance.id, then retry')
                 issues.append({'folder': folder if _valid_pkg(folder) else None, 'reason': reason})
             continue
         m['running'] = f"lepton-steamlaunch-{m['instance']}" in running
@@ -1568,7 +1547,7 @@ def _remove(pkg, keep_data):
             m['library_warnings'] = [f'Steam shortcut not removed: {e}']
     iid = int(m['instance'])
     extra = '' if keep_data else f' {COMPAT}/{iid} {SHADERS}/{iid}'
-    ssh(f'rm -rf {APPS_DIR}/{pkg}{extra}')
+    ssh(f'flock -x {APPS_DIR}/{pkg} rm -rf {APPS_DIR}/{pkg}{extra}')
     return m
 
 

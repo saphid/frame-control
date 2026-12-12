@@ -552,6 +552,96 @@ class InstallTests(unittest.TestCase):
         _, _, api, _ = self.install(None)
         self.assertEqual([c.args[0] for c in api.call_args_list], ['add', 'render', 'configure'])
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs installer commands in an isolated home')
+    def test_first_install_publishes_exact_launcher_identity(self):
+        package = self.info['package']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / android.APPS_DIR / package
+
+            def ssh(command, input=None, **kwargs):
+                return subprocess.run(['sh', '-c', command], cwd=root, input=input, capture_output=True,
+                                      env=dict(os.environ, HOME=tmp), text=True, check=True).stdout
+
+            def copy(src, dest, **kwargs):
+                (root / dest).write_bytes(b'launcher' if kwargs.get('executable') else b'apk')
+
+            with patch.object(android, 'ssh', side_effect=ssh), patch.object(art, 'prepare', return_value=({}, [])), \
+                    patch.object(android, '_copy', side_effect=copy), patch.object(android, 'shortcut_tool', return_value='42'), \
+                    patch.object(android, 'apply_library', return_value={}):
+                result = android._install('unused.apk', self.info, package, True, None, None)
+                self.assertEqual(android._meta_or_fail(package, private_data=True)['instance'], result['instance'])
+            self.assertEqual((directory / 'app.apk').read_bytes(), b'apk')
+            self.assertEqual((directory / 'launch.sh').read_bytes(), b'launcher')
+            self.assertEqual((directory / 'instance.id').read_text(), str(android.instance_id(package)) + '\n')
+            self.assertFalse(list(directory.glob('.install-*')))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs installer commands in an isolated home')
+    def test_interrupted_install_only_cleans_up_owned_files(self):
+        package = self.info['package']
+        for scenario in ('float', 'fraction', 'missing', 'unreadable', 'wrong-package', 'wrong-launcher',
+                         'update', 'first', 'raced', 'added'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                directory = root / android.APPS_DIR / package
+                meta = directory / 'meta.json'
+                if scenario not in ('first', 'raced', 'added'):
+                    directory.mkdir(parents=True)
+                    for filename in ('app.apk', 'launch.sh', 'user-note.txt'):
+                        (directory / filename).write_bytes(b'original\x00' + filename.encode())
+                    (directory / 'instance.id').write_text(str(self.existing['instance']))
+                    if scenario == 'wrong-launcher':
+                        (directory / 'instance.id').write_text('123')
+                    if scenario == 'update':
+                        (directory / 'app.apk.part').write_bytes(b'pre-existing partial')
+                    record = self.existing.copy()
+                    if scenario in ('float', 'fraction'):
+                        record['instance'] += 0.5 if scenario == 'fraction' else 0.0
+                    if scenario == 'wrong-package':
+                        record['package'] = 'org.other.app'
+                    if scenario != 'missing':
+                        meta.write_text(json.dumps(record))
+
+                def files():
+                    return {item.relative_to(directory): item.read_bytes() for item in directory.rglob('*') if item.is_file()}
+
+                before = files()
+
+                def ssh(command, input=None, **kwargs):
+                    if scenario == 'unreadable' and command.startswith('cat '):
+                        raise android.FrameError('connection interrupted')
+                    result = subprocess.run(['sh', '-c', command], cwd=root, input=input, capture_output=True,
+                                            env=dict(os.environ, HOME=tmp), text=True)
+                    if result.returncode:
+                        raise android.FrameError(result.stderr)
+                    return result.stdout
+
+                def prepare(*args):
+                    if scenario == 'raced':
+                        directory.mkdir(parents=True)
+                        (directory / 'user-note.txt').write_bytes(b'other writer')
+                    return {}, []
+
+                def interrupt(src, dest, **kwargs):
+                    (root / dest).write_bytes(b'incomplete')
+                    if scenario == 'added':
+                        (directory / 'notes').mkdir()
+                        (directory / 'notes/save').write_bytes(b'other writer')
+                        (directory / 'launch.sh').write_bytes(b'unrelated')
+                    raise android.FrameError('interrupted upload')
+
+                with patch.object(android, 'ssh', side_effect=ssh), patch.object(art, 'prepare', side_effect=prepare), \
+                        patch.object(android, '_copy', side_effect=interrupt) as copy, self.assertRaises(android.FrameError):
+                    android._install('unused.apk', self.info, package, True, None, None)
+                if scenario == 'raced':
+                    before[Path('user-note.txt')] = b'other writer'
+                if scenario == 'added':
+                    before.update({Path('notes/save'): b'other writer', Path('launch.sh'): b'unrelated'})
+                self.assertEqual(files(), before)
+                self.assertEqual(copy.call_count, int(scenario in ('update', 'first', 'added')))
+                if scenario == 'first':
+                    self.assertFalse(directory.exists())
+
     def test_artwork_forwarded_through_patch(self):
         artwork = {'hero': b'provided'}
         with patch.object(android, 'apk_info', return_value={**self.info, 'repairable': True}), \
@@ -577,18 +667,19 @@ class InstallTests(unittest.TestCase):
             with self.assertRaisesRegex(android.FrameError, 'write failed'):
                 android._install('x.apk', self.info, 'org.test.vr', False, None, None)
         self.assertIn(('remove', '3346865537'), [c.args for c in api.call_args_list])
-        self.assertTrue(any(c.args[0] == 'rm -rf Applications/Android/org.test.vr' for c in ssh.call_args_list))
+        self.assertNotIn('rm -rf Applications/Android/org.test.vr', [call.args[0] for call in ssh.call_args_list])
 
     def test_failed_update_removes_partial_apk_and_keeps_the_app(self):
         with patch.object(android.frame_artwork, 'prepare', return_value=(self.images, [])), \
                 patch.object(android, 'read_meta', return_value=dict(self.existing)), \
-                patch.object(android, '_copy', side_effect=android.FrameError('copying x.apk to the Frame timed out')), \
+                patch.object(android, '_copy', side_effect=android.FrameError('copying x.apk to the Frame timed out')) as copy, \
                 patch.object(android, 'ssh', return_value='') as ssh, \
                 patch.object(android, 'shortcut_tool') as api:
             with self.assertRaisesRegex(android.FrameError, 'timed out'):
                 android._install('x.apk', self.info, 'org.test.vr', False, None, None)
         commands = [c.args[0] for c in ssh.call_args_list]
-        self.assertIn('rm -f Applications/Android/org.test.vr/app.apk.part', commands)
+        upload = copy.call_args.args[1]
+        self.assertIn(f'rm -f {upload} {upload}.sh', commands)
         self.assertFalse(any(c.startswith('rm -rf') for c in commands))
         api.assert_not_called()
 
@@ -599,11 +690,11 @@ class InstallTests(unittest.TestCase):
                 patch.object(android, 'ssh') as ssh:
             android.remove('org.test.vr', keep_data=True)
             api.assert_called_once_with('remove', '3346865537')
-            ssh.assert_called_once_with('rm -rf Applications/Android/org.test.vr')
+            ssh.assert_called_once_with('flock -x Applications/Android/org.test.vr rm -rf Applications/Android/org.test.vr')
             api.side_effect = android.FrameError('SharedJSContext not found: is the Steam client running?')
             ssh.reset_mock()
             result = android.remove('org.test.vr')
-            ssh.assert_called_once_with('rm -rf Applications/Android/org.test.vr '
+            ssh.assert_called_once_with('flock -x Applications/Android/org.test.vr rm -rf Applications/Android/org.test.vr '
                                         '.local/share/Steam/steamapps/compatdata/2800000001 '
                                         '.local/share/Steam/steamapps/shadercache/2800000001')
             self.assertIn('Steam client running', result['library_warnings'][0])
@@ -617,7 +708,7 @@ class InstallTests(unittest.TestCase):
                 raise android.FrameError(pkg + ' is not installed')
             return dict(state['meta'])
         def ssh(cmd, input=None, **kw):
-            if cmd.startswith('rm -rf Applications/Android/org.test.vr'):
+            if 'rm -rf Applications/Android/org.test.vr' in cmd:
                 state['meta'] = None
             return json.dumps({'icon_png': ''}) if cmd == 'python3 -' else '/home/steamos'
         def tool(*args, **kw):

@@ -650,6 +650,8 @@ class UpdateTests(unittest.TestCase):
                     return {'artwork': {}, 'warnings': []}
                 # A partial library mutation is externally observable even when configure fails.
                 (root / 'steam-state').write_text('new library settings')
+                (d / 'artwork').mkdir(exist_ok=True)
+                (d / 'artwork/user-note.txt').write_bytes(b'other writer')
                 if failure in ('library', 'rollback', 'orphan'):
                     writes.append('library failed')
                     raise android.FrameError('Steam unavailable after partial configure')
@@ -671,6 +673,7 @@ class UpdateTests(unittest.TestCase):
                 self.assertFalse((d / 'app.apk.part').exists())
                 self.assertFalse((d / 'meta.json.tmp').exists())
             self.assertEqual((d / 'user-save').read_bytes(), b'precious data')
+            self.assertEqual((d / 'artwork/user-note.txt').read_bytes(), b'other writer')
             self.assertEqual(save.read_bytes(), b'Android saved data')
             # Steam's API cannot guarantee a full rollback. Never hide that residual state.
             self.assertIn('repair', str(error.exception).lower())

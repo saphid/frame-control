@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import runpy
 import shlex
@@ -646,12 +647,14 @@ class Local(unittest.TestCase):
             return ''
         self.assertTrue(command.startswith(('python3 ', 'for f in Applications/Android/')))
         return subprocess.run(['/bin/sh', '-c', command], input=input, capture_output=True, text=True,
-                              cwd=self.home, check=True).stdout
+                              cwd=self.home, env=dict(os.environ, HOME=str(self.home)), check=True).stdout
 
     def app_metadata(self, package, folder=None, **fields):
         meta = dict(package=package, instance=android.instance_id(package))
         meta.update(fields)
-        return write(self.home, android.APPS_DIR + '/' + (folder or package) + '/meta.json', json.dumps(meta))
+        directory = android.APPS_DIR + '/' + (folder or package)
+        write(self.home, directory + '/instance.id', str(meta['instance']) + '\n')
+        return write(self.home, directory + '/meta.json', json.dumps(meta))
 
     def app_transport(self, argv, **kwargs):
         command = argv[-1]
@@ -675,6 +678,117 @@ class Local(unittest.TestCase):
                     {'package': package, 'instance': value, 'shortcut': '12345'})):
                 meta = android.read_meta(package)
                 self.assertEqual((meta['instance'], meta['shortcut']), (7, 12345))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the stopped-app helper locally')
+    def test_launcher_disagreement_never_copies_or_restores_the_wrong_profile(self):
+        package = 'org.example.game'
+        instance = android.instance_id(package)
+        name, path, manifest = self.android_receipt()
+        archive = path.parent / manifest['parts'][0]['archive']
+        launcher = self.app_metadata(package).with_name('instance.id')
+        stale = write(self.home, f'{android.COMPAT}/{instance}/internal/{package}/session.db', b'stale')
+        active = write(self.home, f'{android.COMPAT}/{instance + 1}/internal/{package}/session.db', b'current')
+        for value in (str(instance + 1), '0' + str(instance), str(instance) + '\r\n', 'invalid', 'missing', 'linked'):
+            with self.subTest(value=value), patch.object(android.frame_host, 'run_ssh', side_effect=self.app_transport):
+                launcher.unlink(missing_ok=True)
+                if value == 'linked':
+                    launcher.symlink_to(write(self.home, 'other.id', str(instance)))
+                elif value != 'missing':
+                    launcher.write_bytes(value.encode())
+                self.assertEqual([app['package'] for app in android.list_apps()], [package])
+                self.assertNotEqual(backup.restore_plan(name)['parts'][0]['status'], 'ok')
+                self.assertFalse(backup.restore(name, ['android:' + package], confirmed=True)['restored'])
+                with self.assertRaises(android.FrameError):
+                    android.restore_data(package, archive)
+                with self.assertRaises(android.FrameError):
+                    android.backup_data(package, self.store / 'never.tar.gz')
+                with tempfile.TemporaryDirectory() as store, patch.dict(os.environ, FRAME_BACKUP_DIR=store):
+                    result = backup.backup(kinds=['saves', 'android'])
+                    self.assertEqual(result['coverage'], 'partial')
+                    self.assertFalse(list(Path(store).rglob(package + '.tar.gz')))
+                    self.assertEqual(result['unknown'][0]['id'], 'android:' + package)
+                    self.assertEqual(self.assert_verify_warning(result['name'])['unknown'], result['unknown'])
+                self.assertEqual((stale.read_bytes(), active.read_bytes()), (b'stale', b'current'))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the stopped-app helper locally')
+    def test_launcher_change_during_private_backup_does_not_publish_stale_data(self):
+        package = 'org.example.game'
+        instance = android.instance_id(package)
+        launcher = self.app_metadata(package).with_name('instance.id')
+        write(self.home, f'{android.COMPAT}/{instance}/internal/{package}/session.db', b'stale')
+
+        def change_before_stream(argv, **kwargs):
+            if argv[-1].startswith('running=$(podman ps '):
+                launcher.write_text(str(instance + 1))
+            return self.app_transport(argv, **kwargs)
+
+        with patch.object(android.frame_host, 'run_ssh', side_effect=change_before_stream):
+            result = backup.backup(kinds=['saves', 'android'])
+        self.assertEqual(launcher.read_text(), str(instance + 1))
+        self.assertFalse(list(self.store.rglob(package + '.tar.gz')))
+        self.assertEqual(result['skipped'][0]['id'], 'android:' + package)
+        self.assertEqual(self.assert_verify_warning(result['name'])['skipped'], result['skipped'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the stopped-app helper locally')
+    def test_launcher_identity_rechecked_after_first_megabyte_before_commit(self):
+        package = 'org.example.game'
+        instance = android.instance_id(package)
+        payload = random.Random(987).randbytes(2 * 1024 * 1024)
+        write(self.home, 'private/' + package + '/session.db', payload)
+        name, path, manifest = self.android_receipt()
+        archive = path.parent / manifest['parts'][0]['archive']
+        internal = self.home / android.COMPAT / str(instance) / 'internal'
+
+        def transfer(argv, **kwargs):
+            command = argv[-1]
+            if not command.startswith('running=$(podman ps '):
+                return self.app_transport(argv, **kwargs)
+            args = shlex.split(command.split('fi; podman unshare ', 1)[1])
+            source = kwargs.pop('stdin')
+            kwargs.pop('timeout')
+            with subprocess.Popen(args, stdin=subprocess.PIPE, cwd=self.home,
+                                  env=dict(os.environ, HOME=str(self.home)), **kwargs) as child:
+                child.stdin.write(source.read(1280 * 1024))
+                child.stdin.flush()
+                stage, = internal.glob('.frame-restore-*/backup.tar.gz')
+                staged.append(stage.stat().st_size)
+                self.assertEqual(target.read_bytes(), b'live')
+                if change == 'launcher':
+                    meta.with_name('instance.id').write_text(str(instance + 1))
+                elif change == 'fraction':
+                    meta.write_text(json.dumps({'package': package, 'instance': instance + 0.5}))
+                elif change == 'linked':
+                    meta.rename(self.home / 'moved.json')
+                    meta.symlink_to(self.home / 'moved.json')
+                elif change == 'different':
+                    self.app_metadata(package, instance=instance + 1)
+                stdout, stderr = child.communicate(source.read(), timeout=20)
+                return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+
+        for direct in (False, True):
+            for change in ('exact', 'launcher', 'fraction', 'different', 'linked'):
+                with self.subTest(direct=direct, change=change), patch.object(android.frame_host, 'run_ssh', side_effect=transfer):
+                    staged = []
+                    meta = self.app_metadata(package, instance=str(instance))
+                    target = write(internal, package + '/session.db', b'live')
+                    safety = write(internal, '.' + package + '.before-restore-1/session.db', b'previous')
+                    if direct:
+                        try:
+                            done = [android.restore_data(package, archive)]
+                        except android.FrameError:
+                            done = []
+                    else:
+                        done = backup.restore(name, ['android:' + package], confirmed=True)['restored']
+                    if meta.is_symlink():
+                        meta.unlink()
+                    self.assertEqual(staged, [1024 * 1024])
+                    self.assertFalse(list(internal.glob('.frame-restore-*')))
+                    if change == 'exact':
+                        self.assertEqual(target.read_bytes(), payload)
+                        self.assertEqual((Path(done[0]['previous']) / 'session.db').read_bytes(), b'live')
+                    else:
+                        self.assertFalse(done)
+                        self.assertEqual((target.read_bytes(), safety.read_bytes()), (b'live', b'previous'))
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the stopped-app helper locally')
     def test_installed_identity_rechecked_after_planning_before_replacement(self):
@@ -781,6 +895,7 @@ class Local(unittest.TestCase):
                     result = backup.backup(kinds=['android'])
                 finally:
                     duplicate.unlink()
+                    duplicate.with_name('instance.id').unlink()
                     duplicate.parent.rmdir()
                 self.assertEqual(copy.call_count, 1)
                 self.assertEqual(result['coverage'], 'partial')
