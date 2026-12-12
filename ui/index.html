@@ -3150,7 +3150,7 @@ $("backupPreview").onclick = e => act("Estimate backup", async () => {
       <div class="s">${a.running ? "Open now: close it or it's skipped" : "Keep this app closed while copying"}</div></div></div>`));
   if (r.android_error && kinds.includes("android")) rows.push(`<div class="sub">Android apps couldn't be listed: ${esc(r.android_error)}</div>`);
   $("backupSummary").innerHTML = `<div class="sub">Estimate only. The backup scans again when it starts. Files can disappear between scans. Check the new receipt for each game before resetting.</div>` +
-    (r.unknown || []).map(item => `<div class="sub">Unknown: ${esc(item.label)} · ${esc(item.path)} — ${esc(item.reason)}</div>`).join("") +
+    (r.unknown || []).map(item => `<div class="sub">Unknown: ${esc(item.label)}${item.path ? ` · ${esc(item.path)}` : ""} — ${esc(item.reason)}</div>`).join("") +
     (rows.join("") || '<div class="sub">No supported files found for that choice.</div>') +
     `<details><summary>Save and settings exclusions (not filters for private Android data)</summary><ul>${r.excluded.map(x => `<li>${esc(x)}</li>`).join("")}</ul></details>`;
   return {message: `Estimate only for SteamOS build ${r.build || "unknown"}. Check the receipt after copying.`};

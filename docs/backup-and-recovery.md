@@ -74,9 +74,10 @@ Each backup is a folder named after the time it started:
   android/org.example.game.tar.gz  one per Android app
 ```
 
-`manifest.json` records the headset, SteamOS build, selected categories, skips
-and uncertainties. It includes archive checksums, file sizes and checksums for
-saves and settings, and file counts for Android apps. A hidden staging folder
+`manifest.json` records the headset, SteamOS build, selected categories, items
+found during the scan, skips and uncertainties. It includes archive checksums,
+file sizes and checksums for saves and settings, and file counts for Android
+apps. A hidden staging folder
 becomes visible only after the receipt is written.
 
 ### Check before resetting
@@ -89,13 +90,16 @@ becomes visible only after the receipt is written.
    unreadable, check access on the headset and make a new backup. For names
    containing backslashes or control characters, the receipt identifies the
    parent folder. Copy the affected files or folders separately.
+   If an Android app folder has missing, unreadable or conflicting metadata,
+   check the installation and back up again before resetting.
    **Nothing saved** is a receipt only, not a restore point.
 2. For a partial copy, keep the files you have. Close busy apps, check missing
    files and back up again. If a game is absent, check where it stores progress.
    Do not reset while something you need is missing or uncertain.
 3. Choose **Verify** to read the local archives and check their integrity, even
    without a headset. Verify also checks Android file counts and skipped links
-   against the archives. An intact archive can still be a partial copy.
+   against the archives. Files not listed in the receipt are not restored.
+   An intact archive can still be a partial copy.
    This does not prove that the game will load the save.
    Replace a damaged or missing archive from another copy, or back up again.
    Other intact parts remain available. After a restore, open the game to

@@ -638,6 +638,75 @@ class Local(unittest.TestCase):
         path = Path(result['path']) / 'manifest.json'
         return result['name'], path, json.loads(path.read_text())
 
+    def metadata_ssh(self, command, input=None, **kwargs):
+        if command.startswith('podman ps '):
+            return ''
+        self.assertTrue(command.startswith(('python3 ', 'for f in Applications/Android/')))
+        return subprocess.run(['/bin/sh', '-c', command], input=input, capture_output=True, text=True,
+                              cwd=self.home, check=True).stdout
+
+    def app_metadata(self, package, folder=None, **fields):
+        meta = dict(package=package, instance=android.instance_id(package))
+        meta.update(fields)
+        return write(self.home, android.APPS_DIR + '/' + (folder or package) + '/meta.json', json.dumps(meta))
+
+    @unittest.skipUnless(os.name == 'posix', 'Runs headset discovery locally')
+    def test_candidate_metadata_framing_and_bad_record_isolation(self):
+        self.app_metadata('org.example.game', label='Another @@ Game')
+        self.app_metadata('org.example.bad').write_bytes(b'{invalid @@ data')
+        (self.home / android.APPS_DIR / 'org.example.missing').mkdir()
+        with patch.object(android, 'ssh', side_effect=self.metadata_ssh) as ssh, \
+                patch.object(android, 'backup_data', side_effect=self.android_backup):
+            backup.preview()
+            ssh.assert_not_called()
+            self.assertEqual([app['label'] for app in android.list_apps()], ['Another @@ Game'])
+            preview = backup.preview(['android'])
+            self.assertEqual(len(preview['unknown']), 2)
+            result = backup.backup(kinds=['android'])
+        self.assertEqual(result['coverage'], 'partial')
+        self.assertEqual(result['saved'][0]['files'], 1)
+        self.assertEqual(backup.list_backups()['backups'][0]['unknown'], preview['unknown'])
+        self.assertEqual(self.assert_verify_warning(result['name'])['unknown'], preview['unknown'])
+
+    @unittest.skipUnless(os.name == 'posix', 'Runs headset discovery locally')
+    def test_candidate_duplicate_metadata_never_supplants_canonical_copy(self):
+        package = 'org.example.game'
+        self.app_metadata(package, label='Canonical')
+        for folder, fields in [('aaa.copy', {'label': 'Canonical'}), ('zzz.copy', {'label': 'Canonical'}),
+                               ('conflicting.copy', {'label': 'Conflicting', 'instance': 7})]:
+            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as store, \
+                    patch.dict(os.environ, FRAME_BACKUP_DIR=store), \
+                    patch.object(android, 'ssh', side_effect=self.metadata_ssh), \
+                    patch.object(android, 'backup_data', side_effect=self.android_backup) as copy:
+                duplicate = self.app_metadata(package, folder, **fields)
+                try:
+                    result = backup.backup(kinds=['android'])
+                finally:
+                    duplicate.unlink()
+                    duplicate.parent.rmdir()
+                self.assertEqual(copy.call_count, 1)
+                self.assertEqual(result['coverage'], 'partial')
+                self.assertIn('Canonical', result['saved'][0]['label'])
+                self.assertEqual(len(self.assert_verify_warning(result['name'])['unknown']), 1)
+                with tarfile.open(next(Path(store).rglob('*.tar.gz'))) as archive:
+                    self.assertEqual(archive.extractfile('data/session.db').read(), b'synthetic-app-login')
+
+    def test_candidate_android_identity_change_during_copy_is_not_published(self):
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game', 'instance': 7}]), \
+                patch.object(android, 'backup_data', side_effect=self.android_backup):
+            result = backup.backup(kinds=['saves', 'android'])
+        self.assertEqual(result['coverage'], 'partial')
+        self.assertFalse(list(self.store.rglob('org.example.game.tar.gz')))
+        self.assert_verify_warning(result['name'])
+
+    def test_candidate_android_conflicting_target_is_not_offered_for_restore(self):
+        name, _, _ = self.android_receipt()
+        with patch.object(android, 'list_apps', return_value=[{'package': 'org.example.game', 'instance': 7}]), \
+                patch.object(android, 'restore_data') as restore:
+            result = backup.restore(name, ['android:org.example.game'], confirmed=True)
+        self.assertIn('instance', result['skipped'][0]['reason'])
+        restore.assert_not_called()
+
     def test_android_count_disagreement_keeps_real_files_recoverable(self):
         name, path, data = self.android_receipt()
         data['parts'][0]['files'] = 9
@@ -826,6 +895,64 @@ class Local(unittest.TestCase):
         self.assertEqual([row['id'] for row in restored['restored']], ['settings:system'])
         self.assertEqual((self.home / '.config/kdeglobals').read_bytes(), b'[General]')
         self.assertFalse((self.home / '.config/unity3d').exists())
+
+    def test_candidate_missing_from_populated_category_is_never_auto_restored(self):
+        result = backup.backup(kinds=['saves'])
+        path = Path(result['path']) / 'manifest.json'
+        data = json.loads(path.read_text())
+        data['parts'] = [part for part in data['parts'] if part['id'] != 'saves:linux']
+        path.write_text(json.dumps(data))
+        self.assertEqual(backup.list_backups()['backups'][0]['coverage'], 'partial')
+        verified = self.assert_verify_warning(result['name'])
+        self.assertTrue(any(row.get('path') == 'saves/saves-linux.tar.gz' for row in verified['unknown']))
+        self.assertEqual([row['id'] for row in verified['parts']], ['saves:1234'])
+        self.reset()
+        restored = backup.restore(result['name'], ['saves:linux'], confirmed=True)
+        self.assertEqual(restored['restored'], [])
+        self.assertFalse((self.home / '.config/unity3d').exists())
+        (path.parent / 'saves/saves-linux.tar.gz').unlink()
+        self.assert_verify_warning(result['name'])
+
+    @unittest.skipUnless(os.name == 'posix', 'Requires symlinks')
+    def test_candidate_unlisted_archives_and_links_are_not_read(self):
+        result = backup.backup(kinds=['saves'])
+        folder = Path(result['path'])
+        outside = Path(self.tmp.name) / 'outside'
+        extra = write(outside, 'org.other.tar.gz', b'not an archive')
+        (folder / 'android').symlink_to(outside, target_is_directory=True)
+        (folder / 'saves/saves-99.tar.gz').symlink_to(extra)
+        write(folder, 'saves/saves-88.tar.gz', b'not an archive')
+        listed = folder / 'saves/saves-linux.tar.gz'
+        moved = outside / listed.name
+        listed.rename(moved)
+        listed.symlink_to(moved)
+        with patch.object(backup, '_sha256', wraps=backup._sha256) as digest:
+            verified = backup.verify(result['name'])
+        self.assertEqual([call.args[0].name for call in digest.call_args_list], ['saves-1234.tar.gz'])
+        self.assertEqual(verified['coverage'], 'partial')
+        self.assertEqual(verified['intact'], 1)
+        self.assertNotIn('org.other', json.dumps(verified))
+        self.assertIn('saves-88.tar.gz', json.dumps(verified['unknown']))
+
+    def test_candidate_long_proton_id_is_reported_not_normalized(self):
+        write(self.home, USER % '03000000001' + '/Documents/state', b'unhandled')
+        result = backup.backup(kinds=['saves'])
+        self.assertEqual(result['coverage'], 'partial')
+        self.assertEqual(len(result['saved']), 2)
+        verified = self.assert_verify_warning(result['name'])
+        self.assertIn('03000000001', json.dumps(verified['unknown']))
+        self.assertEqual(backup.list_backups()['backups'][0]['unknown'], verified['unknown'])
+        self.assertFalse(list(self.store.rglob('*3000000001*')))
+
+    def test_candidate_missing_at_staging_does_not_get_a_saved_row(self):
+        def remove_archive(stage, percent):
+            if stage == 'Writing the manifest':
+                next(self.store.rglob('saves-linux.tar.gz')).unlink()
+
+        result = backup.backup(remove_archive, ['saves'])
+        self.assertEqual(result['coverage'], 'partial')
+        self.assertEqual([row['id'] for row in result['saved']], ['saves:1234'])
+        self.assert_verify_warning(result['name'])
 
     def test_android_archive_name_boundary_preserves_unrelated_saves(self):
         limit = 'org.' + 'a' * 196

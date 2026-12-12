@@ -16,9 +16,11 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zlib
 
@@ -65,8 +67,8 @@ def backup_path(name):
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise BackupError('not a backup name')
     root = backup_root().resolve()
-    path = (root / name).resolve()
-    if path.parent != root:
+    path = root / name
+    if path.is_symlink() or path.resolve().parent != root:
         raise BackupError('not a backup name')
     return path
 
@@ -180,27 +182,62 @@ def _link_omission(part_id, label, count):
             'reason': '%d symbolic link%s not copied' % (count, '' if count == 1 else 's')}
 
 
-def _discovery_issues(plan, kinds):
-    return [issue for issue in plan.get('unknown', []) if issue['id'].partition(':')[0] in kinds]
+def _selected_parts(plan, kinds):
+    unknown = [issue for issue in plan.get('unknown', []) if issue['id'].partition(':')[0] in kinds]
+    parts = {}
+    raw = plan.get('parts')
+    if not isinstance(raw, list):
+        raise BackupError('Could not read the backup scan. Try again')
+    for part in raw:
+        kind = part.get('kind') if isinstance(part, dict) else None
+        if kind not in DEFAULT_KINDS:
+            unknown.append({'label': 'Backup scan', 'reason': 'Unrecognized item. Check the headset and try again'})
+            continue
+        if kind not in kinds:
+            continue
+        part_id = part.get('id')
+        if not isinstance(part_id, str) or not PART.fullmatch(part_id) or not part_id.startswith(kind + ':'):
+            numeric = isinstance(part_id, str) and re.fullmatch(r'saves:[0-9]+', part_id)
+            unknown.append({'id': part_id if numeric else kind, 'label': part_id if numeric else KIND_LABELS[kind],
+                            'reason': 'Unsupported backup ID. Copy these files separately before resetting'})
+        elif part_id in parts:
+            unknown.append({'id': part_id, 'label': part_id, 'reason': 'Duplicate item in backup scan. Check the originals'})
+        else:
+            parts[part_id] = part
+    return list(parts.values()), unknown
 
 
 def preview(kinds=DEFAULT_KINDS):
     """Estimate only: a backup scans the selected categories again at copy time."""
     plan = remote_json('plan')
-    parts = [part for part in plan.get('parts', []) if part['kind'] in kinds]
+    parts, unknown = _selected_parts(plan, kinds)
     for part in parts:
         part.pop('inventory', None)
-    apps, error = _android_apps() if 'android' in kinds else ([], None)
+    apps, error = _android_apps(unknown) if 'android' in kinds else ([], None)
     return {'build': plan.get('build'), 'version': plan.get('version'), 'parts': parts,
-            'estimate': True, 'unknown': _discovery_issues(plan, kinds),
+            'estimate': True, 'unknown': unknown,
             'android': apps, 'android_error': error, 'excluded': plan.get('excluded', []), 'folder': str(backup_root())}
 
 
-def _android_apps():
+def _android_apps(unknown=None):
     """(installed Android apps, None) or ([], why they couldn't be listed)."""
     try:
-        return [{'package': a['package'], 'label': a.get('label') or a['package'],
-                 'running': bool(a.get('running'))} for a in android.list_apps()], None
+        issues, apps = [], {}
+        for app in android.list_apps(issues=issues):
+            package = app['package']
+            if package in apps:
+                issues.append({'folder': package, 'reason': 'Duplicate Android identity. Check the installation'})
+                if apps[package] and apps[package]['instance'] != app.get('instance'):
+                    apps[package] = None
+                continue
+            apps[package] = {'package': package, 'label': app.get('label') or package,
+                             'instance': app.get('instance'), 'running': bool(app.get('running'))}
+        if unknown is not None:
+            for issue in issues:
+                folder = issue['folder']
+                unknown.append({'id': 'android:' + folder if folder else 'android',
+                                'label': folder or 'Android app folder', 'reason': issue['reason']})
+        return [app for app in apps.values() if app], None
     except android.FrameError as error:
         return [], str(error)
 
@@ -211,12 +248,11 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
         raise BackupError('choose something to back up')
     report('Reading what is on the headset', 1)
     plan = remote_json('plan')
-    raw_parts = plan.get('parts')
-    parts = [p for p in (raw_parts if isinstance(raw_parts, list) else [])
-             if isinstance(p, dict) and p.get('kind') in kinds and p.get('kind') in DEFAULT_KINDS
-             and PART.fullmatch(str(p.get('id'))) and p['id'].startswith(p['kind'] + ':')]
-    unknown = _discovery_issues(plan, kinds)
-    apps, error = _android_apps() if 'android' in kinds else ([], None)
+    parts, unknown = _selected_parts(plan, kinds)
+    apps, error = _android_apps(unknown) if 'android' in kinds else ([], None)
+    candidates = {part['id'] for part in parts} | {'android:' + app['package'] for app in apps}
+    candidates.update(issue['id'] for issue in unknown if 'id' in issue)
+    found = {key.partition(':')[0] for key in candidates}
     root = backup_root()
     root.mkdir(parents=True, exist_ok=True)
     name = time.strftime('%Y-%m-%d-%H%M%S')
@@ -232,10 +268,10 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
     entries, skipped = [], []
     if error:
         unknown.append({'id': 'android', 'label': 'Android apps', 'reason': error})
-    elif 'android' in kinds and not apps:
+    elif 'android' in kinds and 'android' not in found:
         unknown.append({'id': 'android', 'label': 'Android apps', 'reason': 'No apps found. Check the headset and retry'})
     for kind in DEFAULT_KINDS:
-        if kind in kinds and not any(part['kind'] == kind for part in parts):
+        if kind in kinds and kind not in found:
             unknown.append({'id': kind, 'label': KIND_LABELS[kind],
                             'reason': 'No files found in supported folders. Check where your files are saved'})
     total = len(parts) + len(apps) or 1
@@ -255,7 +291,7 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
             dest = staging / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                with open(str(dest), 'wb') as dst:
+                with open(str(dest), 'xb') as dst:
                     _remote_run('pack', part['id'], dst=dst)
                 files = inspect_archive(dest)
             except BackupError as failure:
@@ -299,15 +335,17 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
             dest = staging / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                result = android.backup_data(app['package'], dest)
-                count = _android_file_count(dest)
-                if not count:
-                    raise BackupError('No private files found. Check the app and retry')
+                with tempfile.TemporaryDirectory(dir=staging) as attempt:
+                    temporary = Path(attempt) / dest.name
+                    result = android.backup_data(app['package'], temporary)
+                    if result.get('package') != app['package'] or (
+                            app['instance'] is not None and result.get('instance') != app['instance']):
+                        raise BackupError('App identity changed during the copy. Check the installation and retry')
+                    count = _android_file_count(temporary)
+                    if not count:
+                        raise BackupError('No private files found. Check the app and retry')
+                    frame_android_data._publish_exclusive(temporary, dest)
             except (android.FrameError, OSError, EOFError, tarfile.TarError, zlib.error) as error:
-                try:
-                    dest.unlink()
-                except OSError:
-                    pass
                 skipped.append({'id': part_id, 'label': app['label'], 'reason': str(error)})
                 continue
             if result.get('skipped_links'):
@@ -317,11 +355,15 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
                             'sha256': result['sha256'], 'archive_bytes': dest.stat().st_size,
                             'files': count, 'bytes': result.get('bytes')})
         report('Writing the manifest', 95)
+        present, issues = _archive_inventory(staging, entries)
+        unknown.extend(issues)
+        entries = [entry for entry in entries if entry['archive'] in present]
         manifest = {'format': FORMAT, 'app': 'Frame Control', 'name': name,
                     'created': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
                     'headset': {'name': headset or android.FRAME, 'build': plan.get('build'),
                                 'version': plan.get('version')},
-                    'requested': kinds, 'parts': entries, 'skipped': skipped, 'unknown': unknown,
+                    'requested': kinds, 'candidates': sorted(candidates), 'parts': entries,
+                    'skipped': skipped, 'unknown': unknown,
                     'excluded': plan.get('excluded', [])}
         (staging / 'manifest.json').write_text(json.dumps(manifest, indent=1), encoding='utf-8')
         if _load_manifest(staging) != manifest:
@@ -357,7 +399,10 @@ def read_manifest(name):
 
 def _load_manifest(path):
     try:
-        manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+        source = path / 'manifest.json'
+        if not stat.S_ISREG(source.lstat().st_mode):
+            raise BackupError('that backup has no regular manifest file')
+        manifest = json.loads(source.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         raise BackupError('that backup has no readable manifest')
     fmt = manifest.get('format') if isinstance(manifest, dict) else None
@@ -374,7 +419,42 @@ def _load_manifest(path):
     return manifest
 
 
-def _receipt(manifest, android_facts=None):
+def _archive_inventory(path, parts):
+    """Match only direct regular files; never open an unlisted archive or follow a link."""
+    expected = {part['archive']: part['id'] for part in parts}
+    present, issues = set(), []
+    for kind in KINDS:
+        folder = path / kind
+        try:
+            if not stat.S_ISDIR(folder.lstat().st_mode):
+                issues.append({'id': kind, 'label': KIND_LABELS[kind], 'reason': 'Unsafe archive folder. Check another copy'})
+                continue
+            children = sorted(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        except OSError:
+            issues.append({'id': kind, 'label': KIND_LABELS[kind], 'reason': 'Could not inspect the backup folder. Check access'})
+            continue
+        for child in children:
+            rel = kind + '/' + child.name
+            if not ARCHIVE.fullmatch(rel):
+                continue
+            if rel not in expected:
+                issues.append({'id': kind, 'label': KIND_LABELS[kind], 'path': rel,
+                               'reason': 'Archive not listed in the receipt. Not restored. Check another copy'})
+                continue
+            try:
+                if stat.S_ISREG(child.lstat().st_mode):
+                    present.add(rel)
+            except OSError:
+                continue
+    for rel in sorted(expected.keys() - present):
+        issues.append({'id': expected[rel], 'label': expected[rel], 'path': rel,
+                       'reason': 'Archive missing, unreadable or linked. Check another copy'})
+    return present, issues
+
+
+def _receipt(manifest, android_facts=None, archive_issues=()):
     saved, skipped, unknown = [], [], []
     android_facts = android_facts or {}
     recorded_links = {}
@@ -397,8 +477,9 @@ def _receipt(manifest, android_facts=None):
     if legacy:
         unknown.append({'label': 'Coverage', 'reason': 'No full receipt. Check the files you need or make a new copy'})
     else:
-        accounted = {part['kind'] for part in manifest['parts']}
-        accounted.update(row['id'].partition(':')[0] for row in skipped + unknown if isinstance(row.get('id'), str))
+        ids = {part['id'] for part in manifest['parts']}
+        ids.update(row['id'] for row in skipped + unknown if isinstance(row.get('id'), str))
+        accounted = {part_id.partition(':')[0] for part_id in ids}
         for kind in KINDS:
             if kind in requested and kind not in accounted:
                 unknown.append({'id': kind, 'label': KIND_LABELS[kind],
@@ -406,6 +487,9 @@ def _receipt(manifest, android_facts=None):
             elif kind in accounted and kind not in requested:
                 unknown.append({'id': kind, 'label': KIND_LABELS[kind],
                                 'reason': 'Not in the recorded selection. Check the files before restoring'})
+        if 'candidates' in manifest:
+            unknown.extend(_candidate_issues(manifest, ids, archive_issues))
+    unknown.extend(archive_issues)
     for part in manifest['parts']:
         files = part.get('files')
         count = len(files) if isinstance(files, list) else files
@@ -431,16 +515,33 @@ def _receipt(manifest, android_facts=None):
     return {'coverage': coverage, 'saved': saved, 'skipped': skipped, 'unknown': unknown}
 
 
+def _candidate_issues(manifest, accounted, archive_issues):
+    candidates = manifest['candidates']
+    if (not isinstance(candidates, list) or not all(isinstance(key, str) for key in candidates)
+            or len(set(candidates)) != len(candidates)):
+        yield {'label': 'Receipt', 'reason': 'Invalid copy-time inventory. Check another copy'}
+        return
+    expected = set(candidates)
+    flagged = {issue.get('path') for issue in archive_issues}
+    for missing in sorted(expected - accounted):
+        if PART.fullmatch(missing) and archive_name(missing) in flagged:
+            continue
+        yield {'id': missing, 'label': missing, 'reason': 'Item missing from the receipt. Check another copy or back up again'}
+    if any(part['id'] not in expected for part in manifest['parts']):
+        yield {'label': 'Receipt', 'reason': 'Archive outside the copy-time inventory. Check another copy'}
+
+
 def list_backups():
     root = backup_root()
     out = []
     try:
-        names = sorted((p.name for p in root.iterdir() if NAME.fullmatch(p.name) and p.is_dir()), reverse=True)
+        names = sorted((p.name for p in root.iterdir()
+                        if NAME.fullmatch(p.name) and not p.is_symlink() and p.is_dir()), reverse=True)
     except OSError:
         names = []
     for name in names:
         try:
-            _, m = read_manifest(name)
+            path, m = read_manifest(name)
         except BackupError as error:
             out.append({'name': name, 'error': str(error)})
             continue
@@ -449,16 +550,15 @@ def list_backups():
             v for p in m['parts'] for v in (p.get('archive_bytes'),)
             if isinstance(v, int) and not isinstance(v, bool) and v > 0
         )
+        _, issues = _archive_inventory(path, m['parts'])
         out.append({'name': name, 'created': m.get('created'), 'build': headset.get('build'),
                     'headset': headset.get('name'), 'parts': len(m['parts']),
-                    'bytes': total_bytes, **_receipt(m)})
+                    'bytes': total_bytes, **_receipt(m, archive_issues=issues)})
     return {'backups': out, 'folder': str(root)}
 
 
 def _integrity(path, part):
     archive = path / part['archive']
-    if not archive.is_file():
-        return 'missing', None
     if not part.get('sha256'):
         return 'unknown', None
     try:
@@ -467,7 +567,7 @@ def _integrity(path, part):
         if part['kind'] == 'android':
             package = part['id'].split(':', 1)[1]
             instance = part.get('instance')
-            if type(instance) is not int:
+            if type(instance) is not int or part.get('package', package) != package:
                 return 'unknown', None
             inspected = frame_android_data._inspect(archive, {'package': package, 'instance': instance})
             count = _android_file_count(archive)
@@ -482,13 +582,14 @@ def _integrity(path, part):
 
 def _verified_copy(path, manifest):
     parts, android_facts = [], {}
+    present, issues = _archive_inventory(path, manifest['parts'])
     for part in manifest['parts']:
-        status, facts = _integrity(path, part)
+        status, facts = _integrity(path, part) if part['archive'] in present else ('missing', None)
         if facts is not None:
             android_facts[part['id']] = facts
         parts.append({'id': part['id'], 'kind': part['kind'], 'label': part.get('label') or part['id'],
                       'bytes': part.get('bytes'), 'status': status, 'reason': REASONS.get(status)})
-    receipt = _receipt(manifest, android_facts)
+    receipt = _receipt(manifest, android_facts, issues)
     intact = sum(part['status'] == 'intact' for part in parts)
     if intact != len(parts) and receipt['coverage'] == 'saved':
         receipt['coverage'] = 'partial'
@@ -531,11 +632,15 @@ def restore_plan(name):
                 plan['reason'] = android_error
         else:
             installed = {a['package']: a for a in apps}
+            instances = {part['id']: part.get('instance') for part in manifest['parts']}
             for plan in android_parts:
                 app = installed.get(plan['id'].split(':', 1)[1])
                 plan['status'] = 'not_installed' if not app else 'running' if app.get('running') else 'ok'
                 if plan['status'] == 'not_installed':
                     plan['reason'] = 'Install the app first, then restore its data'
+                elif app['instance'] is not None and app['instance'] != instances[plan['id']]:
+                    plan['status'] = 'refused'
+                    plan['reason'] = 'The installed app instance does not match this backup'
                 elif plan['status'] == 'ok':
                     plan['replace'] = 1  # the app's whole private data folder, kept beside it
     for plan in plans.values():
@@ -569,6 +674,8 @@ def restore(name, ids, confirmed=False, report=lambda stage, percent=None: None)
         report('Restoring ' + label, 5 + 90 * i / len(ids))
         archive = path / part['archive']
         try:
+            if not stat.S_ISDIR(archive.parent.lstat().st_mode) or not stat.S_ISREG(archive.lstat().st_mode):
+                raise BackupError('Unsafe archive path. Check another copy')
             if part['kind'] == 'android':
                 result = android.restore_data(part_id.split(':', 1)[1], str(archive))
             else:

@@ -1433,24 +1433,60 @@ def running_instances(strict=False):
     return found
 
 
-def list_apps():
-    out = ssh(f'for f in {APPS_DIR}/*/meta.json; do [ -f "$f" ] && cat "$f" && echo; echo "@@"; done 2>/dev/null || true')
+def list_apps(issues=None):
+    """List canonical installs, optionally recording folders we could not identify."""
+    out = ssh('python3 - ' + shlex.quote(APPS_DIR), input="""
+import json, stat, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+records = []
+try:
+    for directory in (root.parent, root):
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            sys.exit('Cannot safely list Android app folders')
+    folders = sorted(root.iterdir())
+except FileNotFoundError:
+    folders = []
+for folder in folders:
+    text = None
+    try:
+        mode = folder.lstat().st_mode
+        if stat.S_ISREG(mode):
+            continue
+        meta = folder / 'meta.json'
+        if stat.S_ISDIR(mode) and stat.S_ISREG(meta.lstat().st_mode):
+            text = meta.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        pass
+    records.append((folder.name, text))
+print(json.dumps(records))
+""")
+    try:
+        records = json.loads(out)
+    except (ValueError, RecursionError):
+        raise FrameError('Could not read the Android app list. Check the connection and retry') from None
+    if not isinstance(records, list) or not all(isinstance(row, list) and len(row) == 2 and
+                                                isinstance(row[0], str) for row in records):
+        raise FrameError('Incomplete Android app list. Check the connection and retry')
     running = running_instances()
     apps = []
-    for chunk in out.split('@@'):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
+    for folder, text in records:
         try:
-            m = _clean_meta(json.loads(chunk))
-        except ValueError:
+            m = _clean_meta(json.loads(text)) if isinstance(text, str) else None
+        except (ValueError, OverflowError, RecursionError):
+            m = None
+        if not m or m['package'] != folder:
+            if issues is not None:
+                reason = ('App metadata does not match its folder. Check for duplicate installs' if m else
+                          'Missing, unreadable or invalid app metadata. Check the installation and retry')
+                issues.append({'folder': folder if _valid_pkg(folder) else None, 'reason': reason})
             continue
-        if m:
-            m['running'] = f"lepton-steamlaunch-{m['instance']}" in running
-            m['art_missing'] = art_missing(m)
-            raw_custom = m.get('custom_artwork')
-            m['custom_artwork'] = [s for s in raw_custom if isinstance(s, str) and s in frame_artwork.SLOTS] if isinstance(raw_custom, list) else []
-            apps.append(m)
+        m['running'] = f"lepton-steamlaunch-{m['instance']}" in running
+        m['art_missing'] = art_missing(m)
+        raw_custom = m.get('custom_artwork')
+        m['custom_artwork'] = [s for s in raw_custom if isinstance(s, str) and s in frame_artwork.SLOTS] if isinstance(raw_custom, list) else []
+        apps.append(m)
     return sorted(apps, key=lambda m: m['label'].lower())
 
 
