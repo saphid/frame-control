@@ -17,8 +17,6 @@ from bug_intake import Queue, REPO
 
 REQUIRED = {'repository', 'checkout', 'database', 'lock', 'webhook_url', 'key_file'}
 FALLBACK = {'fallback_webhook_url', 'fallback_key_file'}
-# A primary worker runs `inspect` first, within a minute or two. No inspect after this long
-# means the primary model never started (quota, 429, provider error), so the fallback wakes.
 FALLBACK_AFTER = 600
 
 
@@ -111,8 +109,8 @@ def send(url, body, key):
 def dispatch(queue, url, key, now=None, sender=send, fallback=None):
     """Wake the primary webhook for a new job, or the fallback for a primary that never started.
 
-    `fallback` is an optional (url, key) pair for the second T3 webhook task, which runs the
-    fallback model. Without it, behaviour is unchanged: one delivery per lease, never replayed.
+    `fallback` is an optional (url, key) pair for a second signed task on the same model.
+    Without it, there is one delivery per lease, never replayed.
     """
     now = int(time.time()) if now is None else now
 

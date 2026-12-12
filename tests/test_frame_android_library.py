@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
+import select
 import signal
 import struct
 import subprocess
@@ -690,14 +692,132 @@ class InstallTests(unittest.TestCase):
                 patch.object(android, 'ssh') as ssh:
             android.remove('org.test.vr', keep_data=True)
             api.assert_called_once_with('remove', '3346865537')
-            ssh.assert_called_once_with('flock -x Applications/Android/org.test.vr rm -rf Applications/Android/org.test.vr')
+            ssh.assert_called_once()
+            self.assertNotIn(android.COMPAT, ssh.call_args.args[0])
+            self.assertNotIn(android.SHADERS, ssh.call_args.args[0])
             api.side_effect = android.FrameError('SharedJSContext not found: is the Steam client running?')
             ssh.reset_mock()
             result = android.remove('org.test.vr')
-            ssh.assert_called_once_with('flock -x Applications/Android/org.test.vr rm -rf Applications/Android/org.test.vr '
-                                        '.local/share/Steam/steamapps/compatdata/2800000001 '
-                                        '.local/share/Steam/steamapps/shadercache/2800000001')
+            ssh.assert_called_once()
             self.assertIn('Steam client running', result['library_warnings'][0])
+
+    def removal_command(self, keep_data=False):
+        with patch.object(android, '_meta_or_fail', return_value=dict(self.existing)), \
+                patch.object(android, 'stop'), patch.object(android, 'shortcut_tool', return_value='{}'), \
+                patch.object(android, 'ssh') as ssh:
+            android.remove(self.existing['package'], keep_data=keep_data)
+        ssh.assert_called_once()
+        return ssh.call_args.args[0]
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Uses Linux directory locks')
+    def test_remove_excludes_backup_and_restore_and_rejects_stale_or_failed_locks(self):
+        guard = runpy.run_path(str(ROOT / 'frame/android/app-data.py'))['installation_guard']
+        package, instance = self.existing['package'], self.existing['instance']
+        for case in ('backup', 'restore', 'keep', 'failed', 'missing', 'replaced'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+                home = Path(tmp)
+                app = home / android.APPS_DIR / package
+                other = app.parent / 'org.other.app'
+                compat = home / android.COMPAT / str(instance)
+                shaders = home / android.SHADERS / str(instance)
+                internal = compat / 'internal'
+                peers = (other, compat.with_name('42'), shaders.with_name('42'))
+                for directory in (*peers, internal / package, shaders):
+                    directory.mkdir(parents=True)
+                    (directory / 'bytes').write_bytes(b'preserve')
+                if case != 'missing':
+                    app.mkdir()
+                    (app / 'instance.id').write_text(str(instance))
+                    (app / 'meta.json').write_text(json.dumps(self.existing))
+                tools = home / 'bin'
+                tools.mkdir()
+                for name, script in {
+                    'flock': 'echo locking\n' + ('exit 71' if case == 'failed' else 'exec /usr/bin/flock "$@"'),
+                    'podman': 'touch unexpected-fallback; exit 72',
+                    'rm': ('touch attempted\nexec 8< Applications/Android/org.test.vr\n'
+                           '/usr/bin/flock -n -s -E 73 8\n[ "$?" = 73 ] || exit 126\nexec /bin/rm "$@"'),
+                }.items():
+                    (tools / name).write_text('#!/bin/sh\n' + script + '\n')
+                    (tools / name).chmod(0o755)
+                env = dict(os.environ, PATH=f'{tools}:/usr/bin:/bin')
+                args = ['sh', '-c', self.removal_command(case == 'keep')]
+                if case in ('failed', 'missing'):
+                    result = subprocess.run(args, cwd=home, env=env, capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(app.exists(), case != 'missing')
+                else:
+                    with guard(internal, package, instance, copying=case == 'backup'):
+                        child = subprocess.Popen(args, cwd=home, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        try:
+                            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                            self.assertEqual(child.stdout.readline(), b'locking\n')
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                child.wait(timeout=0.15)
+                            self.assertFalse((home / 'attempted').exists())
+                            if case == 'replaced':
+                                app.rename(home / 'old')
+                                app.mkdir()
+                                (app / 'new').write_bytes(b'new install')
+                        except BaseException:
+                            child.kill()
+                            child.communicate()
+                            raise
+                    _, stderr = child.communicate(timeout=10)
+                    self.assertEqual(child.returncode == 0, case != 'replaced', stderr)
+                    if case == 'replaced':
+                        self.assertEqual((app / 'new').read_bytes(), b'new install')
+                    else:
+                        self.assertFalse(app.exists())
+                if case in ('failed', 'missing', 'replaced'):
+                    self.assertFalse((home / 'attempted').exists())
+                if case in ('backup', 'restore'):
+                    self.assertFalse(compat.exists() or shaders.exists())
+                else:
+                    for directory in (internal / package, shaders):
+                        self.assertEqual((directory / 'bytes').read_bytes(), b'preserve')
+                self.assertFalse((home / 'unexpected-fallback').exists())
+                for directory in peers:
+                    self.assertEqual((directory / 'bytes').read_bytes(), b'preserve')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Uses Linux directory locks and overlay permissions')
+    def test_remove_clears_a_non_empty_overlay_work_dir(self):
+        # Reported: "rm: cannot remove '.local/share/Steam/steamapps/compatdata/<id>/baked/data_workdir/work':
+        # Permission denied". overlayfs leaves work/ mode 000; once it isn't empty plain rm can't read it.
+        command = self.removal_command()
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            work = home / '.local/share/Steam/steamapps/compatdata/2800000001/baked/data_workdir/work'
+            (work / 'work').mkdir(parents=True)
+            (home / 'Applications/Android/org.test.vr').mkdir(parents=True)
+            (home / '.local/share/Steam/steamapps/shadercache/2800000001').mkdir(parents=True)
+            work.chmod(0)
+            bin_dir = home / 'bin'
+            bin_dir.mkdir()
+            # Stands in for podman unshare: root in the user's namespace reads mode-000 dirs.
+            compat = '.local/share/Steam/steamapps/compatdata/2800000001'
+            (bin_dir / 'podman').write_text('#!/bin/sh\n'
+                                           f'[ "$*" = "unshare rm -rf {compat}" ] || exit 125\n'
+                                           'exec 8< Applications/Android/org.test.vr\nflock -n -s -E 73 8\n'
+                                           '[ "$?" = 73 ] || exit 126\n'
+                                           'touch locked-fallback\n'
+                                           'chmod -R u+rwx "$4" && exec /bin/rm -rf "$4"\n')
+            (bin_dir / 'podman').chmod(0o755)
+            env = {**os.environ, 'HOME': str(home), 'PATH': f"{bin_dir}:/usr/bin:/bin"}
+            try:
+                plain = subprocess.run(['rm', '-rf', compat], cwd=home, env=env,
+                                       capture_output=True, text=True, timeout=10)
+                if os.geteuid():  # root reads mode-000 dirs anyway
+                    self.assertNotEqual(plain.returncode, 0)  # the reported failure, without the fallback
+                    self.assertIn('data_workdir/work', plain.stderr)
+                result = subprocess.run(['sh', '-c', command], cwd=home, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((home / 'locked-fallback').exists(), bool(os.geteuid()))
+                self.assertFalse((home / '.local/share/Steam/steamapps/compatdata/2800000001').exists())
+                self.assertFalse((home / 'Applications/Android/org.test.vr').exists())
+                self.assertFalse((home / '.local/share/Steam/steamapps/shadercache/2800000001').exists())
+            finally:
+                subprocess.run(['chmod', '-R', 'u+rwx', str(home)], capture_output=True)
 
     def test_remove_waits_for_refresh_and_is_never_undone(self):
         import threading

@@ -1545,9 +1545,16 @@ def _remove(pkg, keep_data):
             m['library_warnings'] = list(warnings) if isinstance(warnings, list) else []
         except (FrameError, ValueError, AttributeError) as e:
             m['library_warnings'] = [f'Steam shortcut not removed: {e}']
-    iid = int(m['instance'])
-    extra = '' if keep_data else f' {COMPAT}/{iid} {SHADERS}/{iid}'
-    ssh(f'flock -x {APPS_DIR}/{pkg} rm -rf {APPS_DIR}/{pkg}{extra}')
+    directory = f'{APPS_DIR}/{pkg}'
+    still_locked = f'test {directory} -ef /proc/self/fd/9'
+    commands = ['set -e', f'test -d {directory}', f'exec 9< {directory}', 'flock -x 9']
+    if not keep_data:
+        iid = int(m['instance'])
+        for path in (f'{COMPAT}/{iid}', f'{SHADERS}/{iid}'):
+            commands.append(still_locked)
+            commands.append(f'rm -rf {path} 2>/dev/null || {{ {still_locked}; podman unshare rm -rf {path}; }}')
+    commands.extend([still_locked, f'rm -rf {directory}'])
+    ssh('; '.join(commands))
     return m
 
 

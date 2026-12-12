@@ -338,6 +338,8 @@ UNREACHABLE = [
      "answering at its address. Check the new key on the Devices tab before trusting it."),
     (re.compile(r"kex_exchange_identification|Connection closed by .* port \d+|Connection reset by .* port \d+|"
                 r"Connection to \S+ closed by remote host|client_loop: send disconnect:|"
+                r"ssh_dispatch_run_fatal: Connection to \S+ port \d+: |"
+                r"Received disconnect from \S+ port \d+:11: |"  # 11: by application, not an auth refusal
                 r"close - IO is still pending on closed socket"),
      "The connection to the Frame dropped. Try again."),
 ]
@@ -752,7 +754,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False):
             return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, retry=retry)
         stderr = (r.stderr if text else (r.stderr or b"").decode(errors="replace")) or ""
         stdout = (r.stdout if text else (r.stdout or b"").decode(errors="replace")) or ""
-        if r.returncode == 255 and link and route is None and (
+        if fh.ssh_failed_exit(r.returncode) and link and route is None and (
                 _get("unreachable")(err) or fh.ssh_link_failed(r.returncode, _get("strip_ansi")(stderr), stdout)):
             link.lost(err, route_gen)  # ssh itself failed: the connector reconnects
         raise _get("openssh_failure")("ssh", r, text)
