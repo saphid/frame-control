@@ -57,7 +57,7 @@ print(json.dumps({'arch':platform.machine(),'variant':release.get('VARIANT_ID'),
 
 
 APPLY = r'''
-import hashlib, io, json, os, pathlib, platform, shutil, subprocess, sys, tarfile, time
+import hashlib, io, json, os, pathlib, platform, re, shutil, subprocess, sys, tarfile, time
 action, token, digest = sys.argv[1:]
 home = pathlib.Path.home()
 base = home / '.local/share/frame-control/headset'
@@ -80,9 +80,54 @@ def managed():
         data = json.loads(receipt.read_text(encoding='utf-8', errors='replace'))
         return unit.is_file() and isinstance(data, dict) and data.get('managedBy') == 'Frame Control'
     except (OSError, ValueError): return False
+def stopped_reason():
+    """Return only fixed guidance for a confirmed stop, never journal text in a job diagnostic."""
+    def out(*args, expected=0):
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, encoding='utf-8',
+                                    errors='replace', timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return result.stdout.removesuffix('\n') if result.returncode == expected else None
+    def is_stopped():
+        return out('systemctl','--user','is-active',unit.name,expected=3) in ('failed','inactive')
+    if not is_stopped(): return None
+    stopped = 'the user service stopped. Check the headset panel service log and try again.'
+    lookup = ('systemctl','--user','show','-p','InvocationID','--value',unit.name)
+    invocation = out(*lookup)
+    if not re.fullmatch('[0-9a-f]{32}', invocation or '') or invocation == '0' * 32:
+        return stopped if is_stopped() else None
+    message = out('journalctl','--user','--no-pager','-o','cat','-n','2',
+                  '_SYSTEMD_INVOCATION_ID='+invocation,'_TRANSPORT=stdout')
+    if not is_stopped() or out(*lookup) != invocation: return None
+    return {
+        "xprop failed: [Errno 2] No such file or directory: 'xprop'": 'xprop failed. Check that xprop is installed on the Frame.',
+        'xprop failed': 'xprop failed. Check that the Frame display session is running.',
+        'Chromium is needed on the Frame to show the headset panel': 'Chromium is needed on the Frame to show the headset panel.',
+        'The headset loopback server did not start': 'The headset loopback server did not start.',
+        'The Frame Control browser window did not appear': 'The Frame Control browser window did not appear.',
+        'SteamVR did not register the Frame Control panel': 'SteamVR did not register the Frame Control panel.',
+    }.get(message, stopped)
+def drop_stale_state():
+    """Before starting a stopped service: a state.json can only be left from a hard power-off (the
+    runtime removes its own on exit), and must not stand for the runtime about to start."""
+    try:
+        # 3: not running, 4: no such unit. Anything else (1: couldn't reach the user manager, a
+        # timeout) can't tell: keep it, it may belong to a running panel.
+        stopped = subprocess.run(['systemctl','--user','is-active','--quiet','frame-control-headset.service'],
+                                 timeout=10).returncode in (3, 4)
+    except (OSError, subprocess.TimeoutExpired):
+        stopped = False
+    if stopped: (base/'state.json').unlink(missing_ok=True)
 def show():
     deadline = time.monotonic() + 45
+    checked = 0
     while time.monotonic() < deadline:
+        if time.monotonic() - checked >= 1 and not (base/'state.json').is_file():
+            checked = time.monotonic()
+            reason = stopped_reason()
+            if reason and not (base/'state.json').is_file():
+                raise RuntimeError('The headset panel could not start: ' + reason)
         if (base/'state.json').is_file():
             try:
                 p = subprocess.run(['/opt/steamvr/bin/linuxarm64/vrcmd','--showdashboard',overlay],
@@ -110,6 +155,7 @@ try:
         print(json.dumps({'message':'Closed the Frame Control headset panel.'}))
     elif action == 'open':
         if not managed(): raise RuntimeError('Install the headset panel first')
+        drop_stale_state()
         systemd('start','frame-control-headset.service')
         print(json.dumps(show()))
     else:
@@ -145,6 +191,7 @@ try:
               'Restart=no\nKillMode=control-group\nTimeoutStopSec=45\n')
             receipt.write_text(json.dumps({'managedBy':'Frame Control','version':digest[:16]})+'\n')
             systemd('daemon-reload')
+            drop_stale_state()
             systemd('start','frame-control-headset.service')
             result = show()
         except Exception:
