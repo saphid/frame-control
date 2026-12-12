@@ -4,6 +4,12 @@ Frame Control checks for updates itself. The desktop app offers a new version
 only once it's GitHub's **latest release**, and drafts and pre-releases never
 count. So a build reaches people only when you publish it, after testing it.
 
+The release manager owns the cut, qualification review, publication,
+post-publish verification and any withdrawal. No separate per-release signoff
+is needed. Record the tag and commit at cut, the green attempts, audit, smoke,
+qualification and dry run before publishing, and the public audit and health
+verdict afterward. Stop on missing or conflicting evidence.
+
 ## Steps
 
 1. Bump `version` in `app/package.json`, commit, and push a tag:
@@ -18,8 +24,8 @@ count. So a build reaches people only when you publish it, after testing it.
    GitHub's SHA-256 digests of those uploaded bytes. Nobody is
    offered a draft. Editing a draft while installers are uploading can make
    GitHub temporarily show its tag as `untagged-…`. The workflow finds that
-   draft by its exact version title, restores the tag association and retries
-   the affected upload; it refuses ambiguous matches.
+   draft by its exact version title and restores the tag association before
+   upload; it refuses ambiguous matches.
    The Linux build runs `scripts/check-appimage-launch.py` before upload. It
    starts the built x86_64 AppImage on an isolated Xvfb display, checks that
    its bundled server answers, and checks that the server stops on exit. The
@@ -127,6 +133,33 @@ count. So a build reaches people only when you publish it, after testing it.
    scripts/publish-release.sh v0.4.0
    ```
 
+   Publishing (not the dry run) also requires the release qualifier's success
+   for these exact artifacts: the newest `frame-control/release-qualified`
+   status on the release commit must be `success` and name this draft's
+   release id and the SHA-256 of its current `SHA256SUMS` asset
+   (`scripts/verify-release-qualified.py`). `SHA256SUMS` lists every
+   installer's digest, so installers rebuilt or replaced after qualification
+   are refused until the qualifier runs again (see below).
+
+   **Writer exclusion.** The draft, installer and checksum steps (including
+   retries) and the live publisher take the same [per-tag lease](#release-writer-recovery).
+   The publisher holds it from draft selection through the final asset read
+   and confirmed publishing `PATCH`. Matrix uploads wait for each other;
+   no writer cancels the publisher. Each retry checks for a unique, writable
+   draft after acquiring the lease. The dry run never takes a lease.
+
+   The publisher checks the exact tag, CI attempts, smoke result and newest
+   qualification under the lease before replacing `update.json`, then checks
+   them again after downloading and comparing the uploaded bytes. The final
+   draft must still contain the same ten installers and `SHA256SUMS`, plus
+   exactly the verified manifest, matching by name, asset ID, size and digest.
+   A failed check leaves the release in draft.
+
+   GitHub cannot make these reads and the publishing `PATCH` atomic. The
+   lease does not freeze CI, tags or statuses. A change after its last read
+   can go undetected. Avoid retries and forced qualification during publication;
+   exclude manual UI/API edits and old workflows that bypass the lease.
+
    The script checks that the tag is on GitHub, that exact-commit main CI
    (including e2e), native amd64/ARM64 Decky runtime and ownership/watchdog checks, signed Syncthing
    AMD64/ARM64 base and browser HTTP, plus AMD64 production-parent HTTP
@@ -146,7 +179,7 @@ count. So a build reaches people only when you publish it, after testing it.
    it latest. It
    refuses an already published release before replacing its live update
    manifest; use a new tested release for changes after publication. It
-   uses only the REST API: `gh release view` can't find a draft whose
+   uses the REST API for release operations: `gh release view` can't find a draft whose
    `tag_name` still reads `untagged-…`, and GraphQL is often rate-limited.
    Such a draft is found by its exact title (`Frame Control 0.4.0`, or that
    followed by `: subtitle`) and tied to the tag when it's published. The release page in `update.json` is always
@@ -166,6 +199,25 @@ To pull a bad release, withdraw it with `scripts/withdraw-release.py`; see
 published release back into a draft: that breaks its download links, including
 the ones the app's rollback uses. Copies that already updated stay on it until
 their users roll back; see [Rolling back](#rolling-back).
+
+## Release writer recovery
+
+`scripts/release-writer.sh` creates `refs/heads/release-writer/<tag>` only
+if absent, with a unique owner commit. Normal cleanup deletes only that exact
+owner. An interrupted job or uncertain write can leave the lease in place.
+Never expire or steal it. Inspect the owner commit and job or local publisher
+logs. Confirm the writer and its children have stopped, all requests have
+settled, and reconcile the release by ID, draft state and asset digests. If
+uncertain, stop. Only then remove the observed owner with a conditional Git
+deletion (`--force-with-lease="$ref:$owner"` and refspec `:$ref`, using the
+full ref and inspected commit SHA on the release repository). If it changed,
+stop. For a draft, rerun the necessary checks and qualification before retrying.
+One leftover `update.json` does not invalidate qualification. The draft audit
+ignores its contents, even when rebuilding requires a fresh installer audit.
+The publisher replaces it; duplicate names or IDs and extra assets still fail.
+After a rebuild, require success for the current draft ID and new `SHA256SUMS`
+digest. If already published, verify the public release, including the live
+manifest, instead of retrying publication.
 
 ## Unattended qualification on lxso2
 
@@ -196,9 +248,31 @@ commit's own scripts, it:
 It posts the commit status `frame-control/release-qualified` on the tag commit:
 `success`, `failure` with the cause, or `pending` with what is needed, for
 example `headset unreachable over SSH (frame)`, `Steam signed out on headset`,
-`headset battery 14%; smoke needs 20%` or `waiting for CI: …`. A commit that
-already has `success` or `failure` is left alone; `--force` re-qualifies it. A
-`pending` status is re-posted only when its cause changes. Passing audit
+`headset battery 14%; smoke needs 20%` or `waiting for CI: …`. A success reads
+`qualified release <id> SHA256SUMS <sha-256> (headset smoke 13/13)`: the draft
+and the `SHA256SUMS` digest it qualified, which the publisher requires. A commit
+that already has `failure`, or a `success` that still names the draft's current
+id and `SHA256SUMS`, is left alone; `--force` re-qualifies it. A success for
+other artifacts, after a rebuild, is qualified again.
+
+The timer selects drafts only. For a published `--tag`, even an existing
+success must pass the **current qualifier's** public audit checks, including
+on older tags. It checks the release ID and tag, all twelve asset records,
+and the saved package checks, sizes and digests for the ten installers.
+It downloads `SHA256SUMS` and `update.json` by ID, verifies both files against
+GitHub and the report, and checks the installer list, version, page and first
+4,000 characters of release notes. A full qualification repeats this check
+after the dry run, before recording success. A draft report never suffices
+for a published release.
+
+An unchanged public release needs only those two small downloads to reuse
+success. This trusts GitHub's current installer sizes and digests, not a
+fresh download of the installers. A missing, stale or incomplete report
+triggers the tag's full audit; the current verifier must accept the result.
+`--force` reruns qualification, not an accepted installer audit or smoke.
+Use the standalone post-publication audit for fresh installer bytes.
+
+A `pending` status is re-posted only when its cause changes. Passing audit
 reports and smoke results are kept per commit in
 `~/.local/state/frame-control-qualifier/runs/<commit>/` and reused when the
 verifiers accept them again, so a later run never repeats a passed smoke. A stop
@@ -390,7 +464,7 @@ degraded, 12 bad, 1 error. Update-health signals stay `unknown` until a release
 that sends `update_health` has been updated to by enough people.
 
 **Nothing withdraws a release automatically.** A `bad` or `degraded` verdict
-goes to the maintainer, who decides. To withdraw:
+goes to the release manager, who decides. To withdraw:
 
 ```sh
 scripts/withdraw-release.py v0.4.68 --reason "installs fail on Windows"   # dry run: changes nothing

@@ -15,10 +15,11 @@ and battery preflight; this script only reads that outcome. Before the smoke it
 checks that `ssh frame` connects and reads the Steam connection log (read-only)
 to see whether Steam on the headset is signed in. It never signs in.
 
-Re-running is safe. A commit whose status is already success or failure is left
-alone (--force re-qualifies it). A pending status is re-posted only when its
-cause changes. A passing audit report and smoke result are kept per commit
-under the state folder and reused once the gate verifiers accept them again.
+Re-running is safe. A failure or a success for the current draft id and
+SHA256SUMS is left alone (--force re-qualifies it). Published tags also
+require a current manifest and checksum check. A pending status is
+re-posted only when its cause changes. A passing audit report and smoke result
+are kept per commit and reused once the gate verifiers accept them again.
 
 Usage:
   scripts/release-qualifier.py                 (newest qualifying draft; the timer)
@@ -37,6 +38,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -50,6 +52,9 @@ CONTEXT = "frame-control/release-qualified"
 SCRIPTS = Path(__file__).resolve().parent
 GATES = runpy.run_path(str(SCRIPTS / "verify-release-gates.py"))
 CHECKSUMS = runpy.run_path(str(SCRIPTS / "release-checksums.py"))
+# The publisher refuses unless the newest status names the draft and its
+# SHA256SUMS digest exactly as this module's describe() writes them.
+QUALIFIED = runpy.run_path(str(SCRIPTS / "verify-release-qualified.py"))
 # Path-filtered workflows that a version-only release commit never triggers;
 # docs/releasing.md runs them by hand with `gh workflow run X --ref main`.
 DISPATCHABLE = ("syncthing-candidate.yml", "syncthing-flatpak-package.yml",
@@ -269,7 +274,7 @@ def gh_json(path):
 
 def releases():
     lines = gh("api", "--paginate", f"repos/{REPO}/releases?per_page=100", "--jq", ".[]")
-    return [json.loads(line) for line in lines.splitlines() if line.strip()]
+    return [json.loads(line) for line in lines.split("\n") if line.strip()]
 
 
 def version_of(release):
@@ -512,23 +517,17 @@ class Qualifier:
         self.passed(sha, "installer audit")
         return saved
 
-    def audit_matches(self, path, tag, release, work):
-        try:
-            report = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return False
-        digests = {a.get("name"): (a.get("digest") or "")[7:] for a in release.get("assets", [])}
-        if (report.get("tag") != tag or report.get("releaseId") != release.get("id")
-                or report.get("draftAtAudit") is not release.get("draft")
-                or any(row.get("sha256") != digests.get(row.get("name")) for row in report.get("assets", []))):
-            return False
-        if not release.get("draft"):
-            return True   # the audit itself checked the published update.json
+    def audit_matches(self, path, tag, release, work=None):
+        if release.get("draft") is False:
+            verifier = [SCRIPTS / "verify-release-asset-audit.py", "--published"]
+        else:
+            verifier = [work / "scripts" / "verify-release-asset-audit.py"]
         release_file = path.with_name("release.json")
         release_file.write_text(json.dumps(release))
-        result = run([sys.executable, work / "scripts" / "verify-release-asset-audit.py",
-                      path, release_file, tag], timeout=60)
+        result = run([sys.executable, *verifier, path, release_file, tag], timeout=120, env=self.env())
         if result.returncode:
+            if "download failed for" in result.stderr:
+                raise GhError(tail(result.stderr))
             log("installer audit not accepted: " + tail(result.stderr))
         return result.returncode == 0
 
@@ -579,8 +578,8 @@ class Qualifier:
             log(f"reusing headset smoke result {saved}")
             return saved
         self.headset_ready()
-        out = folder / time.strftime("smoke-%Y%m%dT%H%M%SZ", time.gmtime())
-        out.mkdir()
+        prefix = time.strftime("smoke-%Y%m%dT%H%M%SZ-", time.gmtime())
+        out = Path(tempfile.mkdtemp(prefix=prefix, dir=folder))
         # Unbuffered, so its "Locked read-only preflight" and "==> N passed" lines reach
         # smoke.out as they happen (see interruptible).
         tap = self.state / "ssh-tap"
@@ -749,6 +748,31 @@ class Qualifier:
         self.transient(sha, "publisher dry run", result.stdout + result.stderr)
         raise failure("publisher dry run refused: " + (tail(result.stderr) or tail(result.stdout)))
 
+    @staticmethod
+    def qualified(release, audit, smoke):
+        """The success description: the exact draft and SHA256SUMS digest the publisher will require."""
+        try:
+            words = QUALIFIED["describe"](release)
+        except ValueError as error:
+            raise failure(f"cannot name the qualified artifacts: {error}")
+        if json.loads(audit.read_text()).get("sha256sumsSha256") != QUALIFIED["sums_digest"](release):
+            raise failure("installer audit saw a different SHA256SUMS than the release has")
+        passed = json.loads(smoke.read_text()).get("passed")
+        detail = f" ({'published; ' if not release.get('draft') else 'headset '}smoke {passed}/{passed})"
+        return words + detail if len(words + detail) <= 140 else words
+
+    def still_qualified(self, tag, sha, status):
+        """A public success also needs current evidence for the updater channel."""
+        try:
+            release = CHECKSUMS["find_release"]((json.dumps(r) for r in releases()), tag)
+            QUALIFIED["verify_description"](release, status.get("description"))
+        except ValueError:
+            return False
+        if release.get("draft") is True:
+            return True
+        saved = self.run_dir(sha) / "asset-audit.json"
+        return release.get("draft") is False and saved.exists() and self.audit_matches(saved, tag, release)
+
     def env(self, **extra):
         return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GH_NO_UPDATE_NOTIFIER="1", **extra)
 
@@ -761,14 +785,17 @@ class Qualifier:
             log(f"{tag}: not qualifying: {error}")
             return None
         previous = latest_status(sha)
-        if previous and previous.get("state") in ("success", "failure") and not self.args.force:
-            log(f"{tag} at {sha}: already {previous['state']}: {previous.get('description')}")
-            return previous.get("state")
-        log(f"qualifying {tag} at {sha}")
         started = time.time()
         steps = {}
         try:
             try:
+                if previous and previous.get("state") in ("success", "failure") and not self.args.force:
+                    if previous["state"] == "failure" or self.still_qualified(tag, sha, previous):
+                        self.passed(sha, "GitHub")
+                        log(f"{tag} at {sha}: already {previous['state']}: {previous.get('description')}")
+                        return previous["state"]
+                    log(f"{tag} at {sha}: success names other artifacts or needs a fresh audit; qualifying again")
+                log(f"qualifying {tag} at {sha}")
                 self.check_ci(tag, sha)
                 steps["ci"] = "passed"
                 try:
@@ -783,11 +810,14 @@ class Qualifier:
                 self.gates(tag, sha, smoke, work)
                 steps["gates"] = "passed"
                 steps["dry_run"] = self.dry_run(tag, sha, release, smoke, audit, work)
+                if release.get("draft") is False:
+                    current = gh_json(f"releases/{release['id']}")
+                    if (not isinstance(current, dict) or current.get("draft") is not False
+                            or not self.audit_matches(audit, tag, current)):
+                        raise failure("public release no longer matches the verified audit")
             except GhError as error:
                 self.transient(sha, "GitHub", str(error), always=True)
-            passed = json.loads(smoke.read_text()).get("passed")
-            outcome = Outcome("success", f"qualified: CI, installer audit, headset smoke {passed}/{passed}, "
-                                         f"gates; {steps['dry_run']}")
+            outcome = Outcome("success", self.qualified(release, audit, smoke))
         except Outcome as result:
             outcome = result
         record = {"tag": tag, "commit": sha, "state": outcome.state,
