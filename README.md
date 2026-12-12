@@ -104,7 +104,7 @@ SSH, SFTP, Steam Link, remote desktop, volume, sleep, restart and shut down.
 <td colspan="2" valign="top">
 
 **💾 Backup and recovery**<br>
-Copy game saves, settings and Android app data to your computer, and restore them after a factory reset. Sign-in files and keys are never copied. A Return to Game Mode button helps when the headset is stuck in Desktop Mode. Not tested on a headset yet. [How it works](docs/backup-and-recovery.md).
+Copy supported saves and settings to your computer. Private Android app data is optional. Backups are unencrypted and may contain sign-ins. Check the receipt and verify your files before a reset. **Return to Game Mode** helps when the headset is stuck in Desktop Mode. [How it works](docs/backup-and-recovery.md).
 
 </td>
 </tr>

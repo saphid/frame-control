@@ -17,6 +17,7 @@ import frame_apk
 import frame_artwork
 import frame_host
 import tempfile
+import uuid
 import zipfile
 from frame_apk_vr import add_launcher_category, drop_split_required
 from frame_apk_sign import repack
@@ -363,13 +364,53 @@ def _shortcut_ids():
 
 def _write_meta(d, meta):
     # Write then rename, so a dropped connection can't leave torn JSON behind.
-    ssh(f'cat > {d}/meta.json.tmp && mv {d}/meta.json.tmp {d}/meta.json', input=json.dumps(meta, indent=1))
+    ssh(f'cat > {d}/meta.json.tmp && flock -x {d} mv {d}/meta.json.tmp {d}/meta.json', input=json.dumps(meta, indent=1))
 
 
 # Only files this installer owns. Lepton compatdata and any other files beside
 # the app (including user data) are never part of update rollback.
 UPDATE_FILES = ('app.apk', 'launch.sh', 'instance.id', 'lepton-show-flatscreen',
-                'shortcut.id', 'meta.json', 'artwork')
+                'shortcut.id', 'meta.json')
+RENDERED_ART = tuple(f'artwork/{slot}.{ext}' for slot in frame_artwork.SLOTS for ext in ('png', 'jpg'))
+SOURCE_ART = tuple(f'artwork/source-{slot}.{ext}'
+                   for slot in (*frame_artwork.SLOTS, 'banner', 'feature_graphic', 'screenshot')
+                   for ext in ('png', 'jpg', 'gif'))
+INSTALL_ART = ('artwork/input.json', *RENDERED_ART, *SOURCE_ART)
+CUSTOM_ART = tuple(f'artwork/custom/{slot}.{ext}' for slot in frame_artwork.SLOTS for ext in ('png', 'jpg', 'gif'))
+UPDATE_ART = (*INSTALL_ART, *CUSTOM_ART)
+
+
+def _publish_first(directory, stage, files):
+    """Keep each staged inode as proof of ownership until registration succeeds."""
+    ssh(f'set -eu; test ! -L {directory}; test ! -L {stage}; test ! -L {stage}/artwork; test ! -L {directory}/artwork; '
+        f'for file in {" ".join(files)}; do '
+        f'test -f {stage}/"$file"; test ! -L {stage}/"$file"; '
+        f'ln -T {stage}/"$file" {directory}/"$file"; done')
+
+
+def _register_first(directory, stage, meta, published):
+    """Publish registration last, while the launcher still belongs to this attempt."""
+    _write_meta(stage, meta)
+    marker = f'{directory}/lepton-show-flatscreen'
+    check_mode = '' if meta['flatscreen'] else f'test ! -e {marker}; test ! -L {marker}; '
+    ssh(f'set -euC; test ! -L {directory}; test ! -L {stage}; exec 9< {directory}; flock -x 9; '
+        f'for file in {" ".join(published)}; do test ! -L {directory}/"$file"; '
+        f'test {stage}/"$file" -ef {directory}/"$file"; done; {check_mode}'
+        f'test "$(cat {directory}/instance.id)" = {meta["instance"]}; '
+        f'printf %s {meta["shortcut"]} > {stage}/shortcut.id; '
+        f'ln -T {stage}/shortcut.id {directory}/shortcut.id; ln -T {stage}/meta.json {directory}/meta.json')
+
+
+def _finish_first(directory, stage, failed):
+    """Discard private staging and, on failure, only our still-linked publications."""
+    files = (*UPDATE_FILES, *INSTALL_ART, 'meta.json.tmp', *(path + '.tmp' for path in RENDERED_ART))
+    undo = (f'if [ ! -L {directory}/"$file" ] && [ {stage}/"$file" -ef {directory}/"$file" ]; '
+            f'then rm -f {directory}/"$file"; fi; ') if failed else ''
+    ssh(f'set -eu; test ! -L {directory}; test ! -L {stage}; test ! -L {stage}/artwork; '
+        f'exec 9< {directory}; flock -x 9; test ! -L {directory}/artwork; '
+        f'for file in {" ".join(files)}; do if [ -f {stage}/"$file" ] && [ ! -L {stage}/"$file" ]; then '
+        + undo + f'rm -f {stage}/"$file"; fi; done; rmdir {stage}/artwork {stage}'
+        + (f'; rmdir {directory}/artwork {directory}' if failed else ''), timeout=30)
 
 
 class UpdateRecoveryPending(FrameError):
@@ -390,11 +431,14 @@ def _check_update_guard(reply, d):
 
 def _backup_update(d):
     backup = f'{d}/.frame-update-backup'
-    files = ' '.join(UPDATE_FILES[1:])
+    files = ' '.join((*UPDATE_FILES[1:], *UPDATE_ART))
     # The APK is only ever replaced by rename, so a hard link keeps its old bytes
     # without a second multi-gigabyte copy. Smaller mutable files need copies.
-    reply = ssh(_update_guard(d) + f'set -eu; mkdir {backup}; ln {d}/app.apk {backup}/app.apk; '
-        f'for f in {files}; do if [ -e {d}/"$f" ]; then cp -pR {d}/"$f" {backup}/"$f"; fi; done; '
+    reply = ssh(_update_guard(d) + f'set -eu; exec 9< {d}; flock -x 9; ' + _update_guard(d) +
+        f'test ! -L {d}/artwork; test ! -L {d}/artwork/custom; '
+        f'mkdir {backup}; mkdir -p {backup}/artwork/custom; ln {d}/app.apk {backup}/app.apk; '
+        f'for file in {files}; do test ! -L {d}/"$file"; if [ -e {d}/"$file" ]; then '
+        f'test -f {d}/"$file"; cp -p {d}/"$file" {backup}/"$file"; fi; done; '
         f'touch {backup}/ready', timeout=120)
     _check_update_guard(reply, d)
 
@@ -403,11 +447,14 @@ def _restore_update(d, keep_backup=False):
     backup = f'{d}/.frame-update-backup'
     # Retain the snapshot if any restore step fails, so refresh-art can retry.
     ssh(f'set -eu; test -f {backup}/ready; '
-        f'for f in {" ".join(UPDATE_FILES)}; do '
-        f'if [ -e {backup}/"$f" ]; then '
-        f'rm -rf {d}/"$f"; cp -pR {backup}/"$f" {d}/"$f"; '
-        f'else rm -rf {d}/"$f"; fi; done; '
-        f'rm -f {d}/app.apk.part {d}/meta.json.tmp; '
+        f'test ! -L {d}/artwork; test ! -L {d}/artwork/custom; '
+        f'test ! -L {backup}/artwork; test ! -L {backup}/artwork/custom; '
+        f'for file in {" ".join((*UPDATE_FILES, *UPDATE_ART))}; do '
+        f'test ! -L {backup}/"$file"; '
+        f'case "$file" in artwork/*) test -f {backup}/"$file" || continue; mkdir -p {d}/"${{file%/*}}";; esac; '
+        f'rm -f {d}/"$file"; '
+        f'if [ -f {backup}/"$file" ]; then cp -p {backup}/"$file" {d}/"$file"; fi; done; '
+        f'rm -f {d}/meta.json.tmp; '
         + ('' if keep_backup else f'rm -rf {backup}'), timeout=120)
 
 
@@ -798,12 +845,15 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     d = f'{APPS_DIR}/{pkg}'
     # Outside this attempt's transaction/error handler: a refusal cannot replace
     # an earlier orphan ID, rollback uncertainty, snapshot or recovery record.
-    _check_update_guard(ssh(_update_guard(d)), d)
+    state = ssh(_update_guard(d) + f'if [ -e {d} ] || [ -L {d} ]; then echo FRAME_APP_PRESENT; fi')
+    _check_update_guard(state, d)
     apk_size = _local_file_size(apk_path)
     if apk_size:
         check_headset_space(apk_bytes=apk_size, label=name or info['label'], target=APPS_DIR)
-    iid = instance_id(pkg)
     existing = read_meta(pkg)
+    if (not existing and state.strip() == 'FRAME_APP_PRESENT') or (existing and existing['package'] != pkg):
+        raise FrameError(f'Cannot confirm the existing installation at {d}. Check its metadata before retrying')
+    iid = existing['instance'] if existing else instance_id(pkg)
     custom = _read_custom_art(d) if existing and existing.get('custom_artwork') else {}
     try:
         images, art_warnings = frame_artwork.prepare(
@@ -812,15 +862,35 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     except (ValueError, OSError) as e:
         raise FrameError(f'could not prepare artwork: {e}') from e
     ok, created, backed_up, library_started = False, None, False, False
+    attempt = f'{d}/.install-{uuid.uuid4().hex}'
+    if existing:
+        _check_update_guard(ssh(_update_guard(d) + f'test ! -L {d} && test -f {d}/app.apk && test ! -L {d}/app.apk && '
+                                f'test ! -L {d}/meta.json && test -f {d}/instance.id && test ! -L {d}/instance.id && '
+                                f'test "$(cat {d}/instance.id)" = {iid}'), d)
+    else:
+        try:
+            ssh(f'mkdir -p {APPS_DIR} && mkdir {d} && mkdir -m 700 {attempt} && mkdir {attempt}/artwork {d}/artwork')
+        except FrameError as error:
+            raise FrameError(f'Cannot claim a new app folder at {d}. Check the installation before retrying: {error}') from error
+    upload = attempt if existing else f'{attempt}/app.apk'
+    launcher = upload + '.sh' if existing else f'{attempt}/launch.sh'
+    snapshot_started = False
     try:
-        ssh(f'mkdir -p {d}')
+        _copy(apk_path, upload)
+        _copy(LAUNCHER, launcher, executable=True, timeout=120)
+        marker = f'touch {d}/lepton-show-flatscreen' if flatscreen else f'rm -f {d}/lepton-show-flatscreen'
         if existing:
+            snapshot_started = True
             _backup_update(d)
             backed_up = True
-        _copy(apk_path, f'{d}/app.apk.part')
-        _copy(LAUNCHER, f'{d}/launch.sh', executable=True, timeout=120)
-        marker = f'touch {d}/lepton-show-flatscreen' if flatscreen else f'rm -f {d}/lepton-show-flatscreen'
-        ssh(f'mv {d}/app.apk.part {d}/app.apk && echo {iid} > {d}/instance.id && {marker}')
+            ssh(f'mv -T {upload} {d}/app.apk && mv -T {launcher} {d}/launch.sh && {marker}')
+        else:
+            ssh(f'set -euC; echo {iid} > {attempt}/instance.id; '
+                + (f': > {attempt}/lepton-show-flatscreen' if flatscreen else ':'))
+            files = ['app.apk', 'launch.sh', 'instance.id']
+            if flatscreen:
+                files.append('lepton-show-flatscreen')
+            _publish_first(d, attempt, files)
         home = ssh('echo $HOME').strip()
         shortcut = _int((existing or {}).get('shortcut'))
         if not shortcut or shortcut not in _shortcut_ids():
@@ -831,7 +901,8 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                 raise FrameError(f'Steam did not return a shortcut id (got {reply[:80]!r})')
             created = shortcut
         library_started = True  # configure can mutate Steam before raising
-        presentation = apply_library(shortcut, name or info['label'], d, images,
+        presentation = apply_library(shortcut, name or info['label'], d if existing else attempt, images,
+                                     publish_to=None if existing else d,
                                      vr=not flatscreen, home=home,
                                      exe=f'{home}/{d}/launch.sh', start_dir=f'{home}/{d}',
                                      details={'package': pkg, 'version': info['version'],
@@ -848,7 +919,10 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                 'library_warnings': presentation.get('warnings', []),
                 'artwork': presentation.get('artwork', {}),
                 'custom_artwork': sorted(custom), 'library_version': 2}
-        _write_meta(d, meta)
+        if existing:
+            _write_meta(d, meta)
+        else:
+            _register_first(d, attempt, meta, files)
         if backed_up:
             ssh(f'rm -rf {d}/.frame-update-backup', timeout=30)
         ok = True
@@ -856,7 +930,21 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     except UpdateRecoveryPending:
         raise  # a recovery appeared after preflight; this attempt still owns nothing
     except Exception as error:
-        if existing:
+        if not existing:
+            issues = []
+            if created:
+                try:
+                    shortcut_tool('remove', str(created))
+                except Exception:
+                    issues.append(f'Check Steam for leftover shortcut {created}')
+            try:
+                _finish_first(d, attempt, failed=True)
+            except Exception:
+                issues.append(f'Inspect {d} and preserve or move aside remaining files before retrying')
+            if issues:
+                raise FrameError(f'{error}. ' + '. '.join(issues)) from error
+            raise
+        if snapshot_started:
             orphan, cleanup_error = None, None
             if created:
                 try:
@@ -898,29 +986,21 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                 raise FrameError(message) from error
         raise
     finally:
-        if not ok and created:
+        if not existing and ok:
             try:
-                shortcut_tool('remove', str(created))
+                _finish_first(d, attempt, failed=False)
             except Exception:
-                pass
-        if not ok and not existing:
-            # A first install that failed part-way: don't leave an orphan folder behind.
+                meta['library_warnings'].append(f'Check for leftover installation files at {attempt}')
+        if existing and not ok:
             try:
-                ssh(f'rm -rf {d}', timeout=30)
-            except Exception:
-                pass
-        elif not ok and backed_up:
-            # No executable files or backups are deleted here. Rollback above
-            # reports its own failure and retains the snapshot for repair.
-            try:
-                ssh(f'rm -f {d}/app.apk.part', timeout=30)
+                ssh(f'rm -f {upload} {launcher}', timeout=30)
             except Exception:
                 pass
 
 
 
 def apply_library(shortcut, label, directory, images, vr=None, home=None, exe='', start_dir='', details=None,
-                  category='Android', fill_only=False, custom_slots=None):
+                  category='Android', fill_only=False, custom_slots=None, publish_to=None):
     """Mandatory for every sideload: render all five slots before reporting success.
 
     vr None leaves Steam's VR flag as it is (devkit titles declare their own). fill_only (automatic
@@ -955,6 +1035,19 @@ def apply_library(shortcut, label, directory, images, vr=None, home=None, exe=''
     art = rendered.get('paths') if isinstance(rendered, dict) else None
     if not isinstance(art, dict) or set(art) != set(frame_artwork.SLOTS):
         raise FrameError('Steam artwork renderer did not produce every slot')
+    if publish_to:
+        staged = f'{home}/{directory}/'
+        final = f'{home}/{publish_to}/'
+        manifest['images'] = {slot: path.replace(staged, final, 1) for slot, path in paths.items()}
+        ssh(f'cat > {shlex.quote(plan)}', input=json.dumps(manifest))
+        files = [path.removeprefix(staged) for path in paths.values()]
+        if not set(files).issubset(SOURCE_ART) or any(
+                path not in (f'{staged}artwork/{slot}.png', f'{staged}artwork/{slot}.jpg')
+                for slot, path in art.items()):
+            raise FrameError('Unexpected staged artwork path')
+        files.extend(path.removeprefix(staged) for path in art.values())
+        _publish_first(publish_to, directory, ['artwork/input.json', *files])
+        art = {slot: path.replace(staged, final, 1) for slot, path in art.items()}
     try:
         result = json.loads(shortcut_tool('configure', str(shortcut), label, exe, start_dir, art['icon'],
                                           '' if vr is None else '1' if vr else '0', json.dumps(art),
@@ -970,7 +1063,7 @@ def apply_library(shortcut, label, directory, images, vr=None, home=None, exe=''
         (list(result_warnings) if isinstance(result_warnings, list) else [])
     result['artwork'] = art
     result['custom_artwork'] = sorted(custom_set)
-    if category == 'Android':
+    if category == 'Android' and not publish_to:
         ssh(f'cat > {shlex.quote(d)}/shortcut.id', input=str(int(shortcut)))
     return result
 
@@ -1397,19 +1490,29 @@ def read_meta(pkg):
     if not _valid_pkg(pkg):
         return None
     try:
-        m = json.loads(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true') or 'null')
-    except (ValueError, FrameError):
+        return _parse_meta(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true'))
+    except FrameError:
         return None
-    return _clean_meta(m)
+
+
+def _parse_meta(text):
+    try:
+        return _clean_meta(json.loads(text)) if isinstance(text, str) else None
+    except (ValueError, OverflowError, RecursionError):
+        return None
 
 
 def _clean_meta(m):
     """A usable meta dict with integer ids, or None if it's missing what we need."""
     if not isinstance(m, dict) or not _valid_pkg(m.get('package')):
         return None
-    iid, shortcut = _int(m.get('instance')), _int(m.get('shortcut'))
+    instance = m.get('instance')
+    if type(instance) is not int and not (isinstance(instance, str) and re.fullmatch(r'[0-9]+', instance)):
+        return None
+    iid = _int(instance)
     if not iid:
         return None
+    shortcut = _int(m.get('shortcut'))
     m.update(instance=iid, shortcut=shortcut, game_id=game_id(shortcut) if shortcut else None,
              label=str(m.get('label') or m['package']), version=str(m.get('version') or ''))
     return m
@@ -1433,31 +1536,52 @@ def running_instances(strict=False):
     return found
 
 
-def list_apps():
-    out = ssh(f'for f in {APPS_DIR}/*/meta.json; do [ -f "$f" ] && cat "$f" && echo; echo "@@"; done 2>/dev/null || true')
+def _metadata_records(*, private_data, package=None):
+    """The library supports links. Private data requires a non-linked installation at every level."""
+    import frame_android_data
+    command = shlex.join(['python3', '-', 'metadata', package or '', 'private' if private_data else 'library'])
+    out = ssh(command, input=frame_android_data.REMOTE.read_text(encoding='utf-8'))
+    try:
+        records = json.loads(out)
+    except (ValueError, RecursionError):
+        raise FrameError('Could not read the Android app list. Check the connection and retry') from None
+    if not isinstance(records, list) or not all(isinstance(row, list) and len(row) == 2 and
+                                                isinstance(row[0], str) for row in records):
+        raise FrameError('Incomplete Android app list. Check the connection and retry')
+    return records
+
+
+def list_apps(issues=None):
+    """Supplying an issues list requests strict discovery for private backup or restore."""
+    records = _metadata_records(private_data=issues is not None)
     running = running_instances()
     apps = []
-    for chunk in out.split('@@'):
-        chunk = chunk.strip()
-        if not chunk:
+    for folder, text in records:
+        m = _parse_meta(text)
+        if not m or m['package'] != folder:
+            if issues is not None:
+                reason = ('App metadata does not match its folder. Check for duplicate installs' if m else
+                          'Cannot confirm the app and launcher instance. Check meta.json and instance.id, then retry')
+                issues.append({'folder': folder if _valid_pkg(folder) else None, 'reason': reason})
             continue
-        try:
-            m = _clean_meta(json.loads(chunk))
-        except ValueError:
-            continue
-        if m:
-            m['running'] = f"lepton-steamlaunch-{m['instance']}" in running
-            m['art_missing'] = art_missing(m)
-            raw_custom = m.get('custom_artwork')
-            m['custom_artwork'] = [s for s in raw_custom if isinstance(s, str) and s in frame_artwork.SLOTS] if isinstance(raw_custom, list) else []
-            apps.append(m)
+        m['running'] = f"lepton-steamlaunch-{m['instance']}" in running
+        m['art_missing'] = art_missing(m)
+        raw_custom = m.get('custom_artwork')
+        m['custom_artwork'] = [s for s in raw_custom if isinstance(s, str) and s in frame_artwork.SLOTS] if isinstance(raw_custom, list) else []
+        apps.append(m)
     return sorted(apps, key=lambda m: m['label'].lower())
 
 
-def _meta_or_fail(pkg):
+def _meta_or_fail(pkg, *, private_data=False):
     if not _valid_pkg(pkg):
         raise FrameError(f'bad package name {pkg!r}')
-    m = read_meta(pkg)
+    if private_data:
+        records = _metadata_records(private_data=True, package=pkg)
+        m = _parse_meta(records[0][1]) if len(records) == 1 and records[0][0] == pkg else None
+        if not m:
+            raise FrameError(f'Cannot safely identify {pkg}. Check the app installation and retry')
+    else:
+        m = read_meta(pkg)
     if not m:
         raise FrameError(f'{pkg} is not installed')
     return m
@@ -1498,16 +1622,16 @@ def _remove(pkg, keep_data):
             m['library_warnings'] = list(warnings) if isinstance(warnings, list) else []
         except (FrameError, ValueError, AttributeError) as e:
             m['library_warnings'] = [f'Steam shortcut not removed: {e}']
-    iid = int(m['instance'])
-    if keep_data:
-        ssh(f'rm -rf {APPS_DIR}/{pkg}')
-    else:
-        # Lepton's data overlay leaves a mode-000 work/ dir (overlayfs makes it so); left non-empty
-        # by an unclean stop, plain rm can't read it ("cannot remove .../data_workdir/work:
-        # Permission denied"), and anything a container wrote is owned by a subordinate uid.
-        # podman unshare is root over both in the user's own namespace, and nothing outside it.
-        paths = f'{APPS_DIR}/{pkg} {COMPAT}/{iid} {SHADERS}/{iid}'
-        ssh(f'rm -rf {paths} 2>/dev/null || podman unshare rm -rf {paths}')
+    directory = f'{APPS_DIR}/{pkg}'
+    still_locked = f'test {directory} -ef /proc/self/fd/9'
+    commands = ['set -e', f'test -d {directory}', f'exec 9< {directory}', 'flock -x 9']
+    if not keep_data:
+        iid = int(m['instance'])
+        for path in (f'{COMPAT}/{iid}', f'{SHADERS}/{iid}'):
+            commands.append(still_locked)
+            commands.append(f'rm -rf {path} 2>/dev/null || {{ {still_locked}; podman unshare rm -rf {path}; }}')
+    commands.extend([still_locked, f'rm -rf {directory}'])
+    ssh('; '.join(commands))
     return m
 
 

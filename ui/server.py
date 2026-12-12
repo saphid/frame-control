@@ -2233,14 +2233,38 @@ def panels_action(body):
     else:
         raise Failure("Unknown panel action", 400)
     try:
-        result = json.loads(ssh(remote, stdin=script, timeout=45, retry=action == "list"))
+        out = ssh(remote, stdin=script, timeout=45, retry=action == "list")
+    except Failure as e:
+        # The helper prints its error as JSON and exits 1, so ssh() raises with that line as the
+        # message: read it back. ssh's own failures (the link dropped, even after the helper spoke)
+        # are raised as they are, with their mark.
+        said = None if frame_telemetry.link_failed(e) else _panel_error(getattr(e, "stdout", ""))
+        if said is None:
+            raise
+        raise said from None
+    try:
+        result = json.loads(out)
     except ValueError:
         raise Failure("Unexpected response from Frame", 502) from None
     if not isinstance(result, dict):
         raise Failure("Unexpected response from Frame", 502)
     if "error" in result:
-        raise Failure(str(result["error"]), 502)
+        raise _panel_error(out)
     return result
+
+
+def _panel_error(stdout):
+    """The Failure for the panel helper's {"error": ...} line, or None if it printed none. A
+    missing prerequisite (no Chromium on the headset) is something to install, not a fault: 409,
+    so it isn't sent as an error report."""
+    lines = [line for line in (stdout or "").splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(said, dict) or "error" not in said:
+        return None
+    return Failure(str(said["error"]), 409 if said.get("needs") in frame_panels.MissingPrerequisite.NEEDS else 502)
 
 
 # ---- Backup and recovery kit (frame_backup.py) ------------------------------
@@ -2255,7 +2279,7 @@ def backup_action(body):
     action = body.get("action")
     if LOCAL:
         raise Failure("Backups are made from Frame Control on your computer", 400)
-    if action in ("plan", "restore") or (action == "open" and body.get("name") is not None):
+    if action in ("verify", "plan", "restore") or (action == "open" and body.get("name") is not None):
         try:
             frame_backup.backup_path(body.get("name"))  # refused before anything reads or runs
         except frame_backup.BackupError as e:
@@ -2264,8 +2288,8 @@ def backup_action(body):
         raise Failure("Confirm first: this changes the headset", 400)
     if action == "list":
         return frame_backup.list_backups()
-    if action == "preview":
-        return frame_backup.preview()
+    if action == "verify":
+        return frame_backup.verify(body.get("name"))
     if action == "plan":
         return frame_backup.restore_plan(body.get("name"))
     if action == "session":
@@ -2282,10 +2306,14 @@ def backup_action(body):
         except frame_host.HostError as e:
             raise Failure(str(e), 500)
         return {"message": f"Opened {folder} in {frame_host.FILE_MANAGER}"}
-    if action == "backup":
-        kinds = body.get("kinds", list(frame_backup.KINDS))
+    if action in ("backup", "preview"):
+        kinds = body.get("kinds", list(frame_backup.DEFAULT_KINDS))
         if not isinstance(kinds, list) or not kinds or any(not isinstance(k, str) or k not in frame_backup.KINDS for k in kinds):
             raise Failure("Choose what to back up", 400)
+        if action == "preview":
+            return frame_backup.preview(kinds)
+        if "android" in kinds and body.get("includePrivateAndroid") is not True:
+            raise Failure("Confirm private Android data first: backups are unencrypted and may contain sign-ins", 400)
         name = agent_target()["name"]
         work = lambda report: frame_backup.backup(report, kinds, headset=name)  # noqa: E731
         label = "Back up the Frame"
@@ -3336,7 +3364,7 @@ class Handler(BaseHTTPRequestHandler):
             _live_tunnels.discard(proc)
 
     def upload(self):
-        """Raw file body. X-Filename names it; X-Mode is 'push', 'apk' (install), 'apkinfo' (read only)
+        """Raw file body. X-Filename names it; X-Mode is 'push', 'push-replace', 'apk' (install), 'apkinfo' (read only)
         or 'title' (a .zip or program to sideload: inspected and kept for /api/titles install)."""
         raw_name = unquote(self.headers.get("X-Filename", ""))
         name = os.path.basename(raw_name)
@@ -3383,6 +3411,8 @@ class Handler(BaseHTTPRequestHandler):
                     backup['time'] = time.time()
                 keep = True
                 return {'message': f'Read {name}', 'token': self.headers.get('X-Android-Backup')}
+            if mode in ("push", "push-replace"):
+                dest = server_ssh.Download(dest, replace=mode == "push-replace")
             if mode == "media":
                 return push_media(dest)
             if mode == "apkinfo":
