@@ -956,7 +956,10 @@ def steam_frame(*args, timeout=40, script="frame_steam.py", source=None):
             try:
                 parsed = json.loads(line)
                 if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) and parsed["error"]:
-                    raise Failure(parsed["error"]) from None
+                    failure = Failure(parsed["error"])
+                    if script == "frame_steam.py" and args[:1] == ("install",):
+                        failure.steam_error = parsed.get("steam_error")
+                    raise failure from None
             except (ValueError, KeyError, TypeError):
                 continue
         raise
@@ -1020,7 +1023,7 @@ def steam(body):
     try:
         res = steam_frame(action, appid)
     except Failure as e:
-        frame_telemetry.install_finished("steam", False, error=e, steam_appid=appid)
+        frame_telemetry.install_finished("steam", False, error=e)
         raise
     frame_telemetry.install_finished("steam", True, steam_appid=appid)
     return res
@@ -1692,17 +1695,24 @@ def _run_title_install(token, entry, name, exe, runtime):
             _title_jobs[token].update(fields)
 
     start = time.time()
+
+    def finished(ok, error=None, runtime=None):
+        root = entry["plan"].get("root")
+        has_appid = os.path.isfile(os.path.join(root, "steam_appid.txt")) if root else None
+        frame_telemetry.install_finished("title", ok, time.time() - start, error, runtime=runtime,
+                                         has_steam_appid_txt=has_appid)
+
     try:
         m = frame_titles.install_plan(entry["plan"], name=name, exe=exe, runtime=runtime,
                                       progress=lambda stage, fraction: update(stage=stage, fraction=fraction))
         update(title=m, message=f"Installed {m['id']} in the Steam library ({m['runtime_label']})")
-        frame_telemetry.install_finished("title", True, time.time() - start, runtime=m.get("runtime"))
+        finished(True, runtime=m.get("runtime"))
     except frame_android.FrameError as e:
         update(error=str(e))
-        frame_telemetry.install_finished("title", False, time.time() - start, e)
+        finished(False, e)
     except Exception as e:
         update(error=f"{type(e).__name__}: {e}")
-        frame_telemetry.install_finished("title", False, time.time() - start, e)
+        finished(False, e)
     finally:
         _drop_staged(entry)
         update(done=True, time=time.time())
