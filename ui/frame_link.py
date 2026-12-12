@@ -827,12 +827,10 @@ class Link:
         device = self.reg.by_alias(pairing["alias"])
         if not device or not self.pairing_matches(device, pairing):
             return None
-        if body["action"] == "use":
-            blocks = frame_devices.parse_blocks(frame_devices.read_config(self.reg.config))
-            block = next((row for row in blocks if row["alias"] == pairing["alias"]), None)
-            if not block or (block["hostname"], block["user"], block["port"]) != (
-                    pairing["host"], pairing["user"], pairing["port"]):
-                return None
+        blocks = frame_devices.parse_blocks(frame_devices.read_config(self.reg.config))
+        block = next((row for row in blocks if row["alias"] == pairing["alias"]), None)
+        if not block or any(block[key] != value for key, value in pairing["expected_block"].items()):
+            return None
         return pairing
 
     def lost(self, message, gen=None):
@@ -1341,6 +1339,12 @@ class Link:
         try:
             if frame_devices.rewrite_block(device["alias"], hostname=host, user=device["user"],
                                            port=device["port"], expect=expect):
+                pairing = self.setup_pairing
+                if pairing and pairing["id"] == device["id"]:
+                    if expect == pairing["expected_block"] and self.pairing_matches(now_dev, pairing):
+                        pairing["expected_block"]["hostname"] = host
+                    else:
+                        self.setup_pairing = None
                 self.config_mtime = frame_devices.ssh_config().stat().st_mtime
                 self.reg.set_config_host(device["id"], host)
                 self.reg.sync_from_config()  # records the login it now holds

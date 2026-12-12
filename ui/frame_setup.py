@@ -653,7 +653,8 @@ def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambd
         pairing = None
         if pairing_id:
             pairing = {"token": pairing_id, "id": dev["id"], "alias": alias, "host": host, "user": user,
-                       "port": port, "hosts": {row["host"] for row in dev["addresses"]}}
+                       "port": port, "hosts": {row["host"] for row in dev["addresses"]},
+                       "expected_block": {"hostname": host, "user": user, "port": port}}
         link.setup_pairing = pairing
         if not busy():
             active = link.active_device()

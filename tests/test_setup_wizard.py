@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -569,12 +570,12 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
                 self.assertEqual(link.active_device()['alias'], 'other')
                 self.assertNotIn('192.0.2.40', config.read_text())
 
-    def test_pairing_never_adds_a_destination_to_running_work(self):
+    @contextmanager
+    def deferred_pairing(self, target, old, *alternates):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {'FRAME_CONTROL_SSH_DIR': directory}):
             config = Path(directory) / 'config'
             reg = fd.Registry(path=Path(directory) / 'devices.json', config=config)
-            old, alternate, target = '192.0.2.10', '192.0.2.11', 'frame.local'
-            device = reg.add_device('existing', hosts=[old, alternate])
+            device = reg.add_device('existing', hosts=[old, *alternates])
             link = frame_link.Link(reg, env_alias=None, mux_base=[], control=None,
                                    apply=lambda alias, opts: None, explain=str)
             reachable = {old}
@@ -601,23 +602,77 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
                 approval = fs.pair_devkit(target, alias='existing', defer_activation=True, link=link,
                                           work_lock=link.work_lock, ssh_dir=directory, busy=link.work)
                 saved = fs.activate_pairing(approval['approval'], link, link.work_lock, busy=link.work)
-                reachable = {target}
-                link.watch_config()
-                link.connect(['dropped'])
-                self.assertEqual(link.snapshot()['phase'], 'failed')
-                self.assertIn('HostName=' + old, link.ssh_route()[1])
-                reachable.add(alternate)
-                link.connect(['network'])
-                self.assertEqual(link.snapshot()['via']['host'], alternate)
-                self.assertNotIn(target, [row['host'] for row in link.snapshot()['probes']])
-                self.assertIn('HostName frame.local', config.read_text())
-                link.work = lambda: 0
+                self.assertIsNone(saved['route_generation'])
                 use = {'action': 'use', 'id': device['id'], 'pairing_id': saved['pairing_id']}
+                yield link, reachable, use, register
+
+    def test_pairing_never_adds_a_destination_to_running_work(self):
+        old, alternate, target = '192.0.2.10', '192.0.2.11', 'frame.local'
+        with self.deferred_pairing(target, old, alternate) as (link, reachable, use, register):
+            reachable.clear()
+            reachable.add(target)
+            link.watch_config()
+            link.connect(['dropped'])
+            self.assertEqual(link.snapshot()['phase'], 'failed')
+            self.assertIn('HostName=' + old, link.ssh_route()[1])
+            reachable.add(alternate)
+            link.connect(['network'])
+            self.assertEqual(link.snapshot()['via']['host'], alternate)
+            self.assertNotIn(target, [row['host'] for row in link.snapshot()['probes']])
+            self.assertIn('HostName frame.local', link.reg.config.read_text())
+            link.work = lambda: 0
+            frame_link.devices_action(link, use, None)
+            link.connect(['switch'])
+            self.assertEqual(link.snapshot()['via']['host'], target)
+            self.assertIn('HostName=192.0.2.41', link.ssh_route()[1])
+            register.assert_called_once()
+
+    def test_retry_after_automatic_reconnect_uses_the_approved_host(self):
+        old, target = '192.0.2.10', '192.0.2.41'
+        for ranked in (True, False):
+            with self.subTest(ranked=ranked), self.deferred_pairing(target, old) as (link, reachable, use, register):
+                link.work = lambda: 0
+                link.watch_config()
+                if ranked:
+                    reachable.add(target)
+                link.connect(['dropped' if ranked else 'network'])
+                self.assertEqual(link.snapshot()['via']['host'], old)
+                self.assertIn('HostName ' + old, link.reg.config.read_text())
+                reachable.add(target)
+                previous = link.gen
                 frame_link.devices_action(link, use, None)
+                self.assertGreater(link.gen, previous)
                 link.connect(['switch'])
                 self.assertEqual(link.snapshot()['via']['host'], target)
-                self.assertIn('HostName=192.0.2.41', link.ssh_route()[1])
+                self.assertIn('HostName ' + target, link.reg.config.read_text())
                 register.assert_called_once()
+
+    def test_learning_does_not_authorize_edits_or_a_replaced_pairing(self):
+        old, target = '192.0.2.10', '192.0.2.41'
+        for change in ('host', 'user', 'port', 'new pairing', 'edited then relearned'):
+            with self.subTest(change=change), self.deferred_pairing(target, old) as (link, _reachable, use, _register):
+                link.work = lambda: 0
+                link.watch_config()
+                link.connect(['network'])
+                config = link.reg.config
+                self.assertIn('HostName ' + old, config.read_text())
+                if change == 'new pairing':
+                    approval = fs.pair_devkit(old, alias='existing', defer_activation=True, link=link,
+                                              work_lock=link.work_lock, ssh_dir=config.parent)
+                    fs.activate_pairing(approval['approval'], link, link.work_lock)
+                else:
+                    fs.write_managed_config('existing', target if change in ('host', 'edited then relearned') else old,
+                                            user='other' if change == 'user' else 'steamos',
+                                            port=2222 if change == 'port' else 22, config_path=config)
+                    if change == 'edited then relearned':
+                        link.watch_config()
+                        link.connect(['network'])
+                        self.assertIn('HostName ' + old, config.read_text())
+                before = (config.read_text(), link.gen, list(link.kicks), link.ssh_route())
+                for action in ('use', 'retry'):
+                    result = frame_link.devices_action(link, dict(use, action=action), None)
+                    self.assertEqual(result.get('status'), 'superseded')
+                self.assertEqual((config.read_text(), link.gen, link.kicks, link.ssh_route()), before)
 
     def test_busy_pairing_saves_without_moving_work_then_activates_on_use(self):
         with tempfile.TemporaryDirectory() as directory:

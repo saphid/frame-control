@@ -420,6 +420,39 @@ test('a saved pairing waits for activation, then a fresh sample from that route'
   assert.deepEqual(calls, ['/api/setup/pair-devkit', 'use', 'use']);
 });
 
+test('closing or editing a saved pairing leaves the next setup independent of its late retry', async () => {
+  for (const close of [true, false]) {
+    const { document } = makeDom();
+    const get = id => document.getElementById('setup' + id);
+    const device = { id: 'existing', name: 'Frame' };
+    const activations = [], requests = [];
+    let finish;
+    const ctrl = wizard.mount({ document, onActivated: (...args) => activations.push(args), api: async (path, body) => {
+      requests.push(body.pairing_id || body.host);
+      if (path === '/api/devices') return new Promise(resolve => { finish = resolve; });
+      return { ok: true, device, host: body.host, route_generation: null, pairing_id: 'saved-' + body.host };
+    } });
+    await ctrl.open({ host: '192.0.2.41', autoDiscover: false });
+    await ctrl.pair();
+    const retry = get('PairBtn').onclick();
+    if (close) {
+      ctrl.close();
+      await ctrl.open({ host: '192.0.2.80', autoDiscover: false });
+    } else {
+      get('Host').value = '192.0.2.80';
+      get('Host').oninput();
+    }
+    await ctrl.pair();
+    finish({ active: device.id, route_generation: 2 });
+    await retry;
+    ctrl.connectionChanged({ device, phase: 'connected', route_generation: 2, via: { host: '192.0.2.41' } }, true);
+    assert.deepEqual(activations, []);
+    assert.deepEqual(requests, ['192.0.2.41', 'saved-192.0.2.41', '192.0.2.80']);
+    assert.equal(get('DoneBtn').textContent, 'Later');
+    assert.match(get('PairStatus').textContent, /saved.*retry/i);
+  }
+});
+
 test('a delayed activation rechecks an already connected route without clearing a newer selection', async () => {
   for (const switched of [false, true]) {
     const { document } = makeDom();
