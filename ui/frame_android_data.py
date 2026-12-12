@@ -49,10 +49,10 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def _meta(package):
+def _meta(package, *, private_data=False):
     if not isinstance(package, str) or not android.PKG_RE.fullmatch(package):
         raise android.FrameError('invalid package name')
-    meta = android._meta_or_fail(package)
+    meta = android._meta_or_fail(package, private_data=private_data)
     if meta['package'] != package:
         raise android.FrameError('installed app metadata has a different package')
     return meta
@@ -98,13 +98,13 @@ def install_obb(package, paths):
 
 
 def _data_command(action, meta):
-    container = 'lepton-steamlaunch-' + str(int(meta['instance']))
+    container = 'lepton-steamlaunch-' + str(meta['instance'])
     # Fail closed if podman cannot enumerate containers; don't mistake errors for stopped.
     guard = ('running=$(podman ps --format "{{.Names}}") || exit 1; '
              f'if printf "%s\\n" "$running" | grep -Fxq {shlex.quote(container)}; then '
              'echo "stop the app before backup or restore" >&2; exit 1; fi; ')
     return guard + shlex.join(['podman', 'unshare', 'python3', '-c', REMOTE.read_text(encoding='utf-8'),
-                              action, meta['package'], str(int(meta['instance']))])
+                              action, meta['package'], str(meta['instance'])])
 
 
 def _publish_exclusive(temporary, destination):
@@ -135,7 +135,7 @@ def backup_data(package, destination):
     if destination.exists():
         raise android.FrameError('backup destination already exists')
     with android._install_lock:
-        meta = _meta(package)
+        meta = _meta(package, private_data=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix='.frame-backup-', dir=str(destination.parent))
         try:
@@ -155,14 +155,14 @@ def backup_data(package, destination):
 def _inspect(path, meta):
     import tarfile
     try:
-        return runpy.run_path(str(REMOTE))['inspect_archive'](path, meta['package'], int(meta['instance']))
+        return runpy.run_path(str(REMOTE))['inspect_archive'](path, meta['package'], meta['instance'])
     except (OSError, EOFError, ValueError, tarfile.TarError) as error:
         raise android.FrameError('invalid app-data backup: ' + str(error))
 
 
 def restore_data(package, archive):
     with android._install_lock:
-        meta = _meta(package)
+        meta = _meta(package, private_data=True)
         _inspect(archive, meta)
         try:
             with open(archive, 'rb') as src:
