@@ -147,7 +147,6 @@
       statusReady: false,
       telemetryReady: false,
       volTimer: null,
-      jobsRunning: 0,
       runningGames: [],
       runningSeq: 0,
       titlesSeq: 0,
@@ -780,6 +779,64 @@
       $("padType")?.focus({ preventScroll: true });
     }
 
+    const tasks = new Set();
+    const lastIssue = new Map();
+
+    function beginTask(label, device = win.connDevice) {
+      const task = {
+        label, stage: 'Starting',
+        get current() { return device === win.connDevice; },
+        update(snapshot) {
+          const percent = snapshot.percent ?? (snapshot.fraction == null ? null : snapshot.fraction * 100);
+          task.stage = snapshot.cancelling ? 'Cancelling' : snapshot.queued ? 'Queued' : snapshot.stage || 'Running';
+          if (!snapshot.queued && !snapshot.cancelling && Number.isFinite(percent)) {
+            task.stage += ` · ${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+          }
+          task.queued = snapshot.queued;
+          task.checking = snapshot.checking;
+          if (task.current) renderTasks();
+        },
+        finish(error) {
+          if (!tasks.delete(task)) return;
+          if (error && !error.stale) lastIssue.set(device, {label, message: error.message, check: error.checkStatus});
+          if (task.current) renderTasks();
+        },
+      };
+      if (lastIssue.get(device)?.label === label) lastIssue.delete(device);
+      tasks.add(task);
+      if (task.current) renderTasks();
+      return task;
+    }
+
+    function renderTasks(valid = shared.state && shared.stateRead.valid && shared.online !== false) {
+      const visible = [...tasks].filter(task => task.current);
+      const waiting = visible.filter(task => task.queued).length;
+      const checking = visible.filter(task => task.checking).length;
+      const steam = hooks.getGm?.();
+      const download = valid && steam?.dl;
+      const count = visible.length + (download ? 1 : 0);
+      const running = count - waiting - checking - (download?.paused ? 1 : 0);
+      if ($('jobs')) $('jobs').hidden = !count;
+      if ($('jobsText')) $('jobsText').textContent = [running ? `${running} task${running === 1 ? '' : 's'} running` : '',
+        waiting ? `${waiting} queued` : '', checking ? `${checking} checking` : '', download?.paused ? '1 paused' : ''].filter(Boolean).join(', ');
+      const issue = lastIssue.get(win.connDevice);
+      $('homeJobs').textContent = checking ? `${count} task${count === 1 ? '' : 's'} · checking ${checking}`
+        : download?.paused && count === 1 ? '1 task paused'
+        : count ? `${count} task${count === 1 ? '' : 's'} in progress`
+        : issue ? 'Check the last task' : valid ? 'No active tasks' : 'Task status unavailable';
+      if ($('homeTasks')) $('homeTasks').innerHTML = visible.map(task =>
+        `<li><strong>${esc(task.label)}</strong><span>${esc(task.stage)}</span></li>`).join('');
+      $('homeDownload').textContent = download
+        ? `${download.paused ? 'Paused' : 'Downloading'} ${steam.byId?.get(download.appid)?.name || download.appid}${download.percent == null ? '' : ` · ${download.percent}%`}`
+        : count || issue ? '' : valid ? 'Tasks started here stay visible while you explore.' : 'Reconnect to check this Frame.';
+      $('homeDownload').hidden = !$('homeDownload').textContent;
+      if ($('homeTaskIssue')) {
+        $('homeTaskIssue').hidden = !issue;
+        $('homeTaskMessage').textContent = issue ? `${issue.label}: ${issue.message}` : '';
+        if ($('homeCheck')) $('homeCheck').hidden = !issue?.check;
+      }
+    }
+
     function renderHome(sample = shared.state) {
       if (!$("homeTitle")) return;
       const valid = sample && shared.stateRead.valid && shared.online !== false;
@@ -792,11 +849,7 @@
       $("homeActivity").textContent = running.length ? `${running.length} app${running.length === 1 ? "" : "s"} running` : valid ? "Choose what to open next" : "Current activity unavailable";
       $("homeActivityNote").textContent = running.length ? "Android apps currently running on this Frame." : valid ? "Open Apps or Games to choose what to use next." : "Connect your Frame to read its current state.";
       $("homeRunning").innerHTML = running.map(a => `<button data-app-details="${esc(a.package)}">${esc(a.label || a.package)} <small>View app →</small></button>`).join("");
-      const gm = hooks.getGm ? hooks.getGm() : null;
-      const d = valid && gm ? gm.dl : null;
-      const taskCount = shared.jobsRunning + (d ? 1 : 0);
-      $("homeJobs").textContent = taskCount ? `${taskCount} task${taskCount === 1 ? "" : "s"} in progress` : "No active tasks";
-      $("homeDownload").textContent = valid && d ? `${d.paused ? "Paused" : "Downloading"} ${gm.byId?.get(d.appid)?.name || d.appid} · ${d.percent ?? 0}%` : "Install progress stays here while you explore.";
+      renderTasks(valid);
     }
 
     // ---- Connection pill, banner, dialog, SSE stream & Devices tab ----
@@ -1600,6 +1653,11 @@
       if ($("librarySources")) $("librarySources").onclick = e => { const b = e.target.closest("[data-library-source]"); if (b) selectLibrary(b.dataset.librarySource); };
       if ($("appViews")) $("appViews").onclick = e => { const b = e.target.closest("[data-app-view]"); if (b) selectApps(b.dataset.appView); };
       if ($("homeLog")) $("homeLog").onclick = () => $("drawer")?.classList.toggle("open");
+      if ($('homeCheck')) $('homeCheck').onclick = () => lastIssue.get(win.connDevice)?.check?.();
+      if ($('homeDismiss')) $('homeDismiss').onclick = () => {
+        lastIssue.delete(win.connDevice);
+        renderTasks();
+      };
       if ($("closeLog")) $("closeLog").onclick = () => $("drawer")?.classList.remove("open");
       if (win?.addEventListener) {
         win.addEventListener("hashchange", showPage);
@@ -1653,7 +1711,7 @@
       syncComfortPolling, syncComfortForPage, handleComfortVisibility, desktopBatterySample,
       recordTabViewed, flushPendingTabs, markTabsDirty, loadActiveTab,
       saveWorkspaceScroll, restoreWorkspaceScroll, selectLibrary, selectApps, selectDiscover,
-      showPage, showNow, typeOnHeadset, renderHome,
+      showPage, showNow, typeOnHeadset, renderHome, beginTask,
       renderPill, renderBanner, renderConnDlg, renderConnAddrs, lanOffer, activeDevice, testQuietly,
       onConnection, watchConnection, pairedDevice, retryNow, setUpHeadset, openSetupWizard, setUpActive,
       loadDevices, useDevice, devAction, deviceStatus, renderDevices, renderDetail, renderTests,
