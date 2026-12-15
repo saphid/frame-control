@@ -960,6 +960,12 @@
   .home-activity, .home-session { padding:26px; border:1px solid #ffffff0d; border-radius:12px; box-shadow:none; }
   .home-activity h2, .home-session h2 { margin:12px 0 8px; color:white; font-size:24px; font-weight:600; }
   .home-activity p, .home-session p { color:var(--muted); }
+  .home-session { overflow-wrap:anywhere; }
+  #homeTasks { list-style:none; margin:0; padding:0; }
+  #homeTasks li { display:flex; flex-direction:column; gap:4px; padding:8px 0; }
+  #homeTasks span { color:var(--muted); }
+  #homeTasks:not(:empty), #homeTaskIssue { margin-bottom:12px; }
+  #homeTaskMessage { color:var(--warn); }
   .home-actions { display:flex; gap:18px; align-items:center; flex-wrap:wrap; margin-top:24px; }
   .home-running { display:flex; flex-wrap:wrap; gap:8px; }
   .home-running button { min-height:44px; height:auto; text-align:left; padding:10px 14px; }
