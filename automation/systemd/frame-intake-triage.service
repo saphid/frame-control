@@ -7,7 +7,7 @@ Type=oneshot
 WorkingDirectory=%h/Services/frame-intake-triage
 ExecStart=/usr/bin/python3 %h/Services/frame-intake-triage/automation/intake_triage.py run
 UMask=0077
-# Up to 30 Opus 5.5 judgements per run; the next run picks up the rest.
+# Up to 30 gpt-6.3-astra judgements at high effort; the next run picks up the rest.
 TimeoutStartSec=50min
 NoNewPrivileges=true
 PrivateTmp=true
