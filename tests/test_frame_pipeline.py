@@ -92,7 +92,7 @@ class ShepherdTest(unittest.TestCase):
         for m in self.messages():  # the PM's wake protocol: exactly one HANDBACK line, and it is the last
             lines = m.rstrip("\n").splitlines()
             self.assertEqual(sum(ln.startswith("HANDBACK: ") for ln in lines), 1, m)
-            self.assertRegex(lines[-1], r"^HANDBACK: (ready-to-land|blocked) — ")
+            self.assertRegex(lines[-1], r"^HANDBACK: (ready-to-land|blocked|done) — ")
         return plan
 
     def decision(self, plan, num):
@@ -763,6 +763,150 @@ class ShepherdTest(unittest.TestCase):
             self.assertEqual([a for a in self.tick()["actions"] if a["action"] == "dispatch_takeover"], [])
         finally:
             self.sh.gh_json = real
+
+    def test_reply_drafts_are_kept_byte_for_byte_and_names_are_flagged(self):  # PM: no-names rule; reviews: never rewrite
+        draft = "Keep `@a @b @c @d @e @f @g @h`. Thank you for this, @someone-else. Someone-Else did careful work; cc @other-dev."
+        self.outside_pr(1010, SHA_A, GREEN)
+        self.run_triage(1010, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"], replyDraft=draft)
+        self.tick()
+        msg = self.messages()[-1]
+        self.assertIn(draft, msg)  # the draft itself is never edited
+        note = [ln for ln in msg.splitlines() if ln.startswith("Note: before posting")][0]
+        for name in ("@someone-else", "Someone-Else", "@other-dev", "someone-else"):
+            self.assertIn(name, note)
+
+    def test_names_in_finds_every_name_and_nothing_is_rewritten(self):  # review rounds 1 and 2
+        cases = {
+            "Run npm i @types/node and retry.": ["@types/node"],
+            "cc @saphid/maintainers for a look.": ["@saphid/maintainers"],
+            "- item\n  @octocat can you check this?\n": ["@octocat"],
+            "Wrap it as ``a`b`` then @bob can check `@Override` usage.": ["@Override", "@bob"],
+            "See [@bob](https://github.com/bob) and thanks.": ["@bob"],
+            "Thanks Saphid, nice work.": ["Saphid"],
+            "Thanks [octocat](https://github.com/octocat) for this.": ["octocat"],
+            "Your commit email is octocat@users.noreply.github.com.": ["octocat"],
+            "Thanks jd for this.": ["jd"],
+            "Thanks _@octocat_ for the fix.": ["@octocat"],                 # round 3: GitHub renders these as mentions
+            "Thanks __@octocat__. Nice.@octocat and x-@octocat": ["@octocat"],
+            "Please rebase your branch `octocat-patch-1` on main.": ["octocat"],  # the web editor's branch name
+            "Run ./gradlew test and it printed FAIL. Then cd .. and retry.": [],
+            "Write to jane-doe@example.com for access.": [],
+        }
+        logins = {"Thanks Saphid, nice work.": "saphid", "Thanks jd for this.": "jd"}
+        for text, want in cases.items():
+            got = fp.names_in(text, logins.get(text, "octocat"))
+            self.assertEqual(sorted(set(got)), sorted(set(want)), text)
+
+    def test_owner_replies_on_the_head_go_to_the_triage(self):
+        (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
+        self.outside_pr(1011, SHA_A, GREEN)
+        self.load()
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 9, "created_at": "2026-12-11T09:00:00Z", "pull_requests": [{"number": 1011}]}]}
+        self.gh_state["issue_comments"] = {"1011": [
+            {"user": {"login": "saphid"}, "created_at": "2026-12-11T09:30:00Z", "body": "Stop returns 409\nafter a recording."},
+            {"user": {"login": "someone-else"}, "created_at": "2026-12-11T09:31:00Z", "body": "thanks"},
+            {"user": {"login": "saphid"}, "created_at": "2019-01-01T00:00:00Z", "body": "an old head"}]}
+        self.gh_state["reviews"] = {"1011": [{"user": {"login": "saphid"}, "commit_id": SHA_A, "submitted_at": "2026-12-11T09:32:00Z",
+                                              "body": "Review on this head"},
+                                             {"user": {"login": "saphid"}, "commit_id": SHA_B, "submitted_at": "2026-12-11T09:00:00Z",
+                                              "body": "Review on an old head"}]}
+        self.save()
+        act = [a for a in self.tick()["actions"] if a["action"] == "dispatch_triage"][0]
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"),
+                         "ours:\n- (2026-12-11) Review on this head\n- (2026-12-11) Stop returns 409 after a recording.")
+
+    def owner_review(self, num):
+        self.load()
+        self.gh_state["reviews"] = {str(num): [{"user": {"login": "saphid"}, "commit_id": SHA_A,
+                                             "submitted_at": "2026-12-11T09:32:00Z", "body": "cmd failed; please check on device"}]}
+        self.save()
+
+    def test_answered_requires_a_posted_reply_on_this_pr_and_head(self):
+        self.outside_pr(1016, SHA_A, GREEN)
+        owner = {"user": {"login": "saphid"}, "commit_id": SHA_A}
+        old, new = "2026-12-10T12:00:00Z", "2026-12-11T12:00:00Z"
+        self.gh_state.update(waiting_runs={SHA_A: [{"id": 1, "created_at": old, "pull_requests": [{"number": 1}]},
+                                                   {"id": 2, "created_at": new, "pull_requests": [{"number": 1016}]}]},
+                             issue_comments={"1016": [{**owner, "created_at": old, "body": "wrong PR run"}]},
+                             reviews={"1016": [{**owner, "id": 5, "state": "PENDING", "submitted_at": None},
+                                               {**owner, "id": 6, "submitted_at": new}]},
+                             comments={"1016": [{**owner, "pull_request_review_id": 5, "original_commit_id": SHA_A,
+                                                 "created_at": new, "body": "pending inline"},
+                                                {**owner, "pull_request_review_id": 6, "original_commit_id": SHA_B,
+                                                 "created_at": old, "body": "old inline"}]})
+        self.save()
+        self.assertEqual(self.sh.owner_replies(1016, SHA_A), [])
+        self.run_triage(1016, SHA_A, verdict="CHANGES_REQUESTED", findings=["cmd failed"], alreadyAnswered=True, replyDraft="")
+        self.tick()
+        self.assertIn("HANDBACK: blocked", self.messages()[0])
+        self.assertNotIn("already answered", self.messages()[0])
+        self.load()
+        self.gh_state["comments"]["1016"].append({**owner, "pull_request_review_id": 6, "original_commit_id": SHA_A,
+                                                   "created_at": new, "body": "published"})
+        self.save()
+        self.assertEqual(self.sh.owner_replies(1016, SHA_A), ["(2026-12-11) published"])
+
+    def test_already_answered_sends_a_one_line_note(self):  # PM: no second draft
+        self.outside_pr(1012, SHA_A, GREEN)
+        self.owner_review(1012)
+        self.run_triage(1012, SHA_A, verdict="CHANGES_REQUESTED", openFindings=1, findings=["cmd failed"],
+                        alreadyAnswered=True, replyDraft="")
+        self.tick()
+        self.assertEqual(len(self.messages()), 1)
+        msg = self.messages()[0]
+        self.assertEqual(len(msg.strip().splitlines()), 1)
+        self.assertTrue(msg.startswith(f"HANDBACK: done — https://github.com/{REPO}/pull/1012 already answered"), msg)
+        self.assertIn("pr:gate-failed", self.labels_of(1012))  # the gate label is still set
+
+    def test_already_answered_note_is_sent_once_per_head(self):  # round-3 finding
+        self.outside_pr(1013, SHA_A, GREEN)
+        self.owner_review(1013)
+        self.run_triage(1013, SHA_A, needsDevice=True, alreadyAnswered=True, replyDraft="")
+        self.tick()
+        self.outside_pr(1013, SHA_A, FAILED)  # CI reruns and fails on the same head: the gate changes
+        self.tick()
+        notes = [m for m in self.messages() if "already answered" in m]
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("triage findings", notes[0])
+
+    def test_owner_replies_exclude_comments_from_before_the_push_and_pending_reviews(self):  # round-3 findings
+        (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
+        self.outside_pr(1014, SHA_A, GREEN)
+        self.load()
+        self.gh_state["commit_dates"] = {SHA_A: "2026-12-09T08:00:00Z"}  # the contributor's date, before our reply
+        self.gh_state["waiting_runs"] = {SHA_A: [{"id": 9, "created_at": "2026-12-11T08:00:00Z"}]}  # pushed 11 Dec
+        self.gh_state["issue_comments"] = {"1014": [
+            {"user": {"login": "saphid"}, "created_at": "2026-12-10T09:30:00Z", "body": "Reply to the PREVIOUS head"}]}
+        self.gh_state["reviews"] = {"1014": [
+            {"user": {"login": "saphid"}, "commit_id": SHA_A, "state": "PENDING", "submitted_at": None, "body": "unsent draft"},
+            {"user": {"login": "saphid"}, "commit_id": SHA_A, "state": "PENDING", "body": "unsent, no key"}]}
+        self.save()
+        act = [a for a in self.tick()["actions"] if a["action"] == "dispatch_triage"][0]  # and the tick does not crash
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), "ours:\n(none on this head)")
+
+    def test_no_push_time_means_conversation_comments_do_not_count(self):
+        (Path(self.sh.cfg["prompts_dir"]) / "triage.md").write_text("ours:\n{owner_replies}", encoding="utf-8")
+        self.outside_pr(1015, SHA_A, GREEN)
+        self.load()
+        self.gh_state["issue_comments"] = {"1015": [{"user": {"login": "saphid"}, "created_at": "2026-12-11T09:30:00Z", "body": "x"}]}
+        self.save()
+        act = [a for a in self.tick()["actions"] if a["action"] == "dispatch_triage"][0]
+        self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), "ours:\n(none on this head)")
+
+    def test_existing_triage_table_gets_the_new_column(self):
+        import sqlite3
+        db = Path(self.sh.cfg["state_dir"]) / "state.sqlite"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE triage (pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, classification TEXT, verdict TEXT, "
+                     "open_findings INTEGER, findings TEXT, needs_device INTEGER, product_call INTEGER, safe_to_run_ci INTEGER, "
+                     "reply_draft TEXT, summary TEXT, recorded_at INTEGER, PRIMARY KEY (pr_number, head_sha))")
+        conn.execute("INSERT INTO triage VALUES (676, ?, 'feature', 'CHANGES_REQUESTED', 1, '[]', 1, 1, 1, 'd', 's', 1)", (SHA_A,))
+        conn.commit()
+        conn.close()
+        with self.sh.db() as c:
+            row = c.execute("SELECT already_answered FROM triage WHERE pr_number = 676").fetchone()
+        self.assertEqual(row["already_answered"], 0)
 
     def test_outside_gates(self):
         green, failed = fp.summarize_checks([run("checks")], [], ["checks"], []), fp.summarize_checks([run("checks", conclusion="failure")], [], ["checks"], [])
