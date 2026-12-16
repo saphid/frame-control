@@ -689,6 +689,223 @@ class LinkFailureProvenance(Base):
         self.assertEqual({p["error_category"] for p in finished}, {"download_failed"})
 
 
+COMMON = {"app_version", "os", "arch", "python", "$lib", "$process_person_profile", "$geoip_disable", "$ip", "level"}
+ALLOWED = {
+    "app_installed": {"country"},
+    "app_updated": {"from_version", "country"},
+    "app_opened": {"country"},
+    "frame_connected": {"steamos_build", "steamos_version", "headset_id", "headsets_saved"},
+    "tab_viewed": {"tab"},
+    "install_finished": {"kind", "ok", "seconds", "error_category", "installer_code", "xr_layer_missing",
+                         "package", "flatpak_id", "steam_appid", "runtime", "catalog", "stage", "kind_detail",
+                         "has_steam_appid_txt"},
+    "update_offered": {"to_version"},
+    "update_started": {"to_version"},
+    "update_failed": {"to_version", "error_category"},
+    "update_health": {"from_version", "to_version", "started_ok", "crash_loop", "rolled_back",
+                      "bad_launches", "connected_ok", "installs_ok"},
+}
+
+
+class AllowedFields(Base):
+    def test_every_usage_event_carries_only_its_listed_fields(self):
+        import frame_update_health as uh
+        with mock.patch.dict(os.environ, {"FRAME_CONTROL_TIMEZONE": "Europe/Berlin"}):
+            tm.app_started()
+            s = tm.settings()
+            s["last_version"], s["last_open_day"] = "1.0.0", None
+            tm._save(s)
+            tm.app_started()
+        with mock.patch.object(tm, "_update_health"):
+            tm.frame_seen("20260922.1", "3.8", "0123456789abcdef", 1)
+            tm.install_finished("apk", False, 1.0, RuntimeError("INSTALL_FAILED_OLDER_SDK"), diagnose=False,
+                                catalog=True, package="org.example", xr_layer_missing=True)
+            tm.install_finished("flatpak", True, 2.0, flatpak_id="org.example.App")
+            tm.install_finished("steam", True, steam_appid=440)
+            tm.install_finished("title", True, runtime="proton-stable", has_steam_appid_txt=False)
+            tm.install_finished("web", False, error=RuntimeError("download failed: 404"), diagnose=False,
+                                stage="download", kind_detail="title")
+        for event, props in (("tab_viewed", {"tab": "apps"}), ("update_offered", {"to_version": "2.0.0"}),
+                             ("update_started", {"to_version": "2.0.0"}),
+                             ("update_failed", {"to_version": "2.0.0", "error_category": "download_failed",
+                                                "message": "not allowed"})):
+            tm.page_event({"event": event, "properties": props})
+        tm.capture("update_health", uh.payload({"from": "1.0.0", "to": "2.0.0", "crash_loop": False,
+                                                "rolled_back": False, "bad_launches": 0},
+                                               started_ok=True, connected=True, installs=True))
+        seen = {}
+        for e in self.queued():
+            seen.setdefault(e["event"], set()).update(e["properties"])
+        self.assertEqual(set(seen), set(ALLOWED))
+        for event, keys in seen.items():
+            with self.subTest(event=event):
+                self.assertLessEqual(keys - COMMON, ALLOWED[event])
+        doc = (ROOT / "docs" / "privacy.md").read_text(encoding="utf-8")
+        for event, keys in ALLOWED.items():
+            for key in keys:
+                with self.subTest(event=event, key=key):
+                    self.assertIn(f"`{key}`", doc)
+            self.assertIn(f"`{event}`", doc)
+        self.assertEqual(set(tm.PAGE_EVENTS) - set(ALLOWED), set())
+
+
+class GameInstallFailures(Base):
+    def test_web_apk_errors_keep_filenames_and_untrusted_codes_local(self):
+        import server
+        tm.update_settings({'diagnostics': True})
+        plan = dict(kind='apk', name=None, exe=None, url='https://example.org/private.apk')
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(server, 'ensure_master'), \
+                mock.patch.object(server, 'LINK', None):
+            for filename in ('private-98123764.apk', 'INSTALL_FAILED_PRIVATE.apk'):
+                path = Path(root) / filename
+                path.write_bytes(b'not an apk')
+                job = dict(phase='download', cancel=False)
+                with mock.patch.object(server.frame_webinstall, 'download', return_value=str(path)):
+                    server._webinstall_run(plan, job)
+                self.assertIn(filename, job['error'])
+            with mock.patch.object(server.frame_webinstall, 'download', return_value=str(path)), \
+                    mock.patch.object(server.frame_webinstall, 'dispatch', side_effect=ValueError('private-98123764.apk')):
+                server._webinstall_run(plan, dict(phase='download', cancel=False))
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764|INSTALL_FAILED_PRIVATE')
+        diagnostics = [event['properties'] for event in self.queued() if event['event'] == '$exception']
+        self.assertEqual([props['where'] for props in diagnostics], ['apk install failed'] * 2 + ['web install'])
+        for props in diagnostics:
+            self.assertEqual(props['$exception_message'], props['error_category'])
+            self.assertEqual(props['$exception_list'][0]['value'], props['error_category'])
+        tm.install_finished('apk', False, error=RuntimeError('Failure [INSTALL_FAILED_INVALID_APK: private]'))
+        self.assertEqual(self.queued()[-2]['properties']['installer_code'], 'INSTALL_FAILED_INVALID_APK')
+        self.assertNotIn('private', json.dumps(self.queued()))
+
+    def test_long_common_target_does_not_hide_a_different_failure(self):
+        tm.update_settings({'diagnostics': True})
+        target = 'private' * 25 + '.exe'
+        for suffix in ('is not a file in the title', "isn't a program the Frame can start",
+                       "isn't a program the Frame can start"):
+            tm.install_finished('title', False, error=RuntimeError(f'{target} {suffix}'))
+        self.assertEqual([event['properties']['$exception_message'] for event in self.queued()
+                          if event['event'] == '$exception'], ['title_target_missing', 'title_runtime_unsupported'])
+
+    def test_web_title_failure_keeps_the_executable_local(self):
+        import server
+        tm.update_settings({'diagnostics': True})
+        plan = dict(kind='title', name='private', exe='private-98123764.exe', url='https://example.org/private.zip')
+        job = dict(phase='download', cancel=False)
+        with mock.patch.object(server.frame_webinstall, 'download', return_value='private.zip'), \
+                mock.patch.object(server, 'ensure_master'), mock.patch.object(server, 'LINK', None), \
+                mock.patch.object(server.frame_webinstall, 'dispatch', side_effect=server.frame_android.FrameError(
+                    'private-98123764.exe is not a file in the title')):
+            server._webinstall_run(plan, job)
+        self.assertIn('private', job['error'])
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764')
+        self.assertEqual([event['properties']['error_category'] for event in self.queued()], ['title_target_missing'] * 2)
+
+    def test_steam_protocol_errors_are_not_ssh_failures(self):
+        import frame_steam
+        import server
+        import io
+        tm.update_settings({'diagnostics': True})
+        for reply, category in ((TimeoutError('timed out'), 'steam_not_responding'),
+                                (json.dumps({'id': 1, 'result': {'exceptionDetails': {
+                                    'exception': {'description': 'ReferenceError: private'}}}}), 'steam_js_error')):
+            with self.subTest(category=category), mock.patch.object(sys, 'argv', ['-', 'install', '98123764']), \
+                    mock.patch.object(frame_steam.Page, '__init__', lambda page: setattr(page, 'next_id', 0)), \
+                    mock.patch.object(frame_steam.Page, '_send'), mock.patch.object(frame_steam.Page, '_recv', side_effect=[reply]), \
+                    mock.patch('sys.stdout', new_callable=io.StringIO) as output, self.assertRaises(SystemExit):
+                frame_steam.main()
+            failure = server.Failure('helper failed')
+            failure.stdout = output.getvalue()
+            with mock.patch.object(server, 'ssh', side_effect=failure), self.assertRaises(server.Failure):
+                server.steam({'appid': '98123764', 'action': 'install'})
+            self.assertEqual([event['properties']['error_category'] for event in self.queued()[-2:]], [category] * 2)
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764')
+
+    def test_specific_steam_and_title_failures(self):
+        cases = {
+            "Steam couldn't install private: Not enough disk space": 'frame_disk_full',
+            "Uploaded, but Steam didn't register it: Steam is not running.": 'steam_not_running',
+            "Uploaded, but Steam didn't register it: private.": 'steam_shortcut',
+            'no SharedJSContext page; Steam may still be starting': 'steam_not_responding',
+            'DevTools closed the connection': 'steam_not_responding',
+            'This paid utility is not owned by the Frame account. No install or store action was taken.': 'steam_not_owned',
+            'ssh: connect to host frame port 22: Connection refused': 'frame_unreachable',
+            'copying private to the Frame failed: No space left on device': 'frame_disk_full',
+            'private.txt is missing': 'other',
+        }
+        for message, category in cases.items():
+            with self.subTest(category=category):
+                self.assertEqual(tm.categorize(message), (category, None))
+
+    def test_title_job_counts_missing_target_and_runtime_without_paths_or_ids(self):
+        import server
+        tm.update_settings({'diagnostics': True})
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(server._title_jobs, {'job': {}}):
+            (Path(root) / 'steam_appid.txt').write_text('98123764')
+            plan = {'root': root, 'target': 'private.exe', 'candidates': [
+                {'path': 'private.exe', 'format': 'pe', 'arch': 'x86_64'}]}
+            server._run_title_install('job', {'plan': plan}, None, 'private/missing.exe', None)
+            self.assertIn('private/missing.exe', server._title_jobs['job']['error'])
+            server._run_title_install('job', {'plan': plan}, None, None, 'private-runtime')
+        events = self.queued()
+        self.assertNotIn('private', json.dumps(events))
+        self.assertNotIn('98123764', json.dumps(events))
+        self.assertEqual([event['properties']['error_category'] for event in events],
+                         ['title_target_missing'] * 2 + ['title_runtime_unsupported'] * 2)
+        for event in events[::2]:
+            props = event['properties']
+            self.assertIs(props['has_steam_appid_txt'], True)
+            self.assertEqual(set(props) - set(tm.common()),
+                             {'level', 'kind', 'ok', 'seconds', 'error_category', 'has_steam_appid_txt'})
+
+    def test_only_registration_rejection_is_an_expected_prerequisite(self):
+        tm.update_settings({'diagnostics': True})
+        reason = 'private wants to run as app id 98123764, which is not installed'
+        tm.install_finished('title', False, error=RuntimeError("Uploaded, but Steam didn't register it: " + reason))
+        self.assertEqual(tm.categorize(reason), ('other', None))
+        self.assertEqual([event['event'] for event in self.queued()], ['install_finished'])
+        self.assertEqual(self.queued()[0]['properties']['error_category'], 'title_needs_steam_app')
+        self.assertNotIn('98123764', json.dumps(self.queued()))
+
+    def test_steam_helper_failures_survive_the_json_boundary_without_leaking_details(self):
+        import frame_steam
+        import server
+        tm.update_settings({'diagnostics': True})
+        with mock.patch('http.client.HTTPConnection.request', side_effect=ConnectionRefusedError('Connection refused')):
+            with self.assertRaises(frame_steam.Fail) as offline:
+                frame_steam.install(98123764)
+        with mock.patch.object(frame_steam, 'Page') as page, mock.patch.object(frame_steam, 'steam_url'), \
+                mock.patch.object(frame_steam.time, 'sleep'):
+            page.return_value.eval.side_effect = [{'name': 'private'}, {'app': 98123764, 'state': 15,
+                                                   'detail': '/private/folder error 98123764'}]
+            with self.assertRaises(frame_steam.Fail) as rejected:
+                frame_steam.install(98123764)
+        for failure, category in ((offline.exception, 'steam_not_running'), (rejected.exception, 'steam_install_failed')):
+            wrapper = server.Failure('ssh warning')
+            wrapper.stdout = json.dumps({'error': str(failure)})
+            with mock.patch.object(server, 'ssh', side_effect=wrapper), self.assertRaises(server.Failure) as caught:
+                server.steam({'appid': '98123764', 'action': 'install'})
+            self.assertEqual(str(caught.exception), str(failure))
+            tm.diagnostic('POST /api/steam install', caught.exception)
+            self.assertEqual(self.queued()[-1]['properties']['error_category'], category)
+        self.assertEqual([event['event'] for event in self.queued()], ['install_finished', '$exception'] * 2)
+        for event in self.queued():
+            props = event['properties']
+            fields = {'kind', 'ok'} if event['event'] == 'install_finished' else {
+                '$exception_list', '$exception_type', '$exception_message', 'where'}
+            self.assertEqual(set(props) - set(tm.common()), fields | {'level', 'error_category'})
+        self.assertNotRegex(json.dumps(self.queued()), 'private|98123764|127.0.0.1|ssh warning')
+
+    def test_install_failure_properties_fail_closed_and_respect_consent(self):
+        for kind in ('steam', 'title'):
+            tm.install_finished(kind, False, error=RuntimeError('INSTALL_FAILED_PRIVATE'),
+                                has_steam_appid_txt='private', runtime='private', steam_appid='98123764', raw='private')
+        self.assertEqual([event['event'] for event in self.queued()], ['install_finished'] * 2)
+        for event in self.queued():
+            self.assertEqual(set(event['properties']) - set(tm.common()), {'level', 'kind', 'ok', 'error_category'})
+        tm.update_settings({'usage': False})
+        tm.install_finished('title', False, error=RuntimeError('private'))
+        self.assertEqual(self.queued(), [])
+
+
 class InstallFinished(unittest.TestCase):
     def test_expected_incompatibility_keeps_usage_category_without_exception(self):
         sent = []
