@@ -111,7 +111,7 @@
       on: false, queue: [], sending: false, state: "off", message: "", move: null, rel: [0, 0], raf: 0,
       held: new Set(), keys: new Set(), pointers: new Map(), g: null, retry: null, retryAt: 0,
     };
-    let ctrlWarned = false;
+    let ctrlWarned = false, ctrlSession = 0;
 
     function ctrlMode() {
       return getView() === "flat" ? "abs" : "rel";
@@ -153,28 +153,35 @@
     }
 
     function ctrlToggle(on) {
-      if (!on) ctrlRelease();
+      ctrlSession++;
       ctrl.on = on;
+      ctrl.state = on ? "starting" : "off";
+      ctrl.message = "";
       if (on) {
         setZoom(1);
         ctrlPoll(0);
         if (getView() === "flat" && !getDesk().loaded) watchPanels();
         if (!TOUCH) $("viewer")?.focus({ preventScroll: true });
+      } else {
+        ctrl.queue = ctrl.queue.filter(isRelease);
+        ctrl.move = null; ctrl.rel = [0, 0];
+        ctrlRelease();
       }
       if (win.frameApp && win.frameApp.captureKeys) win.frameApp.captureKeys(on && doc?.activeElement === $("viewer"));
       ctrlShow();
     }
 
-    async function ctrlPoll(n, gen = shared.devGen) {
-      if (!ctrl.on || gen !== shared.devGen) return;
+    async function ctrlPoll(n, gen = shared.devGen, session = ctrlSession) {
+      const current = () => ctrl.on && gen === shared.devGen && session === ctrlSession;
+      if (!current()) return;
+      let status;
       try {
-        const r = await api(n ? "/api/touch" : "/api/touch?start=1");
-        if (gen !== shared.devGen) return;
-        ctrl.state = r.state; ctrl.message = r.message || "";
-      } catch (e) { if (gen !== shared.devGen) return; ctrl.state = "error"; ctrl.message = e.message; }
-      if (!ctrl.on) return;
+        status = await api(n ? "/api/touch" : "/api/touch?start=1");
+      } catch (error) { status = { state: "error", message: error.message }; }
+      if (!current()) return;
+      ctrl.state = status.state; ctrl.message = status.message || "";
       ctrlShow();
-      if (ctrl.state !== "ready" && ctrl.state !== "error" && n < 30) return setTimer(() => ctrlPoll(n + 1, gen), 500);
+      if (ctrl.state !== "ready" && ctrl.state !== "error" && n < 30) return setTimer(() => ctrlPoll(n + 1, gen, session), 500);
       if (ctrl.state === "ready") return ctrlFlush();
       if (ctrl.state !== "error") {
         ctrl.state = "error"; ctrl.message = "The Frame didn't answer. Turn Control off and on to try again.";
@@ -201,6 +208,7 @@
     }
 
     function ctrlSend(events) {
+      if (!ctrl.on) events = events.filter(isRelease);
       ctrl.queue.push(...events.map(e => isMoveEvent(e) ? e : ctrlAim(e)).filter(Boolean));
       if (ctrl.queue.length > 300) {
         const q = ctrlKeepable(ctrl.queue), keep = new Set();
@@ -220,7 +228,7 @@
         return;
       }
       ctrl.sending = true;
-      const gen = shared.devGen;
+      const gen = shared.devGen, session = ctrlSession;
       let n = 0, chars = 0;
       while (n < ctrl.queue.length && n < 200 && (n === 0 || chars + (ctrl.queue[n].text?.length || 0) <= 100)) {
         chars += ctrl.queue[n].text?.length || 0;
@@ -231,18 +239,19 @@
       try {
         const r = await api("/api/touch", { events: batch });
         if (gen !== shared.devGen) return;
-        ctrl.state = r.state; ctrl.message = r.message || "";
-        if (r.stale) loadPanels();
-        if (!r.sent && r.state === "error") {
-          ctrl.queue.unshift(...batch.filter(isRelease));
-          again = 2000;
-        } else if (!r.sent) {
-          ctrl.queue.unshift(...ctrlKeepable(batch));
-          again = 300;
+        const current = ctrl.on && session === ctrlSession;
+        if (current) {
+          ctrl.state = r.state; ctrl.message = r.message || "";
+          if (r.stale) loadPanels();
+        }
+        if (!r.sent) {
+          const retry = current && r.state !== "error" ? ctrlKeepable(batch) : batch.filter(isRelease);
+          ctrl.queue.unshift(...retry);
+          if (current || retry.length) again = r.state === "error" ? 2000 : 300;
         }
       } catch (e) {
         if (gen !== shared.devGen) return;
-        ctrl.state = "error"; ctrl.message = e.message;
+        if (session === ctrlSession && ctrl.on) { ctrl.state = "error"; ctrl.message = e.message; }
         ctrl.queue.unshift(...batch.filter(isRelease));
         again = 1000;
       } finally {
