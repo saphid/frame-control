@@ -1,0 +1,81 @@
+{
+  "tag": "v0.4.67",
+  "releaseId": 476237338,
+  "tagNameAtAudit": "v0.4.67",
+  "draftAtAudit": false,
+  "sha256sumsSha256": "891d45f3d8ff1fa3f503ca51eabb7e7e937fd1839b3b68f54016fd5a08671fdf",
+  "updateManifest": {
+    "version": "0.4.67",
+    "installers": 10,
+    "sha256": "67fec3bf0431166af72e877a4e04de05c2bc60a90488d9edebcfe98918d429e1"
+  },
+  "assets": [
+    {
+      "name": "Frame-Control-mac-arm64.dmg",
+      "size": 178088868,
+      "sha256": "1458193d96ea205be21a4cb26277dfb1dd1effac376ae311bd2146a5eb3cd011",
+      "udifTrailer": "ok"
+    },
+    {
+      "name": "Frame-Control-mac-arm64.zip",
+      "size": 177927391,
+      "sha256": "947197a6d2d575cd82155b2f6407cec63e323b5c5b05ba8493a9610bc4b5a8f1",
+      "zipCrc": "ok",
+      "members": 1729,
+      "bundleVersion": "0.4.67"
+    },
+    {
+      "name": "Frame-Control-mac-x64.dmg",
+      "size": 185159267,
+      "sha256": "b249256ca482268cbb73a27660a1d004aed75300a73bc020dbce237baf1753af",
+      "udifTrailer": "ok"
+    },
+    {
+      "name": "Frame-Control-mac-x64.zip",
+      "size": 185014404,
+      "sha256": "30ca09cfcd4019d276df49007ff80ab5f9505874a8bfb781435cf9b28596e9c9",
+      "zipCrc": "ok",
+      "members": 1725,
+      "bundleVersion": "0.4.67"
+    },
+    {
+      "name": "Frame-Control-Setup-x64.exe",
+      "size": 152302620,
+      "sha256": "3987919d45680b85d928a7a96dd15e4a8de3a0fbd52b4c70965ab946e3fe2f1a",
+      "peMachine": 332
+    },
+    {
+      "name": "Frame-Control-win-x64.zip",
+      "size": 199295657,
+      "sha256": "9d37a379014295f225dfd13932ace640178d47aadad0db62026a71da49752d4f",
+      "zipCrc": "ok",
+      "members": 1570
+    },
+    {
+      "name": "Frame-Control-linux-x86_64.AppImage",
+      "size": 170059526,
+      "sha256": "8b195e2184329eb0acdd77e4c974cce97c62dafe56606cc3d1e6ddfdb2e76604",
+      "elfMachine": 62
+    },
+    {
+      "name": "Frame-Control-linux-arm64.AppImage",
+      "size": 161356887,
+      "sha256": "42141be5ed0c9e9eff2db0231a654f84f561abca5333b789b34a7c3fa15c4e69",
+      "elfMachine": 183
+    },
+    {
+      "name": "Frame-Control-linux-amd64.deb",
+      "size": 147817484,
+      "sha256": "73cdc3af0c03f096fe0535d0eaae6e2e11dfd1e56342a3e81579df95c8672003",
+      "debVersion": "0.4.67",
+      "architecture": "amd64"
+    },
+    {
+      "name": "Frame-Control-linux-arm64.deb",
+      "size": 134621200,
+      "sha256": "d533897ef87ae3dd63027d1eb8718c0fa5c61b9b55b6ab9f9a2d2e940d23f895",
+      "debVersion": "0.4.67",
+      "architecture": "arm64"
+    }
+  ]
+}
