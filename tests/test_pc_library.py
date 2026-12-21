@@ -102,10 +102,13 @@ class PcLibrary(unittest.TestCase):
         self.assertEqual(len(self.scan()['libraries']), 2)
 
     def test_proton_game_is_visible_alongside_compatibility_tools(self):
-        for number, name in [(381310, 'Proton Pulse'), (1, 'Proton 10.0'), (2, 'Proton Experimental'),
-                             (3, 'Proton Hotfix')]:
+        for number, name in [(1161040, 'Proton BattlEye Runtime'), (1826330, 'Proton EasyAntiCheat Runtime'),
+                             (1, 'Proton 10.0'), (2, 'Proton Experimental'), (3, 'Proton Hotfix')]:
             (self.apps / f'appmanifest_{number}.acf').write_text(
                 f'"AppState" {{ "appid" "{number}" "name" "{name}" "StateFlags" "4" }}')
+        self.assertEqual(self.scan()['libraries'][0]['games'], [])
+        (self.apps / 'appmanifest_381310.acf').write_text(
+            '"AppState" { "appid" "381310" "name" "Proton Pulse" "StateFlags" "4" }')
         self.assertEqual(self.scan()['libraries'][0]['games'], ['Proton Pulse'])
 
     def test_bad_index_and_manifest_are_not_empty_success(self):

@@ -13,6 +13,10 @@ import time
 HOME = Path.home()
 STEAM = HOME / '.local/share/Steam'
 MAX_TEXT = 2 * 1024 * 1024
+TOOL_APP_IDS = {
+    '1161040',  # Proton BattlEye Runtime
+    '1826330',  # Proton EasyAntiCheat Runtime
+}
 TOOLS = re.compile(r'^(Steam Linux Runtime|Proton (?:[0-9]+(?:\.[0-9]+)*|Experimental|Hotfix|Next)(?:$| - )'
                    r'|Steamworks Common|FEX$|Lepton Development$)')
 
@@ -147,7 +151,7 @@ def inventory(home=None, steam=None, *, installed_only=False, seen=None):
                         raise ValueError('invalid name')
                     raw = fields.get('sizeondisk')
                     size = int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18 else None
-                    kind = 'tool' if TOOLS.match(name) else 'game'
+                    kind = 'tool' if appid in TOOL_APP_IDS or TOOLS.match(name) else 'game'
                     lib['apps'].append({'appid': appid, 'name': name, 'bytes': size, 'kind': kind})
                     if size is None:
                         lib['unknownSizes'] += 1
