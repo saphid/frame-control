@@ -63,6 +63,15 @@ XrResult xrPollEvent(XrInstance instance, XrEventDataBuffer *buffer) {
     XrEventDataSessionStateChanged *change = (void *)buffer;
     if (event == 0) change->state = XR_SESSION_STATE_READY;
     else if (event == 1 && mode != 4) change->state = XR_SESSION_STATE_FOCUSED;
+    else if ((mode == 7 || mode == 8) && event == 2 && samples == 149) {
+        ++event;
+        *(XrEventDataReferenceSpaceChangePending *)buffer = (XrEventDataReferenceSpaceChangePending){
+            .type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING, .session = (XrSession)3,
+            .referenceSpaceType = mode == 7 ? XR_REFERENCE_SPACE_TYPE_LOCAL : XR_REFERENCE_SPACE_TYPE_STAGE,
+            .changeTime = 6000000000LL, .poseValid = XR_TRUE,
+            .poseInPreviousSpace = {.orientation.w = 1, .position.x = -1}};
+        return XR_SUCCESS;
+    }
     else if (mode == 5 && samples > 3) change->state = XR_SESSION_STATE_VISIBLE;
     else return XR_EVENT_UNAVAILABLE;
     event++;
@@ -87,9 +96,10 @@ static XrResult locate(XrHandTrackerEXT hand, const XrHandJointsLocateInfoEXT *i
     out->isActive = XR_TRUE;
     XrHandJointLocationEXT *wrist = &out->jointLocations[XR_HAND_JOINT_WRIST_EXT];
     wrist->locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT;
-    if (samples == 2 || samples == 3 || samples == 6)
+    if (mode == 7 || samples == 2 || samples == 3 || samples == 6)
         wrist->locationFlags |= XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
     wrist->pose.position.x = (samples == 3 ? 0.002f : samples == 6 ? 1.f : 0.f);
+    if (mode == 7) wrist->pose.position.x = info->time >= 6000000000LL ? 1.f : 0.f;
     return XR_SUCCESS;
 }
 XrResult xrGetInstanceProcAddr(XrInstance instance, const char *name, PFN_xrVoidFunction *out) {

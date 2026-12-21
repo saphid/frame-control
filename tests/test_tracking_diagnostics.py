@@ -18,7 +18,7 @@ import server
 
 class Devices(unittest.TestCase):
     def observe(self, missing=False, loss=None, room=None):
-        samples = iter(range(21))
+        samples = iter(range(20))
 
         def read(origin, prediction, poses, count):
             self.assertEqual((origin, prediction, count), (1, 0, 64))
@@ -37,12 +37,40 @@ class Devices(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(tracking.Pose), 80)
         self.assertEqual(self.observe(missing=True), dict(
             devices=[dict(slot=1, kind='controller', state='tracked')], pairs=[], room=None))
-        self.assertEqual(self.observe(loss=20)['devices'][1]['state'], 'out of range')
+        self.assertEqual(self.observe(loss=19)['devices'][1]['state'], 'out of range')
         self.assertEqual(self.observe(loss=10)['pairs'], [])
         recovered = self.observe(room=lambda: 101)
         self.assertEqual(recovered['room'], 101)
-        self.assertEqual(recovered['pairs'], [dict(controller=1, tracker=2, mm=20)])
+        self.assertEqual(recovered['pairs'], [dict(controller=1, tracker=2, mm=19)])
         self.assertIsNone(self.observe()['room'])
+
+    def test_tracker_deadlines_include_read_latency_and_reject_stalls(self):
+        def observe(stall):
+            now = 0
+            reads = []
+
+            def sleep(seconds):
+                nonlocal now
+                now += round(seconds * 1e9)
+
+            def read(origin, prediction, poses, count):
+                reads.append(now)
+                sleep(stall if len(reads) == 1 else .04)
+                for pose in poses[1:3]:
+                    pose.connected = pose.valid = True
+                    pose.result = 200
+                poses[2].matrix[3] = .1 if now > 2_000_000_000 else 0
+
+            with mock.patch.object(tracking.time, 'sleep', sleep), \
+                    mock.patch.object(tracking.time, 'monotonic_ns', lambda: now):
+                result = tracking.observe_devices(read, {1: 2, 2: 3}.get, lambda: 1)
+            self.assertLess(max(reads), 2_000_000_000)
+            return result
+
+        stalled = observe(1.2)
+        self.assertIn('incomplete', stalled['error'])
+        self.assertFalse(stalled.get('pairs'))
+        self.assertEqual(observe(.04)['pairs'][0]['mm'], 0)
 
     def test_stopped_steamvr_does_not_attempt_openxr(self):
         def stopped(err, mode, startup):
@@ -123,6 +151,12 @@ class OpenXR(unittest.TestCase):
         self.assertEqual(hand.summary()['firstMs'], 0)
         self.assertIsNone(hand.summary()['lastGapMs'])
         self.assertIsNone(hand.summary()['meanStepMm'])
+
+    def test_local_origin_change_discards_run_but_stage_change_is_unrelated(self):
+        interrupted = self.run_xr(7)
+        self.assertNotIn('hands', interrupted)
+        self.assertIn('origin', interrupted['problem'])
+        self.assertEqual(self.run_xr(8)['hands'][0]['meanStepMm'], 2)
 
 
 class TrackingUI(unittest.TestCase):

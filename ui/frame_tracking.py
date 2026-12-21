@@ -31,10 +31,21 @@ def observe_devices(read, device_class, calibration):
     # or report a change for a device that appeared halfway through the check.
     devices, baseline, changes = {}, {}, {}
     poses = (Pose * 64)()
-    for sample in range(21):
-        if sample:
-            time.sleep(.1)
+    # One read per 100 ms slot within the two seconds the user holds still.
+    # Never make up a missed slot with a later pose.
+    start = time.monotonic_ns()
+    period = 100_000_000
+    stalled = 'Tracking check incomplete. Sampling stalled. Hold still and try again.'
+    for sample in range(20):
+        due = start + sample * period
+        remaining = due - time.monotonic_ns()
+        if remaining > 0:
+            time.sleep(remaining / 1e9)
+        if time.monotonic_ns() >= due + period:
+            return dict(error=stalled)
         read(1, 0, poses, len(poses))  # standing coordinates, no prediction
+        if time.monotonic_ns() >= due + period:
+            return dict(error=stalled)
         points = {2: {}, 3: {}}
         for slot, p in enumerate(poses):
             kind = device_class(slot)
@@ -137,6 +148,7 @@ SpaceInfo = structure('SpaceInfo', ('space', Int), ('pose', C.c_float * 7))
 BeginInfo = structure('BeginInfo', ('view', Int))
 Event = structure('Event', ('data', C.c_byte * 4000))
 SessionEvent = structure('SessionEvent', ('session', Ptr), ('state', Int), ('time', C.c_int64))
+SpaceChange = structure('SpaceChange', ('session', Ptr), ('space', Int))
 TrackerInfo = structure('TrackerInfo', ('side', Int), ('joints', Int))
 LocateInfo = structure('LocateInfo', ('space', Ptr), ('time', C.c_int64))
 
@@ -189,6 +201,10 @@ def time_hands(xr, instance, system, cleanup):
             check(result)
             if event.type in (17, 49):  # instance loss or lost events
                 raise RuntimeError('OpenXR session or events lost. Try again.')
+            if event.type == 40:  # XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING
+                change = SpaceChange.from_buffer(event)
+                if change.session == session.value and change.space == ref.space:
+                    raise RuntimeError('Tracking origin changed. Keep the headset still and repeat the hand test.')
             if event.type == 18:
                 state = SessionEvent.from_buffer(event).state
                 if state == 2:  # READY

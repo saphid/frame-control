@@ -1129,6 +1129,8 @@ def tracking(body):
     else:
         raise Failure("Choose check or allow one hand test.", 400)
     version = frame_telemetry.app_version()
+    if LOCAL and version == "dev":
+        version = "version unavailable"
     source = (HERE / "frame_tracking.py").read_text(encoding="utf-8")
     result = _parse_remote_dict(ssh(f"timeout 22 python3 - {action}", stdin=source, timeout=30))
     return {**result, "appVersion": version}
