@@ -398,6 +398,7 @@ class StreamWatchdog:
         self.stall = STREAM_STALL if stall is None else stall
         self.condition = threading.Condition()
         self.last_packet = time.monotonic()
+        self.last_media_ms = None
         self.ready = False
         self.closed = False
         self.reason = ''
@@ -408,6 +409,8 @@ class StreamWatchdog:
         with self.condition:
             self.ready = True
             self.last_packet = time.monotonic()
+            # The desktop compares this with Date.now() across processes.
+            self.last_media_ms = time.time_ns() // 1_000_000
             self.condition.notify()
 
     def close(self):
@@ -599,6 +602,8 @@ def main(argv=None):
                         proc.stdout.close()
                     except OSError:
                         pass
+                if args.recovery_session and watchdog is not None and watchdog.last_media_ms is not None:
+                    print(f'Frame Control OBS last media {watchdog.last_media_ms}', file=sys.stderr, flush=True)
 
 
 class _Sender:

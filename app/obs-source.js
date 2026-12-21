@@ -240,6 +240,7 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
         session.route = route;
         routeArgs.push('--recovery-session', session.stamp || 'start');
       }
+      const startedAt = Date.now();
       const proc = spawn(executable, [...args, ...routeArgs, direct ? '--srt' : '--preview-stdout',
                                      '--frame', alias, '--port', String(port), '--receiver', receiver, '--control-stdin'],
                          { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -260,7 +261,6 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
         if (recovery && !state.retry && !session.stamp)
           session.stamp = /Frame Control OBS session ([a-f0-9]{64})\r?\n/.exec(output)?.[1];
         if (output.includes('Frame Control OBS stream is ready')) {
-          session.deadline = undefined;
           state.recoveryUnavailable = recovery && !session.stamp;
           state.recovery = !!session.stamp;
           set('running');
@@ -280,9 +280,15 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
           set('failed', 'Steam session changed or unavailable. Check the headset and start again.');
         } else if (session.stamp && (state.state === 'running' || state.retry) &&
                    state.retry < RETRY_MS.length) {
-          session.deadline ??= Date.now() + RECOVERY_WINDOW_MS;
-          if (expired()) return timedOut();
+          if (state.state === 'running') {
+            // A failed startup cannot extend an outage. If the helper crashed
+            // without reporting its last packet, use its conservative start time.
+            const last = /^Frame Control OBS last media (\d{1,13})\r?$/m.exec(output);
+            const mediaAt = last ? Math.min(Number(last[1]), Date.now()) : startedAt;
+            session.deadline = mediaAt + RECOVERY_WINDOW_MS;
+          }
           const delay = RETRY_MS[state.retry];
+          if (Date.now() + delay >= session.deadline) return timedOut();
           state.retry++;
           retryTimer = setTimeout(() => connect(session), delay);
           set('reconnecting');

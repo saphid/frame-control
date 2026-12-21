@@ -440,3 +440,60 @@ test('Stop closes a retry helper and late readiness cannot restart it', async t 
   assert.equal(f.source.status().state, 'idle');
   assert.equal(f.children.length, 2);
 });
+
+test('the watchdog, shutdown and failed startups count against the last media deadline', async t => {
+  const f = recovering(t);
+  await f.start();
+  f.source.child.stderr.emit('data', Buffer.from('Frame Control OBS session ' + stamp + '\n' + ready));
+  await f.tick(120000); // A long stream is still eligible after its last packet.
+  const last = Date.now();
+  await f.tick(10000);
+  f.source.child.stderr.emit('data', Buffer.from('Frame Control OBS last media ' + last + '\n'));
+  f.source.child.emit('close', 1);
+  f.changePrepare(() => new Promise(resolve => setTimeout(() => resolve(f.route), 5000)));
+  for (const delay of [3000, 10000]) {
+    await f.tick(delay);
+    await f.tick(5000);
+    await f.tick(20000);
+    f.source.child.emit('close', 1);
+  }
+  await f.tick(20000);
+  await f.tick(5000);
+  assert.equal(Date.now() - last, 98000);
+  assert.equal(f.children.length, 3);
+  assert.match(f.source.status().error, /expired/);
+});
+
+test('a route lookup finishing at the deadline cannot spawn, even after delayed helper exit', async t => {
+  const f = recovering(t);
+  await f.start();
+  f.source.child.stderr.emit('data', Buffer.from('Frame Control OBS session ' + stamp + '\n' + ready));
+  const last = Date.now();
+  await f.tick(11000);
+  f.source.child.stderr.emit('data', Buffer.from('Frame Control OBS last media ' + last + '\r\n'));
+  await f.tick(1000);
+  f.source.child.emit('close', 1);
+  f.changePrepare(() => new Promise(resolve => setTimeout(() => resolve(f.route), 75000)));
+  await f.tick(3000);
+  await f.tick(75000);
+  assert.equal(f.children.length, 1);
+  assert.match(f.source.status().error, /expired/);
+});
+
+test('only fresh media renews the window and a missing final timestamp fails conservatively', async t => {
+  const f = recovering(t);
+  await f.drop();
+  await f.tick(3000);
+  f.source.child.stderr.emit('data', Buffer.from(ready));
+  await f.tick(120000);
+  f.source.child.stderr.emit('data', Buffer.from('Frame Control OBS last media ' + Date.now() + '\n'));
+  f.source.child.emit('close', 1);
+  await f.tick(10000);
+  assert.equal(f.children.length, 3);
+  f.source.child.stderr.emit('data', Buffer.from(ready));
+  await f.tick(91000);
+  f.source.child.emit('close', null, 'SIGKILL');
+  assert.match(f.source.status().error, /expired/);
+  await f.tick(20000);
+  assert.equal(f.children.length, 3);
+});

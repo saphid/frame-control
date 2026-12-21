@@ -272,7 +272,8 @@ Before Start, you can enable **OBS setup → Reconnect after sleep for this
 session** for local UDP or encrypted SRT. Keep the OBS Media Source active.
 If a working stream stops, wake the Frame. The app tries the same destination
 up to three times per Start, waiting 3, 10 and 20 seconds between attempts.
-It starts no new attempt more than 90 seconds after a drop. **Stop OBS
+The 90-second window starts at the last UDP media packet or advancing SRT
+frame count and includes stall detection and shutdown time. **Stop OBS
 source** cancels retries. Output sound and room passthrough may resume
 automatically, so stop before taking a private break.
 
