@@ -207,12 +207,23 @@ else {
     assert.equal(f.ui.pad.state, 'off');
     assert.deepEqual(f.events, []);
   });
-  test('dashboard cannot redirect pending typing', async () => {
-    const f = fixture(() => assert.fail('unexpected dashboard request'));
-    f.ui.pad.queued = 1;
+  test('dashboard waits for accepted paste to drain even after pointer lock changes', async () => {
+    const requests = [];
+    const f = fixture(async (body,path) => {
+      requests.push(path);
+      return {state:'ready',sent:true,queued:1};
+    });
+    f.ui.padText('a'.repeat(100));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.ui.pad.sending, false);
+    f.fire('document','pointerlockchange');
     await f.el('padDashboard').onclick();
     assert.equal(f.ui.pad.captured, false);
     assert.match(f.notices[0][0], /Wait for queued input/);
+    assert.deepEqual(requests, ['/api/input']);
+    f.ui.padShow({state:'ready'});
+    await f.el('padDashboard').onclick();
+    assert.deepEqual(requests, ['/api/input','/api/panels']);
   });
   test('Esc releases capture instead of claiming the browser can forward it',()=>{
     const f=fixture();f.key('ControlLeft',true,{ctrlKey:true});f.key('Escape',true);

@@ -817,7 +817,7 @@
           win.frameApp?.captureKeys?.(pad.captured);
           if (!pad.captured) padStopCapture();
           $("padArea")?.classList.toggle("captured", pad.captured);
-          padShow({ state: pad.state });
+          padShow({ state: pad.state, queued: pad.queued });
         });
       }
       if (win?.addEventListener) {

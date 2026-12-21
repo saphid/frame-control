@@ -2379,6 +2379,9 @@ def _sweep_one(prefix, d, own=False):
 
 def panels_action(body):
     action = body.get("action", "list")
+    # A stale pad poll or a second companion tab can miss in-flight typing.
+    if action in ("focus", "open") and pad_status(_touch.status).get("queued"):
+        raise Failure("Wait for queued input to finish before switching panels.", 409)
     script = (HERE / "frame_panels.py").read_text(encoding="utf-8")
     if action == "open":
         # Installed in the user account so the page can outlive this SSH call.

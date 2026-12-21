@@ -492,7 +492,7 @@ class InputAgent:
                     continue
                 with self.lock:
                     if self.proc is proc:
-                        self.status = status
+                        self._receive_status(status)
         proc.wait()
         _get("_live_tunnels").discard(proc)
         try:
@@ -509,6 +509,13 @@ class InputAgent:
                 self.status = {"state": "error", "message": friendly or message, **({"offline": True} if friendly else {})}
         return wanted, heard
 
+    def _receive_status(self, status):
+        self.status = status
+
+    def _write_events(self, proc, events):
+        proc.stdin.write((json.dumps(events) + "\n").encode())
+        proc.stdin.flush()
+
     def send(self, events):
         """Forward events if the agent is ready; start it if it isn't running.
 
@@ -522,8 +529,7 @@ class InputAgent:
             start = not (proc and proc.poll() is None)
             if not start and ready and events:
                 try:
-                    proc.stdin.write((json.dumps(events) + "\n").encode())
-                    proc.stdin.flush()
+                    self._write_events(proc, events)
                     sent = True
                 except (BrokenPipeError, OSError, ValueError):
                     pass  # _watch reports how it ended
@@ -907,6 +913,28 @@ class TouchAgent(InputAgent):
 
     def __init__(self):
         super().__init__(source=_get("HERE") / "frame_touch.py", packages=[])
+
+    def _write_events(self, proc, events):
+        # A pipe write can finish seconds before gamescope types the last key.
+        # Reserve before writing so even an immediate reply sees this batch.
+        if frame_touch.has_text(events):
+            with self.lock:
+                if self.proc is not proc or self.status.get("state") != "ready":
+                    raise BrokenPipeError
+                self.status = {**self.status, "queued": self.status.get("queued", 0) + 1}
+        super()._write_events(proc, events)
+
+    def _receive_status(self, status):
+        # Called under lock for the current process only. Focus reports can
+        # arrive between text completions and must not clear pending batches.
+        queued = self.status.get("queued", 0)
+        if status["state"] == "text-drained":
+            queued -= 1
+            status = self.status.copy()
+            status.pop("queued", None)
+        if queued > 0 and status["state"] == "ready":
+            status["queued"] = queued
+        self.status = status
 
     def close(self, proc):
         # EOF lets the helper release held keys/buttons in finally, including
