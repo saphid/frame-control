@@ -2,9 +2,12 @@
 import hashlib
 import json
 import os
+import secrets
 import tempfile
 import threading
 import time
+from functools import partial
+from time import monotonic_ns
 
 import frame_devices
 import frame_host
@@ -59,12 +62,6 @@ def _observe(state, sample, counters, now):
                    boot=counters.get("boot"), suspends=counters.get("suspends"),
                    temp=sample.get("temp"), zone=source.get("zone"), name=source.get("type"))
     last = state.get("last")
-    # Different servers can write this file. Compare the headset's own clock
-    # before touching the last reading, pending gap or suspend count.
-    if (last and current["boot"] and last.get("boot") == current["boot"]
-            and None not in (last.get("uptime"), current["uptime"])
-            and current["uptime"] <= last["uptime"]):
-        return
     state["last"] = current
     missing = state.pop("missing", False)
     row = _charge(current)
@@ -89,21 +86,49 @@ def _observe(state, sample, counters, now):
     state["events"].append(row)
 
 
-def record(device, *, sample=None, request=None, outcome=None, started=None):
+def begin(device):
+    """Bind a writer to the device and the last clear, before dispatch."""
+    try:
+        # Writers replace whole files. A concurrent clear is checked again
+        # under the file lock, including clears from another app server.
+        epoch = _read(_path(device)).get("epoch")
+    except (OSError, ValueError, RecursionError):
+        with _lock:
+            _unsaved.add(device)
+        return partial(record, None)
+    return partial(record, device, started=monotonic_ns(), epoch=epoch)
+
+
+def _stale(device, state, sample, counters, started):
+    last = state.get("last")
+    latest = _latest_poll.get(device, 0)
+    # Requests can wait before sampling. Same-boot uptime orders actual
+    # measurements even across servers. Failures and boot changes lack it.
+    if (sample is not None and last and counters.get("boot") and last.get("boot") == counters["boot"]
+            and None not in (last.get("uptime"), sample.get("uptime"))):
+        if sample["uptime"] <= last["uptime"]:
+            return True
+    elif started is not None and started < latest:
+        return True
+    if started is not None:
+        _latest_poll[device] = max(started, latest)
+    return False
+
+
+def record(device, *, sample=None, request=None, outcome=None, started=None, epoch=None):
     """A missing sample marks a failed read. Storage must never block power or status."""
     counters = sample.pop("sleepCounters", {}) if sample is not None else {}
     if not device:
         return
     path = _path(device)
     with _lock:
-        # In this server, also discard late failures and pre-reboot replies.
-        if started is not None:
-            if started < _latest_poll.get(device, started):
-                return
-            _latest_poll[device] = started
         try:
             with frame_devices.file_lock(path.with_suffix(".lock"), timeout=.2):
                 state = _read(path)
+                if started is not None and state.get("epoch") != epoch:
+                    return
+                if not request and _stale(device, state, sample, counters, started):
+                    return
                 now = int(time.time())
                 if device in _unsaved:
                     state["missing"] = True
@@ -125,7 +150,8 @@ def history(device, clear=False):
     path = _path(device)
     with _lock, frame_devices.file_lock(path.with_suffix(".lock"), timeout=.2):
         if clear:
-            path.unlink(missing_ok=True)
+            _save(path, {"events": [], "epoch": secrets.token_hex(16)})
+            _latest_poll.pop(device, None)
             _unsaved.discard(device)
         state = _read(path)
         last = state.get("last")

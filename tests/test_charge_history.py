@@ -1,6 +1,7 @@
 """Offline status, power paths and local history. No SSH or power commands."""
 import sandbox  # noqa: F401
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -66,6 +67,152 @@ class History(unittest.TestCase):
             self.assertIsNone(history.history(second["id"])["last"])
             self.assertIsNone(history.history(first["id"])["last"])
 
+    def test_clear_uses_validated_device_when_alias_loses_its_registry_entry(self):
+        registry = server.frame_devices.Registry()
+        device = registry.add_device("frame", hosts=["192.0.2.1"])["id"]
+        link = server.frame_link.Link(registry, env_alias="frame", mux_base=server.MUX_BASE,
+                                      control=None, apply=server.route, explain=str)
+        history.record(device, sample=sample(80))
+        history.record("alias-frame", sample=sample(43))
+        working = server.working
+
+        @contextmanager
+        def remove_after_validation(meant):
+            with working(meant):
+                server.frame_devices.Registry().remove_device(device)
+                yield
+
+        call = self.http_client()
+        with patch.object(server, "LINK", link), patch.object(server, "working", remove_after_validation):
+            call("charge-history", {"action": "clear"}, device)
+        self.assertEqual(history.history("alias-frame")["last"]["percent"], 43)
+        self.assertIsNone(history.history(device)["last"])
+
+    def test_terminal_keeps_frozen_alias_identity_through_import(self):
+        registry = server.frame_devices.Registry()
+        link = server.frame_link.Link(registry, env_alias="frame", mux_base=server.MUX_BASE,
+                                      control=None, apply=server.route, explain=str)
+        self.addCleanup(server.route, server.FRAME, list(server.HOST_OPTS))
+        link.work_lock, link.work = server._work_lock, lambda: server._work[0]
+        with patch.object(server, "LINK", link), patch.object(link, "run"), \
+             patch.object(server.frame_link, "ssh_g", return_value=("192.0.2.1", 22, "steamos", False)), \
+             patch.object(link, "attempt", return_value=True):
+            link.start()
+            link.thread.join(5)
+            link.connect(["start"])
+
+            def terminal(argv):
+                self.assertIn("HostName=192.0.2.1", argv)
+                if not registry.devices():
+                    config = Path(os.environ["FRAME_CONTROL_DATA_DIR"]) / "config"
+                    config.write_text("# >>> steam-frame (frame) >>>\nHost frame\n  HostName 192.0.2.2\n"
+                                      "  Port 22\n  User steamos\nHost *\n# <<< steam-frame (frame) <<<\n")
+                    with patch.object(server.frame_devices, "ssh_config", return_value=config):
+                        link.watch_config()
+                    self.assertEqual(link.active_device()["addresses"][0]["host"], "192.0.2.2")
+                return "mock terminal"
+
+            with server.working("alias-frame"), patch.object(server, "terminal", terminal):
+                server.open_thing({"what": "poweroff"})
+                # The frozen route still owns the next terminal until reconnect.
+                server.open_thing({"what": "suspend"})
+            self.assertFalse(history.history(link.active_device()["id"])["events"])
+            self.assertEqual([r["request"] for r in history.history("alias-frame")["events"]],
+                             ["poweroff", "suspend"])
+
+    def test_reapplied_route_during_ensure_keeps_failure_gap(self):
+        self.log()
+        link = self.link()
+
+        def reconnect():
+            link.applied = (server.FRAME, [])
+
+        ok = subprocess.CompletedProcess([], 0, json.dumps(sample(78)))
+        with patch.object(server, "LINK", link), patch.object(server, "ensure_master", reconnect), \
+             patch.object(server.frame_host, "run_ssh", side_effect=[OSError("no SSH"), ok]):
+            self.now += 30
+            with self.assertRaises(OSError):
+                server.status({})
+            self.assertTrue(history.history("a")["gap"])
+            self.now += 30
+            self.assertNotIn("tempTrend", server.status({}))
+            self.assertEqual(history.history("a")["last"]["percent"], 78)
+
+    def test_earlier_request_can_sample_later_on_same_boot(self):
+        ready, release = threading.Event(), threading.Event()
+
+        def read():
+            if not ready.is_set():
+                ready.set()
+                self.assertTrue(release.wait(5))
+                return dict(sample(80), uptime=112)
+            return dict(sample(81), uptime=110)
+
+        with patch.object(server, "_read_status", read), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(server.status, {})
+            try:
+                self.assertTrue(ready.wait(5))
+                server.status({})
+            finally:
+                release.set()
+            pending.result()
+        rows = server.charge_history({"action": "read"})["events"]
+        self.assertEqual([r["percent"] for r in rows], [81, 80])
+
+    def test_clear_invalidates_inflight_polls_but_allows_fresh_reads(self):
+        ready, release = threading.Event(), threading.Event()
+
+        def read(**kwargs):
+            if not ready.is_set():
+                ready.set()
+                self.assertTrue(release.wait(5))
+                return dict(sample(82), uptime=120)
+            return dict(sample(78), uptime=130)
+
+        with patch.object(server, "_read_status", read), ThreadPoolExecutor(1) as pool:
+            for attempt in (False, True):
+                ready.clear()
+                release.clear()
+                link = self.link() if attempt else None
+                with self.subTest(attempt=attempt), patch.object(server, "LINK", link):
+                    poll = (lambda: server.attempt_status("a", "id")) if attempt else (lambda: server.status({}))
+                    pending = pool.submit(poll)
+                    try:
+                        self.assertTrue(ready.wait(5))
+                        server.charge_history({"action": "clear"})
+                    finally:
+                        release.set()
+                    pending.result()
+                    self.assertFalse(server.charge_history({"action": "read"})["events"])
+                    poll()
+                    self.assertEqual(server.charge_history({"action": "read"})["last"]["percent"], 78)
+
+    def test_other_server_clear_during_terminal_open_invalidates_only_that_device(self):
+        other = history.begin("other")
+
+        def terminal(argv):
+            subprocess.run([sys.executable, "-I", "-c",
+                            "import sys; sys.path.insert(0, sys.argv[1]); import frame_charge_history as h; "
+                            "h.history('a', clear=True)", str(ROOT / "ui")], check=True, timeout=10)
+            return "mock terminal"
+
+        with patch.object(server, "LINK", self.link()), patch.object(server, "terminal", terminal):
+            self.log()
+            server.open_thing({"what": "poweroff"})
+            self.assertFalse(history.history("a")["events"])
+            other(sample=sample(43))
+            self.assertEqual(history.history("other")["last"]["percent"], 43)
+
+    def test_late_failure_and_previous_boot_reply_cannot_revert_new_boot(self):
+        fail, late = history.begin("a"), history.begin("a")
+        history.begin("a")(sample=dict(sample(77, boot="new"), uptime=1))
+        late(sample=dict(sample(90, boot="old"), uptime=600))
+        fail()
+        data = history.history("a")
+        self.assertEqual(data["last"]["percent"], 77)
+        self.assertFalse(data["gap"])
+        self.assertEqual(len(data["events"]), 1)
+
     def test_older_same_boot_sample_cannot_consume_gap_from_disk(self):
         history.record("a", sample=dict(sample(80, count=1), uptime=903))
         history.record("a")
@@ -89,7 +236,8 @@ class History(unittest.TestCase):
     def test_changed_generation_drops_late_status_even_after_returning_to_same_device(self):
         link = self.link()
 
-        def switch():
+        def switch(*, before_send):
+            before_send()
             link.gen += 1
             return sample()
 
@@ -128,7 +276,7 @@ class History(unittest.TestCase):
         link = Mock(gen=1, route_lock=threading.Lock(), routed_device={"id": "a", "alias": server.FRAME},
                     applied=(server.FRAME, []))
         link.active_device.return_value = link.routed_device
-        link.named_route.return_value = (server.FRAME, [])
+        link.terminal_target.return_value = ("a", server.FRAME, [])
         link.status_route.return_value = (server.FRAME, ())
         return link
 
@@ -223,8 +371,7 @@ class History(unittest.TestCase):
         self.assertNotIn("secret", str(rows))
         self.assertNotIn("private-error", str(rows))
 
-    def test_http_status_offline_request_and_stale_clear(self):
-        link = self.link()
+    def http_client(self):
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.addCleanup(httpd.server_close)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -240,9 +387,16 @@ class History(unittest.TestCase):
             self.assertEqual(res.status, code, raw)
             return json.loads(raw)
 
+        return call
+
+    def test_http_status_offline_request_and_stale_clear(self):
+        link = self.link()
+        call = self.http_client()
         with patch.object(server, "LINK", link), patch.object(server, "LOCAL", False), \
              patch.object(server, "terminal", return_value="terminal"), \
-             patch.object(server, "_read_status", side_effect=[sample(), server.Failure("offline", 409), sample(35)]):
+             patch.object(server.frame_host, "run_ssh", side_effect=[
+                 subprocess.CompletedProcess([], 0, json.dumps(sample())), server.Failure("offline", 409),
+                 subprocess.CompletedProcess([], 0, json.dumps(sample(35)))]):
             self.assertNotIn("sleepCounters", call("status"))
             call("open", {"what": "poweroff"})
             call("status", code=409)

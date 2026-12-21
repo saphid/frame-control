@@ -771,7 +771,11 @@ class Link:
         self.devices_changed()
 
     def named_route(self):
-        """(alias, options) for a terminal window: like every command's, but with the
+        _, alias, opts = self.terminal_target()
+        return alias, opts
+
+    def terminal_target(self):
+        """Device ID, alias and options for a terminal window, with the
         address by name, not the IP it answered from. A zone's % can't be passed through
         Windows' console, and ssh resolves the name itself."""
         device = self.active_device()
@@ -780,7 +784,7 @@ class Link:
             device = routed  # as every command has it now (a frozen route, a login change deferred)
         via = self.state.get("via") if self.state.get("phase") == "connected" else None
         host = via["host"] if via else (device["addresses"][0]["host"] if device.get("addresses") else None)
-        return device["alias"], self.host_opts(device, host)
+        return device["id"], device["alias"], self.host_opts(device, host)
 
     def ssh_route(self):
         """(alias, options) for an external SSH helper (such as the OBS relay): the active
