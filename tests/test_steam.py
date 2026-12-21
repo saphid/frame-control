@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import datetime
 import json
 import shutil
 import subprocess
@@ -75,6 +76,81 @@ class SteamRoutes(test_server.ServerGuards):
         self.assertEqual(self.request("GET", "/api/steam/browse?cc=AU")[0], 403)
         self.assertEqual(self.request("GET", "/api/steam/details?appid=620&cc=AU")[0], 403)
         self.assertEqual(self.request("POST", "/api/steam", {"action": "install", "appid": "620"})[0], 403)
+
+    def test_local_play_reports_round_trip_and_isolate_platforms(self):
+        route = "/api/steam/reports"
+        read = {"appid": 413150, "action": "read"}
+        self.assertEqual(self.request("POST", route, read)[0], 403)
+        self.assertEqual(self.post(route, read), (200, {"reports": {}}))
+        report = {"version": "1.6.15", "tested": "2025-05-20", "enjoyment": "Recommend",
+                  "launch": "Launched", "controls": "Unusable", "performance": "Uneven",
+                  "transfer": "Progress appeared", "sourceVersion": "1.6.14"}
+        save = dict(read, action="save", platform="frame", report=report)
+        self.assertEqual(self.post(route, save), (200, {"report": report}))
+        self.assertEqual(self.post(route, dict(read, appid=49520)), (200, {"reports": {}}))
+        for bad in (dict(save, appid=True), dict(save, appid="../3"), dict(save, platform="../../x"),
+                    dict(save, action="delete"), dict(save, report=[])):
+            self.assertEqual(self.post(route, bad)[0], 400)
+        for change in ({"tested": "2025-02-29"}, {"tested": "9999-12-31"}, {"version": " "},
+                       {"sourceVersion": ""}, {"version": "<script>"}, {"launch": True},
+                       {"controls": []}, {"performance": "Recommend"}, {"transfer": "Shared"}):
+            self.assertEqual(self.post(route, dict(save, report=dict(report, **change)))[0], 400)
+        pc = {"version": "2", "tested": "2025-05-21"}
+        self.assertEqual(self.post(route, dict(save, platform="pc", report=pc))[0], 400)
+        pc["launch"] = "Failed"
+        self.assertEqual(self.post(route, dict(save, platform="pc", report=pc))[0], 200)
+        stored = self.post(route, read)[1]["reports"]
+        self.assertEqual(stored["frame"], report)
+        self.assertEqual(stored["pc"], dict(pc, enjoyment="", controls="", performance="", transfer=""))
+        for platform in ("pc", "frame"):
+            for _ in range(2):
+                self.assertEqual(self.post(route, dict(read, action="clear", platform=platform)), (200, {"report": None}))
+            del stored[platform]
+            self.assertEqual(self.post(route, read), (200, {"reports": stored}))
+
+    def test_play_report_accepts_today_across_time_zones_and_survives_clock_changes(self):
+        import frame_game_reports as reports
+        # At 10:00 UTC it's already January 1 on a phone in UTC+14.
+        midnight = datetime.datetime(2026, 12, 31, 10, tzinfo=datetime.timezone.utc)
+        report = {"tested": "2027-01-01", "version": "123", "launch": "Launched"}
+        save = dict(action="save", appid=413151, platform="frame", report=report)
+        with mock.patch.object(reports, "datetime") as clock:
+            clock.now.side_effect = lambda tz: midnight.astimezone(tz)
+            saved = reports.handle(save)["report"]
+            self.assertEqual(saved["tested"], report["tested"])
+            previous = midnight - datetime.timedelta(seconds=1)
+            clock.now.side_effect = lambda tz: previous.astimezone(tz)
+            with self.assertRaisesRegex(ValueError, "future"):
+                reports.handle(save)
+            loaded = reports.handle(dict(action="read", appid=413151))
+            self.assertEqual(loaded["reports"]["frame"], saved)
+        reports.handle(dict(action="clear", appid=413151, platform="frame"))
+
+    def test_play_report_storage_failure_and_recovery(self):
+        import frame_game_reports as reports
+        read = {"appid": 620, "action": "read"}
+        save = dict(read, action="save", platform="pc",
+                    report={"tested": "2025-04-21", "version": "1", "controls": "Issues"})
+        old = reports.handle(save)["report"]
+        with mock.patch.object(reports.os, "replace", side_effect=OSError("write failed")):
+            with self.assertRaisesRegex(ValueError, "app storage"):
+                reports.handle(dict(save, report=dict(old, version="2")))
+        self.assertEqual(reports.handle(read)["reports"]["pc"], old)
+        path = reports.frame_host.data_dir("game-reports", "620-pc.json")
+        path.write_text("{", encoding="utf-8")
+        self.assertEqual(reports.handle(read)["reports"]["pc"], {"unreadable": True})
+        self.assertEqual(reports.handle(save)["report"], old)
+        reports.handle(dict(read, action="clear", platform="pc"))
+        self.assertFalse(path.exists())
+
+    def test_installed_build_comes_only_from_manifest(self):
+        import frame_status
+        for raw, expected in (("16826371", "16826371"), ("", None), ("unsafe", None)):
+            manifest = f'"appid" "413150"\n"name" "Stardew Valley"\n"buildid" "{raw}"'
+            with mock.patch.object(frame_status.glob, "glob", return_value=["appmanifest_413150.acf"]), \
+                    mock.patch.object(frame_status, "read", return_value=manifest) as read:
+                self.assertEqual(frame_status.games()[0]["buildid"], expected)
+                read.assert_called_once_with("appmanifest_413150.acf")
 
     def test_pinned_trailer_player_is_served_as_javascript(self):
         status, headers, body = self.request("GET", "/steam-hls.js")
