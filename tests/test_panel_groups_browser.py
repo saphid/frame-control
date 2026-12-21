@@ -51,24 +51,34 @@ class PanelGroupBrowser(unittest.TestCase):
         """
         page += block('let panelSeq = 0;', '// ---- Read-only power observation')
         page += """
-          const conn = FrameConnectionUI.mount({bind:false, startPolling:false, location:{hash:"#panels"},
-            api:async()=>({devices:[], networks:[]}),
+          const loc = {hash:"#apps"};
+          let finishStatus;
+          const firstStatus = new Promise(resolve => { finishStatus = resolve; });
+          const conn = FrameConnectionUI.mount({bind:false, startPolling:false, location:loc,
+            api:async path=>path==="/api/status" ? firstStatus : {devices:[], networks:[]},
             hooks:{loadPanelSwitcher,clearPanelSwitcher}});
           const setOnline = conn.setOnline;
           const phase = phase => conn.onConnection({phase, device:{id:"a",name:"A"}, route_generation:1,
             now:0, error:phase==="failed" ? {message:"offline"} : null});
           async function run() {
-            conn.showPage(); await tick();
+            conn.showPage();
+            const startup = conn.refresh().then(() => conn.loadActiveTab());
+            phase("connected"); await tick();
+            loc.hash = "#panels"; conn.showPage({}); await tick();
             one("[data-new]").click();
             check(!one("img") && document.querySelectorAll("#panelList label").length===2, "source eligibility");
             const input = one("input[type=text]");
             input.value = group;
             document.querySelectorAll("#panelList label").forEach(el=>el.click());
             check(!one("[type=submit]").disabled, "save disabled");
+            finishStatus({hostname:"Frame"}); await startup; await tick();
+            check(lists===1 && one("input[type=text]")?.value===group &&
+              document.querySelectorAll("#panelList input:checked").length===2, "startup discarded group draft");
             one("[type=submit]").click(); await tick();
             check(saved[group].join() === [desktop.key,chat.key].join(), "wrong selection");
             check(one("select").value===group && !one("img"), "name or title markup");
-            Object.assign(conn.link, {device:"a", phase:"connected", s:{phase:"connected",route_generation:1}});
+            $("panelsRefresh").click(); await tick();
+            check(lists===3 && one("select").value===group, "explicit refresh skipped");
             phase("failed");
             check(!one("button") && !$("panelList").textContent.includes("Discord"), "stale controls");
             panels = [desktop, {...chat,key:"valve.steam.desktopgame.9"}];

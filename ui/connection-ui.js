@@ -155,7 +155,7 @@
 
     const TOOL_TITLES = { ...DEFAULT_TOOL_TITLES, ...(deps.TOOL_TITLES || {}) };
     const workspace = { source: "all", scope: "installed", apps: "installed", scroll: new Map(), key: null, hash: null, y: 0, tool: null };
-    const tabDirty = { titles: true, owned: true, android: true, imported: true, displays: true, shots: true, clips: true };
+    const tabDirty = { titles: true, owned: true, android: true, imported: true, displays: true, shots: true, clips: true, panels: true };
     const tabsSeen = new Set();
     const tabsPending = new Set();
     let page = "apps";
@@ -574,6 +574,14 @@
       for (const k of Object.keys(tabDirty)) tabDirty[k] = true;
     }
 
+    function loadPanelTab() {
+      // Startup status can finish after navigation has already loaded the list
+      // and the user has started editing a group.
+      if (!tabDirty.panels || !hooks.loadPanelSwitcher) return;
+      tabDirty.panels = false;
+      hooks.loadPanelSwitcher();
+    }
+
     function loadActiveTab() {
       const gm = hooks.getGm ? hooks.getGm() : null;
       if (page === "games") {
@@ -608,7 +616,7 @@
         if (workspace.tool === "androidSettings" && tabDirty.displays && hooks.loadDisplays) { tabDirty.displays = false; hooks.loadDisplays(); }
       } else if (page === "tools") {
         if (workspace.tool === "comfort") syncComfortForPage("comfort");
-        if (workspace.tool === "panels") hooks.loadPanelSwitcher?.();
+        if (workspace.tool === "panels") loadPanelTab();
       }
     }
 
@@ -762,7 +770,10 @@
       }
       if (tool === "steamPipewire" && hooks.loadSteamPipewire) hooks.loadSteamPipewire();
       if (tool === "macview" && hooks.loadMacView) hooks.loadMacView();
-      if (tool === "panels" && hooks.loadPanelSwitcher) hooks.loadPanelSwitcher();
+      if (tool === "panels") {
+        if (previousTool !== tool) tabDirty.panels = true;
+        loadPanelTab();
+      }
       if (tool === "extensions" && hooks.loadExtensions) hooks.loadExtensions();
       if (tool === "decky" && hooks.loadDecky) hooks.loadDecky();
       if (tool === "headsetPanel" && hooks.loadHeadsetPanel) hooks.loadHeadsetPanel();
