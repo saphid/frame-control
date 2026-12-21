@@ -248,7 +248,7 @@ def watch(worker_fd=None):
                         display.update(s, clock())
                         s['error'] = None
                     except Exception as e:
-                        display.close()
+                        display.close(s)
                         s.get('drain', {}).pop('since', None)
                         error = str(e)
                         if s.get('error') != error:

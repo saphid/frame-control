@@ -1602,7 +1602,7 @@
       }
       if ($("sessionCancel")) {
         $("sessionCancel").onclick = async () => {
-          await changeComfort("Cancel session", { action: "cancel" }, $("sessionCancel"));
+          await changeComfort("Cancel session", { action: "cancel", id: comfortSession }, $("sessionCancel"));
         };
       }
       if ($("testNotification")) {

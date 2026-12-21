@@ -67,37 +67,40 @@ class Display:
         self.proc = None
         self.episode = None
 
-    def close(self):
-        if self.proc is not None:
-            if self.proc.poll() is None:
-                self.proc.kill()
-            self.proc.communicate()
-            self.proc = None
+    def close(self, s=None):
+        # A missing reading or failed session action can hide the warning while
+        # the same episode continues. Preserve completed results on every exit.
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+            return
+        output = proc.communicate()[0]
+        d = s.get('drain', {}) if s else {}
+        if d.get('id') != self.episode:
+            return
+        # KeyInUse is the one unambiguous non-delivery. Retry only on fresh drain.
+        if 'KeyInUse' in output and d['attempts'] < 4:
+            self.episode = None
+        elif proc.returncode or 'succeeded' not in output:
+            d['failed'] = True
 
     def update(self, s, now):
         alert = warning(s, now)
-        d = s.get('drain', {})
-        if d.get('id') != self.episode:
-            self.close()
-        # A transient gap hides the warning but keeps its episode. Reap any
-        # completed result before deciding whether we can send again.
+        if not alert:
+            self.close(s)
+            return
+        d = s['drain']
         if self.proc is not None:
-            if self.proc.poll() is None:
-                if not alert:
-                    self.close()
-                elif now - self.started > 20:
-                    self.close()
+            if self.episode == alert['id'] and self.proc.poll() is None:
+                if now - self.started > 20:
+                    self.close(s)
                     d['failed'] = True
                 return
-            output = self.proc.communicate()[0]
-            code = self.proc.returncode
-            self.proc = None
-            # KeyInUse is the one unambiguous non-delivery. Retry only on fresh drain.
-            if 'KeyInUse' in output and d['attempts'] < 4:
-                self.episode = None
-            elif code or 'succeeded' not in output:
-                d['failed'] = True
-        if not alert or self.episode == alert['id']:
+            self.close(s)
+        if self.episode == alert['id']:
             return
         self.episode = alert['id']
         self.started = now

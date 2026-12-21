@@ -1,5 +1,6 @@
 """Offline USB, battery and SteamVR fixtures for the shipped comfort worker."""
 import sandbox  # noqa: F401
+import json
 import os
 import shutil
 import subprocess
@@ -130,6 +131,66 @@ if [ "$(wc -l < "$0.calls")" -eq 1 ]; then echo KeyInUse; else echo succeeded; f
                     self.assertEqual(calls.read_text().split(), ['--notify'])
             self.assertEqual(calls.read_text().split(), ['--notify', '--notify'])
             self.assertFalse(drain.warning(s, now)['failed'])
+
+    @unittest.skipUnless(os.name == 'posix', 'Frame worker uses flock')
+    def test_failed_break_preserves_busy_result_until_drain_reconfirms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 0
+            attempts = []
+
+            def send(*args, **kwargs):
+                attempts.append(now)
+                proc = Mock(returncode=0)
+                proc.poll.return_value = 0
+                proc.communicate.return_value = ('KeyInUse' if len(attempts) == 1 else 'succeeded', None)
+                return proc
+
+            def advance(seconds):
+                nonlocal now
+                if now == 120:
+                    self.assertIn('reminder', comfort.read_state()['error'])
+                if now >= 210:
+                    self.assertFalse(comfort.command({'action': 'status'})['drainWarning']['failed'])
+                    comfort.command({'action': 'cancel'})
+                now += seconds
+
+            reminders = [subprocess.CompletedProcess([], 1, 'failed', ''),
+                         subprocess.CompletedProcess([], 0, 'succeeded', '')]
+            with patch.multiple(comfort, ROOT=Path(tmp), clock=lambda: now, boot=lambda: 'boot',
+                                activity_level=lambda: 1, thermal_alerts=lambda: [],
+                                battery=lambda: LOSS if now >= 55 else None), \
+                 patch.object(drain, 'usb_online', return_value=True), \
+                 patch.object(comfort.time, 'sleep', advance), \
+                 patch.object(comfort.subprocess, 'run', side_effect=reminders), \
+                 patch.object(drain.subprocess, 'Popen', side_effect=send):
+                comfort.save(comfort.new_session(dict(TIMED, breakMinutes=2), 0, 'boot'))
+                comfort.watch()
+            self.assertEqual(attempts, [115, 185])
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('node'), 'Frame worker and companion')
+    def test_stale_timed_cancel_cannot_stop_replacement_monitor(self):
+        script = r"""
+const elements = {}, $ = id => elements[id] ??= {};
+const ui = require('./connection-ui.js').mount({
+  document:{hidden:false,querySelectorAll:()=>[]}, $, window:{}, startPolling:false,
+  shared:{online:true,devGen:0}, setTimeout:()=>1, clearTimeout:()=>{},
+  api:async (_,body)=>{console.log(JSON.stringify(body));},
+});
+ui.renderComfort(JSON.parse(process.argv[1]));
+$('sessionCancel').onclick();
+"""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(comfort, 'ROOT', Path(tmp)), \
+             patch.object(comfort, 'boot', return_value='boot'), patch.object(comfort, 'clock', return_value=0):
+            with patch.object(comfort.subprocess, 'Popen'):
+                old = comfort.command(TIMED)
+                comfort.command({'action': 'cancel', 'id': old['id']})
+                new = comfort.command({'action': 'monitor'})
+            request = subprocess.check_output(['node', '-e', script, json.dumps(old)],
+                                              cwd=Path(comfort.__file__).parent, text=True, timeout=15)
+            result = comfort.command(json.loads(request))
+            self.assertTrue(result['active'])
+            self.assertEqual(result['id'], new['id'])
+            self.assertEqual(json.loads(request), {'action': 'cancel', 'id': old['id']})
 
     @unittest.skipUnless(os.name == 'posix', 'Frame worker uses flock')
     def test_monitor_after_cancel_waits_for_previous_version_to_exit(self):
