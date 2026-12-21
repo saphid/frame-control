@@ -33,11 +33,42 @@ class CaptureBrowser(unittest.TestCase):
         self.assertIsNotNone(outcome)
         self.assertEqual(html.unescape(outcome[1]), 'passed')
 
-    def test_original_and_crop_exports(self):
+    def capture_page(self):
         index = (UI / 'index.html').read_text(encoding='utf-8')
         page = index[index.index('<div class="page" data-page="capture">'):index.index('<div class="page" data-page="games">')]
-        self.check_page('<!doctype html><meta charset="utf-8">'+page+'<script>' +
-                        (UI / 'capture-ui.js').read_text(encoding='utf-8')+'</script>', r'''
+        return ('<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '
+                'content="font-src \'none\'">' + page + '<script>' +
+                (UI / 'capture-ui.js').read_text(encoding='utf-8') + '</script>')
+
+    def test_switch_headsets_during_desktop_capture(self):
+        page = self.capture_page() + '<style>' + (UI / 'app.css').read_text(encoding='utf-8') + '</style>'
+        self.check_page(page + '<script>' + (UI / 'connection-ui.js').read_text(encoding='utf-8') + '</script>', r'''
+        const el=id=>document.getElementById(id), pending=[], errors=[];
+        document.querySelector('.page').classList.add('on');
+        const loading=()=>getComputedStyle(el('viewer').querySelector('.loading')).display!=='none';
+        const capture=FrameCaptureUI.mount({startPolling:false,toast:msg=>errors.push(msg),
+          fetch:()=>new Promise(resolve=>pending.push(resolve))});
+        const conn=FrameConnectionUI.mount({startPolling:false,hooks:{clearViewerState:capture.clearViewerState}});
+        conn.page='capture';
+        Object.assign(conn.link,{s:{phase:'connected'},phase:'connected',device:'a',rev:1});
+        capture.view='flat';
+        capture.desk.panels=[{display:':1',window:123}];
+        const old=el('shotBtn').onclick();
+        check(pending.length===1&&loading(),'desktop capture did not start');
+        conn.onConnection({phase:'connected',device:{id:'b',name:'B'},devices_rev:1,now:0});
+        check(conn.link.device==='b'&&!loading()&&!el('viewerEmpty').hidden,'old spinner survived the switch');
+        capture.view='headset';
+        const current=el('shotBtn').onclick();
+        pending.shift()({ok:false,json:async()=>({error:'old headset unavailable'})});
+        await old;
+        check(loading()&&!errors.length,'stale response interfered with the new capture');
+        pending.shift()({ok:false,json:async()=>({error:'current capture failed'})});
+        await current;
+        check(!loading()&&errors.length===1&&errors[0].includes('current capture failed'),'new capture did not settle');
+        ''')
+
+    def test_original_and_crop_exports(self):
+        self.check_page(self.capture_page(), r'''
         const el=id=>document.getElementById(id), canvas=el('canvas');
         const source=document.createElement('canvas');
         source.width=160; source.height=100;

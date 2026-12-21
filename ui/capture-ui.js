@@ -403,6 +403,7 @@
 
     function clearViewerState() {
       viewGen++;
+      $("viewer")?.classList?.remove("busy");
       lastImg = null; lastShot = null; lastSource = null; eye = "both";
       if ($("eyeSeg")) $("eyeSeg").hidden = true;
       if ($("canvas")) $("canvas").hidden = true;
