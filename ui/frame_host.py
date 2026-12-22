@@ -8,6 +8,7 @@ CLI (used by the Electron app, so terminal handling lives in one place):
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shlex
@@ -17,6 +18,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 MAC = sys.platform == "darwin"
@@ -143,6 +145,71 @@ def data_dir(*parts):
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "frame-control"
     return base.joinpath(*parts)
+
+
+class CantReplace(HostError):
+    """A file of the app's own mustn't be written over: nobody knows what it said, and it can't be kept."""
+
+
+DAMAGED = "it's damaged"
+
+
+def load_saved(path, valid=lambda data: isinstance(data, dict)):
+    """What a JSON file of the app's own says. -> (data, problem). (None, None): there isn't one yet, so the defaults
+    count. With a problem (DAMAGED, or why it can't be read) nobody knows what it said, which isn't the same."""
+    for wait in (0.05, 0.1, 0.2, None) if WINDOWS else (None,):  # there, a file that's being replaced can't be read for a moment
+        try:
+            raw = Path(path).read_bytes()
+            break
+        except FileNotFoundError:
+            return None, "it's a link to a file that isn't there" if os.path.lexists(path) else None
+        except OSError as e:
+            if wait is None or not isinstance(e, PermissionError):
+                return None, e.strerror or str(e)
+            time.sleep(wait)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None, DAMAGED
+    return (data, None) if valid(data) else (None, DAMAGED)
+
+
+def damaged_copies(path):
+    """The copies that before_saving() has kept."""
+    path = Path(path)
+    return [p for p in path.parent.glob("*.damaged-*") if p.name.startswith(f"{path.name}.damaged-")]
+
+
+def before_saving(path, problem):
+    """Before a change is written over a file that load_saved() had a problem with. Of a damaged one, a copy is kept
+    beside it. One that can't be read stays as it is: raises CantReplace, as if there can't be a copy."""
+    if not problem:
+        return
+    path = Path(path)
+    if problem != DAMAGED:
+        raise CantReplace(f"{path} can't be read, so nothing was changed in it ({problem})")
+    try:
+        raw = path.read_bytes()
+        if any(copy.read_bytes() == raw for copy in damaged_copies(path)):
+            return
+        name = f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
+        for n in range(1, 1000):
+            copy = path.with_name(name if n == 1 else f"{name}-{n}")
+            try:
+                f = os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb")
+            except FileExistsError:
+                continue
+            try:
+                with f:
+                    f.write(raw)
+                shutil.copymode(path, copy)
+                return
+            except BaseException:
+                copy.unlink()
+                raise
+        raise OSError("too many copies already")
+    except OSError as e:
+        raise CantReplace(f"{path} is damaged and couldn't be copied, so nothing was changed in it ({e.strerror or e})") from e
 
 
 def cache_dir(*parts):

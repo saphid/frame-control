@@ -1013,7 +1013,9 @@
       <label class="popt"><input type="checkbox" id="tDiag"><b>Send error details</b>
         <span class="sub">Error messages and where in Frame Control they happened, with your home
           folder, user name, addresses and keys removed.</span></label>
-      <div class="hint" id="tStatus"></div>
+      <div class="hint" id="tStatus" role="status"></div>
+      <button type="button" class="small" id="tNone" hidden>Keep everything off</button>
+      <button type="button" class="small" id="tAgain" hidden>Check again</button>
       <h3 style="margin-top:22px">Contact email (optional)</h3>
       <form id="contactForm">
         <input type="email" id="cEmail" maxlength="254" placeholder="you@example.com" aria-label="Email address">
@@ -3814,38 +3816,77 @@ document.addEventListener("keydown", e => {
 
 // ---- privacy: anonymous analytics levels (ui/frame_telemetry.py, docs/privacy.md) ----
 const telemetry = { usage: false, compat: false, blocked: "not loaded" };
+let telemetryTurn = 0, telemetryShown = 0;  // questions and choices in order, and the one that the page shows: nothing older replaces it
+let telemetrySaving = false;  // one choice at a time, so that the last one is saved last
 let privacyNoticeShown = false;  // this visit: then the contact prompt waits for another one
 function renderTelemetry(s) {
   Object.assign(telemetry, s);
   telemetryReady = true;
   flushPendingTabs();
   setRepHint();
-  $("tUsage").checked = s.usage; $("tCompat").checked = s.compat; $("tDiag").checked = s.diagnostics;
-  $("tStatus").textContent = s.blocked ? `Nothing is being sent: ${s.blocked}.`
-    : `${s.queued ? s.queued + " waiting to send. " : ""}Your anonymous id is ${s.id.slice(0, 8)}…; it isn't linked to you or this computer.`;
+  tickTelemetry();
+  const damaged = s.problem === "it's damaged", unread = Boolean(s.problem) && !damaged;
+  lockTelemetry();
+  const trouble = damaged ? "The file with your choices is damaged, so nothing is sent until you choose again. Tick what you want to share, or keep everything off."
+    : unread ? `Frame Control couldn't read the file with your choices (${s.problem}). As soon as it can, the choices you saved count again. Check again to see them.`
+    : s.undeleted ? "What's turned off isn't sent. Events that were already waiting for it may not be deleted yet." : "";
+  $("tStatus").textContent = s.blocked ? `Nothing is being sent: ${s.blocked}. ${trouble}`.trim() : trouble || `${s.queued ? s.queued + " waiting to send. " : ""}Your anonymous id is ${s.id.slice(0, 8)}…; it isn't linked to you or this computer.`;
   $("tSent").textContent = s.sent.length ? s.sent.map(e => JSON.stringify({ event: e.event, time: e.timestamp, ...e.properties })).join("\n\n")
                                          : "Nothing sent yet.";
+  $("tNone").hidden = !damaged; $("tAgain").hidden = !unread;
   const showNotice = !s.blocked && !s.noticeShown && s.usage;
   $("privacyNotice").hidden = !showNotice;
   if (showNotice) privacyNoticeShown = true;
   if (showNotice) api("/api/telemetry", { noticeShown: true }).catch(() => {});
 }
+function tickTelemetry() {
+  $("tUsage").checked = telemetry.usage; $("tCompat").checked = telemetry.compat; $("tDiag").checked = telemetry.diagnostics;
+}
+function lockTelemetry() {
+  const unread = Boolean(telemetry.problem) && telemetry.problem !== "it's damaged";  // the boxes don't show the saved choices then
+  for (const box of ["tUsage", "tCompat", "tDiag"]) $(box).disabled = telemetrySaving || unread;
+  $("tNone").disabled = $("noticeMore").disabled = telemetrySaving;
+}
 async function loadTelemetry() {
-  try { renderTelemetry(await api("/api/telemetry")); } catch {}
+  const turn = ++telemetryTurn;
+  try {
+    const s = await api("/api/telemetry");
+    if (turn < telemetryShown) return;
+    telemetryShown = turn;
+    renderTelemetry(s);
+    return s;
+  } catch { return { problem: "no answer" }; }
 }
 async function setTelemetry(change) {
-  try { renderTelemetry(await api("/api/telemetry", change)); }
-  catch (e) { toast(`Couldn't save: ${e.message}`, true); loadTelemetry(); }
+  if (telemetrySaving) { toast("Another privacy choice is still being saved. Try again in a moment.", true); return false; }
+  const focused = document.activeElement;
+  telemetrySaving = true;
+  telemetryShown = ++telemetryTurn;
+  lockTelemetry();
+  let saved, error;
+  try { saved = await api("/api/telemetry", change); } catch (e) { error = e; }
+  telemetrySaving = false;
+  telemetryShown = ++telemetryTurn;  // what was asked while it was being saved may be from before
+  if (saved) renderTelemetry(saved);
+  else {
+    tickTelemetry();
+    lockTelemetry();
+    toast(`Couldn't save: ${error.message}`, true);
+    loadTelemetry();
+  }
+  if (document.activeElement === document.body) focused?.focus({ preventScroll: true });  // a disabled box loses it
+  return Boolean(saved);
 }
 $("tUsage").onchange = e => setTelemetry({ usage: e.target.checked });
 $("tCompat").onchange = e => setTelemetry({ compat: e.target.checked });
 $("tDiag").onchange = e => setTelemetry({ diagnostics: e.target.checked });
+$("tNone").onclick = () => setTelemetry({ usage: false, compat: false, diagnostics: false });
+$("tAgain").onclick = async () => { const s = await loadTelemetry(); if (s?.problem && !$("tAgain").hidden) toast("Your choices still can't be read.", true); };
 $("tSentBox").ontoggle = () => { if ($("tSentBox").open) loadTelemetry(); };
 $("noticeOk").onclick = () => { $("privacyNotice").hidden = true; };
 $("noticeMore").onclick = async () => {
   $("privacyNotice").hidden = true;
-  await setTelemetry({ compat: true, diagnostics: true });
-  toast("Thanks! Compatibility results and error details will be shared too. Change it any time in Privacy.");
+  if (await setTelemetry({ compat: true, diagnostics: true })) toast("Thanks! Compatibility results and error details will be shared too. Change it any time in Privacy.");
 };
 $("noticeSettings").onclick = () => { $("privacyNotice").hidden = true; location.hash = "#privacy"; };
 const telemetryLoaded = loadTelemetry();

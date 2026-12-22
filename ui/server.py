@@ -3564,6 +3564,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(str(e), e.status, e.apk, e.extra)
         except (ValueError, TypeError) as e:
             self.send_json({"error": f"bad request: {e}"}, 400)
+        except frame_host.CantReplace as e:  # a file on this computer, which the message names
+            self.send_error_json(str(e), 409)
         except frame_android.FrameError as e:
             frame_telemetry.diagnostic(f"POST {path} {action_of(body)}", e)
             self.send_error_json(str(e), 502)

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Your privacy choices** no longer change if their file is damaged or can't be read.
+  Before, usage statistics counted as on again, even if you had turned them off. Now
+  no statistics, compatibility results or error details are sent then, and the page says
+  what to do. Events that couldn't be deleted when you turned a choice off are no
+  longer sent if you turn it on again.
+
 - **Your SSH config** is now left alone in more cases: unless everything between the
   marks of Frame Control's own block is a plain setting or a comment, nothing in the
   file is changed, and Frame Control says why. Before, some unusual spellings of `Host`
