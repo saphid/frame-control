@@ -16,6 +16,13 @@
   opens a terminal for an address, it shows the address and port, and asks. See
   [How the apps find the Frame](docs/finding-the-frame.md).
 
+- **Setup in a terminal** finds the Frame by IP as well as by name, and asks if
+  more than one may be answering. It shows the address and asks before it uses
+  the Developer Mode password, and saves the `ssh frame` alias once a login has
+  worked. `scripts/connect.sh` runs the same setup if Python 3.9 or later is
+  installed; without it, it finds the Frame as before. See
+  [How the apps find the Frame](docs/finding-the-frame.md).
+
 - **SteamVR stream check** in the Windows and Linux Wireless Adapter doctors
   compares your PC's network traffic at pairing, at launch, after a dropout and
   after recovery, so you can see whether Wi-Fi, the dongle or both were sending.

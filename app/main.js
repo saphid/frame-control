@@ -856,7 +856,8 @@ async function setUpConnection(name = activeAlias()) {
   if (!ALIAS_RE.test(name)) return;
   const py = python || await findPython({ ...process.env, PATH: await resolvePath() });
   // --alias, since a new console on Windows (and some Linux terminals) doesn't get our environment.
-  return runInTerminal([py || "python3", ...PY_FLAGS, path.join(ROOT, "ui", "frame_connect.py"), "--alias", name]);
+  return runInTerminal([py || "python3", ...PY_FLAGS, path.join(ROOT, "ui", "frame_connect.py"), "--alias", name,
+    ...(process.env.FRAME_USER ? ["--user", process.env.FRAME_USER] : [])]);
 }
 
 function buildMenu() {

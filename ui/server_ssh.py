@@ -835,6 +835,8 @@ def terminal(argv):
 def open_setup(alias, host=None):
     """Set Up Connection for `alias` in a terminal window, as the app's menu does."""
     argv = [sys.executable, "-I", "-u", "-B", "-X", "utf8", str(_get("HERE") / "frame_connect.py"), "--alias", alias]
+    if os.environ.get("FRAME_USER"):  # a new terminal window may not get our environment
+        argv += ["--user", os.environ["FRAME_USER"]]
     return _get("terminal")(argv + ([host] if host else []))
 
 
