@@ -463,10 +463,12 @@
     }
 
     async function padStart() {
-      clientPreferences.set("padUsed", "1");
       const gen = shared.devGen;
       padShow({ state: "starting" });
-      const status = await api("/api/input?start=1").catch(e => ({ state: "error", message: e.message }));
+      const status = await api("/api/input?start=1").then(s => {
+        clientPreferences.set("padUsed", "1");  // it starts by itself next time, once a start has been accepted
+        return s;
+      }, e => ({ state: "error", message: e.message }));
       if (gen === shared.devGen) padShow(status);
     }
 

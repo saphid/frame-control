@@ -1,7 +1,7 @@
 // The page holds its requests until it knows which headset it's on (frameStart in ui/index.html). Run by test_page_start.py.
 const { test } = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const ui = path.join(__dirname, '../ui'), html = fs.readFileSync(path.join(ui, 'index.html'), 'utf8');
-const ConnectionUI = require(path.join(ui, 'connection-ui.js'));
+const ConnectionUI = require(path.join(ui, 'connection-ui.js')), InputPad = require(path.join(ui, 'input-pad.js'));
 const cut = (from, to) => { const i = html.indexOf(from), j = html.indexOf(to, i); assert.ok(i >= 0 && j > i, from); return html.slice(i, j); };
 const tick = () => new Promise(done => setImmediate(done));
 
@@ -97,6 +97,16 @@ test('a page that is not marked never waits: phones, and the headset itself', ()
     if (marked !== null) p.begin();
     assert.deepEqual(p.timers, []);
     assert.deepEqual(p.keys, {});
+  }
+});
+
+test('the keyboard starts by itself next time only once a start was accepted', async () => {
+  for (const [reply, saved] of [[async () => ({ state: 'starting' }), ['padUsed=1']], [async () => { throw new Error('switched'); }, []]]) {
+    const kept = [];
+    const pad = InputPad.mount({ $: () => ({ classList: { toggle() {} } }), api: reply, shared: { devGen: 0 }, bind: false, setTimeout: () => 1, clearTimeout() {},
+      clientPreferences: { get: () => null, set: (k, v) => kept.push(`${k}=${v}`) } });
+    await pad.padStart();
+    assert.deepEqual(kept, saved);
   }
 });
 
