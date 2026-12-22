@@ -73,6 +73,7 @@ import frame_panels  # noqa: E402
 import frame_quest  # noqa: E402
 import frame_meta  # noqa: E402
 import frame_power  # noqa: E402
+import frame_charge_history  # noqa: E402
 import frame_report  # noqa: E402
 import frame_setup  # noqa: E402
 import frame_store  # noqa: E402
@@ -364,7 +365,25 @@ def _read_status(**options):
                                   timeout=20, **options))
 
 
-def _public_status(sample):
+def _history_device():
+    if LOCAL:
+        return "local"  # This server and its data directory live on the Frame.
+    return LINK.active_device()["id"] if LINK else "alias-" + FRAME
+
+
+def charge_history(body):
+    device = _history_device()
+    if device == "none" or body.get("action") not in ("read", "clear"):
+        raise Failure("Select a headset and choose read or clear", 400)
+    try:
+        return frame_charge_history.history(device, clear=body["action"] == "clear")
+    except (OSError, ValueError, RecursionError):
+        raise Failure("Couldn’t access local charge history. Retry or clear this headset’s history.", 409)
+
+
+def _public_status(sample, device, started):
+    if "sleepCounters" in sample:
+        frame_charge_history.record(device, sample=sample, started=started)
     osr = sample.get("os")
     if isinstance(osr, dict):
         # The headset's hash is for usage statistics only; the page and MCP clients don't get it.
@@ -374,12 +393,45 @@ def _public_status(sample):
     return sample
 
 
+def _status_history_target():
+    """Return a check for the route that must stay in place throughout the poll."""
+    link = LINK
+    if not link or LOCAL:
+        device = _history_device()
+        return lambda: device if LINK is link and _history_device() == device else None
+
+    with link.route_lock:
+        routed, generation, applied = link.routed_device, link.gen, link.applied
+        # Another server can remove the registry entry before SSH is rerouted.
+        if (not routed or routed["id"] == "none" or routed["alias"] != FRAME
+                or applied[0] != FRAME or routed["id"] != link.active_device()["id"]):
+            return lambda: None
+
+    def current_device():
+        with link.route_lock:
+            # Link.apply replaces the tuple even on a switch away and back.
+            if (LINK is link and link.gen == generation and link.applied is applied
+                    and routed["id"] == link.active_device()["id"]):
+                return routed["id"]
+        return None
+
+    return current_device
+
+
 def status(_body):
-    return _public_status(_read_status())
+    started = time.monotonic_ns()
+    current_device = _status_history_target()
+    try:
+        sample = _read_status()
+    except (Failure, OSError):
+        frame_charge_history.record(current_device(), started=started)
+        raise
+    return _public_status(sample, current_device(), started)
 
 
 def attempt_status(device_id, status_id):
     """Read on the requested attempt without borrowing a later attempt's SSH master."""
+    started = time.monotonic_ns()
     link = LINK
     route = link.status_route(device_id, status_id) if link else None
     if not route:
@@ -388,13 +440,14 @@ def attempt_status(device_id, status_id):
     command = (*MUX_BASE, "-o", "ControlPath=none", *opts, *SSH_TAIL, alias)
     try:
         sample = _read_status(route=command)
-    except Failure:
+    except (Failure, OSError):
         if link is LINK and link.status_route(device_id, status_id) == route:
+            frame_charge_history.record(device_id, started=started)
             raise
         return {"stale": True}
     if link is not LINK or link.status_route(device_id, status_id) != route:
         return {"stale": True}
-    return {"status_id": status_id, "sample": _public_status(sample)}
+    return {"status_id": status_id, "sample": _public_status(sample, device_id, started)}
 
 
 def decky(body):
@@ -1334,18 +1387,25 @@ def power(what, password):
     """Sleep, restart or shut down from the Frame itself: sudo takes the Developer Mode password on stdin."""
     if not isinstance(password, str) or not password or "\n" in password or "\r" in password:
         raise Failure("enter the Developer Mode password", 400)
+    # The connection may disappear before systemctl returns.
+    device = _history_device()
+    frame_charge_history.record(device, request=what, outcome="submitted")
     try:
         r = subprocess.run(["sudo", "-S", "-k", "-p", "", "systemctl", what], input=password + "\n",
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except subprocess.TimeoutExpired:
+        frame_charge_history.record(device, request=what, outcome="timeout")
         raise Failure(f"systemctl {what} didn't answer")
     except OSError as exc:
+        frame_charge_history.record(device, request=what, outcome="failed")
         raise Failure(f"systemctl {what} failed: {exc}") from exc
     if r.returncode != 0:
+        frame_charge_history.record(device, request=what, outcome="failed")
         err = r.stderr.strip()
         raise Failure("that password wasn't accepted" if "incorrect password" in err or "Sorry" in err
                       else err or f"systemctl {what} failed", 400)
-    return {"message": {"suspend": "Going to sleep", "reboot": "Restarting", "poweroff": "Shutting down"}[what]}
+    frame_charge_history.record(device, request=what, outcome="accepted")
+    return {"message": {"suspend": "Sleep requested", "reboot": "Restart requested", "poweroff": "Shutdown requested"}[what]}
 
 
 def open_thing(body):
@@ -1368,6 +1428,7 @@ def open_thing(body):
         if what in ("reboot", "poweroff", "suspend"):
             # logind answers "challenge" over SSH, so sudo (and the password) is needed.
             where = terminal(["ssh", "-t", *opts, alias, "sudo", "systemctl", what])
+            frame_charge_history.record(_history_device(), request=what, outcome="terminal")
             return {"message": f"Confirm with the Developer Mode password in {where} to {what}"}
         if what == "steamlink":
             return {"message": frame_host.open_steam_link()}
@@ -2936,6 +2997,7 @@ POST = {
     "/api/transfer": transfer_local,
     "/api/job/cancel": cancel_job,
     "/api/power": power_action,
+    "/api/charge-history": charge_history,
     "/api/android/backup": android_backup, "/api/backup": backup_action,
     "/api/decky": decky,
     "/api/decky/plugin": decky_plugin,
@@ -3217,7 +3279,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js"):
+            elif path in ("/charge-history.js", "/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]
@@ -3510,6 +3572,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise Failure("request body must be a JSON object", 400)
             if path == '/api/power' and body.get('action') == 'start' and LINK and not meant:
                 raise Failure('Observation start needs the intended X-Frame-Device headset', 400)
+            if path == '/api/charge-history' and LINK and not meant:
+                raise Failure('Waiting for headset selection. Retry in a moment.', 409)
             # Not headset work: switching headsets mustn't wait for (or refuse) these.
             with (contextlib.nullcontext() if path in NOT_HEADSET_WORK else working(meant)):
                 result = handler(body)
