@@ -33,8 +33,13 @@ DIAG_MAX = 8000     # the diagnostics block
 LOG_LINES = 60
 ACTIVITY_LINES = 25
 
-frame = {}  # the Frame's last known SteamOS build, set by server.status()
+frame = {}  # headset id -> the last SteamOS versions read from it, set by server._public_status()
 link = None  # the connector (frame_link.Link), set by server.main; None on the Frame itself
+
+
+def steamos():
+    """The SteamOS versions of the headset in use, or {} until it has answered: never another one's."""
+    return frame.get(link.active_device()['id'] if link else None, {})
 
 
 def u16(s):
@@ -246,11 +251,12 @@ def diagnostics(activity=(), include_logs=False, limit=DIAG_MAX):
     t = frame_telemetry.state()
     levels = ', '.join(f"{name} {'on' if on else 'off'}" for name, on in
                        (('usage', t['usage']), ('compat', t['compat']), ('error details', t['diagnostics'])))
+    versions = steamos()
     env = [
         f"Frame Control {frame_telemetry.app_version()}"
         f"{' (built app)' if os.environ.get('FRAME_CONTROL_PACKAGED') else ' (source checkout)'}",
         f"Computer: {frame_host.NAME} {platform.release()} {platform.machine()}, Python {'%d.%d.%d' % sys.version_info[:3]}",
-        f"SteamOS: {frame.get('build') or 'unknown'} ({frame.get('version') or 'not connected since start'})",
+        f"SteamOS: {versions.get('build') or 'unknown'} ({versions.get('version') or 'not connected since start'})",
         f"Analytics: {levels}",
         f"Report time: {time.strftime('%Y-%m-%d %H:%M %Z')}",
     ]
@@ -317,11 +323,13 @@ def send(body):
     # It becomes the contact email in Settings, where it's changed or removed like any other.
     contact_id, contact_rev = frame_contact.from_report(contact) if followup else ('', 0)
     ref = uuid.uuid4().hex[:8].upper()
+    shown = re.search(r'^SteamOS: (.*) \(', diag, re.M)  # what the person saw, if they switched since
+    build = ('' if shown[1] == 'unknown' else shown[1]) if shown else steamos().get('build')
     props = {**frame_telemetry.common(), 'kind': kind, 'title': title, 'message': text,
              'contact': contact, 'contact_followup': followup, 'diagnostics': diag,
              # Only with an address: a later change from this copy (higher rev) can take it back.
              'contact_id': contact_id, 'contact_rev': contact_rev,
-             'report_id': ref, 'steamos': str(frame.get('build') or '')[:120], 'level': 'report'}
+             'report_id': ref, 'steamos': str(build or '')[:120], 'level': 'report'}
     # Its own random id: a report can carry contact details, so it isn't linked to this copy's analytics.
     event = {'event': 'problem_report', 'distinct_id': str(uuid.uuid4()), 'uuid': str(uuid.uuid4()),
              'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'properties': props}

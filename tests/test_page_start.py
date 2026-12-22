@@ -1,4 +1,4 @@
-"""A page doesn't act before it knows which headset it's on (frameStart in ui/index.html)."""
+"""A page doesn't act before it knows which headset it's on (frameStart in ui/index.html), and problem reports don't mix headsets up."""
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import json
 import os
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ui"))
 import frame_devices  # noqa: E402
 import frame_link  # noqa: E402
+import frame_report  # noqa: E402
 import server  # noqa: E402
 from test_framey_textfield_browser import BROWSER, wait_browser_group  # noqa: E402
 
@@ -39,9 +40,10 @@ class Two(unittest.TestCase):
         link = frame_link.Link(self.reg, env_alias=None, mux_base=["false"], control=None,
                                apply=lambda alias, opts: None, explain=lambda *a: None)
         link.start()
-        patch = mock.patch.object(server, "LINK", link)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for target, name in ((server, "LINK"), (frame_report, "link")):
+            patch = mock.patch.object(target, name, link)
+            patch.start()
+            self.addCleanup(patch.stop)
         return link
 
 
@@ -62,6 +64,68 @@ class FirstAnswer(Two):
         self.link()
         self.assertEqual(server.index_page(), plain.replace(b"<body>", b"<body data-starting>"))
         self.assertEqual(server.index_page().count(b" data-starting>"), 1)
+
+
+class ReportVersions(Two):
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.dict(frame_report.frame, clear=True), mock.patch.object(server.frame_telemetry, "frame_seen")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def read(self, during=lambda: None):
+        def answer(**_):
+            name = {v: k for k, v in self.ids.items()}[server.LINK.active_device()["id"]]
+            during()
+            return {"os": {"build": "BUILD-" + name, "version": "9." + name}}
+        with mock.patch.object(server, "_read_status", answer):
+            server.status({})
+
+    def test_a_report_never_carries_another_headsets_versions(self):
+        link = self.link()
+        self.read()
+        self.assertIn("SteamOS: BUILD-A (9.A)", frame_report.diagnostics())
+        link.use(self.ids["B"])
+        self.assertIn("SteamOS: unknown (not connected since start)", frame_report.diagnostics())
+        self.read()
+        self.assertIn("SteamOS: BUILD-B (9.B)", frame_report.diagnostics())
+
+    def test_an_answer_that_crosses_a_switch_belongs_to_nobody(self):
+        link = self.link()
+        self.read(during=lambda: link.use(self.ids["B"]))
+        self.assertIn("SteamOS: unknown", frame_report.diagnostics())
+        link.use(self.ids["A"])
+        self.assertIn("SteamOS: unknown", frame_report.diagnostics())
+
+    def test_each_headsets_versions_are_kept(self):
+        link = self.link()
+        self.read()
+
+        def switch_and_read_b():
+            link.use(self.ids["B"])
+            self.read()
+        self.read(during=switch_and_read_b)  # an old answer from A that arrives after B's own
+        self.assertIn("SteamOS: BUILD-B (9.B)", frame_report.diagnostics())
+        link.use(self.ids["A"])
+        self.assertIn("SteamOS: BUILD-A (9.A)", frame_report.diagnostics())
+
+    def test_on_the_headset_itself_its_own_versions_are_used(self):
+        with mock.patch.object(server, "LINK", None), mock.patch.object(frame_report, "link", None), \
+                mock.patch.object(server, "_read_status", lambda **_: {"os": {"build": "OWN", "version": "9"}}):
+            server.status({})
+            self.assertIn("SteamOS: OWN (9)", frame_report.diagnostics())
+
+    def test_the_report_sent_has_the_versions_that_were_shown(self):
+        link = self.link()
+        self.read()
+        shown = frame_report.diagnostics()
+        link.use(self.ids["B"])
+        self.read()
+        for diagnostics, build in ((shown, "BUILD-A"), ("", "BUILD-B")):  # "": the person left them out
+            with mock.patch.object(frame_report.frame_telemetry, "post") as post, \
+                    mock.patch.object(frame_report.frame_telemetry, "record_sent"):
+                frame_report.send({"title": "A made-up report", "message": "Nothing is wrong here.", "diagnostics": diagnostics})
+            self.assertEqual(post.call_args[0][0][0]["properties"]["steamos"], build)
 
 
 @unittest.skipUnless(shutil.which("node"), "Node runs the page code")

@@ -367,18 +367,26 @@ def _read_status(**options):
                                   timeout=20, **options))
 
 
-def _public_status(sample):
+def _public_status(sample, device=None):
+    """What the page and MCP clients get. `device`: the headset that answered, if known (for problem reports)."""
     osr = sample.get("os")
     if isinstance(osr, dict):
         # The headset's hash is for usage statistics only; the page and MCP clients don't get it.
         frame_telemetry.frame_seen(osr.get("build"), osr.get("version"), osr.pop("headset", None),
                                    len(LINK.reg.devices()) if LINK else None)
-        frame_report.frame.update(build=osr.get("build"), version=osr.get("version"))
+        if device or not LINK:  # on a computer, an answer from nobody knows which headset says nothing about any
+            frame_report.frame[device] = {"build": osr.get("build"), "version": osr.get("version")}
     return sample
 
 
 def status(_body):
-    return _public_status(_read_status())
+    def route():
+        with LINK.route_lock:
+            return LINK.gen, LINK.routed_device and LINK.routed_device["id"]
+    asked = route() if LINK else None
+    sample = _read_status()
+    # Switched while it was being read: nobody knows which headset answered.
+    return _public_status(sample, asked[1] if asked and asked == route() else None)
 
 
 def attempt_status(device_id, status_id):
@@ -397,7 +405,7 @@ def attempt_status(device_id, status_id):
         return {"stale": True}
     if link is not LINK or link.status_route(device_id, status_id) != route:
         return {"stale": True}
-    return {"status_id": status_id, "sample": _public_status(sample)}
+    return {"status_id": status_id, "sample": _public_status(sample, device_id)}
 
 
 def decky(body):

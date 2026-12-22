@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Report a problem** no longer gives the SteamOS version of the headset you used
+  before. It gives the one you're on, or says it isn't known yet.
+
 - **Opening or reloading the page**: it now waits until it knows which headset
   it's on, usually a fraction of a second, and only then asks a headset for
   anything. If another window switched headsets in that moment, a button could
