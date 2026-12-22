@@ -76,8 +76,8 @@
       target = device;
       $('phoneToggle').disabled = $('phonePrivacy').disabled = false;
       $('phoneToggle').textContent = s.enabled ? 'Turn off' : 'Turn on';
-      if (s.enabled) pendingPrivacy = null;
-      $('phonePrivacy').value = pendingPrivacy || (s.privacy === 'app' ? 'app' : 'full');
+      if (s.enabled || pendingPrivacy?.device !== device) pendingPrivacy = null;
+      $('phonePrivacy').value = pendingPrivacy?.value || (s.privacy === 'app' ? 'app' : 'full');
       $('phoneStatus').textContent = statusText(s);
       $('phoneCounts').hidden = !s.enabled;
       $('phoneCounts').textContent = `Shown ${s.shown || 0}, skipped ${s.skipped || 0}.`
@@ -100,8 +100,9 @@
     function reset() {
       ++sequence;
       busy = false;
-      pendingPrivacy = null;
-      $('phonePrivacy').value = '';
+      // A new route can still point to the headset this choice belongs to.
+      if (pendingPrivacy?.device !== getDevice()) pendingPrivacy = null;
+      $('phonePrivacy').value = pendingPrivacy?.value || '';
       $('phoneToggle').textContent = 'Turn on';
       $('phoneCounts').textContent = '';
       unavailable();
@@ -159,7 +160,7 @@
       ? { action: 'disable' } : { action: 'enable', privacy: $('phonePrivacy').value }));
     $('phonePrivacy').addEventListener('change', () => {
       if (last && last.enabled) run({ action: 'options', privacy: $('phonePrivacy').value });
-      else pendingPrivacy = $('phonePrivacy').value;
+      else pendingPrivacy = { device: target, value: $('phonePrivacy').value };
     });
     $('phoneTest').addEventListener('click', () => run({ action: 'test' }));
     for (const id of ['phoneRequests', 'phonePhones']) {

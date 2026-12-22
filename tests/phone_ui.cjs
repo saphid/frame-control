@@ -185,6 +185,37 @@ test('distinguishes lost Frame, restarting helper and sleeping phone, then recov
   assert.equal(els.phonePrivacy.disabled, false);
 });
 
+test('App name only survives address changes on A and clears when switching to B', async () => {
+  const { els, env, card, calls } = fakePage();
+  env.framePhoneCard = card;
+  env.hash = '#phone';
+  const connection = Connection.mount({ window: env, bind: false, api: async () => ({ devices: [] }) });
+  const route = (id, generation) => connection.onConnection({
+    phase: 'connecting', device: { id, name: id }, route_generation: generation, now: 1,
+  });
+  route('A', 1);
+  await card.refresh();
+  els.phonePrivacy.value = 'app';
+  els.phonePrivacy.handlers.change();
+  route('A', 2);
+  assert.equal(els.phoneToggle.disabled, true);
+  env.online = false;
+  await card.refresh();
+  route('A', 3);
+  env.online = true;
+  await card.refresh();
+  await els.phoneToggle.handlers.click();
+  assert.deepEqual(calls.at(-1)[1], { action: 'enable', privacy: 'app' });
+
+  // The fixture still reports off. A pending preference must not follow us to B.
+  els.phonePrivacy.value = 'app';
+  els.phonePrivacy.handlers.change();
+  route('B', 4);
+  await card.refresh();
+  assert.equal(els.phonePrivacy.value, 'full');
+  connection.destroy();
+});
+
 test('a poll cannot reset a privacy choice or hide an action error', async () => {
   const { els, env, card, timers } = fakePage();
   env.hash = '#phone';
