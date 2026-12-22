@@ -675,7 +675,9 @@
         const since = s.sinceByKind?.[kind] ?? s.since;
         if (s[key] && since) lines.push(`Copying new ${label} since ${syncWhen(since)}.`);
       }
-      if ($("syncStatus")) $("syncStatus").textContent = lines.length ? lines.join(" ") : "Off.";
+      if ($("syncStatus")) $("syncStatus").textContent = s.problem === "it's damaged" ? "Off, because the file with these settings is damaged. Choose again to turn it on."
+        : s.problem ? `Off, because Frame Control can't read the file with these settings (${s.problem}).`
+        : lines.length ? lines.join(" ") : "Off.";
       for (const [id, key, what] of [["shotsSyncNote", "screenshots", "New screenshots"], ["clipsSyncNote", "clips", "New Steam clips"]]) {
         if ($(id)) {
           $(id).hidden = !s[key] || !!HOST.mobile;

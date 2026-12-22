@@ -171,7 +171,29 @@ def load_saved(path, valid=lambda data: isinstance(data, dict)):
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         return None, DAMAGED
-    return (data, None) if valid(data) else (None, DAMAGED)
+    return (data, None) if _depth(data) < 100 and valid(data) else (None, DAMAGED)
+
+
+def _depth(data):
+    """How deep lists and objects are nested, without recursion. No version writes more than a few levels, and code that
+    walks through them couldn't take hundreds."""
+    depth, level = 0, [data]
+    while level and depth < 100:
+        level = [v for x in level if isinstance(x, (dict, list)) for v in (x.values() if isinstance(x, dict) else x)]
+        depth += 1
+    return depth
+
+
+def loses(before, after):
+    """Whether something of `before` is missing or different in `after`: what an app that doesn't know it would drop. What
+    was added, or stands for nothing (None, False, "", an empty list), doesn't count."""
+    if not before:
+        return False
+    if isinstance(before, dict):
+        return not isinstance(after, dict) or any(v and (k not in after or loses(v, after[k])) for k, v in before.items())
+    if isinstance(before, list):
+        return not isinstance(after, list) or len(before) != len(after) or any(map(loses, before, after))
+    return before != after
 
 
 def damaged_copies(path):
@@ -182,16 +204,21 @@ def damaged_copies(path):
 
 def before_saving(path, problem):
     """Before a change is written over a file that load_saved() had a problem with. Of a damaged one, a copy is kept
-    beside it. One that can't be read stays as it is: raises CantReplace, as if there can't be a copy."""
+    beside it. One that can't be read stays as it is: raises CantReplace, as if there can't be a copy.
+    -> the copy, or None."""
     if not problem:
-        return
+        return None
     path = Path(path)
     if problem != DAMAGED:
         raise CantReplace(f"{path} can't be read, so nothing was changed in it ({problem})")
     try:
         raw = path.read_bytes()
-        if any(copy.read_bytes() == raw for copy in damaged_copies(path)):
-            return
+        for copy in damaged_copies(path):
+            try:
+                if copy.read_bytes() == raw:
+                    return copy
+            except OSError:
+                pass  # so there will be one that can be read
         name = f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
         for n in range(1, 1000):
             copy = path.with_name(name if n == 1 else f"{name}-{n}")
@@ -203,7 +230,7 @@ def before_saving(path, problem):
                 with f:
                     f.write(raw)
                 shutil.copymode(path, copy)
-                return
+                return copy
             except BaseException:
                 copy.unlink()
                 raise

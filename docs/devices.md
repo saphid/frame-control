@@ -220,6 +220,11 @@ through a shell.
 
 ## The registry file
 
+If the list of headsets, `devices.json`, is damaged or can't be read, Frame Control never
+takes that for an empty list. A copy of a damaged file is kept beside it before anything new is saved. One
+that can't be read is left alone, and a change you make then is undone and says why. After damage, headsets come back from
+`~/.ssh/config`. One whose SSH key can't be found again needs **Check its key** first.
+
 `devices.json` in the app's data folder (`~/Library/Application Support/Frame
 Control` on macOS, `%APPDATA%\Frame Control` on Windows,
 `~/.local/share/frame-control` on Linux). It's plain JSON so the iPhone app can

@@ -571,7 +571,8 @@ def frame_seen(build, version, headset=None, saved=None):
     headset = headset if isinstance(headset, str) and re.fullmatch(r'[0-9a-f]{16}', headset) else None
     key = f'{build}/{version}' + (f'/{headset}' if headset else '')
     with _lock:
-        if not build or key in _load()[0]['frames_seen']:
+        s, problem = _load()
+        if not build or problem or key in s['frames_seen']:
             return  # as nearly always
     try:
         with _changing():  # the choices are read again here, so one that was just made stays

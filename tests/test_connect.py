@@ -1307,14 +1307,23 @@ class FindingTheFrame(unittest.TestCase):
         def pin(home):
             return next((home / "frame-control-hosts").iterdir())
 
+        def devices(home):
+            return home / "data" / "devices.json"
+
         def locked(path):
             path.chmod(0)
             if os.access(path, os.R_OK):
                 self.skipTest("this user can read any file")
         cases = {"pin deleted": lambda home: pin(home).unlink(),
                  "pin damaged": lambda home: pin(home).write_bytes(b"\xff\xfe"),
-                 "device list damaged": lambda home: (home / "data" / "devices.json").write_text("{")}
+                 "device list damaged": lambda home: devices(home).write_text("{"),
+                 "device list null": lambda home: devices(home).write_text("null"),
+                 "device list without a list": lambda home: devices(home).write_text('{"devices": {}}'),
+                 "an entry that isn't understood": lambda home: devices(home).write_text(devices(home).read_text().replace('"alias"', '"aliaS"')),
+                 "device list moved away": lambda home: devices(home).rename(home / "old.json")}
         if os.name != "nt":
+            cases["device list a link to nowhere"] = lambda home: (devices(home).unlink(), devices(home).symlink_to(home / "not mounted"))
+            cases["device list unreadable"] = lambda home: locked(devices(home))
             cases["pin unreadable"] = lambda home: locked(pin(home))
             cases["known_hosts unreadable"] = lambda home: (pin(home).unlink(), locked(home / "known_hosts"))
         for name, damage in cases.items():
@@ -1328,6 +1337,105 @@ class FindingTheFrame(unittest.TestCase):
                     code, before, after, logins = self.setup_paired(None, moved_by_app=True, damage=broken)
                     self.assertEqual((code, after, logins), (fc.KEY_PROBLEM, before, []))
                     self.assertTrue(any("SSH key saved for" in line for line in self.said), self.said)
+                    self.assertEqual(any("Open Frame Control, or restart it" in line for line in self.said),
+                                     any(word in name for word in ("list damaged", "null", "without", "understood", "away")), self.said)
+
+    def test_a_lost_list_and_known_hosts(self):
+        """The key that ssh has for the alias's address counts if it's one that the app had saved. Another computer may have had the address before."""
+        import frame_devices as fd
+        ours = "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+        other = ours.replace("GFh", "GJi")
+        for damage in ("null", None):
+            for blob, stops in ((ours, False), (other, True)):
+                with self.subTest(damage=damage, stops=stops), tempfile.TemporaryDirectory() as d, mock.patch.object(fc, "SSH_DIR", Path(d)), mock.patch.object(fc, "CONFIG", Path(d) / "config"), \
+                        mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": d, "FRAME_CONTROL_DATA_DIR": d + "/data"}):
+                    fc.write_config("192.168.1.60")
+                    fd.Registry().sync_from_config()
+                    fd.pin_key(fd.Registry().by_alias("frame")["id"], "ssh-ed25519", ours)
+                    path = fd.Registry().path
+                    path.write_text(damage) if damage else path.unlink()
+                    (Path(d) / "known_hosts").write_text(f"192.168.1.60 ssh-ed25519 {blob}\n", encoding="utf-8")
+                    if stops:
+                        with self.assertRaisesRegex(ValueError, "damaged or missing"):
+                            fc.paired_headset("192.168.1.60")
+                    else:
+                        self.assertEqual(fc.paired_headset("192.168.1.60"), ([("ssh-ed25519", ours)], []))
+                    fd.Registry().sync_from_config()  # the app goes by the same
+                    device = fd.Registry().by_alias("frame")
+                    self.assertEqual((fd.pinned(device["id"]), fd.identity_established(device)), (not stops, True))
+                    # The login is held to that key, whatever else known_hosts has for the address.
+                    if not stops:
+                        fd.forget_pin(device["id"])
+                        with open(Path(d) / "known_hosts", "a", encoding="utf-8") as f:
+                            f.write(f"192.168.1.60 ssh-ed25519 {other}\n")
+                        with mock.patch.multiple(fc, say=mock.Mock(), make_key=mock.Mock(), wont_start=mock.Mock(return_value=None), pick_host=mock.Mock(return_value=("192.168.1.60", 22)),
+                                                 key_login_works=mock.Mock(return_value=True)):
+                            self.assertEqual(fc.main([]), 0)
+                            self.assertEqual(fc.key_login_works.call_args.args[3], [("ssh-ed25519", ours)])
+                    # Setup goes on doing so once the app lists it again, and if only the saved key is gone.
+                    if stops:
+                        with self.assertRaisesRegex(ValueError, "use Check its key"):
+                            fc.paired_headset("192.168.1.60")
+                    else:
+                        fd.forget_pin(device["id"])
+                        self.assertEqual(fc.paired_headset("192.168.1.60"), ([("ssh-ed25519", ours)], []))
+                        (Path(d) / "known_hosts").write_text(f"192.168.1.60 ssh-ed25519 {other}\n", encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "use Check its key"):
+                            fc.paired_headset("192.168.1.60")
+
+    def test_a_removed_headset_comes_back_only_once_its_set_up(self):
+        """Its old address may belong to another computer now."""
+        import frame_devices as fd
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": d, "FRAME_CONTROL_DATA_DIR": d + "/data"}), \
+                mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
+                                    pick_host=mock.Mock(return_value=("192.168.1.61", 22)), key_login_works=mock.Mock(return_value=True)):
+            fc.write_config("192.168.1.60")
+            fd.Registry().sync_from_config()
+            fd.Registry().remove_device(fd.Registry().by_alias("frame")["id"])
+            for failure in (OSError("full"), SystemExit("locked")):
+                with mock.patch.object(fc, "write_config", side_effect=failure), contextlib.suppress(SystemExit):
+                    self.assertEqual(fc.main(["192.168.1.61"]), 1)
+                fd.Registry().sync_from_config()
+                self.assertIsNone(fd.Registry().by_alias("frame"))
+            with mock.patch.object(fd.Registry, "undismiss", side_effect=fd.DeviceError("locked")):
+                self.assertEqual(fc.main(["192.168.1.61"]), 0)
+            self.assertIn("If Frame Control still needs something", fc.say.call_args.args[0])
+            os.utime(fc.CONFIG, (1, 1))
+            self.assertEqual(fc.main(["192.168.1.61"]), 0)
+            self.assertIn("Frame Control can reach the Frame now", fc.say.call_args.args[0])
+            self.assertGreater(fc.CONFIG.stat().st_mtime, 1)
+            fd.Registry().sync_from_config()
+            self.assertEqual(fd.Registry().by_alias("frame")["addresses"][0]["host"], "192.168.1.61")
+
+    def test_done_says_if_frame_control_still_needs_something(self):
+        """Only what setup knows is said: the login went by the app's own key, or the app hasn't had this headset."""
+        import frame_devices as fd
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": d, "FRAME_CONTROL_DATA_DIR": d + "/data"}), \
+                mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
+                                    pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(return_value=True)):
+            key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+            (Path(d) / "known_hosts").write_text(f"192.168.1.60 {key}\n", encoding="utf-8")
+            fc.write_config("192.168.1.60")
+
+            def app():
+                fd.Registry().sync_from_config()
+            app()
+            now, perhaps = "\nDone. Frame Control can reach the Frame now. ", "\nDone. If Frame Control still needs something from you"
+            for what, change, args, says in (
+                    ("its own key", lambda: None, [], now), ("typed", lambda: None, ["192.168.1.60"], now), ("another address, maybe another key", lambda: None, ["192.168.1.61"], perhaps),
+                    ("the list damaged", lambda: (Path(d) / "data" / "devices.json").write_text("null"), [], perhaps),
+                    ("its key damaged", lambda: (app(), fd.known_hosts(fd.Registry().by_alias("frame")["id"]).write_bytes(b"\xff")), [], perhaps),
+                    ("removed in Devices", lambda: ([fd.Registry().remove_device(device["id"]) for device in fd.Registry().devices()], shutil.rmtree(fd.pin_dir())), [], now),
+                    ("everything of the app's deleted", lambda: (shutil.rmtree(Path(d) / "data"), shutil.rmtree(fd.pin_dir())), [], now)):
+                with self.subTest(what):
+                    change()
+                    fc.write_config("192.168.1.60")
+                    fc.pick_host.return_value = (args[0] if args else "192.168.1.60", 22)
+                    self.assertEqual(fc.main(args), 0)
+                    self.assertTrue(fc.say.call_args.args[0].startswith(says), fc.say.call_args_list)
+                    if "removed" in what:
+                        app()
+                        self.assertTrue(fd.pinned(fd.Registry().by_alias("frame")["id"]))
 
     def test_setup_stops_when_the_saved_key_cannot_be_read(self):
         read = fc.known_keys

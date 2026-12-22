@@ -20,9 +20,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "ui"))
 
+import frame_autosync  # noqa: E402
 import frame_devices as fd  # noqa: E402
+import frame_existing  # noqa: E402
 import frame_host  # noqa: E402
+import frame_link  # noqa: E402
 import frame_report  # noqa: E402
+import frame_setup as fs  # noqa: E402
 import frame_telemetry as tm  # noqa: E402
 
 DAMAGE = (b"{", b"\xff\xfe\x00", b"[]", b"", b"null", b"[" * 100_000)
@@ -101,6 +105,29 @@ class SavedFiles(unittest.TestCase):
             others = (str(n).encode() for n in range(2000))
             frame_host.before_saving(path, frame_host.DAMAGED)
         self.assertIn("couldn't be copied, so nothing was changed in it (No space left on device)", str(raised.exception))
+
+    @unittest.skipIf(os.name == "nt" or hasattr(os, "geteuid") and os.geteuid() == 0, "needs a file this user can't read")
+    def test_an_old_copy_that_cant_be_read_is_in_nobodys_way(self):
+        old = self.dir / "settings.json.damaged-20250101-000000"
+        old.write_bytes(b"{")
+        old.chmod(0)
+        tm.SETTINGS.write_bytes(b"{")
+        tm.update_settings({"usage": False})
+        self.assertEqual((tm.state()["problem"], len(self.kept(tm.SETTINGS))), (None, 2))
+        old.chmod(0o600)
+
+    def test_an_opt_out_is_saved_even_if_the_outbox_cant_be_cleaned(self):
+        self.queue()
+        real = os.replace
+        with mock.patch.object(os, "replace", side_effect=lambda a, b: self.fail_for_outbox(b) or real(a, b)):
+            self.assertFalse(tm.update_settings({"usage": False})["usage"])
+        self.assertEqual(tm.flush(), 2)
+        self.assertEqual([e["properties"]["level"] for e in self.post.call_args.args[0]], ["compat", "diagnostics"])
+
+    @staticmethod
+    def fail_for_outbox(path):
+        if Path(path) == tm.OUTBOX:
+            raise PermissionError(13, "in use")
 
     @unittest.skipIf(os.name == "nt", "needs a symlink")
     def test_a_link_to_a_file_that_isnt_there_isnt_missing(self):
@@ -487,6 +514,554 @@ class SavedFiles(unittest.TestCase):
                     pass
             self.assertTrue(tm._held)
         self.assertFalse(tm._held)
+
+    def test_copying_new_screenshots(self):
+        path = self.dir / "auto-sync.json"
+
+        def start():
+            return frame_autosync.AutoSync(*[mock.Mock(return_value=[])] * 4, lambda: "device", lambda: False, shots_folder=self.dir, clips_folder=self.dir, path=path)
+        start().update({"screenshots": True})
+        for locked, data in self.problems(path):
+            sync = start()
+            self.assertEqual((sync.state()["screenshots"], sync.enabled()), (False, False))
+            self.assertTrue(sync.state()["problem"])
+            sync.tick()
+            self.stays(path, locked, data)
+            for change in (lambda sync=sync: sync.update({"clips": True}), sync.copy_all, sync.resume) if locked else (lambda sync=sync: sync.update({"clips": True}),):
+                self.changes(path, locked, data, change)
+            if locked:  # readable by the time of the next change: what was chosen counts
+                path.chmod(0o600)
+                sync.update({"clips": True})
+            self.assertEqual((sync.state()["screenshots"], sync.state()["clips"], sync.state()["problem"]), (locked, True, None))
+            self.assertTrue(start().state()["clips"])
+            path.write_bytes(data) if locked else None
+
+    def test_copying_settings_from_a_newer_version(self):
+        """Or damaged, or not readable any more, while the app runs."""
+        path = self.dir / "auto-sync.json"
+        sync = frame_autosync.AutoSync(*[mock.Mock(return_value=[])] * 4, lambda: "device", lambda: False, shots_folder=self.dir, clips_folder=self.dir, path=path)
+        for text in (b'{"screenshots": true, "newer": 5}', b'{"screenshots": true, "synced": ["a"]}'):
+            path.write_bytes(text)
+            sync._s = sync._load()
+            sync.update({"clips": True})
+            self.assertTrue(sync.state()["screenshots"])
+            self.assertIn(text, [p.read_bytes() for p in self.kept(path)])
+        count = len(self.kept(path))
+        sync.update({"clips": False})
+        self.assertEqual(len(self.kept(path)), count)
+        path.write_bytes(b"{")
+        sync._save()
+        self.assertIn(b"{", [p.read_bytes() for p in self.kept(path)])
+        self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["screenshots"])
+        good = path.read_bytes()
+        path.unlink()
+        path.mkdir()
+        sync._save()  # what's copied couldn't be remembered now, so copying stops until it can
+        self.assertTrue(sync.state()["problem"])
+        self.assertFalse(sync.enabled())
+        with self.assertRaises(frame_host.CantReplace):
+            sync.update({"clips": True})
+        sync.tick()
+        self.assertFalse(sync.enabled())
+        path.rmdir()
+        path.write_bytes(good)
+        sync.tick()
+        self.assertEqual((sync.state()["screenshots"], sync.state()["problem"]), (True, None))
+        path.write_text('{"screenshots": ' + '{"a": ' * 300 + "1" + "}" * 301, encoding="utf-8")
+        self.assertEqual(sync._load()["screenshots"], False)
+        self.assertEqual(sync._problem, "it's damaged")
+
+    def test_what_was_copied_isnt_copied_again_after_a_problem(self):
+        """The user may have deleted it here since. With real passes: the settings can't be written, or not read for a moment."""
+        path = self.dir / "auto-sync.json"
+        for what in ("no copy of the old file", "unreadable for a moment"):
+            with self.subTest(what):
+                sync = frame_autosync.AutoSync(*[mock.Mock(return_value=[])] * 4, lambda: "device", lambda: False, shots_folder=self.dir, clips_folder=self.dir, path=path)
+                passes = []
+
+                def one_pass(device, shots, clips, since, revision, sync=sync, passes=passes, path=path, what=what):
+                    passes.append(device)
+                    sync._s["synced"].setdefault("device", {}).setdefault("shots", []).append("s0")
+                    if "moment" in what:
+                        path.rename(path.with_name("away"))
+                        path.mkdir()
+                    sync._save()
+                    return 0, 0, True
+                path.write_bytes(b'{"screenshots": true, "newer": 5}' if "copy" in what else b'{"screenshots": true}')
+                sync._s = sync._load()
+                with mock.patch.object(sync, "_pass", side_effect=one_pass):
+                    if "copy" in what:
+                        with mock.patch.object(frame_host.os, "open", side_effect=PermissionError(13, "Permission denied")):
+                            sync._dropped = False  # as if it had only turned up during the pass
+                            with mock.patch.object(sync, "_keep_copy", side_effect=frame_host.CantReplace("no")):
+                                revision = sync._revision
+                                sync.tick()
+                                self.assertGreater(sync._revision, revision)  # so a pass that's running stops
+                            sync._all = True  # Copy everything now was still waiting
+                            for _ in range(3):
+                                sync.tick()
+                            sync._all = False
+                            self.assertEqual((len(passes), sync.enabled()), (1, False))
+                            again = frame_autosync.AutoSync(*[mock.Mock(return_value=[])] * 4, lambda: "device", lambda: False, shots_folder=self.dir, clips_folder=self.dir, path=path)
+                            with mock.patch.object(again, "_pass") as first:  # nor after a restart
+                                again.tick()
+                                first.assert_not_called()
+                            self.assertIn("a copy of it can't be made", sync.state()["problem"])
+                    else:
+                        sync.tick()
+                        self.assertEqual((len(passes), sync.enabled(), bool(sync.state()["problem"])), (1, False, True))
+                        path.rmdir()
+                        path.with_name("away").rename(path)
+                    with mock.patch.object(sync, "_pass", return_value=(0, 0, True)):
+                        sync.tick()
+                self.assertEqual((sync.state()["screenshots"], sync.state()["problem"]), (True, None))
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["synced"], {"device": {"shots": ["s0"]}})
+                for kept in self.kept(path):
+                    kept.unlink()
+
+    def test_imported_apps(self):
+        path = self.dir / "imported-apps.json"
+        item = {"id": "a" * 16}
+        with mock.patch.object(frame_existing, "_normalize_saved_item", side_effect=dict):
+            def store(name):
+                return {"version": frame_existing.STORE_VERSION, "targets": {f"device:{name}": {"items": [item], "updated_at": 1}}}
+            frame_existing._save_store(store("one"))
+            for locked, data in self.problems(path):
+                if locked:
+                    for read in (frame_existing.has_any_saved, frame_existing.needs_headset_lookup, frame_existing.list_imported):
+                        with self.assertRaisesRegex(frame_existing.FrameError, "Your list of imported apps can't be read"):
+                            read()
+                else:
+                    self.assertEqual(frame_existing.list_imported()["items"], [])
+                self.stays(path, locked, data)
+                self.changes(path, locked, data, lambda: frame_existing._save_store(store("two")))
+            self.assertTrue(frame_existing.has_saved_for_device("one"))
+            with mock.patch.object(frame_existing, "_normalize_saved_item", return_value=None):  # an item it doesn't know
+                before = path.read_bytes()
+                frame_existing._save_store(store("two"))
+                self.assertIn(before, [p.read_bytes() for p in self.kept(path)])
+            for kept in self.kept(path):
+                kept.unlink()
+            # One from a newer version of the app is kept too.
+            newer = json.dumps({"version": frame_existing.STORE_VERSION + 1, "targets": {"device:one": {}}}).encode()
+            path.write_bytes(newer)
+            frame_existing._save_store(store("two"))
+            self.assertEqual([p.read_bytes() for p in self.kept(path)], [newer])
+
+
+KEY, OTHER = (f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{c * 43}" for c in "AB")
+locked = unittest.skipIf(os.name == "nt" or hasattr(os, "geteuid") and os.geteuid() == 0, "needs a file this user can't read")
+
+
+class ListOfHeadsets(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        env = mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": folder.name, "FRAME_CONTROL_DATA_DIR": folder.name})
+        env.start()
+        self.addCleanup(env.stop)
+        # ssh itself would read the real ~/.ssh/config of whoever runs this.
+        for name, stub in (("ssh_g", mock.Mock(return_value=("no-entry", 22, None, False))), ("effective_port", mock.Mock(return_value=22))):
+            patch = mock.patch.object(frame_link if name == "ssh_g" else fd, name, stub)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.path, self.config = self.dir / "devices.json", self.dir / "config"
+        fs.write_managed_config("frame", "192.0.2.1", user="deck")
+        self.reg = fd.Registry(path=self.path, config=self.config)
+        self.reg.sync_from_config()
+        self.id = self.reg.by_alias("frame")["id"]
+        self.link = frame_link.Link(self.reg, env_alias=None, mux_base=[], control=None, apply=lambda *_: None, explain=str)
+
+    @contextlib.contextmanager
+    def unreadable(self):
+        """-> what's in it, which has to stay."""
+        before = self.path.read_bytes()
+        self.path.chmod(0)
+        try:
+            yield before
+        finally:
+            self.path.chmod(0o600)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def act(self, action, **body):
+        return frame_link.devices_action(self.link, {"action": action, "id": self.id, **body}, busy=lambda: 0, open_setup=mock.Mock(return_value="Terminal"))
+
+    def kept(self):
+        return [p.read_bytes() for p in self.dir.iterdir() if ".damaged-" in p.name]
+
+    @locked
+    def test_a_change_that_cant_be_saved_leaves_nothing_behind(self):
+        changes = {"a login": lambda: self.act("update", user="another"), "an address": lambda: self.act("address-update", host="192.0.2.1", newHost="192.0.2.85"),
+                   "removing it": lambda: self.act("remove", config=True), "another one": lambda: self.reg.add_device("frame-2", hosts=["192.0.2.9"]), "setup": lambda: self.act("setup", alias="frame"),
+                   "pairing": lambda: fs.pair_devkit("192.0.2.9", link=self.link, ssh_dir=self.dir)}
+        for what, change in changes.items():
+            with self.subTest(what):
+                before, config = self.reg.snapshot(), self.config.read_bytes()
+                with self.unreadable(), self.assertRaises((fd.DeviceError, fs.SetupError)) as raised:
+                    change()
+                self.assertIn("can't be read, so nothing was changed in it", str(raised.exception))
+                self.assertEqual((self.reg.snapshot(), self.config.read_bytes()), (before, config))
+        self.act("update", user="another")  # readable again: the retry does all of it
+        self.assertEqual((self.reg.get(self.id)["user"], fd.parse_blocks(fd.read_config())[0]["user"]), ("another", "another"))
+        with mock.patch.object(os, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")), self.assertRaises(OSError):
+            self.reg.update_device(self.id, name="Mine")
+        self.assertEqual(self.reg.get(self.id)["name"], "Steam Frame")
+
+    @locked
+    def test_a_first_one_that_cant_be_saved_isnt_in_use(self):
+        self.reg.remove_device(self.id)
+        with self.unreadable():
+            reg = fd.Registry(path=self.path, config=self.config)
+            with self.assertRaises(fd.DeviceError):
+                reg.add_device("frame-2")
+            reg.record_network({"id": "n-1", "name": "home"})
+            self.assertEqual((reg.devices(), reg.active()), ([], None))
+
+    @locked
+    def test_what_setup_saved_meanwhile_is_picked_up_later(self):
+        self.link.watch_config()
+        with self.unreadable():
+            fs.write_managed_config("frame", "192.0.2.43", user="deck")
+            self.link.watch_config()
+        self.link.watch_config()
+        self.assertEqual([a["host"] for a in self.reg.get(self.id)["addresses"]], ["192.0.2.43", "192.0.2.1"])
+
+    def started_blind(self):
+        """The app, started while the list couldn't be read. frame-2 is the saved choice. -> (its link, where commands go)"""
+        self.reg.set_active(self.reg.add_device("frame-2", hosts=["192.0.2.9"])["id"])
+        routes = []
+        with self.unreadable():
+            link = frame_link.Link(fd.Registry(path=self.path, config=self.config), env_alias=None, mux_base=[], control=None,
+                                   apply=lambda alias, opts: routes.append((alias, next((o for o in opts if o.startswith("HostName=")), None))), explain=str)
+            link.invalidate()
+            link.routed = object()  # it's in use
+            for _ in range(3):
+                link.watch_config()
+            self.assertEqual((routes[-1], link.active_device()["alias"], link.override), (("frame", "HostName=no-entry"), "frame", None))
+        return link, routes
+
+    @locked
+    def test_the_headset_in_use_only_changes_with_the_route(self):
+        """If the list couldn't be read when the app started. Commands and the page mean the same headset all the time."""
+        link, routes = self.started_blind()
+        self.assertEqual((routes[-1][0], link.active_device()["alias"]), ("frame", "frame"))  # readable, and not looked at yet
+        with mock.patch.object(link, "work", return_value=True):  # an install keeps its headset
+            link.watch_config()
+            self.assertEqual((routes[-1][0], link.active_device()["alias"]), ("frame", "frame"))
+        fs.write_managed_config("frame-3", "192.0.2.33")
+        with mock.patch.object(os, "replace", side_effect=self.fails_for(self.path)), self.assertRaises(OSError):
+            link.watch_config()  # also if the import fails then
+        self.assertEqual((routes[-1], link.active_device()["alias"], link.override), (("frame-2", "HostName=192.0.2.9"), "frame-2", None))
+
+    @locked
+    def test_a_page_from_before_hears_that_the_list_cant_be_read(self):
+        with self.unreadable():
+            link = frame_link.Link(fd.Registry(path=self.path, config=self.config), env_alias=None, mux_base=[], control=None, apply=lambda *_: None, explain=str)
+            with self.assertRaisesRegex(fd.DeviceError, "Your list of headsets can't be read"):
+                frame_link.devices_action(link, {"action": "update", "id": self.id, "name": "Mine"}, open_setup=mock.Mock())
+
+    def act_after_blind(self, action, alias):
+        link, routes = self.started_blind()
+        ids = {d["alias"]: d["id"] for d in self.reg.devices()}
+        frame_link.devices_action(link, {"action": action, "id": ids[alias]}, open_setup=mock.Mock())
+        self.assertEqual((routes[-1][0], link.active_device()["alias"]), ("frame-2", "frame-2"))
+        return [d["alias"] for d in link.reg.devices()]
+
+    @locked
+    def test_a_headset_chosen_before_the_list_was_looked_at(self):
+        self.assertEqual(self.act_after_blind("use", "frame-2"), ["frame", "frame-2"])
+
+    @locked
+    def test_a_headset_removed_before_the_list_was_looked_at(self):
+        self.assertEqual(self.act_after_blind("remove", "frame"), ["frame-2"])
+
+    @locked
+    def test_a_moment_without_the_list_changes_nothing(self):
+        """The connection stays, and so does an approval."""
+        self.link.watch_config()
+        before = self.link.gen, self.link.active_device()
+        with self.unreadable():
+            self.link.watch_config()
+            self.assertEqual((self.link.gen, self.link.active_device()), before)
+        self.link.watch_config()
+        self.assertEqual((self.link.gen, self.link.active_device()), before)
+
+    def test_an_import_that_keeps_failing_is_said_once(self):
+        """And tried again later, without a new copy of a damaged list each time."""
+        self.link.watch_config()
+        fs.write_managed_config("frame-2", "192.0.2.9")
+        self.path.write_bytes(b"{")
+        with mock.patch.object(os, "replace", side_effect=self.fails_for(self.path)):
+            with self.assertRaises(OSError):
+                self.link.watch_config()
+            with mock.patch.object(self.reg, "sync_from_config", side_effect=self.reg.sync_from_config) as sync:
+                self.link.watch_config()
+                sync.assert_not_called()
+                for _ in range(3):
+                    self.link.import_again = 0
+                    self.link.watch_config()
+                self.assertEqual(sync.call_count, 3)
+        self.assertEqual(self.kept(), [b"{"])
+        self.link.import_again = 0
+        self.link.watch_config()
+        self.assertEqual(sorted(d["alias"] for d in self.reg.devices()), ["frame", "frame-2"])
+
+    @locked
+    def test_looking_again_leaves_no_keys_behind(self):
+        (self.dir / "known_hosts").write_text(f"192.0.2.1 {KEY}\n", encoding="utf-8")
+        self.path.unlink()
+        reg = fd.Registry(path=self.path, config=self.config)
+        pins = self.dir / fd.PIN_DIR
+        with mock.patch.object(os, "replace", side_effect=self.fails_for(self.path)):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    reg.sync_from_config()
+        self.assertEqual((list(pins.iterdir()), reg.devices(), self.path.exists()), ([], [], False))
+        reg.sync_from_config()
+        with self.unreadable():
+            reg = fd.Registry(path=self.path, config=self.config)
+            for _ in range(3):
+                self.assertIsNone(reg.sync_from_config())
+        self.assertTrue(reg.look())
+        self.assertEqual([p.name for p in pins.iterdir()], [reg.by_alias("frame")["id"]])
+
+    @staticmethod
+    def fails_for(path):
+        real = os.replace
+
+        def replace(a, b):
+            if Path(b) == path:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(a, b)
+        return replace
+
+    def test_an_import_that_fails_is_tried_again(self):
+        self.link.watch_config()
+        fs.write_managed_config("frame-2", "192.0.2.9")
+        with mock.patch.object(os, "replace", side_effect=self.fails_for(self.path)), self.assertRaises(OSError):
+            self.link.watch_config()
+        self.assertEqual([d["alias"] for d in self.reg.devices()], ["frame"])
+        self.link.import_again = 0  # a minute later
+        self.link.watch_config()
+        self.assertEqual([d["addresses"][0]["host"] for d in self.reg.devices()], ["192.0.2.1", "192.0.2.9"])
+
+    @locked
+    def test_what_the_app_learns_isnt_remembered_if_it_cant_be_saved(self):
+        self.link.watch_config()
+        before = self.reg.snapshot()
+        device, self.link.attempt_gen = self.reg.get(self.id), self.link.gen
+        with self.unreadable():
+            self.reg.record_success(self.id, "192.0.2.1", "n-1", 5)
+            self.assertEqual(self.reg.snapshot(), before)
+            self.link._learn_config(device, "192.0.2.77")  # the config has the new address, the list doesn't yet
+        self.link.watch_config()
+        self.assertEqual(self.reg.get(self.id)["config_host"], "192.0.2.77")
+
+    @locked
+    def test_an_approved_pairing_waits_for_the_list(self):
+        self.link.setup_approval = {"token": "t", "expires": frame_link.now() + 99, "active": self.link.active_device()["id"], "generation": self.link.gen, "config_path": self.config,
+                                    "target": {"alias": "frame-2", "host": "192.0.2.9", "port": 22, "user": "steamos"}}
+        before = self.config.read_bytes()
+        with self.unreadable(), self.assertRaisesRegex(fs.SetupError, "can't be read, so nothing was changed in it"):
+            self.link.watch_config()
+            fs.activate_pairing("t", self.link, contextlib.nullcontext())
+        self.assertEqual(self.config.read_bytes(), before)
+        self.link.watch_config()
+        self.assertTrue(fs.activate_pairing("t", self.link, contextlib.nullcontext())["ok"])
+
+    def test_after_damage_without_a_lost_key_a_headset_is_new(self):
+        """No key is saved, or only one of a headset that's still listed."""
+        listed = self.reg.add_device("frame-2")
+        for keys in (0, 1):
+            with self.subTest(keys=keys):
+                if keys:
+                    fd.pin_key(listed["id"], *KEY.split())
+                self.path.write_text(json.dumps({"version": 1, "devices": [listed, {"alias": "frame", "name": "no id"}]}), encoding="utf-8")
+                reg = fd.Registry(path=self.path, config=self.config)
+                reg.sync_from_config()
+                self.assertFalse(fd.identity_established(reg.by_alias("frame")))
+
+    def test_a_key_of_another_computer_isnt_taken_for_a_lost_one(self):
+        """The saved key is gone, its fingerprint is still recorded, and setup has saved a new address."""
+        fd.pin_key(self.id, *KEY.split())
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        other = KEY.split()[1][:-3] + ("AAA" if KEY[-3:] != "AAA" else "AAB")
+        for blob, taken in ((other, False), (KEY.split()[1], True)):
+            with self.subTest(taken=taken):
+                fd.forget_pin(self.id)
+                host = "192.0.2.88" if taken else "192.0.2.87"
+                (fd.ssh_dir() / "known_hosts").write_text(f"{host} ssh-ed25519 {blob}\n", encoding="utf-8")
+                fs.write_managed_config("frame", host)
+                self.reg.sync_from_config()
+                self.assertEqual(self.reg.get(self.id)["config_host"], host)
+                self.assertEqual(fd.pinned(self.id), taken)
+                self.assertTrue(fd.identity_established(self.reg.get(self.id)))
+
+    def test_a_list_that_was_moved_away_is_like_a_damaged_one(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.path.rename(self.dir / "old.json")
+        reg = fd.Registry(path=self.path, config=self.config)
+        self.assertTrue(reg.may_have_had("frame"))
+        reg.sync_from_config()
+        self.assertTrue(fd.identity_established(reg.by_alias("frame")))
+        self.assertFalse(fd.pinned(reg.by_alias("frame")["id"]))
+        self.assertFalse(reg.may_have_had("frame-9"))
+
+    def test_what_a_missing_list_had_is_remembered_if_something_else_is_saved_first(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.path.unlink()
+        fd.Registry(path=self.path, config=self.config).record_network({"id": "n-1", "name": "home"})
+        reg = fd.Registry(path=self.path, config=self.config)
+        self.assertTrue(reg.may_have_had("frame"))
+        reg.sync_from_config()
+        self.assertTrue(fd.identity_established(reg.by_alias("frame")))
+
+    def test_who_may_have_been_in_a_damaged_list(self):
+        """Somebody who has never set up a headset isn't kept from it."""
+        for text, key, had, had_other in ((b"{", False, True, False), (b"{", True, True, True), (b'{"devices": [{"alias": "x"}]}', False, True, False), (None, False, False, False), (None, True, True, False)):
+            with self.subTest(text=text, key=key):
+                self.path.unlink(missing_ok=True) if text is None else self.path.write_bytes(text)
+                fd.pin_key(self.id, *KEY.split()) if key else fd.forget_pin(self.id)
+                reg = fd.Registry(path=self.path, config=self.config)
+                self.assertEqual((reg.may_have_had("frame"), reg.may_have_had("frame-9")), (had, had_other))
+
+    def test_after_damage_a_headset_isnt_trusted_like_a_new_one(self):
+        """Its key is still there, under an id that only the damaged list knew."""
+        fd.pin_key(self.id, *KEY.split())
+        for first in ("the import", "something else"):
+            with self.subTest(first):
+                self.path.write_bytes(b"{")
+                reg = fd.Registry(path=self.path, config=self.config)
+                if first == "something else":
+                    reg.record_network({"id": "n-1", "name": "home"})
+                reg.sync_from_config()
+                device = reg.by_alias("frame")
+                self.assertNotEqual(device["id"], self.id)
+                self.assertTrue(fd.identity_established(device))
+                self.assertFalse(fd.pinned(device["id"]))
+        # One that's set up for the first time since is new.
+        fs.write_managed_config("frame-7", "192.0.2.77")
+        reg.sync_from_config()
+        self.assertFalse(fd.identity_established(reg.by_alias("frame-7")))
+        # The page says that it was damaged until the user has changed something since.
+        link = frame_link.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *_: None, explain=str)
+        self.assertIn(frame_link.devices_view(link)["damagedCopy"], [p.name for p in self.dir.iterdir()])
+        reg.update_device(device["id"], name="Mine")
+        self.assertIsNone(frame_link.devices_view(link)["damagedCopy"])
+
+    def test_pairing_that_cant_be_saved_says_so(self):
+        """The list stops being readable, or can't be written, after the headset has approved."""
+        pair = {"link": self.link, "ssh_dir": self.dir, "alias": "frame-2", "verify_ssh": False}
+        with mock.patch.multiple(fs.frame_connect, fetch_login=mock.Mock(return_value="steamos"), register=mock.Mock(return_value=(True, "Registered"))), \
+                mock.patch.object(fs, "ensure_keys", return_value={"devkit_pub": "ssh-rsa fixture", "comment": "fixture"}):
+            before = self.config.read_bytes()
+            with mock.patch.object(self.reg, "cant_change", side_effect=[None, "Your list can't be read"]), self.assertRaisesRegex(fs.SetupError, "approved access. Your list can't be read"):
+                fs.pair_devkit("192.0.2.9", **pair)
+            self.assertEqual(self.config.read_bytes(), before)
+            with mock.patch.object(os, "replace", side_effect=self.fails_for(self.path)), self.assertRaisesRegex(fs.SetupError, "saved in ~/.ssh/config, but not in your list of headsets"):
+                fs.pair_devkit("192.0.2.9", **pair)
+
+    def test_a_damaged_list_is_kept(self):
+        for damage in DAMAGE + (b'{"devices": 1}',):
+            with self.subTest(damage[:9]):
+                self.path.write_bytes(damage)
+                reg = fd.Registry(path=self.path, config=self.dir / "none")
+                self.assertEqual((reg.devices(), reg.problem, self.path.read_bytes()), ([], "it's damaged", damage))
+                reg.add_device("frame-2")
+                self.assertEqual([d["alias"] for d in fd.Registry(path=self.path, config=self.dir / "none").devices()], ["frame-2"])
+                self.assertIn(damage, self.kept())
+        self.assertEqual(len(self.kept()), len(DAMAGE) + 1)
+
+    def test_entries_it_cant_use_are_kept_too(self):
+        """One from a newer version, say, that names things in another way."""
+        good = json.loads(self.path.read_text(encoding="utf-8"))["devices"][0]
+        extra = {**good, "id": "x-1", "alias": "frame-9"}
+        for entry, more in (({"alias": "frame-9", "name": "Mine"}, {}), ({**extra, "addresses": [{"host": "192.0.2.9", "kind": "satellite"}]}, {}), ({**extra, "addresses": {"home": "192.0.2.9"}}, {}),
+                            ({**extra, "port": "2222"}, {}), (extra, {"networks": ["home"]}), (extra, {"networks": {"n-0": "home"}}), (extra, {"dismissed": ["frame-3"]})):
+            text = json.dumps({"version": 2, "devices": [good, entry], **more}).encode()
+            self.path.write_bytes(text)
+            reg = fd.Registry(path=self.path, config=self.config)
+            reg.record_network({"id": "n-1", "name": "home"})
+            self.assertIn(text, self.kept())
+            count = len(self.kept())
+            reg.record_network({"id": "n-2", "name": "work"})  # once is enough
+            self.assertEqual(len(self.kept()), count)
+
+    def test_another_programs_change_at_the_last_moment_stays(self):
+        real = Path.write_text
+        changes = {"asked": lambda: self.reg.update_device(self.id, name="Mine"), "by itself": lambda: self.reg.record_network({"id": "n-1", "name": "home"})}
+        for start in (self.path.read_bytes(), b'{"devices":['):
+            for what, change in changes.items():
+                with self.subTest(what, start=start[:12]):
+                    self.path.write_bytes(start)
+                    editor = json.dumps({"version": 1, "devices": [{**self.reg_entry(), "name": "Editor"}]})
+
+                    def write_text(path, *args, editor=editor, **kwargs):  # ours is written, and not in place yet
+                        done = real(path, *args, **kwargs)
+                        if path.name == "devices.json.tmp":
+                            real(self.path, editor, encoding="utf-8")
+                        return done
+                    with mock.patch.object(Path, "write_text", write_text):
+                        if what == "asked" and start[:12] != b'{"devices":[':
+                            with self.assertRaisesRegex(fd.DeviceError, "Another program has just changed"):
+                                change()
+                        else:
+                            with contextlib.suppress(fd.DeviceError):
+                                change()
+                    self.assertEqual(self.path.read_text(encoding="utf-8"), editor)
+                    self.assertEqual([d["name"] for d in self.reg.devices()], ["Editor"])
+
+    def reg_entry(self):
+        return {"id": self.id, "alias": "frame", "addresses": [], "user": "deck", "port": 22}
+
+    def test_a_saved_key_is_never_replaced_by_itself(self):
+        name = fd.host_key_alias(self.id)
+        (self.dir / "known_hosts").write_text(f"192.0.2.43 {OTHER}\n", encoding="utf-8")
+        pin, plain = fd.known_hosts(self.id), f"{name} {KEY}\n".encode()
+        for what, content, usable in (("a comment in Latin-1", b"# caf\xe9\n" + plain, True), ("not a key", b"something else\n", False), ("can't be read at first", plain, None)):
+            with self.subTest(what):
+                pin.parent.mkdir(exist_ok=True)
+                pin.write_bytes(content)
+                real, reads = Path.read_bytes, []
+
+                def read_bytes(path, real=real, reads=reads, usable=usable):
+                    if path == pin and usable is None and not reads:
+                        reads.append(path)
+                        raise PermissionError(13, "Permission denied")
+                    return real(path)
+                with mock.patch.object(Path, "read_bytes", read_bytes):
+                    seeded = fd.seed_pin(self.id, ["192.0.2.43"])
+                self.assertEqual((pin.read_bytes(), seeded, fd.pinned(self.id)), (content, usable is True, usable is not False))
+        pin.unlink()
+        self.assertTrue(fd.seed_pin(self.id, ["192.0.2.43"]))  # with none, it's as before
+        if os.name != "nt":
+            pin.unlink()
+            pin.symlink_to(self.dir / "not mounted")
+            self.assertFalse(fd.seed_pin(self.id, ["192.0.2.43"]))
+            self.assertTrue(pin.is_symlink())
+
+    @locked
+    def test_trusting_a_key_says_so_if_the_list_cant_be_read(self):
+        kind, blob = KEY.split()
+        scan = {"at": frame_link.now(), "fingerprint": fd.fingerprint(blob), "type": kind, "blob": blob, "port": 22, "user": "deck", "host": "192.0.2.1", "matches": False}
+        self.link.scans[self.id] = dict(scan)
+        with self.unreadable(), self.assertRaisesRegex(fd.DeviceError, "can't be read, so nothing was changed in it"):
+            self.act("identity-trust", fingerprint=scan["fingerprint"])
+        self.assertFalse(fd.known_hosts(self.id).exists())
+        self.link.scans[self.id] = dict(scan)
+        for old in (None, b"# caf\xe9\n" + f"{fd.host_key_alias(self.id)} {OTHER}\n".encode()):  # a failure leaves the key as it was
+            if old:
+                fd.known_hosts(self.id).write_bytes(old)
+            for path in (self.path, fd.known_hosts(self.id)):
+                self.link.scans[self.id] = dict(scan)
+                before = self.path.read_bytes()
+                with mock.patch.object(os, "replace", side_effect=self.fails_for(path)), self.assertRaises(OSError):
+                    self.act("identity-trust", fingerprint=scan["fingerprint"])
+                self.assertEqual((fd.known_hosts(self.id).read_bytes() if old else fd.known_hosts(self.id).exists(), self.path.read_bytes()), (old or False, before))
+        self.link.scans[self.id] = dict(scan)
+        self.act("identity-trust", fingerprint=scan["fingerprint"])
+        self.assertEqual(fd.Registry(path=self.path, config=self.config).get(self.id)["identity"], [scan["fingerprint"]])
 
 
 if __name__ == "__main__":

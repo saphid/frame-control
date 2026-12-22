@@ -29,6 +29,13 @@
   moment right after a page loads isn't covered yet, as before. Tested with
   simulated headsets.
 
+- **Your list of headsets, imported apps and screenshot copying** aren't replaced any
+  more if their file is damaged or can't be read. Before, the app went on as if there
+  was nothing, and its next save wrote over the file. Now a copy of a damaged file is
+  kept, and one that can't be read is left alone. A change to a headset that can't be
+  saved is undone, and the app says why. A headset's saved SSH key is only replaced by
+  one that you've checked.
+
 - **Finding the Frame** follows the same rules in the desktop, iPhone and Android
   apps, and no longer depends on `frame.local`. If the address you typed or last
   used doesn't answer, the app looks for the Frame's own announcement, the last

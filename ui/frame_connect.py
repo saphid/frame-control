@@ -14,7 +14,6 @@ import base64
 import contextlib
 import http.client
 import io
-import ipaddress
 import json
 import os
 import platform
@@ -403,17 +402,9 @@ def named_addresses(paired, ports=(22,)):
 KEY_PROBLEM = 2
 
 
-def as_ssh_writes(host):
-    """An IPv6 address has several spellings, and capitals don't matter in a name."""
-    try:
-        return str(ipaddress.ip_address(host))
-    except ValueError:
-        return host.lower()
-
-
 def known_name(host, port=22):
     """host as ssh writes it in known_hosts."""
-    host = as_ssh_writes(host)
+    host = frame_devices.as_ssh_writes(host)
     return host if port == 22 else f"[{host}]:{port}"
 
 
@@ -462,22 +453,43 @@ def paired_headset(configured):
     are Frame Control's pin, else what ssh's known_hosts has for the address that setup saved.
     Raises OSError or ValueError if the headset had a key that can't be found or read."""
     registry = frame_devices.Registry()
-    with contextlib.suppress(FileNotFoundError):  # Registry takes a damaged list for an empty one
-        try:
-            json.loads(registry.path.read_text(encoding="utf-8"))
-        except ValueError as e:
-            raise ValueError(f"Frame Control's list of headsets is damaged. Restore {registry.path}, "
-                             f"or move it away and set up your headsets again ({e})") from e
     device = registry.by_alias(FRAME_ALIAS)
+    if not device and (why := registry.cant_change()):
+        raise OSError(f"{why}. Repair that, then run this again")
     pins = [(kind, blob) for kind, blob, _ in frame_devices.pinned_entries(device["id"])] if device else []
     if pins:
         import frame_discovery
         return pins, frame_discovery.usable_ips(a["last_ip"] for a in device.get("addresses") or [] if a.get("last_ip"))
     # For an entry the user wrote, ssh's own rules apply: it may name another file, or another name for the key.
     keys = known_keys(*split_port(configured)) if configured and managed_block() else []
+    if (own := registry.recorded_keys(FRAME_ALIAS)) is not None:  # another computer may have had its address before
+        keys = [(kind, blob) for kind, blob in keys if frame_devices.fingerprint(blob) in own]
+    if not keys and not device and registry.may_have_had(FRAME_ALIAS):
+        raise ValueError(f"Frame Control's list of headsets is damaged or missing ({registry.path}). Open Frame Control, or "
+                         "restart it if it's open: it brings back the headsets that ~/.ssh/config has. In Devices, use Check its key "
+                         "if it asks for that, or add your headset if it isn't there. Then run this again")
     if not keys and device and frame_devices.identity_established(device):
         raise ValueError("it's missing or damaged. In Frame Control, open Devices and use Check its key")
     return keys, []
+
+
+def new_to_the_app():
+    """Whether Frame Control has never had a headset under this alias."""
+    registry = frame_devices.Registry()
+    return not registry.by_alias(FRAME_ALIAS) and not registry.cant_change() and not registry.left_over() and not registry.may_have_had(FRAME_ALIAS)
+
+
+def listed_again():
+    """If the headset was removed in Devices, the app lists it again. Only once it's set up: its old address may belong to
+    another computer now. -> False if that can't be saved."""
+    registry = frame_devices.Registry()
+    if FRAME_ALIAS in registry.snapshot().get("dismissed", {}):
+        try:
+            registry.undismiss(FRAME_ALIAS)
+            os.utime(CONFIG)  # an app that's running looks again if this file has changed
+        except (OSError, frame_devices.DeviceError):
+            return False
+    return True
 
 
 def app_has_key():
@@ -581,7 +593,7 @@ def usual_port(host):
     """For a name or address without a port: the one that the alias has, if it leads there. Otherwise the one that ssh
     itself takes for it."""
     before, port = split_port(address_before() or "")
-    return port if as_ssh_writes(before) == as_ssh_writes(host) else frame_devices.effective_port(host, CONFIG)
+    return port if known_name(before) == known_name(host) else frame_devices.effective_port(host, CONFIG)
 
 
 def pick_host(arg):
@@ -984,7 +996,7 @@ def main(argv):
     host, port = found
     keys = saved_keys(configured)[0] if not arg or is_configured(host, port, configured) else []
     in_the_app = bool(keys) and app_has_key()
-    if not in_the_app and is_configured(host, port, configured):
+    if not in_the_app and is_configured(host, port, configured) and frame_devices.Registry().recorded_keys(FRAME_ALIAS) is None:
         keys = []  # what known_hosts has for this address is ssh's own business
     say(f"    found: {host}" + (f" port {port}" if port != 22 else ""))
 
@@ -1024,6 +1036,8 @@ def main(argv):
         say(f"The login works, but known_hosts has another key for this address, so nothing was saved. Remove it: "
             f"{how_to_remove(host, port)}. Then run this again.")
         return 1
+    # The login went by the key that the app has, or the app takes the one that ssh has saved now.
+    sure = in_the_app or new_to_the_app()
     say(f"==> ~/.ssh/config alias '{FRAME_ALIAS}' -> {host}")
     try:
         if not write_config(host, port, user, instead_of=before):
@@ -1032,10 +1046,12 @@ def main(argv):
     except OSError as e:
         say(f"The login works, but the alias couldn't be saved: {e}. Make {SSH_DIR} writable and run this again.")
         return 1
+    reached = "Frame Control can reach the Frame now. " if listed_again() and sure else \
+        "If Frame Control still needs something from you before it connects, Devices there says what. "
     if keys and (problem := wont_start()):  # setup's own logins skip an option that ssh doesn't know
-        say(f"\nDone. Frame Control can reach the Frame now. But `ssh {FRAME_ALIAS}` in a terminal won't start: {problem}")
+        say(f"\nDone. {reached}But `ssh {FRAME_ALIAS}` in a terminal won't start: {problem}")
         return 0
-    say("\nDone. Frame Control can reach the Frame now. " + (
+    say(f"\nDone. {reached}" + (
         f"In a terminal: ssh {FRAME_ALIAS}" if ssh_agrees else
         f"For `ssh {FRAME_ALIAS}` in a terminal, first remove the other key that known_hosts has for this address: "
         f"{how_to_remove(host, port)}"))

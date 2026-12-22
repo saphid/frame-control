@@ -24,6 +24,7 @@ The server supplies how to reach the headset, so this can be tested without one:
   busy() -> True while other work runs on the headset (installs, jobs, a recording)
   offline(error) -> a plain message if the error means the headset couldn't be reached
 """
+import copy
 import errno
 import json
 import math
@@ -101,13 +102,10 @@ class AutoSync:
     # ---- settings and what the page shows ----
     def _load(self):
         s = _defaults()
-        try:
-            saved = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                s.update({k: v for k, v in saved.items() if k in s})
-        except (OSError, ValueError):
-            pass
-        s["screenshots"], s["clips"] = bool(s["screenshots"]), bool(s["clips"])
+        saved, self._problem = frame_host.load_saved(self.path)  # with one, copying stays off
+        there = copy.deepcopy(saved)
+        s.update({k: v for k, v in (saved or {}).items() if k in s})
+        s["screenshots"], s["clips"] = s["screenshots"] is True, s["clips"] is True
         s["since"] = _finite_timestamp(s["since"])
         s["checked"] = _finite_timestamp(s["checked"])
         s["copied_time"] = _finite_timestamp(s["copied_time"])
@@ -133,9 +131,41 @@ class AutoSync:
             kind: _finite_timestamp(raw_by_kind[kind]) if kind in raw_by_kind else s["since"]
             for kind in KINDS
         }
+        self._dropped = frame_host.loses(there, s)  # it has something that this version doesn't know
         return s
 
+    def _ready(self):
+        """Before a change that the user makes. Raises frame_host.CantReplace if the file can't be read."""
+        if self._problem:
+            self._look_again()
+        self._keep_copy()
+        self._problem = None
+
+    def _look_again(self):
+        """The file may be readable by now: then what was chosen counts again. What was copied since stays known."""
+        copied, self._s = self._s["synced"], self._load()
+        for device, per in copied.items():
+            for kind, ids in per.items():
+                known = self._s["synced"].setdefault(device, {}).setdefault(kind, [])
+                there = set(known)
+                known.extend(i for i in ids if i not in there)
+                del known[:-KEEP]
+
+    def _keep_copy(self):
+        problem = frame_host.load_saved(self.path)[1]
+        frame_host.before_saving(self.path, problem or (frame_host.DAMAGED if self._dropped else None))
+        self._dropped = False
+
     def _save(self):
+        if self._problem:
+            return  # the user hasn't chosen anything since
+        try:
+            self._keep_copy()
+        except frame_host.CantReplace:  # what's copied from now on couldn't be remembered: stop, and say so
+            self._problem = frame_host.load_saved(self.path)[1] or "a copy of it can't be made"
+            self._s["screenshots"] = self._s["clips"] = False
+            self._revision += 1  # a pass that's running stops too
+            return
         tmp = self.path.with_suffix(".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +185,7 @@ class AutoSync:
     def state(self):
         with self._lock:
             s = self._s
-            return {k: s[k] for k in ("screenshots", "clips", "since", "paused", "checked", "copied",
+            return {"problem": self._problem} | {k: s[k] for k in ("screenshots", "clips", "since", "paused", "checked", "copied",
                                       "copied_time", "error", "waiting")} | {
                 "pending": self._all, "running": self._running,
                 "sinceByKind": dict(s["sinceByKind"]),
@@ -166,6 +196,7 @@ class AutoSync:
         if not isinstance(changes, dict):
             changes = {}
         with self._lock:
+            self._ready()
             was = self.enabled()
             before = self._s["screenshots"], self._s["clips"]
             for key, kind in (("screenshots", "shots"), ("clips", "clips")):
@@ -186,6 +217,7 @@ class AutoSync:
     def copy_all(self):
         """Copy everything on the headset that isn't on this computer, once (also resumes)."""
         with self._lock:
+            self._ready()
             self._all, self._s["paused"] = True, None
             self._tries.clear()
             self._failures.clear()
@@ -197,6 +229,7 @@ class AutoSync:
 
     def resume(self):
         with self._lock:
+            self._ready()
             self._s["paused"], self._s["error"] = None, None
             self._tries.clear()
             self._failures.clear()
@@ -216,6 +249,13 @@ class AutoSync:
     def tick(self):
         """One look. -> seconds until the next."""
         with self._lock:
+            if self._problem not in (None, frame_host.DAMAGED):
+                self._look_again()
+                self._save()  # if that still can't be done, nothing is copied
+            elif self._dropped and self.enabled():
+                self._save()  # likewise: what's copied has to be remembered
+            if self._problem:
+                return INTERVAL
             want_all = self._all
             shots = self._s["screenshots"] or want_all
             clips = self._s["clips"] or want_all

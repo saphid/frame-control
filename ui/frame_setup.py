@@ -724,6 +724,13 @@ def _save_config(alias, host, port, user, config_path):
         raise SetupError(f"Paired with headset, but couldn't update ~/.ssh/config: {exc}") from None
 
 
+def _save_device(link, **options):
+    try:
+        return sync_paired_device(link, **options)
+    except (frame_devices.DeviceError, OSError) as exc:
+        raise SetupError(f"Paired, and saved in ~/.ssh/config, but not in your list of headsets: {exc}") from exc
+
+
 def activate_pairing(approval, link, work_lock, busy=lambda: 0):
     with work_lock:
         pending = getattr(link, "setup_approval", None)
@@ -733,10 +740,13 @@ def activate_pairing(approval, link, work_lock, busy=lambda: 0):
         if (time.monotonic() > pending["expires"] or link.active_device()["id"] != pending["active"]
                 or getattr(link, "gen", None) != pending["generation"]):
             return _superseded()
+        if why := link.reg.cant_change():
+            link.setup_approval = pending  # it still counts, once the list can be read
+            raise SetupError(why)
         target = pending["target"]
         _save_config(**target, config_path=pending["config_path"])
         pairing_id = secrets.token_urlsafe(24)
-        device = sync_paired_device(link, **target, busy=busy, pairing_id=pairing_id)
+        device = _save_device(link, **target, busy=busy, pairing_id=pairing_id)
         return {"ok": True, "status": "paired", "device": device, **target, "pairing_id": pairing_id,
                 "route_generation": link.gen if link.gen != pending["generation"] else None}
 
@@ -761,6 +771,8 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
     lock = work_lock if work_lock is not None else contextlib.nullcontext()
     attempt = object()
     if link is not None:
+        if why := link.reg.cant_change():  # so don't ask the headset for access it couldn't be saved with
+            raise SetupError(why)
         with lock:
             link.setup_attempt = attempt
             link.setup_approval = None
@@ -862,13 +874,15 @@ def pair_devkit(host, alias=DEFAULT_ALIAS, port=None, user=None, devkit_port=DEV
                 "target": {"alias": alias, "host": clean_host, "port": clean_port, "user": effective_user},
             }
             return {"ok": True, "status": "approved", "approval": token}
+        if link is not None and (why := link.reg.cant_change()):
+            raise SetupError(f"The headset approved access. {why}")
         _save_config(alias, clean_host, clean_port, effective_user, config_path)
 
     ssh_verified = verify_key_login(alias, config_path=config_path) if verify_ssh else False
     with lock:
         if superseded(config_written=True):
             return _superseded()
-        device = sync_paired_device(link, alias, clean_host, clean_port, effective_user, busy=busy)
+        device = _save_device(link, alias=alias, host=clean_host, port=clean_port, user=effective_user, busy=busy)
 
     return {
         "ok": True,

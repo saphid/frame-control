@@ -32,6 +32,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -494,13 +495,25 @@ def _keygen(*args):
         return None
 
 
+def _saved_pin(device_id):
+    """The text of the headset's known_hosts file, "" without one. Raises OSError if it can't be read, which isn't the
+    same: it may hold a key."""
+    path = known_hosts(device_id)
+    try:
+        return path.read_bytes().decode("utf-8", "surrogateescape")
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise
+        return ""
+
+
 def pinned(device_id):
     """Whether a key is saved for the headset. Entries are plain text (ssh gets
     HashKnownHosts=no), but ask ssh-keygen too in case one was hashed."""
     target = known_hosts(device_id)
     try:
-        lines = target.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        lines = _saved_pin(device_id).splitlines()
+    except OSError:
         return False
     name = host_key_alias(device_id)
     if any(line.split(None, 1)[0].split(",").count(name) for line in lines
@@ -510,15 +523,28 @@ def pinned(device_id):
     return bool(r and r.returncode == 0 and r.stdout.strip())
 
 
-def seed_pin(device_id, hosts, port=22, sources=None):
+def as_ssh_writes(host):
+    """An IPv6 address has several spellings, and capitals don't matter in a name."""
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.lower()
+
+
+def seed_pin(device_id, hosts, port=22, sources=None, known=None):
     """Copy the host keys ssh already trusts for one of `hosts` into the headset's file
     under its alias, so moving to per-headset pinning asks nobody to trust anything again.
-    -> True if a key is pinned."""
-    if pinned(device_id):
-        return True
+    -> True if a key is pinned. Never replaces what's in the file already, also if it can't be used.
+    known: the fingerprints recorded for this headset, if it has any. Another key isn't its own."""
+    try:
+        if _saved_pin(device_id).strip():
+            return pinned(device_id)
+    except OSError:
+        return False
     sources = sources or [ssh_dir() / "known_hosts", ssh_dir() / "known_hosts2"]
     name = host_key_alias(device_id)
     for host in hosts:
+        host = as_ssh_writes(host)
         wanted = host if port == 22 else f"[{host}]:{port}"
         keys = []
         for src in sources:
@@ -527,7 +553,7 @@ def seed_pin(device_id, hosts, port=22, sources=None):
             r = _keygen("-F", wanted, "-f", str(src))
             for line in (r.stdout if r else "").splitlines():
                 f = line.split()
-                if len(f) >= 3 and not line.startswith("#") and not f[0].startswith("@"):
+                if len(f) >= 3 and not line.startswith("#") and not f[0].startswith("@") and (known is None or fingerprint(f[2]) in known):
                     keys.append(f"{name} {f[1]} {f[2]}")
         if keys:
             _write_pin(device_id, keys)
@@ -546,8 +572,8 @@ def _write_pin(device_id, lines):
     target = known_hosts(device_id)
     fd_, tmp = tempfile.mkstemp(prefix=".seed-", dir=str(pin_dir()))
     try:
-        with os.fdopen(fd_, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(dict.fromkeys(lines)) + "\n")
+        with os.fdopen(fd_, "wb") as fh:
+            fh.write(lines if isinstance(lines, bytes) else ("\n".join(dict.fromkeys(lines)) + "\n").encode("utf-8"))
         frame_host.make_private(tmp)  # Windows: this user only, not the folder's inherited ACL
         os.replace(tmp, target)  # whole file at once: ssh never sees half of it
     finally:
@@ -587,8 +613,8 @@ def key_entry(line, name):
 def pinned_entries(device_id):
     """[(type, blob, fingerprint)] of the keys saved for a headset (plain entries only)."""
     try:
-        lines = known_hosts(device_id).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        lines = _saved_pin(device_id).splitlines()
+    except OSError:
         return []
     name = host_key_alias(device_id)
     return [e for e in (key_entry(line, name) for line in lines) if e]
@@ -606,6 +632,27 @@ def pin_key(device_id, key_type, blob):
             or not isinstance(blob, str) or not fingerprint(blob)):
         raise DeviceError("That isn't an SSH host key")
     _write_pin(device_id, [f"{host_key_alias(device_id)} {key_type} {blob}"])
+
+
+@contextlib.contextmanager
+def restoring_pin(device_id):
+    """If what happens inside fails, the headset's saved key is as it was."""
+    path = known_hosts(device_id)
+    try:
+        before = path.read_bytes()
+    except FileNotFoundError:
+        before = None
+    except OSError:
+        before = False  # it can't be read, so it can't be put back either
+    try:
+        yield
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if before is None:
+                path.unlink()
+            elif before is not False:
+                _write_pin(device_id, before)
+        raise
 
 
 def scan_file(device_id):
@@ -684,8 +731,15 @@ class Registry:
         self.lock = threading.RLock()
         self._depth = 0  # nested _changing() calls
         self._stamp = None  # devices.json as last loaded or saved
+        self._asked = True  # whether the user asked for the change that's being made
+        self._unsaved = False  # that change couldn't be saved
+        self.problem = None  # with devices.json, from load_saved()
+        self._dropped = False  # some of what's in it isn't in self.data
+        self._looked = 0  # when it was read last
         self.data = {"version": VERSION, "active": None, "devices": [], "networks": {}}
+        self.blind = False  # it couldn't be read from the start: look() has to be called once it can be
         self.load()
+        self.blind = bool(self._cant_change())
 
     # -- storage --
     def _file_stamp(self):
@@ -694,14 +748,28 @@ class Registry:
         # same timestamp and size; its identity still changes in that case.
         return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
 
+    def look(self):
+        """For whoever goes by the list, if it couldn't be read from the start: only this takes it in, so the headset in
+        use doesn't change behind their back. -> whether it can be read now."""
+        with self.lock:
+            self.blind = False
+            self.load()
+            self.blind = bool(self._cant_change())
+            return not self.blind
+
     def load(self):
         with self.lock:
-            try:
-                self._stamp = self._file_stamp()
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            if self.blind:
                 return
-            if isinstance(data, dict) and isinstance(data.get("devices"), list):
+            stamp = None
+            with contextlib.suppress(OSError):
+                stamp = self._file_stamp()
+            data, self.problem = frame_host.load_saved(self.path, lambda d: isinstance(d, dict) and isinstance(d.get("devices"), list))
+            self._looked = time.monotonic()
+            self._stamp = stamp if data or self.problem == frame_host.DAMAGED else None
+            self._dropped = False
+            if data:
+                there = copy.deepcopy(data)
                 if not isinstance(data.get("networks"), dict):
                     data["networks"] = {}
                 else:
@@ -711,6 +779,7 @@ class Registry:
                     data["dismissed"] = {}
                 data.setdefault("active", None)
                 data["devices"] = [d for d in data["devices"] if self._sane(d)]
+                self._dropped = frame_host.loses(there, data)
                 # The headset in use is this server's own choice: another server picking a
                 # different one mustn't move commands (an install, say) under it. The file's
                 # choice is only where a server starts.
@@ -760,36 +829,116 @@ class Registry:
         except (KeyError, TypeError, DeviceError):
             return False
 
-    def save(self):
+    def cant_change(self):
+        """Why the list can't be changed now, or None."""
         with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            try:
-                tmp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
-                os.replace(tmp, self.path)
-            finally:
-                if tmp.exists():
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
-            self._stamp = self._file_stamp()
+            self.load()  # a file that can't be read any more may look the same as before
+            return self._cant_change()
+
+    def _cant_change(self):
+        if self.problem and self.problem != frame_host.DAMAGED:
+            return f"Your list of headsets can't be read, so nothing was changed in it: {self.path} ({self.problem})"
+        return None
+
+    def save(self):
+        """Raises DeviceError if that can't be done. A change that the user didn't ask for is dropped instead: the app
+        makes it again when it's due."""
+        with self.lock:
+            if self._depth > 1:
+                return  # part of a larger change, which is saved as a whole
+            why = self._cant_change() or self._replace()
+            if why and self._asked:
+                raise DeviceError(why)
+            self._unsaved = self._unsaved or bool(why)
+
+    def _replace(self):
+        """-> why devices.json wasn't written, or None."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            kept = frame_host.before_saving(self.path, frame_host.DAMAGED if self._dropped else self.problem)
+            if kept:
+                self.data["damaged_copy"], self.data["damaged_seen"] = kept.name, False
+                self.data["lost"] = self._lost_aliases()
+            elif not self._stamp and (lost := self._lost_aliases()):
+                self.data["lost"] = lost
+            elif self._asked:
+                self.data.pop("damaged_seen", None)  # they have changed something since: the page has said it
+        except frame_host.CantReplace as e:
+            return f"Your list of headsets can't be changed: {e}"
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(self.data, indent=1), encoding="utf-8")
+            now = None
+            with contextlib.suppress(FileNotFoundError):
+                now = self._file_stamp()
+            if now != self._stamp:
+                return "Another program has just changed your list of headsets, so nothing was changed in it. Try again."
+            os.replace(tmp, self.path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        self._stamp, self.problem, self._dropped = self._file_stamp(), None, False
+        return None
+
+    def left_over(self):
+        """The ids of saved keys that no headset in the list has."""
+        ids = {d["id"] for d in self.data["devices"]}
+        return [p.name for p in (ssh_dir() / PIN_DIR).glob("*") if p.name not in ids and not p.name.startswith(".")]
+
+    def recorded_keys(self, alias):
+        """The fingerprints that may be this headset's if its saved key is gone: what the list has recorded, and any saved
+        keys that no listed headset has. None if it never had a key here."""
+        with self.lock:
+            device = next((d for d in self.data["devices"] if d["alias"] == alias), None)
+            if not (identity_established(device) if device else alias in self._lost()):
+                return None
+            listed = (device or {}).get("identity")
+            return [*(listed if isinstance(listed, list) else ()), *(f for device_id in self.left_over() for _, f in pinned_keys(device_id))]
+
+    def _lost_aliases(self):
+        """Headsets that may have been in a damaged list: they're in ~/.ssh/config, and there's a saved key under an id that
+        isn't in the list. Which of them it's for, nobody knows."""
+        if not self.left_over():
+            return []
+        known = {d["alias"] for d in self.data["devices"]}
+        return [b["alias"] for b in parse_blocks(read_config(self.config)) if b["alias"] not in known]
+
+    def _lost(self):
+        """The same, also after a new list was saved, and if somebody has moved the file away."""
+        if self.problem or self._dropped or not self._stamp:
+            return self._lost_aliases()
+        lost = self.data.get("lost")
+        return lost if isinstance(lost, list) else []
+
+    def may_have_had(self, alias):
+        """Whether a headset that isn't in the list may have been in it before the file was damaged or went away. One that
+        ~/.ssh/config doesn't have is only known about while the file is still damaged."""
+        with self.lock:
+            if alias in self._lost():
+                return True
+            set_up = any(b["alias"] == alias for b in parse_blocks(read_config(self.config)))
+            return bool(self.problem or self._dropped) and set_up or bool(self.problem) and bool(self.left_over())
 
     def _refresh(self):
         """Pick up what another Frame Control server saved (the app and a standalone
         server can share devices.json)."""
         with self.lock:
             try:
-                if self._file_stamp() != self._stamp:
+                if self._file_stamp() != self._stamp and \
+                        not (frame_host.WINDOWS and self.problem and time.monotonic() - self._looked < 1):  # it's slow there
                     self.load()
             except OSError:
                 pass
 
     @contextlib.contextmanager
-    def _changing(self):
+    def _changing(self, asked=True):
         """Every change holds this registry's lock and a lock file shared with other
         processes, and starts from what's on disk, so no server saves over another's
-        change. Nested calls (sync_from_config adding a device) share the outer one."""
+        change. Nested calls (sync_from_config adding a device) share the outer one.
+        If it can't be saved, nothing of it stays. asked: the user is waiting for it (save)."""
         with self.lock:
             if self._depth:
                 self._depth += 1
@@ -800,11 +949,19 @@ class Registry:
                 return
             with file_lock(self.path.with_name(self.path.name + ".lock")):
                 self.load()
-                self._depth = 1
+                if asked and (why := self._cant_change()):
+                    raise DeviceError(why)
+                before = copy.deepcopy(self.data)
+                self._depth, self._asked, self._unsaved = 1, asked, False
                 try:
                     yield
+                    if self._unsaved:
+                        self.data = before
+                except BaseException:
+                    self.data = before
+                    raise
                 finally:
-                    self._depth = 0
+                    self._depth, self._asked = 0, True
 
     def snapshot(self):
         self._refresh()
@@ -821,7 +978,7 @@ class Registry:
         for d in self.data["devices"]:
             if d["id"] == device_id:
                 return d
-        raise DeviceError("No such headset (it may have been removed)")
+        raise DeviceError(self._cant_change() if self.blind else "No such headset (it may have been removed)")
 
     def get(self, device_id):
         self._refresh()
@@ -975,7 +1132,7 @@ class Registry:
     def record_success(self, device_id, host, network_id, rtt_ms, ip=None):
         """Learn: this address worked on this network."""
         net_id = network_id if isinstance(network_id, str) and network_id else None
-        with self._changing():
+        with self._changing(asked=False):
             try:
                 a = self._addr(self._find(device_id), host)
             except DeviceError:
@@ -990,7 +1147,7 @@ class Registry:
             self._find(device_id)["identity_established"] = True  # survives editing the address away
             self.save()
 
-    def record_identity(self, device_id, fingerprints):
+    def record_identity(self, device_id, fingerprints, asked=False):
         """Remember the fingerprints of the key saved for a headset, so that losing the pin
         file later can't turn into trusting whatever answers (identity_established)."""
         if not isinstance(fingerprints, (list, tuple, set)):
@@ -998,7 +1155,7 @@ class Registry:
         fingerprints = [f for f in fingerprints if isinstance(f, str) and f.startswith("SHA256:")][:8]
         if not fingerprints:
             return
-        with self._changing():
+        with self._changing(asked):
             try:
                 d = self._find(device_id)
             except DeviceError:
@@ -1017,7 +1174,7 @@ class Registry:
                 self.save()
 
     def set_config_host(self, device_id, host):
-        with self._changing():
+        with self._changing(asked=False):
             try:
                 self._find(device_id)["config_host"] = host
             except DeviceError:
@@ -1032,7 +1189,7 @@ class Registry:
         net_id = net.get("id")
         if not isinstance(net_id, str) or not net_id:
             return
-        with self._changing():
+        with self._changing(asked=False):
             known = self.data["networks"].get(net_id)
             if not isinstance(known, dict):
                 known = {"name": ""}
@@ -1076,69 +1233,96 @@ class Registry:
     # -- ~/.ssh/config --
     def sync_from_config(self, seed=True):
         """Import managed blocks we don't know yet, and pick up a HostName that Set Up
-        Connection changed since we last looked. -> True if anything changed."""
+        Connection changed since we last looked. -> True if anything changed,
+        None if it couldn't be looked at or saved now."""
+        if self.cant_change():
+            return None
         blocks = parse_blocks(read_config(self.config))
         for b in blocks:
             if not b["port_set"]:
                 # No Port in the block: another Host entry may give one (ssh uses the first).
                 b["port"] = effective_port(b["alias"], self.config or ssh_config())
+        changed, seeded = False, []
+        with self._changing(asked=False):
+            if self._cant_change():
+                return None
+            try:
+                changed = self._import(blocks, seed, seeded)
+                if changed:
+                    self.save()
+            except BaseException:
+                self._unsaved = True
+                raise
+            finally:
+                unsaved = self._unsaved
+                if unsaved:  # these headsets aren't there, and get another id the next time
+                    for device_id in seeded:
+                        forget_pin(device_id)
+        return None if unsaved else changed
+
+    def _import(self, blocks, seed, seeded):
+        """sync_from_config()'s change. seeded: gets the id of each new headset that a key is saved for."""
         changed = False
-        with self._changing():
-            first = not self.data["devices"] and not self.data.get("active")
-            for b in blocks:
+        lost = self._lost()
+        first = not self.data["devices"] and not self.data.get("active")
+        for b in blocks:
+            try:
+                host = check_host(b["hostname"]) if b["hostname"] else None
+            except DeviceError:
+                host = None
+            user = b["user"] if b["user"] and NAME_RE.fullmatch(b["user"]) else DEFAULT_USER
+            d = next((x for x in self.data["devices"] if x["alias"] == b["alias"]), None)
+            dismissed = self.data.get("dismissed", {})
+            if d is None and b["alias"] in dismissed:
+                if dismissed[b["alias"]] == (host or ""):
+                    continue  # removed on the Devices tab; unchanged since
+                del dismissed[b["alias"]]
+            if d is None:
                 try:
-                    host = check_host(b["hostname"]) if b["hostname"] else None
+                    d = self._find(self.add_device(b["alias"], user=user, port=b["port"],
+                                                   identity_files=b["identity_files"])["id"])
                 except DeviceError:
-                    host = None
-                user = b["user"] if b["user"] and NAME_RE.fullmatch(b["user"]) else DEFAULT_USER
-                d = next((x for x in self.data["devices"] if x["alias"] == b["alias"]), None)
-                dismissed = self.data.get("dismissed", {})
-                if d is None and b["alias"] in dismissed:
-                    if dismissed[b["alias"]] == (host or ""):
-                        continue  # removed on the Devices tab; unchanged since
-                    del dismissed[b["alias"]]
-                if d is None:
-                    try:
-                        d = self._find(self.add_device(b["alias"], user=user, port=b["port"],
-                                                       identity_files=b["identity_files"])["id"])
-                    except DeviceError:
-                        continue
-                    if host:
-                        d["addresses"].append(dict(new_address(host), label="From Set Up Connection"))
-                    d["config_host"] = host
-                    changed = True
-                    if seed and host and seed_pin(d["id"], [host], b["port"]):
-                        d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or d.get("identity")
-                        d["identity_established"] = True
-                elif host and host != d.get("config_host"):
-                    # Set Up Connection ran again and found the headset somewhere new.
-                    d["config_host"] = host
-                    if not any(a["host"] == host for a in d["addresses"]):
-                        d["addresses"].insert(0, dict(new_address(host), label="From Set Up Connection"))
-                    if seed and seed_pin(d["id"], [host], b["port"]) and not d.get("identity"):
-                        d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or None
-                        d["identity_established"] = True
-                    changed = True
-                if d.get("config_login") != [user, b["port"]]:
-                    # Set Up Connection (or an edit) changed who to log in as, or the port.
-                    if d.get("config_login") is not None and [d["user"], d["port"]] != [user, b["port"]]:
-                        d["user"], d["port"] = user, b["port"] if 1 <= b["port"] <= 65535 else d["port"]
-                    d["config_login"] = [user, b["port"]]
-                    changed = True
-                if d["identity_files"] != b["identity_files"] and b["identity_files"]:
-                    d["identity_files"] = b["identity_files"][:8]
-                    changed = True
-                d["managed"] = True
-            aliases = {b["alias"] for b in blocks}
-            for d in self.data["devices"]:
-                d["managed"] = d["alias"] in aliases
-            if first:
-                # First import: the headset the app used before is `frame`, even if Set Up
-                # Connection put another block above it.
-                frame = next((d for d in self.data["devices"] if d["alias"] == "frame"), None)
-                if frame and self.data.get("active") != frame["id"]:
-                    self.data["active"] = frame["id"]
-                    changed = True
-            if changed:
-                self.save()
+                    continue
+                if host:
+                    d["addresses"].append(dict(new_address(host), label="From Set Up Connection"))
+                d["config_host"] = host
+                changed, own = True, None
+                if b["alias"] in lost:
+                    d["identity_established"] = True  # so it isn't trusted like a new one: Check its key
+                    # Another computer may have had its address before.
+                    own = [f for device_id in self.left_over() for _, f in pinned_keys(device_id)]
+                    lost.remove(b["alias"])
+                if seed and host and seed_pin(d["id"], [host], b["port"], known=own):
+                    seeded.append(d["id"])
+                    d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or d.get("identity")
+                    d["identity_established"] = True
+            elif host and host != d.get("config_host"):
+                # Set Up Connection ran again and found the headset somewhere new.
+                d["config_host"] = host
+                if not any(a["host"] == host for a in d["addresses"]):
+                    d["addresses"].insert(0, dict(new_address(host), label="From Set Up Connection"))
+                if seed and seed_pin(d["id"], [host], b["port"], known=d.get("identity") or None) and not d.get("identity"):
+                    d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or None
+                    d["identity_established"] = True
+                changed = True
+            if d.get("config_login") != [user, b["port"]]:
+                # Set Up Connection (or an edit) changed who to log in as, or the port.
+                if d.get("config_login") is not None and [d["user"], d["port"]] != [user, b["port"]]:
+                    d["user"], d["port"] = user, b["port"] if 1 <= b["port"] <= 65535 else d["port"]
+                d["config_login"] = [user, b["port"]]
+                changed = True
+            if d["identity_files"] != b["identity_files"] and b["identity_files"]:
+                d["identity_files"] = b["identity_files"][:8]
+                changed = True
+            d["managed"] = True
+        aliases = {b["alias"] for b in blocks}
+        for d in self.data["devices"]:
+            d["managed"] = d["alias"] in aliases
+        if first:
+            # First import: the headset the app used before is `frame`, even if Set Up
+            # Connection put another block above it.
+            frame = next((d for d in self.data["devices"] if d["alias"] == "frame"), None)
+            if frame and self.data.get("active") != frame["id"]:
+                self.data["active"] = frame["id"]
+                changed = True
         return changed

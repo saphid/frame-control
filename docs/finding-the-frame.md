@@ -79,7 +79,9 @@ Discovery only suggests an address. It never proves which headset is there.
 - For a Frame that's already set up, setup in a terminal first tries the address it has. If that
   doesn't answer, it uses the address that shows the Frame's saved SSH key. The login has to
   prove that key. If only `~/.ssh/known_hosts` has a key for the address that the Frame already has, `ssh`
-  checks it by its own rules. If the saved key is lost or can't be read, setup stops.
+  checks it by its own rules. Setup stops if Frame Control's list of headsets can't be read. If the list
+  or the saved key is lost or damaged, it also stops, unless `known_hosts` still has the Frame's key.
+  None of this applies to a new address that you type.
 - Setup never changes or removes what's in your `~/.ssh/known_hosts`. On a first connection, `ssh`
   itself saves the key it sees there. For a Frame that's already set up, the Frame's key is added
   once a login has worked, if there's none for its address. If there's another one, setup tells
@@ -103,7 +105,8 @@ Discovery only suggests an address. It never proves which headset is there.
 - `scripts/connect.sh` runs the same setup if there is a Python 3.9 or later. Without one, it
   tries the address in your SSH config, `frame.local`, `frame`, and then the names that
   `dns-sd` lists. It doesn't recognize an IPv6 address that's written differently from the
-  one in your SSH config.
+  one in your SSH config. It doesn't know Frame Control's list of headsets either, so only `ssh`'s
+  own rules apply there.
 
 ## Evidence
 

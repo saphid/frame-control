@@ -699,14 +699,8 @@ class AutoSyncTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
 
     def test_load_and_save_use_utf8_encoding(self):
-        orig_read = Path.read_text
         orig_write = Path.write_text
         seen = []
-
-        def tracked_read(path_self, *args, **kwargs):
-            if path_self.name == "utf8-sync.json":
-                seen.append(("read", kwargs.get("encoding")))
-            return orig_read(path_self, *args, **kwargs)
 
         def tracked_write(path_self, *args, **kwargs):
             if path_self.name == "utf8-sync.tmp":
@@ -714,12 +708,12 @@ class AutoSyncTest(unittest.TestCase):
             return orig_write(path_self, *args, **kwargs)
 
         path = self.dir / "utf8-sync.json"
-        with mock.patch.object(Path, "read_text", tracked_read), mock.patch.object(Path, "write_text", tracked_write):
+        with mock.patch.object(Path, "write_text", tracked_write):
             sync = self.make(path)
             sync.update({"screenshots": True})
-            self.make(path)
         self.assertIn(("write", "utf-8"), seen)
-        self.assertIn(("read", "utf-8"), seen)
+        path.write_bytes('{"screenshots": true, "paused": "café"}'.encode("utf-8"))
+        self.assertEqual(self.make(path).state()["paused"], "café")
         for op, enc in seen:
             self.assertEqual(enc, "utf-8", (op, enc))
 

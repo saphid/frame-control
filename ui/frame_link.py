@@ -56,6 +56,7 @@ NETWORK_EVERY = 5      # how often the network fingerprint is read
 TAILSCALE_EVERY = 30
 RETRY = (5, 10, 20, 30)  # seconds before automatic retries after a failure
 REQUEST_GAP = 5        # a request may start a new attempt this long after the last one
+IMPORT_AGAIN = 60  # seconds until a failed import from ~/.ssh/config is tried again
 SCAN_TTL = 600         # a key shown for "Trust a new key" may be trusted this long after it was read
 
 STAGES = [("network", "Checking this computer's network"), ("find", "Finding the headset"),
@@ -628,6 +629,7 @@ class Link:
         self.last_fp = None
         self.last_attempt = 0
         self.config_mtime = None
+        self.import_failed, self.import_again = -1, 0  # its mtime when it couldn't be imported, and when to try that again
         self.thread = None
         self.attempt_gen = 0
         self.pending = None             # an ssh handshake still running
@@ -1021,6 +1023,12 @@ class Link:
                     self.busy = False
                     self.cond.notify_all()
 
+    def recover(self):
+        """If the list of headsets couldn't be read from the start and can be now, go by it from here on. With work_lock
+        held: the headset in use and the route change together, and not while something is running."""
+        if self.reg.blind and not self.work() and self.reg.look():
+            self.invalidate()
+
     def watch_config(self):
         """Set Up Connection may have added a headset or found a new address: pick it up."""
         with self.work_lock:
@@ -1031,14 +1039,25 @@ class Link:
             mtime = frame_devices.ssh_config().stat().st_mtime
         except OSError:
             mtime = None
-        if mtime != self.config_mtime:
-            self.config_mtime = mtime
+        self.recover()
+        if mtime != self.config_mtime and (mtime != self.import_failed or now() >= self.import_again) and not self.reg.cant_change():
             before = self.active_device()
             if before.get("transient") and not before.get("none") and self.routed is not None:
                 # A bare alias is in use: a headset set up now doesn't take over by itself.
                 self.override = self.override or before["alias"]
                 self.session_alias = self.session_alias or before["alias"]  # and stays on the list
-            if self.reg.sync_from_config():
+            try:
+                synced = self.reg.sync_from_config()
+                if synced is None:  # a copy of a damaged list couldn't be made, say
+                    self.import_failed, self.import_again = mtime, now() + IMPORT_AGAIN
+            except OSError:
+                again, self.import_failed, self.import_again = mtime == self.import_failed, mtime, now() + IMPORT_AGAIN
+                if not again:
+                    raise  # said once: after that, it's only tried again
+                synced = None
+            if synced is not None:
+                self.config_mtime = mtime
+            if synced:
                 self.devices_changed()
                 after = self.active_device()
                 if (before.get("user"), before.get("port")) != (after.get("user"), after.get("port")):
@@ -1361,9 +1380,10 @@ class Link:
                         pairing["expected_block"]["hostname"] = host
                     else:
                         self.setup_pairing = None
-                self.config_mtime = frame_devices.ssh_config().stat().st_mtime
+                mtime = frame_devices.ssh_config().stat().st_mtime
                 self.reg.set_config_host(device["id"], host)
-                self.reg.sync_from_config()  # records the login it now holds
+                if self.reg.sync_from_config() is not None:  # records the login it now holds
+                    self.config_mtime = mtime
         except OSError:
             pass  # not fatal: the app itself doesn't need the file
 
@@ -1857,12 +1877,15 @@ class Link:
                 raise frame_devices.DeviceError("That isn't the key the headset showed. Check its key again")
             self.scans.pop(device_id)
         d = self.reg.get(device_id)  # still a headset here
+        if why := self.reg.cant_change():
+            raise frame_devices.DeviceError(why)
         if (d["port"], d["user"]) != (scan["port"], scan["user"]) or \
                 scan["host"] not in [a["host"] for a in d["addresses"]]:
             raise frame_devices.DeviceError("The headset's address, port or user changed since its key was read. "
                                             "Check its key again")
-        frame_devices.pin_key(device_id, scan["type"], scan["blob"])
-        self.reg.record_identity(device_id, [scan["fingerprint"]])
+        with frame_devices.restoring_pin(device_id):
+            frame_devices.pin_key(device_id, scan["type"], scan["blob"])
+            self.reg.record_identity(device_id, [scan["fingerprint"]], asked=True)
         return scan
 
 
@@ -1890,7 +1913,7 @@ def devices_view(link):
         view["addresses"] = [dict(a, network_names=[names.get(n, "an unnamed network") for n in a["networks"]])
                              for a in d["addresses"]]
         devices.append(view)
-    return {"devices": devices, "active": active["id"], "network": link.state["network"],
+    return {"devices": devices, "problem": link.reg.problem, "damagedCopy": snap.get("damaged_copy") if "damaged_seen" in snap else None, "active": active["id"], "network": link.state["network"],
             "networks": [dict(n, id=nid, display=names[nid]) for nid, n in networks.items()],
             "kinds": frame_devices.KIND_LABEL}
 
@@ -1916,6 +1939,7 @@ def login_change(reg, did, body):
 def devices_action(link, body, open_setup, busy=lambda: 0):
     """POST /api/devices {"action": ..., "id": device id, ...}. -> {"message", ...devices_view}.
     busy() counts installs in progress: nothing may move them to another headset."""
+    link.recover()
     if not isinstance(body, dict):
         raise frame_devices.DeviceError("request body must be a JSON object")
     reg = link.reg

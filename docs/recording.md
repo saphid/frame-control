@@ -153,7 +153,8 @@ case was tested with separate fake sources, not two real same-name screenshots.
   switches off.
 - **Deleted stays deleted.** What it has copied is remembered, per headset, in
   `auto-sync.json` in Frame Control's data folder, so a file you delete here
-  isn't copied again (**Copy everything now** would bring it back).
+  isn't copied again (**Copy everything now** would bring it back). If that file is
+  damaged or can't be read, copying is off and the page says so.
 - **Saved clips only.** Steam's background recording is a rolling buffer, not
   something you chose to keep, so it isn't copied; export it by hand. A clip
   Steam wrote to in the last 30 seconds is still being saved and waits for the
