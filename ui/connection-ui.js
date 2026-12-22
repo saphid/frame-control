@@ -263,6 +263,7 @@
       desktopBattery.invalidate();
       win.frameControlCenter?.reset();
       hooks.resetMedia?.();
+      win.framePhoneCard?.reset();
     }
 
     function pairedDevice(id, generation) {
