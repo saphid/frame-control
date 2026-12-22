@@ -618,6 +618,29 @@ class Media(unittest.TestCase):
                 files = remote.run({'action': 'list'})['files']
                 self.assertEqual([f['id'] for f in files], [identity])
 
+    def test_linked_videos_parent_uses_playback_mount_but_library_links_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve()
+            share = home/'mounted'
+            share.mkdir()
+            (home/'Videos').symlink_to(share, target_is_directory=True)
+            root = home/'Videos'/'FrameControl'
+            movie = root/('a'*32)/'movie_SBS.mp4'
+            movie.parent.mkdir(parents=True)
+            movie.write_bytes(b'movie')
+            (movie.parent/'link.mp4').symlink_to(movie)
+            (root/('b'*32)).symlink_to(movie.parent, target_is_directory=True)
+            table = {home: 'local', share: 'network'}
+            with patch.object(remote, 'ROOT', root), patch.object(remote, 'status', return_value={}), \
+                    patch.object(remote, 'mounts', return_value=table):
+                item, = remote.run({'action': 'list'})['files']
+                self.assertEqual(item['id'], 'a'*32 + '/movie_SBS.mp4')
+                self.assertEqual(item['storage'], 'network')
+                self.assertEqual(item['storage'], stats.storage(remote.media_path(item['id']), table))
+                for identity in ('a'*32 + '/link.mp4', 'b'*32 + '/movie_SBS.mp4'):
+                    with self.assertRaisesRegex(ValueError, 'links'):
+                        remote.media_path(identity)
+
     def test_server_rejects_bad_actions_before_ssh(self):
         with patch.object(server, 'ssh') as ssh:
             for body in ({'action': 'delete'}, {'action': 'play', 'id': '../x'},

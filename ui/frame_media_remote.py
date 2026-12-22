@@ -70,7 +70,9 @@ def run(body):
         files = []
         table = mounts()
         if ROOT.exists():
-            for folder in sorted(ROOT.iterdir()):
+            # Match playback's mount even when ~/Videos points to a share.
+            # Entries below the library must still pass the link checks.
+            for folder in sorted(ROOT.resolve().iterdir()):
                 try:
                     if not re.fullmatch('[0-9a-f]{32}', folder.name) or not folder.is_dir() or folder.is_symlink():
                         continue

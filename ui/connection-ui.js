@@ -262,6 +262,7 @@
       resetComfort();
       desktopBattery.invalidate();
       win.frameControlCenter?.reset();
+      hooks.resetMedia?.();
     }
 
     function pairedDevice(id, generation) {

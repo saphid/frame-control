@@ -2310,6 +2310,13 @@ function sendMedia(file, path, dev = window.connDevice) {
 }
 let mediaRefreshSeq = 0;
 let mediaReading, mediaBaseline;
+function resetMedia() {
+  mediaBaseline = null;
+  renderMediaStats(null);
+  $("mediaFile").replaceChildren();
+  $("mediaFile").add(new Option("Refresh to load your media", ""));
+  $("mediaState").textContent = "Choose a file to begin.";
+}
 function mediaStorage(kind) {
   return kind === "network" ? "Network mount" : kind === "local" ? "Local" : "Unknown";
 }
@@ -4309,11 +4316,7 @@ const sharedState = {
   get stateReceivedAt() { return stateReceivedAt; }, set stateReceivedAt(v) { stateReceivedAt = v; },
   get stateRead() { return stateRead; }, set stateRead(v) { stateRead = v; },
   get online() { return online; }, set online(v) { online = v; },
-  get devGen() { return devGen; }, set devGen(v) {
-    devGen = v;
-    mediaBaseline = null;
-    renderMediaStats(null);
-  },
+  get devGen() { return devGen; }, set devGen(v) { devGen = v; },
   get statusReady() { return statusReady; }, set statusReady(v) { statusReady = v; },
   get telemetryReady() { return telemetryReady; }, set telemetryReady(v) { telemetryReady = v; },
   get volTimer() { return volTimer; }, set volTimer(v) { volTimer = v; },
@@ -4340,6 +4343,7 @@ connUI = FrameConnectionUI.mount({
     clearViewerState: () => captureUI?.clearViewerState(),
     resetShots: () => captureUI?.resetShots(),
     resetClips: () => captureUI?.resetClips(),
+    resetMedia,
     padReset: () => inputPad?.padReset(),
     ctrlReset: () => inputPad?.ctrlReset(),
     padStart: () => inputPad?.padStart(),
