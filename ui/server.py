@@ -69,6 +69,7 @@ import frame_macview  # noqa: E402
 import frame_pcview  # noqa: E402
 import frame_steam_pipewire  # noqa: E402
 import frame_media  # noqa: E402
+import frame_pixelvr  # noqa: E402
 import frame_panels  # noqa: E402
 import frame_quest  # noqa: E402
 import frame_meta  # noqa: E402
@@ -1104,12 +1105,16 @@ def force_quit(body):
 
 
 def steam(body):
-    """Steam games: install an owned game, or open its store page in the headset."""
+    """Install, open the store or inspect input settings on the headset."""
     appid, action = str(body.get("appid", "")), body.get("action")
     if not APPID.fullmatch(appid):
         raise Failure("bad appid", 400)
+    if action == "input":
+        if not 0 < int(appid) < 2**32:
+            raise Failure("bad appid", 400)
+        return steam_frame(action, appid, timeout=15)
     if action not in ("install", "store"):
-        raise Failure("action must be install or store", 400)
+        raise Failure("action must be install, store or input", 400)
     if action == "store":
         return steam_frame(action, appid)
     # Starts Steam's download; Steam reports the rest in the headset.
@@ -2600,6 +2605,13 @@ def _validate_media_name(name):
 
 def media(body):
     action = body.get("action")
+    if action == "check-pixelvr":
+        # A read-only check, independent of our own player's runtime installer.
+        try:
+            source = (HERE / "frame_pixelvr.py").read_text(encoding="utf-8")
+            return frame_pixelvr.report(ssh("/usr/bin/python3 -I -S -", stdin=source, timeout=15))
+        except (Failure, OSError, ValueError, RecursionError):
+            raise Failure("Could not check Pixel VR Player. Check the Frame connection and retry.") from None
     if action == "copy-local":
         path = _validate_local_file(body)
         _validate_media_name(path.name)
@@ -2623,7 +2635,7 @@ def media(body):
     with _MEDIA_LOCK:
         # Ship only our small stdlib modules, atomically, to the user account.
         sources = {name: (HERE / name).read_text(encoding="utf-8") for name in (
-            "frame_media.py", "frame_media_player.py", "frame_media_remote.py", "frame_splat.py")}
+            "frame_media.py", "frame_media_stats.py", "frame_media_player.py", "frame_media_remote.py", "frame_splat.py")}
         installer = """import json, os, pathlib, sys, tempfile
 root = pathlib.Path.home()/'.local/share/frame-control/media'
 root.mkdir(parents=True, exist_ok=True)
@@ -3221,6 +3233,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'connection-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/capture-ui.js":
                 self.send_bytes((HERE / 'capture-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/game-input.js":
+                self.send_bytes((HERE / 'game-input.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/store-ui.js":
                 self.send_bytes((HERE / 'store-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/input-pad.js":
@@ -3239,7 +3253,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js"):
+            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js", "/vr-compare.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]

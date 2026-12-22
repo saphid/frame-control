@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const T = require('../ui/travel-ui.js');
 const control = require('../ui/control-center.js');
+const { workspaceFixture, html, ConnectionUI } = require('./workspace_fixture.cjs');
 
 test('Control Center finds the Tools shortcut by travel terms', () => {
   const card = control.catalog.find(item => item.id === 'travel');
@@ -35,7 +36,8 @@ function page(replies) {
     addEventListener(name, cb){this['on'+name]=cb;}};
   const win = {connDevice:'frame', location:{hash:'#travel'}, setTimeout(fn){this.poll=fn; return 1;}, clearTimeout(){},
     addEventListener(n, cb){listeners[n]=cb;}};
-  const api = async (path, body) => { calls.push([path, body]); const r = replies.shift(); if (r instanceof Error) throw r; return r; };
+  const devices = [];
+  const api = async (path, body, device) => { calls.push([path, body]); devices.push(device); const r = replies.shift(); if (r instanceof Error) throw r; return r; };
   const act = async (label, fn, button) => {
     button.disabled = true;
     try { const result = await fn(); messages.push(result.message); return result; }
@@ -43,7 +45,7 @@ function page(replies) {
     finally { button.disabled = false; }
   };
   const ui = T.attach({$: el, api, act, win, doc:{hidden:false, addEventListener(){}}});
-  return {ui, el, calls, win, listeners, messages};
+  return {ui, el, calls, devices, win, listeners, messages};
 }
 const settle = () => new Promise(r => setImmediate(r));
 
@@ -135,4 +137,65 @@ test('a failed change re-checks instead of showing a guess; a reply for another 
   reply({on:true, live:true});
   await settle();
   assert.equal(q.el('travelStatus').textContent, '');
+});
+
+test('a headset switch clears the card at once, and an old reply cannot bring it back', async () => {
+  let late, fresh;
+  const p = page([{on:true, live:true}, new Promise(r => { late = r; }), new Promise(r => { fresh = r; })]);
+  await settle();
+  assert.match(p.el('travelStatus').textContent, /^On\./);
+  p.win.poll();  // a status read for the old headset is still out when the switch happens
+  p.win.connDevice = 'other';
+  p.ui.reset();
+  assert.equal(p.el('travelStatus').textContent, 'Checking travel mode…');
+  assert.deepEqual([p.el('travelToggle').disabled, p.el('travelToggle').attrs['aria-pressed']], [true, 'false']);
+  late({on:true, live:true});
+  await settle();
+  assert.equal(p.el('travelStatus').textContent, 'Checking travel mode…');
+  fresh({on:false, live:false});
+  await settle();
+  assert.equal(p.el('travelStatus').textContent, 'Off. Normal room tracking.');
+  assert.equal(p.el('travelToggle').disabled, false);
+});
+
+test('the button acts on the headset it describes, or does nothing', async () => {
+  const p = page([{on:true, live:true}, {on:false, live:false}, {on:true, live:true}]);
+  await settle();
+  p.win.connDevice = 'other';  // the card still describes the first headset when it is clicked
+  await p.el('travelToggle').onclick();
+  await settle();
+  assert.deepEqual(p.calls.map(c => c[1].action), ['status', 'status']);
+  assert.equal(p.el('travelToggle').textContent, 'Turn travel mode on');
+  await p.el('travelToggle').onclick();
+  assert.deepEqual([p.calls[2][1].action, p.devices[2]], ['on', 'other']);
+});
+
+test('a switch with the card closed clears it without asking the headset', async () => {
+  const p = page([{on:true, live:true}]);
+  await settle();
+  p.win.location.hash = '#games';
+  p.win.connDevice = 'other';
+  p.ui.reset();
+  await settle();
+  assert.equal(p.calls.length, 1);
+  assert.equal(p.el('travelStatus').textContent, 'Checking travel mode…');
+});
+
+test('the page resets the card when the connection moves to another headset', () => {
+  const f = workspaceFixture(), c = f.context;
+  let resets = 0;
+  c.window.frameTravel = {reset() { resets++; }};
+  const ui = ConnectionUI.mount({document:c.document, window:c.window, location:c.location, $:f.el, esc:c.esc,
+    api: async path => path === '/api/devices' ? {devices:[], active:null, networks:[], kinds:{}} :
+      {hostname:'Frame', games:[], flatpaks:[], services:{}, os:{}, disk:{}, battery:{}},
+    shared:f.shared, startPolling:false, hooks:{}});
+  ui.onConnection({phase:'connected', device:{id:'a', name:'A'}, devices_rev:1, route_generation:1, now:0});
+  const before = resets;
+  ui.onConnection({phase:'connected', device:{id:'a', name:'A'}, devices_rev:1, route_generation:1, now:1});
+  assert.equal(resets, before);
+  ui.onConnection({phase:'connected', device:{id:'b', name:'B'}, devices_rev:1, route_generation:2, now:2});
+  assert.equal(resets, before + 1);
+  assert.match(html,
+    /window\.frameTravel = window\.FrameTravelUI\?\.attach\(/);
+  ui.destroy();
 });

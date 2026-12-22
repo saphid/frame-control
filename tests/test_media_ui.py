@@ -16,8 +16,14 @@ class MediaUI(unittest.TestCase):
                              capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_compare_matching_movie_copies_and_clear_comparison(self):
+        self.check_order('compare_movies')
+
     def test_latest_success_keeps_its_library_and_player_state(self):
         self.check_order('newer_success')
+
+    def test_pixel_startup_check_retries_and_resets_across_devices(self):
+        self.check_order('pixel_startup')
 
     def test_obsolete_failure_does_not_report_an_error(self):
         self.check_order('obsolete_failure')

@@ -258,10 +258,13 @@
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
       shared.online = null;
+      win.frameTravel?.reset();
       if (refreshing) finishRefresh();
       resetComfort();
       desktopBattery.invalidate();
       win.frameControlCenter?.reset();
+      hooks.resetMedia?.();
+      win.framePhoneCard?.reset();
     }
 
     function pairedDevice(id, generation) {
@@ -1023,6 +1026,7 @@
     function onConnection(s) {
       const prev = link.s;
       link.s = s; link.live = !s.local; link.lastData = Date.now();
+      win.frameVrComparison?.connectionChanged();
       link.offset = Date.now() / 1000 - s.now;
       if (!link.live) return;
       const devId = s.device && s.device.id;
