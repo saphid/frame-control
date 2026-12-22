@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.4.80
+
+None of these has been tried on a real Frame yet.
+
+- **Phone notifications**: Turn on works on a Frame that has never had KDE
+  Connect. It used to fail every time with "KDE Connect isn't on the Frame yet"
+  unless you had already used Frame Control's keyboard or trackpad.
+
 - **Desktop & return to VR** in Tools → Backup & recovery shows the running
   session and the next login separately, and explains how to get back to VR.
   In supported Game Mode sessions, **Preview desktop once** opens the SteamOS
@@ -9,7 +17,7 @@
   disconnects. It can't undo changes you make inside the desktop.
 
 - **Import existing apps**: a failed scan now points to **Rescan** instead of
-  still saying "Scanning", and **Import selected** stays on screen in small
+  still saying "Scanning", and **Import selected** stays in view in more small
   windows.
 
 ## 0.4.78
