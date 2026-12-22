@@ -1,6 +1,7 @@
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,64 @@ class Sandbox(unittest.TestCase):
                 self.assertTrue(inside(frame_host.cache_dir("apk-sources"), tmp), platform)
         for name in ("LOCALAPPDATA", "APPDATA", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
             self.assertTrue(inside(os.environ[name], tmp), name)
+
+    def refused(self, said, *commands):
+        for command in commands:
+            done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            self.assertNotEqual(done.returncode, 0, command)
+            self.assertIn(said, sandbox.headset_calls(), command)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("ssh"), "needs OpenSSH, not on Windows")
+    def test_no_test_reaches_a_headset_over_ssh(self):
+        """`ssh frame` finds this person's own Frame whatever $HOME says."""
+        self.refused("ssh frame true", ["ssh", "frame", "true"])
+        self.refused("ssh -o BatchMode=yes -o HostName=10.0.0.7 x.invalid id -G",
+                     ["ssh", "-o", "BatchMode=yes", "-o", "HostName=10.0.0.7", "x.invalid", "id -G"])
+        self.refused("frame", ["scp", "a", "frame:b"], ["sftp", "frame"], ["ssh-keyscan", "-T", "1", "frame"])
+        if shutil.which("rsync"):
+            self.refused("frame rsync --server", ["rsync", __file__, "frame:b"])
+        for command, says in ((["ssh", "-G", "frame"], "hostname frame\n"),  # not the address this person gave it
+                              (["ssh", "-o", "BatchMode=yes", "nobody.invalid", "true"], "Could not resolve hostname")):
+            done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            self.assertIn(says, done.stdout + done.stderr)
+        self.assertEqual(sandbox.headset_calls(), "")
+
+    def test_no_test_reaches_a_headset_from_python(self):
+        """Pairing, and checking whether a headset answers, need no ssh."""
+        for port in (22, frame_connect.DEVKIT_PORT):
+            self.assertFalse(frame_connect.port_open("10.0.0.7", port))
+            self.assertEqual(sandbox.headset_calls(), f"a connection to 10.0.0.7 port {port}\n")
+        self.refused("a connection to 10.0.0.7 port 32000", [sys.executable, "-c", (
+            "import sys; sys.path.insert(0, sys.argv[1]); import frame_connect; frame_connect.fetch_login('10.0.0.7')"), str(ROOT / "ui")])
+        for host, fine in (("127.0.0.1", True), ("::1", True), ("192.0.2.9", True), ("a.invalid", True), ("tester@a.invalid", True),
+                           ("frame", False), ("frame.local", False), ("192.168.1.9", False), ("fe80::1%wlan0", False)):
+            self.assertIs(sandbox.headset_guard.harmless(host), fine, host)
+        self.assertEqual(sandbox.headset_calls(), "")
+
+    def test_a_test_that_tries_fails_by_name(self):
+        code = ("import sandbox, unittest, frame_connect\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_quiet(self): pass\n"
+                "    def test_tries(self): frame_connect.port_open('10.0.0.7')\n"
+                "    @classmethod\n"
+                "    def tearDownClass(cls): LATE\n"
+                "unittest.main()")
+        for late, says in (("pass", ()), ("frame_connect.port_open('10.0.0.8')", ("After the last test", "10.0.0.8"))):
+            for tests in (["T.test_quiet"], ["T"]):
+                done = subprocess.run([sys.executable, "-c", code.replace("LATE", late), *tests], capture_output=True, text=True,
+                                      env={**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT / "tests"), str(ROOT / "ui")])})
+                expected = [*says, *(["While __main__.T.test_tries ran", "10.0.0.7 port 22"] if tests == ["T"] else [])]
+                self.assertEqual(done.returncode, 1 if expected else 0, done.stderr)
+                for text in expected:
+                    self.assertIn(text, done.stderr)
+                self.assertNotIn("test_quiet ran", done.stderr)
+
+    def test_everything_here_that_starts_the_server_is_in_it(self):
+        starts = re.compile(r"^\s*(import|from) server\b|LoopbackServer|[\"']server\.py[\"']", re.M)
+        covered = re.compile(r"^\s*(import sandbox|from sandbox |import test_|from test_)", re.M)
+        found = [f.name for f in sorted(Path(__file__).resolve().parent.glob("*.py"))
+                 if starts.search(f.read_text(encoding="utf-8")) and not covered.search(f.read_text(encoding="utf-8"))]
+        self.assertEqual(found, ["phone_hfp_sim.py"])  # refuses to run outside its own container
 
     def test_end_to_end_tests_stay_out_of_it(self):
         """tests/e2e keeps the container's real home (OpenSSH reads ~/.ssh from the password

@@ -213,7 +213,8 @@ class Protocol(unittest.TestCase):
             {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'shell'}},
             {'jsonrpc': '2.0', 'id': 4, 'method': 'ping'},
         ]
-        result = subprocess.run([sys.executable, str(Path(mcp.__file__))], input='\n'.join(map(json.dumps, messages)) + '\n', text=True, capture_output=True, timeout=10)
+        result = subprocess.run([sys.executable, str(Path(mcp.__file__))], input='\n'.join(map(json.dumps, messages)) + '\n', text=True, capture_output=True, timeout=10,
+                                env={**os.environ, 'FRAME_ALIAS': 'frame-control-test.invalid'})
         self.assertEqual(result.returncode, 0, result.stderr)
         replies = list(map(json.loads, result.stdout.splitlines()))
         self.assertEqual([r['id'] for r in replies], [1, 2, 3, 4])
