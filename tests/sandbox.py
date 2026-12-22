@@ -51,10 +51,11 @@ for _name, _sub in (("LOCALAPPDATA", "AppData/Local"), ("APPDATA", "AppData/Roam
                     ("XDG_STATE_HOME", ".local/state"), ("XDG_CONFIG_HOME", ".config")):
     os.environ[_name] = os.path.join(HOME, *_sub.split("/"))
 
-# No test reaches a real headset (headset_guard.py). A throwaway home isn't enough: OpenSSH
-# finds ~/.ssh from the password database, so the name `frame` would still be this person's
-# own Frame. A test that plays a headset puts its own ssh before these. Windows doesn't run
-# a script for the name `ssh`, so only the connections Python makes are covered there.
+# A test may only reach this computer (headset_guard.py). A throwaway home isn't enough: OpenSSH
+# finds ~/.ssh from the password database, and `frame` or `frame.local` can be looked up on the
+# network, so a test could end up on this person's own Frame. A test that plays a headset puts
+# its own ssh before these. Windows doesn't run a script for the name `ssh`, so only the
+# connections Python makes are covered there.
 GUARD = os.path.join(_dir, "headset-guard")
 os.mkdir(GUARD)
 headset_guard.CALLS = os.path.join(GUARD, "calls")
@@ -80,14 +81,14 @@ def _run(self, result=None, _really=unittest.TestCase.run):
     result = _really(self, result)
     if calls := headset_calls():
         result.addFailure(self, (AssertionError, AssertionError(
-            f"While {self.id()} ran, or just before, something tried to reach a real headset:\n{calls}"), None))
+            f"While {self.id()} ran, or just before, something tried to reach another computer:\n{calls}"), None))
     return result
 
 
 @atexit.register
 def _last():  # a call after the last test: too late to fail one, so the whole run fails
     if calls := headset_calls():
-        print(f"After the last test, something tried to reach a real headset:\n{calls}", file=sys.stderr, flush=True)
+        print(f"After the last test, something tried to reach another computer:\n{calls}", file=sys.stderr, flush=True)
         shutil.rmtree(_dir, ignore_errors=True)
         os._exit(1)
 

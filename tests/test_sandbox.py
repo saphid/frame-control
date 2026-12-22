@@ -2,6 +2,7 @@ import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -59,38 +60,79 @@ class Sandbox(unittest.TestCase):
         for name in ("LOCALAPPDATA", "APPDATA", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
             self.assertTrue(inside(os.environ[name], tmp), name)
 
-    def refused(self, said, *commands):
-        for command in commands:
-            done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
-            self.assertNotEqual(done.returncode, 0, command)
-            self.assertIn(said, sandbox.headset_calls(), command)
+    def run_it(self, command, cwd=None):
+        done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        return done.returncode, done.stdout + done.stderr
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("ssh"), "needs OpenSSH, not on Windows")
-    def test_no_test_reaches_a_headset_over_ssh(self):
-        """`ssh frame` finds this person's own Frame whatever $HOME says."""
-        self.refused("ssh frame true", ["ssh", "frame", "true"])
-        self.refused("ssh -o BatchMode=yes -o HostName=10.0.0.7 x.invalid id -G",
-                     ["ssh", "-o", "BatchMode=yes", "-o", "HostName=10.0.0.7", "x.invalid", "id -G"])
-        self.refused("frame", ["scp", "a", "frame:b"], ["sftp", "frame"], ["ssh-keyscan", "-T", "1", "frame"])
-        if shutil.which("rsync"):
-            self.refused("frame rsync --server", ["rsync", __file__, "frame:b"])
+    def test_ssh_goes_nowhere_but_here(self):
+        """`ssh frame` finds this person's own Frame whatever $HOME says. ssh itself says where it would go."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "config").write_text("Host localhost\n HostName 10.0.0.7\n")
+        (folder / "a.invalid").write_text("x")
+        there = [["ssh", "10.0.0.7", "true"], ["ssh", "10.0.0.7", "id", "-G"], ["ssh", "-o", "HostName=10.0.0.7", "a.invalid"],
+                 ["ssh", "-o", "HostName 10.0.0.7", "localhost", "true"], ["ssh", "localhost", "-o", "HostName=10.0.0.7", "true"],
+                 ["ssh", "-F", "config", "localhost", "true"], ["ssh", "-J", "10.0.0.7", "localhost", "true"],
+                 ["ssh", "-o", "ProxyCommand=nc 10.0.0.7 22", "localhost"], ["ssh", "--what"],
+                 ["scp", "config", "10.0.0.7:x"], ["scp", "a.invalid", "10.0.0.7:x"], ["scp", "10.0.0.7:x", "."], ["sftp", "10.0.0.7"],
+                 ["ssh-keyscan", "-T", "1", "10.0.0.7"], *([["rsync", "config", "10.0.0.7:x"]] if shutil.which("rsync") else [])]
+        for command in there:
+            code, _ = self.run_it(command, folder)
+            calls = sandbox.headset_calls()
+            self.assertNotEqual(code, 0, command)
+            self.assertEqual(calls.count("\n"), 1, (command, calls))
         for command, says in ((["ssh", "-G", "frame"], "hostname frame\n"),  # not the address this person gave it
                               (["ssh", "-o", "BatchMode=yes", "nobody.invalid", "true"], "Could not resolve hostname")):
-            done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-            self.assertIn(says, done.stdout + done.stderr)
+            self.assertIn(says, self.run_it(command, folder)[1])
+        with socket.create_server(("127.0.0.1", 0)) as here:  # a server on this computer is reached, however it's named
+            here.settimeout(20)
+            port, options = str(here.getsockname()[1]), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+            for command in (["ssh", *options, "-p", port, "localhost", "true"], ["scp", *options, "-P", port, "config", "127.0.0.1:x"],
+                            ["scp", *options, "-P", port, "127.0.0.1:x", "."], ["ssh-keyscan", "-T", "2", "-p", port, "127.0.0.1"]):
+                with subprocess.Popen(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL) as started:
+                    here.accept()[0].close()
+                    started.kill()
         self.assertEqual(sandbox.headset_calls(), "")
 
-    def test_no_test_reaches_a_headset_from_python(self):
-        """Pairing, and checking whether a headset answers, need no ssh."""
-        for port in (22, frame_connect.DEVKIT_PORT):
+    def test_neither_does_python(self):
+        """Pairing, and checking whether a headset answers, need no ssh, and its SSH port may be any."""
+        for port in (22, 2222, frame_connect.DEVKIT_PORT, 443):
             self.assertFalse(frame_connect.port_open("10.0.0.7", port))
             self.assertEqual(sandbox.headset_calls(), f"a connection to 10.0.0.7 port {port}\n")
-        self.refused("a connection to 10.0.0.7 port 32000", [sys.executable, "-c", (
-            "import sys; sys.path.insert(0, sys.argv[1]); import frame_connect; frame_connect.fetch_login('10.0.0.7')"), str(ROOT / "ui")])
-        for host, fine in (("127.0.0.1", True), ("::1", True), ("192.0.2.9", True), ("a.invalid", True), ("tester@a.invalid", True),
-                           ("frame", False), ("frame.local", False), ("192.168.1.9", False), ("fe80::1%wlan0", False)):
-            self.assertIs(sandbox.headset_guard.harmless(host), fine, host)
+        for private in ("192.168.1.9", "100.64.0.9", "fe80::9"):  # home network, Tailscale, link-local
+            self.assertFalse(frame_connect.port_open(private))
+            self.assertIn(private, sandbox.headset_calls())
+        self.assertFalse(frame_connect.port_open("1.1.1.1", 443))  # the internet: refused, but no headset is there
         self.assertEqual(sandbox.headset_calls(), "")
+        code, _ = self.run_it([sys.executable, "-c", (
+            "import sys; sys.path.insert(0, sys.argv[1]); import frame_connect; frame_connect.fetch_login('10.0.0.7')"), str(ROOT / "ui")])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(sandbox.headset_calls(), "a connection to 10.0.0.7 port 32000\n")
+        with socket.create_server(("127.0.0.1", 0)) as here:
+            for name in ("127.0.0.1", "localhost"):
+                with socket.socket() as one:
+                    one.connect((name, here.getsockname()[1]))
+        self.assertEqual(sandbox.headset_calls(), "")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("unshare") and shutil.which("ip") and
+                         subprocess.run(["unshare", "--user", "--net", "true"], capture_output=True).returncode == 0,
+                         "needs Linux that lets anyone make a network namespace")
+    def test_the_offline_script_leaves_no_way_out(self):
+        """Isolated Python doesn't load the guard, and neither does a full path."""
+        code = ("import errno, socket\n"
+                "here = socket.create_server(('127.0.0.1', 0)); socket.create_connection(here.getsockname(), 5)\n"
+                "print(errno.errorcode[socket.socket().connect_ex(('10.0.0.7', 22))])")
+        self.assertEqual(self.run_it([str(ROOT / "scripts/test-offline.sh"), sys.executable, "-I", "-c", code]), (0, "ENETUNREACH\n"))
+        self.assertEqual(self.run_it([str(ROOT / "scripts/test-offline.sh"), "sh", "-c", "exit 3"])[0], 3)
+        code = ("import os, subprocess, time\n"  # a program whose parent has gone is cleared away once it ends
+                "pid = int(subprocess.check_output(['sh', '-c', 'sleep 0.1 >&2 & echo $!']))\n"
+                "for _ in range(200):\n"
+                "    time.sleep(0.05)\n"
+                "    try: os.kill(pid, 0)\n"
+                "    except ProcessLookupError: print('gone'); break")
+        self.assertEqual(self.run_it([str(ROOT / "scripts/test-offline.sh"), sys.executable, "-c", code]), (0, "gone\n"))
 
     def test_a_test_that_tries_fails_by_name(self):
         code = ("import sandbox, unittest, frame_connect\n"

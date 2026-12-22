@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
-"""Keeps every test off real headsets. sandbox.py puts copies of this file where the tests and the programs they start
-find them: as ssh, scp, sftp and ssh-keyscan, first on PATH (rsync uses ssh too), and as sitecustomize, which every
-Python loads. They refuse to connect to a headset and note it, and sandbox.py then fails the test that was running.
-Loopback works, and so do addresses where nothing can be: *.invalid and the ones reserved for examples."""
+"""A test may only reach this computer. sandbox.py puts copies of this file where the tests and the programs they start
+find them: as ssh, scp, sftp and ssh-keyscan, first on PATH (rsync uses ssh too), and as sitecustomize, which Python
+loads. They refuse anything else and note it, and sandbox.py then fails the test that was running. Only Python's
+connections to public addresses are refused without a note: a server the tests start downloads its app lists there.
+
+It's a safety net. It can't catch isolated Python (-I), a program called by its full path or without this PATH, or one
+that outlives the run. On Linux, scripts/test-offline.sh stops those too."""
 import os  # the others are loaded when needed: this runs at the start of every Python the tests start
 import sys
 
-CALLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls")
-PORTS = (22, 32000)  # SSH, and SteamOS's pairing service
-NOBODY = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
-OPTIONS = {"ssh": "B:b:c:D:E:e:F:I:i:J:L:l:m:O:o:P:p:Q:R:S:W:w:46AaCfGgKkMNnqsTtVvXxYy",
-           "scp": "c:D:F:i:J:l:o:P:S:X:346ABCOpqRrsTv", "sftp": "B:b:c:D:F:i:J:l:o:P:R:S:s:X:46AaCfNpqrv"}
+HERE = os.path.dirname(os.path.abspath(__file__))
+CALLS = os.path.join(HERE, "calls")
+EXAMPLES = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")  # reserved: nothing is there
 
 
-def harmless(host):
-    host = host.rpartition("@")[2].partition("%")[0].rstrip(".").lower()
-    if host == "localhost" or host.endswith(".invalid"):
-        return True
+def elsewhere(host):
+    """The addresses of HOST, once looked up, that aren't this computer. None for a name nobody has: nothing is there."""
     import ipaddress
+    from _socket import getaddrinfo  # a test may have replaced the one in socket
+    host = host.strip("[]").rstrip(".")
+    if host.lower().endswith(".invalid"):
+        return []
     try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback or any(ip in ipaddress.ip_network(net) for net in NOBODY)
+        found = {info[4][0] for info in getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return []
+    ips = [ipaddress.ip_address(ip.partition("%")[0]) for ip in found]
+    return [ip for ip in ips if not (ip.is_loopback or ip.is_unspecified or
+                                     any(ip in ipaddress.ip_network(n) for n in EXAMPLES))]
 
 
 def refuse(what):
@@ -31,26 +36,34 @@ def refuse(what):
 
 
 def on_event(event, args):
-    """An audit hook: Python calls it before every connection it makes."""
-    if event == "socket.connect" and isinstance(args[1], tuple) and args[1][1] in PORTS and not harmless(str(args[1][0])):
-        refuse(f"a connection to {args[1][0]} port {args[1][1]}")
-        raise ConnectionRefusedError("A test tried to reach a headset")
+    """An audit hook: Python calls it before every connection it makes. A datagram socket only picks an address."""
+    if event == "socket.connect" and isinstance(args[1], tuple) and args[0].type != 2:
+        found = elsewhere(str(args[1][0]))
+        if not all(ip.is_global for ip in found):
+            refuse(f"a connection to {args[1][0]} port {args[1][1]}")
+        if found:
+            raise ConnectionRefusedError("A test may only reach this computer")
 
 
 def main(name, args):
-    import getopt
     import shutil
-    try:
-        options, rest = getopt.getopt(args, OPTIONS.get(name, ""))
-    except getopt.GetoptError:
-        options, rest = [], []
-    names = [v.partition("=")[2] for k, v in options if k == "-o" and v.lower().startswith("hostname=")] or rest[:1]
-    if name == "ssh" and {"-G", "-V"} & {k for k, _ in options} or name in OPTIONS and names and harmless(names[0]):
-        here = os.path.dirname(CALLS)
-        real = shutil.which(name, path=os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != here))
-        os.execv(real, [name, "-F", "/dev/null", *args])  # without this person's settings, where `frame` has an address
+    import subprocess
+    real = shutil.which(name, path=os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != HERE))
+    if name in ("scp", "sftp"):  # they start ssh: this one, which then decides
+        os.execv(real, [name, "-S", os.path.join(HERE, "ssh"), *args])
+    if name == "ssh-keyscan":
+        fine = "-f" not in args and not elsewhere(args[-1])
+    else:  # ssh says itself where it would go, without this person's settings, in which `frame` has an address
+        prints = args[:1] in (["-G"], ["-V"]) or args[:1] == ["-F"] and args[2:3] == ["-G"]
+        args = ["-F", "/dev/null", *args]
+        asked = subprocess.run([real, "-G", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        says = dict(line.split(" ", 1) for line in asked.stdout.splitlines() if " " in line)
+        fine = prints or "hostname" in says and not elsewhere(says["hostname"]) and not any(
+            says.get(way, "none") != "none" for way in ("proxyjump", "proxycommand"))
+    if fine:
+        os.execv(real, [name, *args])
     refuse(" ".join([name, *args]))
-    sys.exit(f"{name}: a test tried to reach a headset")
+    sys.exit(f"{name}: a test tried to reach another computer")
 
 
 if __name__ == "sitecustomize":
