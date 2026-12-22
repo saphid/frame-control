@@ -252,14 +252,18 @@ def find_block(lines, alias):
     raise BrokenBlock(f"~/.ssh/config has {problem} '{alias}'; repair it before saving")
 
 
+# A comment, or a word of letters and digits that isn't Host or Match, and then its value. ssh reads those two in many
+# more spellings, with quotes inside the word too, so only what's plainly a setting counts as one.
+PLAIN_SETTING = re.compile(r"[ \t]*(#|(?!(host|match)[ \t=])[a-z0-9]+[ \t=])", re.I | re.A)
+
+
 def _only_ours(lines, alias):
     """Whether they're what every version has written: "Host ALIAS" first, with its settings, then "Host *" with nothing
-    after it. No other Host or Match, in any spelling that ssh reads: that one, somebody else has written. It skips more
-    than spaces before the word, so anything but a letter, a digit or "#" may be there."""
-    lines = [line for line in lines if line.strip()]
-    hosts = [line for line in lines if re.match(r"[^a-z0-9#]*(host|match)(?![a-z0-9])", line, re.I)]
-    ours = f"Host {alias}"
-    return lines[:1] == [ours] and (hosts == [ours] or hosts == [ours, "Host *"] and lines[-1] == "Host *")
+    after it. The user may have added plain settings and comments. Anything else, somebody else has written."""
+    lines = [line for line in lines if line.strip(" \t")]
+    if lines[-1:] == ["Host *"]:
+        lines.pop()
+    return lines[:1] == [f"Host {alias}"] and all(PLAIN_SETTING.match(line) for line in lines[1:])
 
 
 # One edit of ~/.ssh/config at a time: between this app's threads (_config_lock) and

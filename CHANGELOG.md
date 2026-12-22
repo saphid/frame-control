@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Your SSH config** is now left alone in more cases: unless everything between the
+  marks of Frame Control's own block is a plain setting or a comment, nothing in the
+  file is changed, and Frame Control says why. Before, some unusual spellings of `Host`
+  and `Match` were missed there.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

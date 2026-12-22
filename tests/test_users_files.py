@@ -149,7 +149,7 @@ class SshConfig(unittest.TestCase):
                 *((f"our Host * as {other_way!r}", ours.replace(b"Host *\n", other_way + b"\n"), inside) for other_way in (b"host *", b"Host *=", b"Host * work", b"\tHost *", b"Host\t*")),
                 *((f"a section that starts with {other_way!r}", ours.replace(b"Host *\n", other_way + b"\n  User me\nHost *\n"), inside)
                   for other_way in (b"=Host work", b"= Match host work", b'= "Host" work', b'Host"work"', b"\xef\xbb\xbfHost work", b"\x0cHost work", b"\x0bHost work", b"match=host work", b"\t=\tHoSt\twork",
-                                    b'"Match" all', b"==Host work", b"\xa0Host work", b"Host", b"HOST=work", b"  match all")),
+                                    b'"Match" all', b'Ho"st" work', b'"Ho"st work', b'M"atch" all', b'  ""Host work', b'H""ost=work', b"Ho\xc5\xbft work", b"\rHost work", b"Compression", b'"Compression" yes', b"==Host work", b"\xa0Host work", b"Host", b"HOST=work", b"  match all")),
                 *((f"a leftover beginning before {other_way!r}", begin + b"\n" + other_way + b"\n  HostName 192.0.2.98\n" + ours.replace(begin, begin + b" # old"), inside)
                   for other_way in (b"=Host work", b"= Match host work")),
                 ("somebody's Host Frame", ours.replace(end + b"\n", b"") + b"Host Frame\n  HostName 192.0.2.98\n  User me\n" + end + b"\n", inside),
@@ -190,7 +190,8 @@ class SshConfig(unittest.TestCase):
 
     def test_other_lines_that_begin_or_look_like_a_section_are_settings(self):
         settings = (b"  HostKeyAlias x\n  HostbasedAuthentication no\n  HostKeyAlgorithms +ssh-rsa\n  # Host work\n#Match all\n  ProxyCommand ssh host -W %h:%p\n  SetEnv A=host\n  Hostname 192.0.2.10\n"
-                    b"  LocalCommand echo match all\n  MatchX y\n  host2 z\n  User host\n")
+                    b"  LocalCommand echo match all\n  MatchX y\n  host2 z\n  User host\n"
+                    b"Compression yes\n\tForwardAgent=no\n  LocalForward 8080 \"host\":80\n  SendEnv caf\xe9 \"match all\"\n \t# \"Host\" work\n")
         for who, write in self.WRITERS.items():
             with self.subTest(who), folder() as config:
                 fc.write_config("192.0.2.10")
