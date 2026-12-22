@@ -8,6 +8,34 @@
 <link rel="stylesheet" href="/control-center.css">
 </head>
 <body>
+<script>
+// Which headset is this page on? A computer's server can switch headsets, so it marks the page (index_page in server.py).
+// The page is then inactive and its requests to a headset wait, until the server has said which one it's on (onConnection
+// in connection-ui.js). This comes before every other script: if one of them fails or hangs, the page still starts.
+window.frameStart = (() => {
+  let waiting = document.body.hasAttribute("data-starting"), limit = 0, release;
+  const ready = new Promise(done => { release = done; });
+  const go = () => {
+    if (!waiting) return;
+    waiting = false;
+    clearTimeout(limit);
+    document.body.inert = false;
+    document.body.removeAttribute("data-starting");
+    release();
+  };
+  // After 3 seconds without an answer it goes on as if it hadn't been marked. They count again from the question.
+  const asking = () => { clearTimeout(limit); limit = setTimeout(go, 3000); };
+  if (waiting) {
+    document.body.inert = true;  // set here, not by the server: without this script nothing could undo it
+    asking();
+    // Shortcuts listen on the whole page, which being inactive doesn't stop. A dialog that is already open keeps its keys.
+    for (const type of ["keydown", "keyup"]) window.addEventListener(type, e => {
+      if (waiting && !e.target.closest?.("dialog[open]")) e.stopImmediatePropagation();
+    }, true);
+  }
+  return { get waiting() { return waiting; }, ready, go, asking, then: fn => { waiting ? ready.then(fn) : fn(); } };
+})();
+</script>
 <header>
   <a class="brand" href="#home" aria-label="Frame Control">
     <svg viewBox="0 0 32 32" aria-hidden="true">
@@ -1829,7 +1857,9 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
 const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
-async function api(path, body, device = window.connDevice, statusId) {
+async function api(path, body, device, statusId) {
+  if (globalThis.frameStart?.waiting && !HEADSET_FREE.test(path)) await frameStart.ready;
+  if (device === undefined) device = window.connDevice;
   const gen = devGen;
   const checkGeneration = status => {
     if (gen !== devGen && !HEADSET_FREE.test(path)) {
@@ -2264,6 +2294,7 @@ window.addEventListener("drop", e => {
   if (!carriesFiles(e)) return;
   e.preventDefault();
   dragDepth = 0; $("dropzone").hidden = true; drop.classList.remove("over");
+  if (frameStart.waiting) return toast("Frame Control is still starting. Drop it again in a moment.", true);
   if (document.querySelector("dialog[open]")) return;
   // Folders only show up as directory entries, and only during the drop event itself.
   const items = [...(e.dataTransfer.items || [])].filter(it => it.kind === "file");
@@ -4014,7 +4045,7 @@ $("bugForm").onsubmit = async e => {
   }
   api("/api/contact").then(renderContact).catch(() => {});  // the report may have saved the address
 };
-if (window.frameApp && window.frameApp.onReportProblem) window.frameApp.onReportProblem(openBugReport);
+if (window.frameApp && window.frameApp.onReportProblem) window.frameApp.onReportProblem(() => frameStart.then(openBugReport));
 
 // ---- updates (the desktop app only: app/updater.js) ----
 const upd = { dismissed: false, offered: null, rbDismissed: false };
@@ -4350,7 +4381,7 @@ $("wiCancel").onclick = async () => {
 $("wiDlg").addEventListener("cancel", e => { if (wi.job || wi.starting) e.preventDefault(); });
 $("wiDlg").addEventListener("close", () => { wi.gen++; wi.open = false; wi.plan = null; wi.lastPlan = null; wi.job = null; wi.waitConnect = false; wi.frame = null; setTimeout(wiNext); });
 if (window.frameApp && window.frameApp.onInstallLink) {
-  window.frameApp.onInstallLink(req => { if (wi.queue.length < 5) wi.queue.push(req); wiNext(); });
+  window.frameApp.onInstallLink(req => { if (wi.queue.length < 5) wi.queue.push(req); frameStart.then(wiNext); });
 }
 
 </script>
@@ -4403,7 +4434,7 @@ connUI = FrameConnectionUI.mount({
     loadSteamPipewire, loadMacView, loadPanelSwitcher, loadExtensions,
     loadDecky, loadHeadsetPanel, forgetHeadsetTools, readHeadsetTool, loadBackups, loadStorage, loadPower,
     renderFirstDay: s => storeUI?.renderFirstDay(s),
-    wiConnectionUpdated,
+    wiConnectionUpdated, startPage: frameStart.go,
     clearStoreOnSwitch: () => storeUI?.clearOnSwitch(),
   },
 });
@@ -4468,6 +4499,11 @@ inputPad.initFromPreferences();
 captureUI.setView("headset");
 connUI.showPage();
 connUI.refresh().then(() => { statusReady = true; captureUI.pollRec(); connUI.loadActiveTab(); });
+if (frameStart.waiting) {
+  frameStart.asking();
+  // The events may have named a newer one by the time this is answered. Without an answer there's nothing to wait for.
+  api("/api/connection").then(s => { if (!connUI.link.s?.device) connUI.onConnection(s); }).catch(frameStart.go);
+}
 api("/api/host").then(h => {
   Object.assign(HOST, h);
   window.frameControlCenter?.host(h);
@@ -4510,7 +4546,7 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
 });
 </script>
 <script src="/travel-ui.js"></script>
-<script>window.FrameTravelUI?.attach({$, api, act});</script>
+<script>frameStart.then(() => window.FrameTravelUI?.attach({$, api, act}));</script>
 <script src="/audio-routes.js"></script>
 <script src="/control-center.js"></script>
 <script>

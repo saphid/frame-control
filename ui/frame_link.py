@@ -701,6 +701,7 @@ class Link:
         with self.route_lock:
             self.routed_device = device
             self.apply(device["alias"], self.first_route(device))
+        self.publish(device=self.public_device(device))  # a page that asks before the first attempt waits for this name
         self.thread = threading.Thread(target=self.run, name="frame-link", daemon=True)
         self.thread.start()
 

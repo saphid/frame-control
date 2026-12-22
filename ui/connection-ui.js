@@ -1113,6 +1113,7 @@
       const problem = s.phase === "failed" && s.error ? (s.error.hostkey ? "hostkey" : s.error.auth || "") : "";
       if (problem !== link.problem) { link.problem = problem; renderDevices(); }
       if (page === "devices") renderTests();
+      if (devId && hooks.startPage) hooks.startPage();  // the page now knows its headset: requests it held go to it
     }
 
     async function watchConnection() {

@@ -2,10 +2,15 @@
 
 ## Unreleased
 
+- **Opening or reloading the page**: it now waits until it knows which headset
+  it's on, usually a fraction of a second, and only then asks a headset for
+  anything. If another window switched headsets in that moment, a button could
+  act on the wrong one. If it takes longer, the page says it's loading, and after
+  a few seconds it goes on without waiting. Tested with simulated headsets.
+
 - **Live view and screenshots** only show the headset the page is on. If another
   window had just switched headsets, a picture could come from the other one. Now
-  it's refused, except in the moment just after a reload, before the page has
-  connected. Live isn't covered while it shares the picture of a running OBS
+  it's refused. Live isn't covered while it shares the picture of a running OBS
   stream. Tested with simulated headsets.
 
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.

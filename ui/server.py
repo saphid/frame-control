@@ -3048,6 +3048,13 @@ def action_of(body):
     return a if isinstance(a, str) and re.fullmatch(r"[a-z]{1,20}", a) else ""
 
 
+def index_page():
+    """The page. A server that can switch headsets marks it, and the page then waits until it knows which one it's on
+    (frameStart in index.html). It never waits on the headset itself, or on a phone."""
+    page = (HERE / "index.html").read_bytes()
+    return page.replace(b"<body>", b"<body data-starting>", 1) if LINK else page
+
+
 class ClientGone(Exception):
     """The page went away (a reload, the app quitting) before its reply was written:
     nobody to answer, and nothing went wrong here."""
@@ -3139,7 +3146,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 frame_update_health.note_page()  # this start reached the page (update_health)
-                self.send_bytes((HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+                self.send_bytes(index_page(), "text/html; charset=utf-8")
             elif path == "/headset":
                 # Dedicated, large-control UI for the opt-in SteamVR panel.
                 self.send_bytes((HERE / "headset.html").read_bytes(), "text/html; charset=utf-8")

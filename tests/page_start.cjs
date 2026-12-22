@@ -1,0 +1,170 @@
+// The page holds its requests until it knows which headset it's on (frameStart in ui/index.html). Run by test_page_start.py.
+const { test } = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const ui = path.join(__dirname, '../ui'), html = fs.readFileSync(path.join(ui, 'index.html'), 'utf8');
+const ConnectionUI = require(path.join(ui, 'connection-ui.js'));
+const cut = (from, to) => { const i = html.indexOf(from), j = html.indexOf(to, i); assert.ok(i >= 0 && j > i, from); return html.slice(i, j); };
+const tick = () => new Promise(done => setImmediate(done));
+
+/** The shipped request code and start-up lines, with a stand-in for the network. `answer`: what /api/connection says. */
+function page({ marked = true, answer = () => new Promise(() => {}) } = {}) {
+  const sent = [], timers = [], keys = {}, c = { UI_KEY: 'k', window: { addEventListener: (type, fn, capture) => { keys[type] = [fn, capture]; } }, setOnline() {}, console };
+  c.globalThis = c;
+  if (marked !== null) c.document = { body: { inert: false, hasAttribute: () => marked, removeAttribute(name) { this[name] = 'removed'; } } };
+  c.setTimeout = (fn, ms) => timers.push({ fn, ms });
+  c.clearTimeout = id => { if (timers[id - 1]) timers[id - 1].cleared = true; };
+  c.fetch = async (url, o) => {
+    if (url === '/api/connection') return { ok: true, json: async () => answer() };
+    sent.push([o.method || 'GET', url, o.headers['X-Frame-Device'] || '']);
+    return { ok: true, json: async () => ({ url, devices: [], networks: [] }) };
+  };
+  vm.createContext(c);
+  if (marked !== null) { vm.runInContext(cut('window.frameStart = ', '</script>'), c); c.frameStart = c.window.frameStart; }  // in a page, window is the global object
+  vm.runInContext(cut('let devGen = 0;', '// What a panel shows'), c);
+  const hooks = { startPage: () => c.frameStart.go() }, shared = { devGen: 0 };
+  c.connUI = ConnectionUI.mount({ $: () => null, window: c.window, api: (...a) => c.api(...a), shared, hooks, bind: false, startPolling: false, log() {}, toast() {} });
+  return { c, sent, timers, keys, on: id => c.connUI.onConnection(state(id)),
+    begin: () => vm.runInContext(cut('if (frameStart.waiting) {\n  frameStart.asking', 'api("/api/host")'), c) };
+}
+const state = id => ({ now: 1, phase: 'connecting', device: id && { id, name: 'Frame ' + id }, route_generation: 1, devices_rev: 0 });
+
+test('requests wait for the headset, then go to it once and in order', async () => {
+  const p = page(), got = [];
+  p.c.api('/api/status').then(r => got.push(r.url));
+  p.c.api('/api/travel', { action: 'off' });
+  p.c.api('/api/host');
+  await tick();
+  assert.deepEqual(p.sent, [['GET', '/api/host', '']], 'only what is about this computer goes out');
+  p.on('B');  // another window switched before this page heard anything
+  await tick();
+  assert.deepEqual(p.sent.slice(1).filter(x => x[1] !== '/api/devices'), [['GET', '/api/status', 'B'], ['POST', '/api/travel', 'B']]);
+  assert.deepEqual(got, ['/api/status']);
+  assert.equal(p.c.document.body.inert, false);
+  assert.equal(p.c.document.body['data-starting'], 'removed');
+  p.c.api('/api/power');
+  assert.equal(p.sent.at(-1)[1], '/api/power', 'later requests go at once');
+});
+
+test('an answer that names no headset starts nothing', async () => {
+  const p = page();
+  p.c.api('/api/status');
+  p.on(null);
+  await tick();
+  assert.deepEqual(p.sent.filter(x => x[1] === '/api/status'), []);
+  assert.equal(p.c.document.body.inert, true);
+  p.on('A');
+  await tick();
+  assert.deepEqual(p.sent.filter(x => x[1] === '/api/status'), [['GET', '/api/status', 'A']]);
+});
+
+test('the page asks which headset it is on, and starts with the answer', async () => {
+  const p = page({ answer: () => state('A') });
+  p.c.api('/api/status');
+  p.begin();
+  await tick(); await tick();
+  assert.equal(p.c.document.body.inert, false);
+  assert.deepEqual(p.sent.filter(x => x[1] === '/api/status'), [['GET', '/api/status', 'A']]);
+});
+
+test('no answer: it goes on at once, and a slow one: after 3 seconds, sending nothing twice', async () => {
+  const refused = page({ answer: () => { throw new Error('no server'); } });
+  refused.c.fetch = async url => { if (url === '/api/connection') throw new Error('no server'); refused.sent.push(url); return { ok: true, json: async () => ({ devices: [] }) }; };
+  refused.c.api('/api/status');
+  refused.begin();
+  await tick(); await tick();
+  assert.deepEqual(refused.sent, ['/api/status']);
+
+  const slow = page();
+  slow.c.api('/api/travel', { action: 'on' });
+  slow.begin();
+  await tick();
+  assert.deepEqual(slow.sent, []);
+  const last = slow.timers.at(-1);
+  assert.equal(last.ms, 3000);
+  assert.equal(slow.timers.filter(t => !t.cleared).length, 1, 'counted again from the question, not twice');
+  last.fn();
+  await tick(); await tick();
+  assert.deepEqual(slow.sent, [['POST', '/api/travel', '']], 'as on a page that was never marked');
+  slow.on('A');
+  await tick();
+  assert.equal(slow.sent.filter(x => x[1] === '/api/travel').length, 1);
+});
+
+test('a page that is not marked never waits: phones, and the headset itself', () => {
+  for (const marked of [false, null]) {
+    const p = page({ marked });
+    p.c.api('/api/status');
+    assert.deepEqual(p.sent, [['GET', '/api/status', '']]);  // sent before anything else can run
+    if (marked !== null) p.begin();
+    assert.deepEqual(p.timers, []);
+    assert.deepEqual(p.keys, {});
+  }
+});
+
+test('an answer that arrives after newer news changes nothing', async () => {
+  let answer;
+  const p = page({ answer: () => new Promise(done => { answer = done; }) });
+  p.begin();
+  await tick();
+  p.on('A');
+  p.on('B');
+  answer(state('A'));
+  await tick(); await tick();
+  assert.equal(p.c.window.connDevice, 'B');
+  assert.equal(p.c.connUI.link.s.device.id, 'B');
+
+  const nameless = page({ answer: () => new Promise(done => { answer = done; }) });
+  nameless.begin();
+  await tick();
+  nameless.on(null);  // news that names no headset isn't newer in any way that matters
+  answer(state('A'));
+  await tick(); await tick();
+  assert.equal(nameless.c.window.connDevice, 'A');
+});
+
+test('no shortcut works while the page waits, except in a dialog that is already open', () => {
+  const p = page(), press = (type, dialog) => {
+    let stopped = false;
+    const [listen, capture] = p.keys[type];
+    assert.equal(capture, true, 'before any other listener');
+    listen({ target: { closest: () => dialog }, stopImmediatePropagation() { stopped = true; } });
+    return stopped;
+  };
+  for (const type of ['keydown', 'keyup']) assert.deepEqual([press(type, null), press(type, {})], [true, false]);
+  p.on('A');
+  for (const type of ['keydown', 'keyup']) assert.equal(press(type, null), false);
+});
+
+test('the wait and its limit are set before any other script, so none of them can leave the page locked', async () => {
+  assert.ok(html.indexOf('window.frameStart = ') < html.indexOf('<script', html.indexOf('window.frameStart = ')));
+  assert.equal(html.slice(html.indexOf('<body>'), html.indexOf('window.frameStart = ')).match(/<script/g).length, 1);
+  assert.doesNotMatch(html.slice(0, html.indexOf('<body>')), /<script/);
+  const c = { document: { body: { inert: false, hasAttribute: () => true, removeAttribute() {} } }, clearTimeout() {} }, timers = [];
+  c.window = { addEventListener() {} };
+  c.setTimeout = (fn, ms) => timers.push([fn, ms]);
+  vm.createContext(c);
+  vm.runInContext(cut('window.frameStart = ', '</script>'), c);
+  assert.deepEqual(timers.map(t => t[1]), [3000]);
+  assert.equal(c.document.body.inert, true);
+  timers[0][0]();
+  assert.equal(c.document.body.inert, false);
+});
+
+test('an early drop is refused with a word, and leaves nothing on the page', () => {
+  const listeners = {}, said = [], sent = [], drop = { classList: { add() {}, remove() {} } }, zone = { hidden: true };
+  const c = { window: { addEventListener: (type, fn) => { listeners[type] = fn; } }, document: { querySelector: () => null }, drop,
+    $: () => zone, toast: text => said.push(text), sendFiles: files => sent.push(files.length), frameStart: { waiting: true } };
+  vm.createContext(c);
+  vm.runInContext(cut('let dragDepth = 0;', 'function upload('), c);
+  const e = { dataTransfer: { types: ['Files'], items: [], files: ['a.apk'] }, preventDefault() {} };
+  listeners.dragenter(e);
+  assert.equal(zone.hidden, false);
+  listeners.drop(e);
+  assert.equal(zone.hidden, true);
+  assert.match(said[0], /still starting/);
+  assert.deepEqual(sent, []);
+  c.frameStart.waiting = false;
+  listeners.dragenter(e);
+  assert.equal(zone.hidden, false, 'the next drag is counted from the start');
+  listeners.drop(e);
+  assert.deepEqual([zone.hidden, sent.length, said.length], [true, 1, 1]);
+});
