@@ -746,8 +746,11 @@ def pump(proc, fwd, display, call, save, icons=None):
                     save()
             for sig in parse_monitor(ready):
                 deliver(sig, fwd, display, call, save)
+            # A synchronous lookup in deliver() can outlast the current overlay.
+            # Read any signals that arrived meanwhile before reusing its slot.
+            pending = not ended and display.busy() and any(key.fileobj is proc.stdout for key, _ in sel.select(0))
             shown = display.shown
-            error = None if awaiting_argument or buf else display.poll()
+            error = None if awaiting_argument or buf or pending else display.poll()
             if error or display.shown != shown:
                 save(error)
             if ended:

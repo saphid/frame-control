@@ -469,6 +469,31 @@ class Display(unittest.TestCase):
                 self.assertEqual(self.started, ["Prior alert"])
                 self.assertFalse(self.display.busy())
 
+    @unittest.skipIf(sys.platform == "win32", "the Frame monitors a pipe with selectors")
+    def test_pump_reads_dismissal_arriving_during_another_notification_lookup(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.send("notificationPosted", "1")
+        self.bus.notifications[PHONE, "2"] = {"silent": True}
+        header = f"signal time=1 path={phone.device_path(PHONE)}/notifications; interface={phone.NOTIFICATIONS}"
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb", buffering=0) as output, \
+                mock.patch.object(phone, "read_config", return_value={"enabled": True, "privacy": "full"}):
+            def lookup(path, member, *args):
+                if path.endswith("/notifications/2") and member == f"{phone.NOTIFICATION}.silent":
+                    self.assertIsNotNone(self.display.latest)
+                    output.write(f'{header}; member=notificationRemoved\n   string "1"\n'.encode())
+                    self.proc.done = True  # the slot frees up while the worker is still in this lookup
+                    output.close()
+                return self.bus.call(path, member, *args)
+
+            self.fwd.call = lookup
+            output.write(f'{header}; member=notificationPosted\n   string "2"\n'.encode())
+            self.assertTrue(phone.pump(SimpleNamespace(stdout=stream), self.fwd, self.display, lookup, lambda *a: None))
+            self.assertTrue(output.closed)
+        self.assertEqual(self.started, ["Prior alert"])
+        self.assertFalse(self.display.busy())
+
     def test_disconnect_drops_waiting_text_and_allows_fresh_alert_with_reused_id(self):
         self.send("notificationPosted", "1")
         self.send("reachableChanged", False)
