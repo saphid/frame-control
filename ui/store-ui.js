@@ -1585,18 +1585,25 @@
       renderMetaApps();
     }
 
-    function clearOnSwitch() {
-      sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
-      $("appDetail")?.close();
-      gm.loading = false; gm.error = ""; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
-      $("steamDetail")?.close();
-      gm.country = null; gm.dl = null; clearTimer(gm.poll);
-      gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = ""; gm.owned = null; gm.byId = new Map();
-      gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 }; gm.seq++;
+    // What was read from another headset. Open dialogs, what somebody typed and a store search stay.
+    function dropLists() {
+      gm.owned = null; gm.byId = new Map();
+      if (gm.src === "owned") gm.results = [];
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
       androidLoaded = false; latestTitleIds.clear();
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
+    }
+
+    function clearOnSwitch() {
+      dropLists();
+      sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
+      $("appDetail")?.close();
+      gm.loading = false; gm.error = ""; gm.seq++; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
+      $("steamDetail")?.close();
+      gm.country = null; gm.dl = null; clearTimer(gm.poll);
+      gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = "";
+      gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 };
       installedPackage = null; installedImportedId = null;
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       $("installedDetail")?.close();
@@ -2148,7 +2155,7 @@
       libCard, importedLibCard, openInstalledApp, openInstalledImported, renderImportedShortcuts, renderLibrary, loadAndroid, loadImported, offerTest,
       openExistingImport, closeExistingImport, scanExistingApps, renderExistingImport, confirmExistingImport, refreshImportedApps,
       questSize, loadQuest, metaShareNote, renderMeta, renderMetaApps, loadMeta,
-      clearOnSwitch,
+      clearOnSwitch, dropLists,
       destroy,
     };
   }

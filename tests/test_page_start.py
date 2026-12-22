@@ -130,9 +130,10 @@ class ReportVersions(Two):
 
 @unittest.skipUnless(shutil.which("node"), "Node runs the page code")
 class PageCode(unittest.TestCase):
-    def test_page_start(self):
-        run = subprocess.run(["node", "--test", str(ROOT / "tests/page_start.cjs")], capture_output=True, text=True, timeout=60)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+    def test_page_code(self):
+        for file in ("page_start.cjs", "ui_modules.cjs"):  # the second starts the whole page
+            run = subprocess.run(["node", "--test", str(ROOT / "tests" / file)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
 # The page's own requests, with the time and the headset each names. The answer to /api/connection is held until __release.
@@ -193,8 +194,10 @@ class WholePage(Two):
                 pass
 
         with mock.patch.object(server, "ssh", side_effect=server.Failure("no headset in this test", 502)), \
+                mock.patch.object(server.frame_host, "run_ssh", side_effect=OSError("no headset in this test")), \
                 tempfile.TemporaryDirectory() as profile, \
                 server.LoopbackServer(("127.0.0.1", 0), Handler) as httpd:
+            httpd.daemon_threads = False  # leaving this waits for every request, and only then is the real ssh() back
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             chrome = subprocess.Popen([BROWSER, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
                                        f"http://127.0.0.1:{httpd.server_address[1]}/"],

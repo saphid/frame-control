@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Status, running games, your Steam games, clips and other lists** never show another
+  headset's answer, even if another window has just switched. Tested with
+  simulated headsets.
+
 - The **keyboard and trackpad** no longer start by themselves next time if turning
   them on was refused, for example because another window had just switched headsets.
 
@@ -11,8 +15,10 @@
 - **Opening or reloading the page**: it now waits until it knows which headset
   it's on, usually a fraction of a second, and only then asks a headset for
   anything. If another window switched headsets in that moment, a button could
-  act on the wrong one. If it takes longer, the page says it's loading, and after
-  a few seconds it goes on without waiting. Tested with simulated headsets.
+  act on the wrong one. That was the gap **Live view**, **Decky** and the **VR
+  panel** still had right after loading. If it takes longer, the page says it's
+  loading, and after a few seconds it goes on without waiting. Tested with
+  simulated headsets.
 
 - **Live view and screenshots** only show the headset the page is on. If another
   window had just switched headsets, a picture could come from the other one. Now

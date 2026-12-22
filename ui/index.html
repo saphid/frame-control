@@ -13,7 +13,8 @@
 // The page is then inactive and its requests to a headset wait, until the server has said which one it's on (onConnection
 // in connection-ui.js). This comes before every other script: if one of them fails or hangs, the page still starts.
 window.frameStart = (() => {
-  let waiting = document.body.hasAttribute("data-starting"), limit = 0, release;
+  const marked = document.body.hasAttribute("data-starting");
+  let waiting = marked, limit = 0, release;
   const ready = new Promise(done => { release = done; });
   const go = () => {
     if (!waiting) return;
@@ -28,12 +29,14 @@ window.frameStart = (() => {
   if (waiting) {
     document.body.inert = true;  // set here, not by the server: without this script nothing could undo it
     asking();
-    // Shortcuts listen on the whole page, which being inactive doesn't stop. A dialog that is already open keeps its keys.
-    for (const type of ["keydown", "keyup"]) window.addEventListener(type, e => {
-      if (waiting && !e.target.closest?.("dialog[open]")) e.stopImmediatePropagation();
-    }, true);
+    // Shortcuts listen on the whole page, which being inactive doesn't stop. A dialog that is already open keeps its keys,
+    // and they end there: this comes before the page's own listeners.
+    for (const type of ["keydown", "keyup"]) {
+      window.addEventListener(type, e => { if (waiting && !e.target.closest?.("dialog[open]")) e.stopImmediatePropagation(); }, true);
+      document.addEventListener(type, e => { if (waiting) e.stopImmediatePropagation(); });
+    }
   }
-  return { get waiting() { return waiting; }, ready, go, asking, then: fn => { waiting ? ready.then(fn) : fn(); } };
+  return { get waiting() { return waiting; }, get wentOn() { return marked && !waiting; }, ready, go, asking, then: fn => { waiting ? ready.then(fn) : fn(); } };
 })();
 </script>
 <header>
@@ -1860,7 +1863,7 @@ const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/j
 async function api(path, body, device, statusId) {
   if (globalThis.frameStart?.waiting && !HEADSET_FREE.test(path)) await frameStart.ready;
   if (device === undefined) device = window.connDevice;
-  const gen = devGen;
+  const gen = devGen, unnamed = body === undefined && !device && globalThis.frameStart?.wentOn;
   const checkGeneration = status => {
     if (gen !== devGen && !HEADSET_FREE.test(path)) {
       const err = new Error("Switched headsets");
@@ -1884,6 +1887,9 @@ async function api(path, body, device, statusId) {
   }
   const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   checkGeneration(r.status);
+  // A read without a name, because the page went on without one: its answer may be another headset's, so ask again now.
+  // What starts something isn't asked twice.
+  if (unnamed && window.connDevice && !HEADSET_FREE.test(path) && !/[?&](re)?start=1/.test(path)) return api(path);
   if (!r.ok) {
     const err = new Error(data.error || `HTTP ${r.status}`);
     err.status = r.status;
@@ -4436,6 +4442,7 @@ connUI = FrameConnectionUI.mount({
     renderFirstDay: s => storeUI?.renderFirstDay(s),
     wiConnectionUpdated, startPage: frameStart.go,
     clearStoreOnSwitch: () => storeUI?.clearOnSwitch(),
+    dropStoreLists: () => storeUI?.dropLists(),
   },
 });
 
@@ -4501,8 +4508,9 @@ connUI.showPage();
 connUI.refresh().then(() => { statusReady = true; captureUI.pollRec(); connUI.loadActiveTab(); });
 if (frameStart.waiting) {
   frameStart.asking();
-  // The events may have named a newer one by the time this is answered. Without an answer there's nothing to wait for.
-  api("/api/connection").then(s => { if (!connUI.link.s?.device) connUI.onConnection(s); }).catch(frameStart.go);
+  // The events may have named a newer one by the time this is answered. Without an answer, or with one that broke off,
+  // there's nothing to wait for.
+  api("/api/connection").then(s => { if (!connUI.link.s?.device) s.device?.id ? connUI.onConnection(s) : frameStart.go(); }).catch(frameStart.go);
 }
 api("/api/host").then(h => {
   Object.assign(HOST, h);

@@ -58,7 +58,7 @@ function mockDom() {
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener() {},
-    body: { addEventListener() {}, append() {} },
+    body: { addEventListener() {}, append() {}, hasAttribute: () => false },
   };
   const win = {
     scrollY: 0,
@@ -540,11 +540,10 @@ test('full-boot wiring of 4 UMD scripts + ui/index.html inline scripts mutates c
     vm.runInContext(code, ctx, { filename: rel });
   }
 
-  // Execute the two main inline scripts from ui/index.html (core app + 4-module mount).
+  // Execute the main inline scripts from ui/index.html (the start, core app + 4-module mount).
   const inlineScripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-  assert.ok(inlineScripts.length >= 2, 'expected main + mount inline scripts in ui/index.html');
-  vm.runInContext(inlineScripts[0], ctx, { filename: 'ui/index.html#main' });
-  vm.runInContext(inlineScripts[1], ctx, { filename: 'ui/index.html#mount' });
+  assert.ok(inlineScripts.length >= 3, 'expected start + main + mount inline scripts in ui/index.html');
+  ['start', 'main', 'mount'].forEach((name, i) => vm.runInContext(inlineScripts[i], ctx, { filename: `ui/index.html#${name}` }));
 
   // Verify no legacy global tabDirty exists and all 4 controllers mounted.
   assert.equal(vm.runInContext('typeof tabDirty', ctx), 'undefined');

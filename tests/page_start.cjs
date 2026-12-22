@@ -1,15 +1,16 @@
 // The page holds its requests until it knows which headset it's on (frameStart in ui/index.html). Run by test_page_start.py.
 const { test } = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const ui = path.join(__dirname, '../ui'), html = fs.readFileSync(path.join(ui, 'index.html'), 'utf8');
-const ConnectionUI = require(path.join(ui, 'connection-ui.js')), InputPad = require(path.join(ui, 'input-pad.js'));
+const ConnectionUI = require(path.join(ui, 'connection-ui.js')), InputPad = require(path.join(ui, 'input-pad.js')), StoreUI = require(path.join(ui, 'store-ui.js'));
 const cut = (from, to) => { const i = html.indexOf(from), j = html.indexOf(to, i); assert.ok(i >= 0 && j > i, from); return html.slice(i, j); };
 const tick = () => new Promise(done => setImmediate(done));
 
 /** The shipped request code and start-up lines, with a stand-in for the network. `answer`: what /api/connection says. */
 function page({ marked = true, answer = () => new Promise(() => {}) } = {}) {
   const sent = [], timers = [], keys = {}, c = { UI_KEY: 'k', window: { addEventListener: (type, fn, capture) => { keys[type] = [fn, capture]; } }, setOnline() {}, console };
+  const after = {};  // the page's first listener for keys that reach the document
   c.globalThis = c;
-  if (marked !== null) c.document = { body: { inert: false, hasAttribute: () => marked, removeAttribute(name) { this[name] = 'removed'; } } };
+  if (marked !== null) c.document = { addEventListener: (type, fn) => { after[type] = fn; }, body: { inert: false, hasAttribute: () => marked, removeAttribute(name) { this[name] = 'removed'; } } };
   c.setTimeout = (fn, ms) => timers.push({ fn, ms });
   c.clearTimeout = id => { if (timers[id - 1]) timers[id - 1].cleared = true; };
   c.fetch = async (url, o) => {
@@ -20,9 +21,9 @@ function page({ marked = true, answer = () => new Promise(() => {}) } = {}) {
   vm.createContext(c);
   if (marked !== null) { vm.runInContext(cut('window.frameStart = ', '</script>'), c); c.frameStart = c.window.frameStart; }  // in a page, window is the global object
   vm.runInContext(cut('let devGen = 0;', '// What a panel shows'), c);
-  const hooks = { startPage: () => c.frameStart.go() }, shared = { devGen: 0 };
-  c.connUI = ConnectionUI.mount({ $: () => null, window: c.window, api: (...a) => c.api(...a), shared, hooks, bind: false, startPolling: false, log() {}, toast() {} });
-  return { c, sent, timers, keys, on: id => c.connUI.onConnection(state(id)),
+  const els = {}, hooks = { startPage: () => c.frameStart.go() }, shared = { get devGen() { return vm.runInContext('devGen', c); }, set devGen(v) { vm.runInContext(`devGen = ${v}`, c); } };
+  c.connUI = ConnectionUI.mount({ $: id => els[id] ?? null, window: c.window, api: (...a) => c.api(...a), shared, hooks, bind: false, startPolling: false, log() {}, toast() {} });
+  return { c, els, hooks, sent, timers, keys, after, on: id => c.connUI.onConnection(state(id)),
     begin: () => vm.runInContext(cut('if (frameStart.waiting) {\n  frameStart.asking', 'api("/api/host")'), c) };
 }
 const state = id => ({ now: 1, phase: 'connecting', device: id && { id, name: 'Frame ' + id }, route_generation: 1, devices_rev: 0 });
@@ -89,6 +90,71 @@ test('no answer: it goes on at once, and a slow one: after 3 seconds, sending no
   assert.equal(slow.sent.filter(x => x[1] === '/api/travel').length, 1);
 });
 
+test('a headset named only after the page went on without: every list is dropped, what is being read is asked again, dialogs and typed text stay', async () => {
+  for (const [title, wait] of [['in time', false], ['after 3 seconds', true]]) {
+    const p = page(), seen = [], report = { open: true, close() { this.open = false; } }, list = { innerHTML: "another headset's" };
+    p.els.repDlg = report; p.els.andApps = list;
+    for (const name of ['forgetHeadsetTools', 'readHeadsetTool', 'padReset', 'ctrlReset', 'clearStoreOnSwitch', 'dropStoreLists', 'resetShots']) p.hooks[name] = () => seen.push(name);
+    p.begin();
+    if (wait) p.timers.at(-1).fn();
+    const outcome = (...a) => p.c.api(...a).then(() => 'shown', e => e.stale ? 'dropped' : e.message);
+    const read = outcome('/api/running'), change = outcome('/api/travel', { action: 'on' });
+    p.on('B');
+    assert.deepEqual([await read, await change], ['shown', 'shown'], title);
+    assert.deepEqual(p.sent.filter(x => x[1] === '/api/running').map(x => x[2]), wait ? ['', 'B'] : ['B'], title);
+    assert.equal(p.sent.filter(x => x[1] === '/api/travel').length, 1, 'a change is never sent twice');
+    assert.equal(list.innerHTML.includes('Waiting for Frame B'), wait, title);
+    p.on('B');
+    p.c.connUI.onConnection({ ...state('B'), phase: 'connected' });
+    assert.deepEqual(seen, wait ? ['dropStoreLists', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
+    assert.equal(report.open, true);
+    p.on('A');
+    assert.equal(report.open, false, 'a switch closes it, as before');
+    assert.deepEqual(['padReset', 'ctrlReset', 'clearStoreOnSwitch'].map(name => seen.includes(name)), [true, true, true]);
+  }
+});
+
+test('after a late name nothing is started twice, and nothing is asked of a headset switched to later', async () => {
+  for (const [path, then, asked, end] of [['/api/input?start=1', [], [''], 'shown'], ['/api/macview?restart=1', [], [''], 'shown'],
+    ['/api/running', ['C'], [''], 'dropped'], ['/api/input?start=1', ['C'], [''], 'dropped']]) {
+    const p = page();
+    p.begin();
+    p.timers.at(-1).fn();
+    const read = p.c.api(path).then(() => 'shown', e => e.stale ? 'dropped' : e.message);
+    for (const id of ['B', ...then]) p.on(id);
+    assert.equal(await read, end, path + then);
+    assert.deepEqual(p.sent.filter(x => x[1] === path).map(x => x[2]), asked, path + then);
+  }
+});
+
+test('a late name drops your games but not a search of the Steam store', async () => {
+  const els = {}, $ = id => els[id] ??= { innerHTML: '', value: '', style: {}, classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, querySelectorAll: () => [],
+    insertAdjacentHTML(_, more) { this.innerHTML += more; } };
+  let found;
+  const game = (id, name) => ({ id, name, sort: name, frame: 3, categories: [], minutes: 0 });
+  const store = StoreUI.mount({ $, window: {}, document: null, bind: false, shared: { devGen: 0 }, api: path => path === '/api/steam/owned'
+    ? Promise.resolve({ country: 'AU', games: [...Array(60)].map((_, i) => game(i, `mine ${i}`)) }) : new Promise(done => { found = done; }) });
+  store.setGameSource('owned');
+  await store.loadOwned();
+  assert.match($('gmGrid').innerHTML, /mine 1</);
+  store.dropLists();
+  $('gmGrid').innerHTML = '';
+  store.moreGames();
+  assert.equal($('gmGrid').innerHTML, '', 'Show more adds none of them');
+  store.setGameSource('store');
+  const search = store.searchStore(0, 'portal');
+  await tick(); await tick();
+  store.dropLists();
+  found({ results: [game(900, 'found it')] });
+  await search;
+  assert.match($('gmGrid').innerHTML, /found it/);
+});
+
+test('the page gives the connection code everything it uses', () => {
+  const given = cut('connUI = FrameConnectionUI.mount(', 'captureUI = FrameCaptureUI.mount('), code = fs.readFileSync(path.join(ui, 'connection-ui.js'), 'utf8');
+  for (const [, name] of code.matchAll(/hooks\.(\w+)/g)) assert.match(given, new RegExp(`\\b${name}\\b`));
+});
+
 test('a page that is not marked never waits: phones, and the headset itself', () => {
   for (const marked of [false, null]) {
     const p = page({ marked });
@@ -107,6 +173,20 @@ test('the keyboard starts by itself next time only once a start was accepted', a
       clientPreferences: { get: () => null, set: (k, v) => kept.push(`${k}=${v}`) } });
     await pad.padStart();
     assert.deepEqual(kept, saved);
+  }
+});
+
+test('a first answer that breaks off is ignored: the page goes on at once, as without one', async () => {
+  for (const answer of [() => { throw new SyntaxError('broken off'); }, () => ({}), () => ({ ...state('A'), device: {} })]) {
+    const p = page({ answer });
+    p.c.api('/api/status');
+    p.begin();
+    await tick(); await tick();
+    assert.equal(p.c.document.body.inert, false);
+    assert.equal(p.c.connUI.link.s, null);
+    assert.deepEqual(p.sent.filter(x => x[1] === '/api/status'), [['GET', '/api/status', '']]);
+    p.on('B');
+    assert.equal(p.c.window.connDevice, 'B', 'the events still name it');
   }
 });
 
@@ -139,16 +219,17 @@ test('no shortcut works while the page waits, except in a dialog that is already
     listen({ target: { closest: () => dialog }, stopImmediatePropagation() { stopped = true; } });
     return stopped;
   };
-  for (const type of ['keydown', 'keyup']) assert.deepEqual([press(type, null), press(type, {})], [true, false]);
+  const leaves = type => { let left = true; p.after[type]({ stopImmediatePropagation() { left = false; } }); return left; };
+  for (const type of ['keydown', 'keyup']) assert.deepEqual([press(type, null), press(type, {}), leaves(type)], [true, false, false]);
   p.on('A');
-  for (const type of ['keydown', 'keyup']) assert.equal(press(type, null), false);
+  for (const type of ['keydown', 'keyup']) assert.deepEqual([press(type, null), leaves(type)], [false, true]);
 });
 
 test('the wait and its limit are set before any other script, so none of them can leave the page locked', async () => {
   assert.ok(html.indexOf('window.frameStart = ') < html.indexOf('<script', html.indexOf('window.frameStart = ')));
   assert.equal(html.slice(html.indexOf('<body>'), html.indexOf('window.frameStart = ')).match(/<script/g).length, 1);
   assert.doesNotMatch(html.slice(0, html.indexOf('<body>')), /<script/);
-  const c = { document: { body: { inert: false, hasAttribute: () => true, removeAttribute() {} } }, clearTimeout() {} }, timers = [];
+  const c = { document: { addEventListener() {}, body: { inert: false, hasAttribute: () => true, removeAttribute() {} } }, clearTimeout() {} }, timers = [];
   c.window = { addEventListener() {} };
   c.setTimeout = (fn, ms) => timers.push([fn, ms]);
   vm.createContext(c);

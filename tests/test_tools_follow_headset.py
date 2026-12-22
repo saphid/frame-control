@@ -13,7 +13,8 @@ from headset_pair import HeadsetPair
 import server  # noqa: E402  (headset_pair adds ui/ to the path)
 
 ROOT = Path(__file__).resolve().parents[1]
-READS = ("/api/decky", "/api/headset", "/api/vr/utilities")
+READS = ("/api/decky", "/api/headset", "/api/vr/utilities", "/api/status", "/api/running", "/api/steam/owned",
+         "/api/computer/state", "/api/android/displays")
 
 
 class ReadsAcrossASwitch(HeadsetPair):
@@ -30,7 +31,10 @@ class ReadsAcrossASwitch(HeadsetPair):
         waited = []  # reading() leaves the connection to the read itself
         self.addCleanup(lambda: self.assertEqual(waited, []))
         for target, name, value in ((server.frame_decky, "status", answer), (server.frame_headset, "status", answer),
-                                    (server, "steam_frame", answer), (server, "ensure_master", lambda: waited.append(1)),
+                                    (server, "steam_frame", answer), (server, "status", answer), (server, "running_games", answer),
+                                    (server, "android_displays", answer),
+                                    (server, "ssh", lambda *args, **kwargs: json.dumps(answer())),  # /api/computer/state
+                                    (server, "ensure_master", lambda: waited.append(1)),
                                     (self.link, "attempt", lambda device: True), (self.link, "close_master", lambda: None)):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -50,6 +54,11 @@ class ReadsAcrossASwitch(HeadsetPair):
                 self.assertEqual(self.get(path, self.a)[0], 200)
                 self.assertEqual(self.get(path)[0], 200)  # callers that name none, as before
                 self.assertEqual(self.get(path, self.b)[0], 409)
+
+    def test_so_does_the_list_of_titles(self):  # it counts as work, so a switch can't cross it
+        with mock.patch.object(server, "ensure_master"), mock.patch.object(server, "backfill_art"), \
+                mock.patch.object(server.frame_titles, "list_titles", return_value=[]):
+            self.assertEqual([self.get("/api/titles", device)[0] for device in (self.a, None, self.b)], [200, 200, 409])
 
     def test_a_switch_while_it_is_read_refuses_the_answer(self):
         def there_and_back():

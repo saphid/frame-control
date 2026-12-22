@@ -3387,7 +3387,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/meta":
                 self.send_json(meta_status(url.query))
             elif path == "/api/titles":
-                with working():
+                with working(self.headers.get("X-Frame-Device")):
                     ensure_master()
                     titles_list = frame_titles.list_titles()
                     backfill_art(titles=titles_list)
@@ -3418,7 +3418,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/queue":
                 self.send_json(install_queue())
             elif path == "/api/android/displays":
-                self.send_json(android_displays())
+                with reading(self.headers.get("X-Frame-Device")):
+                    answer = android_displays()
+                self.send_json(answer)
             elif path == "/api/android/reports":
                 self.send_json({"reports": frame_catalog.recent_reports(),
                                 "shared": frame_catalog.compat_db.shared()})
@@ -3436,15 +3438,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(frame_contact.state())
             elif path == "/api/computer/state":
                 try:
-                    state_data = json.loads(ssh("python3 -", stdin=(HERE / "frame_computer.py").read_text(encoding="utf-8"), timeout=20))
+                    with reading(self.headers.get("X-Frame-Device")):
+                        state_data = json.loads(ssh("python3 -", stdin=(HERE / "frame_computer.py").read_text(encoding="utf-8"), timeout=20))
                 except ValueError:
                     raise Failure("Unexpected response from Frame", 502) from None
                 if not isinstance(state_data, dict):
                     raise Failure("Unexpected response from Frame", 502)
                 self.send_json(state_data)
             elif path == "/api/status":
-                attempt = self.headers.get("X-Frame-Attempt")
-                self.send_json(status({}) if attempt is None else attempt_status(self.headers.get("X-Frame-Device"), attempt))
+                meant, attempt = self.headers.get("X-Frame-Device"), self.headers.get("X-Frame-Attempt")
+                with reading(meant if attempt is None else None):  # attempt_status() checks its own
+                    answer = status({}) if attempt is None else attempt_status(meant, attempt)
+                self.send_json(answer)
             elif path == "/api/audio-routes":
                 with working(self.headers.get("X-Frame-Device")):
                     probe = (HERE / "frame_audio_routes.py").read_text(encoding="utf-8")
@@ -3459,9 +3464,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise Failure("Unexpected response from Frame", 502)
                     self.send_json(storage_data)
             elif path == "/api/running":
-                self.send_json(running_games())
+                with reading(self.headers.get("X-Frame-Device")):
+                    answer = running_games()
+                self.send_json(answer)
             elif path == "/api/steam/owned":
-                self.send_json(steam_frame("owned"))
+                with reading(self.headers.get("X-Frame-Device")):
+                    answer = steam_frame("owned")
+                self.send_json(answer)
             elif path == "/api/steam/search":
                 self.send_json(steam_search(url.query))
             elif path == "/api/steam/browse":
