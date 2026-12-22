@@ -927,6 +927,17 @@ def headset_calls(body):
     return controller.action(body)
 
 
+def headset_glance():
+    """Read just the two local sensors used by the docked headset view."""
+    if not HEADSET_RUNTIME:
+        raise Failure('Battery and audio glance requires the local VR panel', 400)
+    import frame_status
+    battery = frame_status.battery(system_only=True)
+    if battery:
+        battery = {k: battery[k] for k in ('percent', 'status')}
+    return {'battery': battery, 'volume': frame_status.volume()}
+
+
 def headset_quick(body):
     """Narrow actions for the local SteamVR panel, never exposed to the phone server."""
     if not HEADSET_RUNTIME:
@@ -1196,6 +1207,15 @@ def steam_search(query, view="search"):
 
 def set_volume(body):
     # Validate everything before touching the headset.
+    if HEADSET_RUNTIME and set(body) == {"step"}:
+        # Apply the step to the live sink, even if hardware buttons changed it since the last poll.
+        if body["step"] == -5:
+            ssh("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
+        elif body["step"] == 5:
+            ssh("wpctl set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ 5%+")
+        else:
+            raise Failure("Volume step must be -5 or 5", 400)
+        return {"message": "Volume updated"}
     level = None
     if "level" in body:
         value = body["level"]
@@ -3168,6 +3188,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({'error':'not found'}, 404)
                 else:
                     self.send_bytes((HERE/name).read_bytes(), 'text/javascript; charset=utf-8', framey=True)
+            elif path == "/api/headset/glance":
+                self.send_json(headset_glance())
             elif path == "/api/headset":
                 if LOCAL:
                     raise Failure("Manage this panel from Frame Control on your computer", 400)
@@ -3217,7 +3239,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js"):
+            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js",
+                          "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/headset-glance.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]
