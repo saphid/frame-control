@@ -216,6 +216,7 @@
       }
       if ($("offline")) $("offline").hidden = ok;
       if (!ok) {
+        hooks.clearPanelSwitcher?.(false);
         desktopBattery.invalidate();
         if ($("offMsg")) $("offMsg").textContent = why || "Can't reach the Frame";
         setConn(false, "Offline");
@@ -607,6 +608,7 @@
         if (workspace.tool === "androidSettings" && tabDirty.displays && hooks.loadDisplays) { tabDirty.displays = false; hooks.loadDisplays(); }
       } else if (page === "tools") {
         if (workspace.tool === "comfort") syncComfortForPage("comfort");
+        if (workspace.tool === "panels") hooks.loadPanelSwitcher?.();
       }
     }
 
@@ -1031,6 +1033,10 @@
       const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
+      if (changed && (routeChanged || devId !== link.device || s.phase !== "connected")) {
+        hooks.clearPanelSwitcher?.(devId !== link.device);
+        if (workspace.tool === "panels") link.reload = true;
+      }
       if (link.device !== null && devId !== link.device) {
         closeTrust();
         log(`Now using ${s.device.name}`, "ok");
@@ -1083,7 +1089,8 @@
         if (s.phase === "connected") {
           log(`Connected to ${s.device.name} via ${viaText(s.via)} on ${netLabel(s)}`, "ok");
           if ($("offline")) $("offline").hidden = true;
-          const reload = link.reload;
+          // Recovery from offline already reloads the active tab in setOnline(true).
+          const reload = link.reload && shared.online !== false;
           link.reload = false;
           const generation = shared.devGen;
           refresh().then(() => {
