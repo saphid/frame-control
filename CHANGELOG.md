@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- **Phone notifications**: the card clears as soon as you switch headsets. It
+  used to keep showing the old headset's phones for a while, and **Unpair** and
+  **Turn off** could then act on the new headset. Also, an alert that was still
+  waiting no longer appears after the phone has dismissed it or disconnected.
+  Tested with simulated phones, not a real Android phone.
+
+- **Media player** has a **Playback details** panel to help explain stutter. It
+  shows the video's size and rate, the decoder, frames that were dropped or
+  refused, and how long the player waited. Keep one reading to compare it with
+  another copy of the same movie, such as one on a network mount. It only
+  measures, so it doesn't fix stutter. Tested on a Linux PC with a stand-in for
+  the headset display. Not tried on a Frame.
+  [What each reading means](docs/vr-video.md#compare-movie-playback).
+
+- **Check Pixel VR Player** in the media player helps when that app closes as
+  soon as it starts. It shows which video libraries are missing, and points to
+  the publisher's update guide only when an update would help. It doesn't start
+  the player or change anything. The check was tried on a real Frame with copies
+  of the player's files, but starting and playing were not.
+
+- **Check controls** on a game's details page shows the Steam Input settings the
+  Frame is using for that game, then guides you through a test and shows how to
+  undo it. It never changes a controller profile. Tested with a simulated Steam.
+  Not tried with a real gamepad, keyboard or VR controllers.
+
+- **Compare VR views** in VR tools measures the game, the SteamVR dashboard and
+  the desktop separately, so you can see whether only the menus are slow. Each
+  sample lasts about a fifth of a second. Tested with simulated timing, not on a
+  Frame.
+
+- **Travel mode**: the card clears as soon as you switch headsets, and its button
+  then does nothing until it has read the new one.
+
 - **Finding the Frame** follows the same rules in the desktop, iPhone and Android
   apps, and no longer depends on `frame.local`. If the address you typed or last
   used doesn't answer, the app looks for the Frame's own announcement, the last
@@ -42,9 +75,10 @@
 
 None of these has been tried on a real Frame yet.
 
-- **Phone notifications**: Turn on works on a Frame that has never had KDE
-  Connect. It used to fail every time with "KDE Connect isn't on the Frame yet"
-  unless you had already used Frame Control's keyboard or trackpad.
+- **Phone notifications**: Turn on works from the desktop app on a Frame that has
+  never had KDE Connect. It used to fail with "KDE Connect isn't on the Frame
+  yet" unless the Frame already had it, for example because you had used Frame
+  Control's keyboard or trackpad. The phone apps weren't affected.
 
 - **Desktop & return to VR** in Tools → Backup & recovery shows the running
   session and the next login separately, and explains how to get back to VR.
