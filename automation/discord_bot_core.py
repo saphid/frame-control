@@ -419,6 +419,7 @@ DEFAULT_LIMITS = {
     'chat': [('user', 8, 600), ('global', 90, 3600)],
     'slow': [('user', 1, 600)],             # one "slow down" per member, then silence
     'owner-chat': [('global', 40, 3600)],
+    'order': [('global', 12, 3600)],        # each one starts an agent
     'report': [('user', 3, 3600), ('global', 30, 3600)],
     'handoff': [('global', 10, 3600)],
     'improve': [('global', 10, 86400)],
@@ -540,6 +541,10 @@ class Store:
             if len(n) >= 4 and (not n.isascii() or any(w not in vocab and w not in STOP for w in words)):
                 keep.append((n,))
         self.db.executemany('INSERT OR IGNORE INTO names VALUES (?)', keep)
+
+    def guard_names(self, names, vocab):
+        with self.lock, self.db:
+            self._add_names(names, vocab)
 
     def add_report(self, kind, title, text, reporter_id, filed_by_id, names=(), vocab=frozenset()):
         if kind not in ('bug', 'idea', 'question'):

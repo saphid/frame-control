@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frame Control Discord bot: answers mentions, /ask, /report, release posts, owner-only PM requests.
+"""Frame Control Discord bot: answers mentions, /ask, /report, release posts, owner-only orders.
 
 Runs on lxso2 as frame-discord-bot.service. The token is read into memory from 1Password via
 op-agent on lxso1 at start and never written anywhere. The Message Content
@@ -10,7 +10,9 @@ import argparse
 import asyncio
 import json
 import logging
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import discord
@@ -18,6 +20,7 @@ from discord import app_commands
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import discord_bot_core as core  # noqa: E402
+import discord_orders as orders  # noqa: E402
 import intake_triage  # noqa: E402
 
 log = logging.getLogger('frame-discord-bot')
@@ -44,6 +47,12 @@ DEFAULTS = {
     'model_key_file': '~/.config/cliproxyapi/local/client-key',
     'daily_model_cap': 300,
     'pm_thread': '',                  # empty: read from intake triage's config
+    # The owner's orders: one T3 thread each. Without a project they go to the PM thread instead.
+    't3_project': '',
+    't3_group': None,                 # {'id': ..., 'name': ...}: the PM's group in the T3 sidebar
+    't3_provider': 'claudeAgent',
+    't3_model': 'claude-opus-5-6',    # always named: the project default may need the owner's explicit request
+    't3_effort': 'high',
 }
 
 
@@ -63,6 +72,8 @@ def load_config(path=CONFIG_FILE, *, offline=False):
 
 NO_MENTIONS = discord.AllowedMentions.none()
 OWNER_ONLY = 'Only the bot owner can use this.'
+SEEN, FINISHED = '\N{EYES}', '\N{WHITE HEAVY CHECK MARK}'
+SPOKEN = (discord.MessageType.default, discord.MessageType.reply)
 
 
 class StartupRefused(RuntimeError):
@@ -79,8 +90,9 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.guild_obj = discord.Object(id=int(cfg['guild_id']))
         self.store = core.Store(cfg['state_dir'])
+        self.orders = orders.Orders(self.store)
         self.limits = core.RateLimiter(core.DEFAULT_LIMITS)
-        self.answerer, self.talk, self.vocab, self.tasks = None, None, frozenset(), set()
+        self.answerer, self.talk, self.judge, self.vocab, self.tasks = None, None, None, frozenset(), set()
         self.owner_verified = False   # set only by verify_identity(); privileged paths fail closed until then
         self.issues, self.issues_at = [], 0.0
         register(self)
@@ -96,6 +108,7 @@ class Bot(discord.Client):
             return judge(*a, **k)
         self.answerer = core.Answerer(core.Index(chunks), capped)
         self.talk = core.Conversation(self.answerer.index, capped)
+        self.judge = capped
         self.vocab = frozenset(self.answerer.index.idf)
         log.info('knowledge loaded: %d passages', len(chunks))
 
@@ -128,9 +141,10 @@ class Bot(discord.Client):
         self.tree.copy_global_to(guild=self.guild_obj)
         synced = await self.tree.sync(guild=self.guild_obj)
         log.info('synced %d commands to the guild', len(synced))
-        task = asyncio.create_task(self.release_loop())
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        for loop in (self.release_loop(), self.order_loop()):
+            task = asyncio.create_task(loop)
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
 
     async def on_ready(self):
         log.info('connected as %s to %d guild(s)', self.user, len(self.guilds))
@@ -170,15 +184,19 @@ class Bot(discord.Client):
 
     # ---- conversation
     async def on_message(self, message):
-        """Someone mentioned the bot or replied to it. Everything else is ignored."""
+        """Someone mentioned the bot or replied to it, or the owner is talking in an order's thread.
+        Everything else is ignored."""
         if (message.author.bot or message.webhook_id or message.guild is None
                 or message.guild.id != self.cfg['guild_id'] or self.talk is None or self.user is None
-                or message.type not in (discord.MessageType.default, discord.MessageType.reply)
-                or not (self.user.id in [u.id for u in message.mentions] or core.typed_name(message.content))):
+                or message.type not in SPOKEN):
             return
         # The same exact-id check as every owner command.
         owner = core.owner_allowed(self.cfg, message.guild.id, message.author.id, self.application_id,
                                    self.owner_verified)
+        order = self.orders.at(message.channel.id) if owner and isinstance(message.channel, discord.Thread) else None
+        if not (self.user.id in [u.id for u in message.mentions] or core.typed_name(message.content)
+                or (order and self.for_order(message, order))):
+            return
         if not owner and not self.listed(message.channel):
             return
         wait = self.limits.check('owner-chat' if owner else 'chat', message.author.id)
@@ -186,9 +204,12 @@ class Bot(discord.Client):
             if not self.limits.check('slow', message.author.id):
                 await self.say(message, f'Slow down a little: try again in {wait} s.')
             return
+        await self.react(message, SEEN)
         try:
             async with message.channel.typing():
-                await self.converse(message, owner)
+                finished = await self.converse(message, owner, order)
+            if finished:
+                await self.react(message, FINISHED)
         except Exception as e:  # noqa: BLE001 - one bad message never stops the bot
             log.warning('reply failed: %s', type(e).__name__)
             try:
@@ -196,8 +217,51 @@ class Bot(discord.Client):
             except discord.HTTPException:
                 pass
 
-    async def say(self, message, text, **kw):
-        await message.reply(text[:2000], mention_author=False, allowed_mentions=NO_MENTIONS, suppress_embeds=True, **kw)
+    def for_order(self, message, order):
+        """In a thread the bot opened for an order, the owner needn't mention it: while the order is
+        open, anything but a reply to someone else is for the bot. Afterwards, only a reply to the bot."""
+        if not order['own_place']:
+            return False
+        asked = getattr(message.reference, 'resolved', None)
+        if isinstance(asked, discord.Message):
+            return asked.author.id == self.user.id
+        return order['state'] in orders.OPEN and message.reference is None
+
+    async def react(self, message, emoji):
+        try:
+            await message.add_reaction(emoji)
+        except discord.HTTPException as e:
+            log.warning('reaction failed: %s', type(e).__name__)
+
+    async def place(self, message, title):
+        """The Discord thread to answer in: the one the message is in, or a new one on the message.
+        None if there can't be one; then the answer is a plain reply."""
+        if isinstance(message.channel, discord.Thread):
+            return message.channel
+        if isinstance(message.channel, discord.TextChannel):
+            try:
+                return await message.create_thread(name=(title or 'Frame Control')[:100], auto_archive_duration=1440)
+            except discord.HTTPException as e:
+                log.warning('no thread: %s', type(e).__name__)
+        return None
+
+    async def say(self, message, text, place=None, **kw):
+        kw = {'allowed_mentions': NO_MENTIONS, 'suppress_embeds': True, **kw}
+        if place is None or place is message.channel:
+            await message.reply(text[:2000], mention_author=False, **kw)
+        else:
+            await place.send(text[:2000], **kw)
+
+    async def starter(self, channel):
+        """The message a thread was opened on, or None."""
+        if not isinstance(channel, discord.Thread):
+            return None
+        if channel.starter_message is not None:
+            return channel.starter_message
+        try:
+            return await channel.parent.fetch_message(channel.id) if channel.parent else None
+        except discord.HTTPException:
+            return None
 
     async def replied_to(self, message):
         """The message this one replies to, or None."""
@@ -211,38 +275,200 @@ class Bot(discord.Client):
         except discord.HTTPException:
             return None
 
-    async def converse(self, message, owner):
+    async def converse(self, message, owner, order=None):
+        """Answer one message. True when that finished it; an order is finished later, by its agent."""
         text = core.strip_self(message.content, self.user.id)
-        usable = [a for a in message.attachments
-                  if a.content_type in core.IMAGE_TYPES and a.size <= core.IMAGE_MAX_BYTES]
-        images = [core.data_url(a.content_type, await a.read()) for a in usable[:core.IMAGE_MAX_COUNT]]
+        if order and (text or message.attachments):
+            return await self.follow_up(message, order, text)
+        images = [core.data_url(kind, data) for kind, data in await self.pictures([message], core.IMAGE_MAX_COUNT)]
         parent = await self.replied_to(message)
         if not text and not images:
             if parent is not None and parent.author.id != self.user.id:
-                return await self.say(message, "I only answer what's written to me. Mention me with the question and "
-                                               'I will look it up.')
-            if message.attachments:
-                return await self.say(message, 'I can only read PNG, JPEG, WebP or GIF images up to 5 MB. '
-                                               'Tell me in words what is going on?')
-            return await self.say(message, 'Hi! Mention me with a question about Frame Control, attach a screenshot '
-                                           'if it helps, or use `/report` to send a bug or an idea.')
+                hint = "I only answer what's written to me. Mention me with the question and I will look it up."
+            elif message.attachments:
+                hint = ('I can only read PNG, JPEG, WebP or GIF images up to 5 MB. Tell me in words what is going on?')
+            else:
+                hint = ('Hi! Mention me with a question about Frame Control, attach a screenshot if it helps, or use '
+                        '`/report` to send a bug or an idea.')
+            await self.say(message, hint, await self.place(message, 'Frame Control'))
+            return True
         earlier = []
         if parent is not None and parent.author.id == self.user.id:
             before = await self.replied_to(parent)
             if before is not None:
                 earlier.append(core.strip_self(before.content, self.user.id))
             earlier.append(parent.content)
+        elif (first := await self.starter(message.channel)) is not None and (
+                f'<@{self.user.id}>' in first.content or core.typed_name(first.content)):
+            # A thread that began with a question to the bot is one conversation: no reply needed to follow it.
+            earlier = [core.strip_self(m.content, self.user.id) for m in reversed(await self.before(message, 3))]
         out = await asyncio.to_thread(self.talk.reply, text, earlier, images)
         if owner and out['kind'] in ('request', 'idea'):
-            return await self.owner_request(message, parent, text, out['title'])
+            return await self.new_order(message, text, out['title'])
         buttons = {'view': ReportView(self)} if out['kind'] in ('problem', 'idea', 'request', 'unknown') else {}
-        await self.say(message, out['text'], **buttons)
+        await self.say(message, out['text'], await self.place(message, out['title'] or text), **buttons)
         log.info('replied kind=%s images=%d', out['kind'], len(images))
+        return True
 
-    async def owner_request(self, message, parent, text, title):
-        """The owner's own words go to the PM thread. That is all the bot does with them."""
+    # ---- the owner's orders
+    async def before(self, message, limit):
+        """Messages people wrote before this one, newest first. In a thread, that ends with the
+        message it was opened on."""
+        try:
+            found = [m async for m in message.channel.history(limit=limit, before=message) if m.type in SPOKEN]
+        except discord.HTTPException:
+            return []
+        if len(found) < limit:
+            first = await self.starter(message.channel)
+            if first is not None and first.id != message.id:
+                found.append(first)
+        return found
+
+    async def pictures(self, messages, limit):
+        """[(content type, bytes)] of the usable images on these messages."""
+        found = []
+        for a in [a for m in messages for a in m.attachments]:
+            if len(found) < limit and a.content_type in core.IMAGE_TYPES and a.size <= core.IMAGE_MAX_BYTES:
+                try:
+                    found.append((a.content_type, await a.read()))
+                except discord.HTTPException:
+                    log.warning('image not readable')
+        return found
+
+    async def background(self, message, later=()):
+        """What was going on when the owner wrote this: the reply chain, the messages before it and
+        the images, with people as Member 1, 2, … Their names go to the privacy guard only."""
+        chain, at = [], message
+        while len(chain) < orders.CHAIN_MAX and (at := await self.replied_to(at)) is not None:
+            chain.append(at)
+        recent = await self.before(message, orders.HISTORY)
+        everyone = [message, *chain, *recent, *later]
+        names = {getattr(m.author, a, None) for m in everyone if m.author.id not in (self.user.id, message.author.id)
+                 for a in ('name', 'global_name', 'display_name', 'nick')}
+        await asyncio.to_thread(self.store.guard_names, names, self.vocab)
+        label = orders.Labels(self.cfg['owner_user_id'], self.user.id)
+
+        def lines(messages):
+            return [orders.line(label(m.author.id), m.created_at.strftime('%d %b %H:%M'), m.content, len(m.attachments))
+                    for m in messages]
+        return {'chain': lines(chain), 'recent': lines([*reversed(recent), *later]),
+                'images': await self.pictures(everyone, orders.SAVED_IMAGES)}
+
+    def save_images(self, rid, images, tag=''):
+        folder = self.store.dir / 'orders' / rid
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        paths = []
+        for n, (kind, data) in enumerate(images, 1):
+            path = folder / f'{tag}{n}{orders.SUFFIX[kind]}'
+            path.write_bytes(data)
+            path.chmod(0o600)
+            paths.append(str(path))
+        return paths
+
+    async def new_order(self, message, text, title):
+        """The owner told the bot to get something done: say what it understood, then start the work."""
+        if not self.cfg['t3_project']:
+            return await self.pass_to_pm(message, text, title)
+        wait = self.limits.check('order', 'owner')
+        if wait:
+            await self.say(message, f'That is a lot of orders for one hour. Try again in {wait} s.')
+            return False
+        about = await self.background(message)
+        brief = await self.brief(text, about, title)
+        place = await self.place(message, brief['title'])
+        rid = core.owner_request_id(brief['title'])
+        await asyncio.to_thread(self.store.log_owner_request, 'order', brief['title'], True, rid)
+        self.orders.add(rid, brief['title'], text, message.channel.id, message.id, (place or message.channel).id,
+                        'starting' if brief['clear'] else 'asking', own_place=place not in (None, message.channel))
+        if not brief['clear']:
+            await self.say(message, brief['question'], place)
+            log.info('order %s: asked what is meant', rid)
+            return False
+        return await self.start_order(message, self.orders.get(rid), brief, about, place)
+
+    async def brief(self, text, about, title=''):
+        return await asyncio.to_thread(orders.understand, self.judge, text, about['chain'], about['recent'],
+                                       [core.data_url(k, d) for k, d in about['images']], title or text[:80])
+
+    async def start_order(self, message, order, brief, about, place):
+        rid = order['id']
+        await self.say(message, '\n'.join(filter(None, (
+            f"On it: **{brief['title']}**", brief['understood'],
+            "If that's not it, tell me here."))), place)
+        try:
+            related = await asyncio.to_thread(core.search_issues, f"{brief['title']} {brief['understood']}")
+        except Exception as e:  # noqa: BLE001 - the agent searches again anyway
+            log.warning('issue search failed: %s', type(e).__name__)
+            related = []
+        ch = message.channel
+        room = f'#{ch.parent.name}, thread "{ch.name}"' if isinstance(ch, discord.Thread) and ch.parent else f'#{ch.name}'
+        task = orders.order_message(
+            rid, order['words'], brief['understood'], f'Discord server "{message.guild.name}", {room}', message.jump_url,
+            about['chain'], about['recent'], self.save_images(rid, about['images']), related, self.cfg['t3_group'])
+        try:
+            thread = await asyncio.to_thread(
+                intake_triage.start_thread, self.cfg['t3_project'], f"Discord · {brief['title']}", task, f'discord/{rid}',
+                self.cfg['t3_provider'], self.cfg['t3_model'], self.cfg['t3_effort'])
+        except subprocess.TimeoutExpired:
+            log.warning('order %s: start not confirmed', rid)   # check_turns gives up on it later
+            return False
+        except Exception as e:  # noqa: BLE001
+            log.warning('order %s did not start: %s', rid, type(e).__name__)
+            self.orders.set(rid, state='failed')
+            await self.say(message, "I couldn't start the work, so nothing is happening yet. Please ask me again in a "
+                                    'few minutes.', place)
+            return False
+        self.orders.set(rid, t3_thread=thread)
+        if self.orders.get(rid)['state'] == 'starting':
+            self.orders.begin_turn(rid)
+        log.info('order %s started', rid)
+        return False
+
+    async def follow_up(self, message, order, text):
+        """More from the owner in an order's thread: the answer to a question, a change, or a new round."""
+        rid = order['id']
+        if order['state'] == 'asking':
+            words = f"{order['words']}\n{text}".strip()
+            first = await self.fetch(order['channel_id'], order['message_id'])
+            later = [m for m in reversed(await self.before(message, orders.HISTORY)) if first and m.id != first.id]
+            about = await self.background(first or message, [*later, message] if first else ())
+            brief = await self.brief(words, about, order['title'])
+            if brief['cancelled']:
+                self.orders.set(rid, state='idle')
+                await self.say(message, 'OK, dropped.')
+                return True
+            # One question is enough. The agent can ask again if it really can't tell.
+            self.orders.set(rid, words=words, title=brief['title'], state='starting', turn_at=time.time())
+            self.orders.add_followup(rid, message.channel.id, message.id)
+            return await self.start_order(message, self.orders.get(rid), brief, about, message.channel)
+        for _ in range(30):   # a correction can arrive while the thread is still being made
+            if order['state'] != 'starting' or order['t3_thread']:
+                break
+            await asyncio.sleep(2)
+            order = self.orders.get(rid)
+        if not order['t3_thread']:
+            if order['state'] == 'starting':
+                await self.say(message, "The work hasn't started yet. Please send that again in a few minutes.")
+                return False
+            return await self.new_order(message, text, '')
+        about = await self.background(message)
+        images = self.save_images(rid, about['images'], f'{message.id}-')
+        try:
+            await asyncio.to_thread(intake_triage.t3_thread, ['send', order['t3_thread'], '-'],
+                                    orders.followup_message(rid, text, about['recent'], images))
+        except Exception as e:  # noqa: BLE001
+            log.warning('order %s follow-up failed: %s', rid, type(e).__name__)
+            await self.say(message, "I couldn't pass that on. Please send it again in a few minutes.")
+            return False
+        self.orders.begin_turn(rid, (message.channel.id, message.id))
+        log.info('order %s: follow-up sent', rid)
+        return False
+
+    async def pass_to_pm(self, message, text, title):
+        """Without a T3 project: the owner's words go to the PM thread, and that is all."""
         title = title or text[:80]
         rid = core.owner_request_id(title)
+        parent = await self.replied_to(message)
         about = parent if parent is not None and parent.author.id not in (self.user.id, message.author.id) else None
         if message.attachments:
             text += f'\n[{len(message.attachments)} attachment(s) on the Discord message]'
@@ -251,8 +477,123 @@ class Bot(discord.Client):
                                                           about.content if about else ''))
         await asyncio.to_thread(self.store.log_owner_request, 'chat', title, sent, rid)
         await self.say(message, f'Passed to the project manager ({rid}).' if sent else
-                       f"I couldn't reach the project manager ({rid}), so nothing was sent. Please try again later.")
+                       f"I couldn't reach the project manager ({rid}), so nothing was sent. Please try again later.",
+                       await self.place(message, title))
         log.info('owner request %s sent=%s', rid, sent)
+        return False
+
+    async def fetch(self, channel_id, message_id=None):
+        """A channel, or a message in it. None if it is gone; other trouble is raised, to retry later."""
+        try:
+            ch = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            return ch if message_id is None else await ch.fetch_message(message_id)
+        except (discord.NotFound, discord.Forbidden):
+            return None
+
+    async def tick(self, *places):
+        for channel_id, message_id in places:
+            try:
+                message = await self.fetch(channel_id, message_id)
+            except discord.HTTPException:
+                message = None
+            if message is not None:
+                await self.react(message, FINISHED)
+
+    async def finish(self, order):
+        if not order['ticked']:
+            await self.tick((order['channel_id'], order['message_id']))
+            self.orders.set(order['id'], ticked=1)
+
+    async def tell(self, order, text, **kw):
+        place = await self.fetch(order['place_id'])
+        if place is None:
+            log.warning('order %s: its Discord thread is gone', order['id'])
+        else:
+            await place.send(text[:2000], **{'allowed_mentions': NO_MENTIONS, 'suppress_embeds': True, **kw})
+
+    async def order_loop(self):
+        await self.wait_until_ready()
+        due = {self.post_updates: (5, 0.0), self.check_turns: (120, 0.0), self.follow_prs: (300, 0.0)}
+        while not self.is_closed():
+            for step, (every, at) in list(due.items()):
+                if self.loop.time() >= at:
+                    try:
+                        await step()
+                    except Exception as e:  # noqa: BLE001 - try again next round
+                        log.warning('%s failed: %s', step.__name__, type(e).__name__)
+                    due[step] = (every, self.loop.time() + every)
+            await asyncio.sleep(5)
+
+    async def post_updates(self):
+        """What the agents reported, in order. Marked after the send, so a failed send is tried again."""
+        for u in await asyncio.to_thread(self.orders.unposted):
+            order = self.orders.get(u['order_id'])
+            text, extra = u['message'], {}
+            if u['kind'] == 'pr':
+                text += f"\n[Pull request #{order['pr']}](<{core.REPO_URL}/pull/{order['pr']}>)"
+            elif u['kind'] == 'question':   # the only ping there is, and only to the owner
+                owner = self.cfg['owner_user_id']
+                text = f'<@{owner}> {text}\n-# Just answer here.'
+                extra['allowed_mentions'] = discord.AllowedMentions(everyone=False, roles=False,
+                                                                    users=[discord.Object(owner)])
+            await self.tell(order, text, nonce=f"u{u['id']}", **extra)
+            self.orders.mark_posted(u['id'])
+            log.info('order %s: posted %s', order['id'], u['kind'])
+            if u['kind'] in ('pr', 'done'):
+                await self.tick(*json.loads(order['followups']))
+                self.orders.set(order['id'], followups='[]')
+            if u['kind'] == 'done' and order['pr_state'] != 'open':
+                await self.finish(order)
+
+    async def check_turns(self):
+        """An agent that stopped without reporting, or is waiting in T3 for an answer nobody will
+        give, is told once. After that the owner hears about it."""
+        now = time.time()
+        for order in self.orders.not_started(now - 900):
+            self.orders.set(order['id'], state='failed')
+            await self.tell(order, "The work didn't start. Please ask me again.")
+        for order in self.orders.working():
+            if now - order['turn_at'] < 180:
+                continue
+            state = await asyncio.to_thread(intake_triage.thread_state, order['t3_thread'])
+            stuck = state.get('pendingRequestCount') or (state['status'] in orders.ENDED
+                                                         and not state.get('pendingBackgroundTasks'))
+            if not stuck or self.orders.get(order['id'])['turn_at'] != order['turn_at']:
+                continue
+            log.warning('order %s: no report, thread %s', order['id'], state['status'])
+            if order['nudged']:
+                self.orders.set(order['id'], state='failed')
+                await self.tell(order, 'This stopped without a result. Tell me here to carry on and I will.')
+            else:
+                await asyncio.to_thread(intake_triage.t3_thread, ['send', order['t3_thread'], '-'],
+                                        orders.nudge_message(order['id']))
+                self.orders.set(order['id'], nudged=1, turn_at=now)
+
+    async def follow_prs(self):
+        """Merged means finished: tick the owner's message. The release is one more line, later."""
+        waiting = self.orders.open_prs()
+        closed = await asyncio.to_thread(orders.closed_pulls) if waiting else {}
+        for order in waiting:
+            if order['pr'] not in closed:
+                continue
+            sha = closed[order['pr']]
+            if sha:
+                await self.tell(order, f"Pull request #{order['pr']} is merged."
+                                + (' It will be in the next app release.' if order['in_app'] else ''))
+                self.orders.set(order['id'], pr_state='merged', merge_sha=sha)
+                await self.finish(order)
+            else:
+                await self.tell(order, f"Pull request #{order['pr']} was closed without being merged.")
+                self.orders.set(order['id'], pr_state='closed')
+        waiting = self.orders.unreleased()
+        tag = await asyncio.to_thread(orders.latest_release) if waiting else None
+        for order in waiting:
+            if not tag or order['checked_tag'] == tag:
+                continue
+            if await asyncio.to_thread(orders.released_in, order['merge_sha'], tag):
+                await self.tell(order, f'Frame Control {tag[1:]} is out, with this in it.')
+                self.orders.set(order['id'], pr_state='released')
+            self.orders.set(order['id'], checked_tag=tag)
 
     async def open_issues(self):
         loop_now = self.loop.time()
@@ -354,7 +695,7 @@ class ReportView(discord.ui.View):
             return await self.bot.refuse_rate(inter, wait)
         # Only the person who wrote the message gets it prefilled.
         ref = inter.message.reference if inter.message else None
-        asked = (ref.cached_message or ref.resolved) if ref else None
+        asked = (ref.cached_message or ref.resolved) if ref else await self.bot.starter(inter.channel)
         mine = isinstance(asked, discord.Message) and asked.author.id == inter.user.id
         prefill = core.strip_self(asked.content, self.bot.user.id) if mine else ''
         await inter.response.send_modal(ReportModal(self.bot, kind, prefill=prefill))
@@ -526,7 +867,7 @@ def register(bot):
             f'Passages: {len(bot.answerer.index.docs)} · model calls today: {st["model_calls"]}/'
             f'{bot.cfg["daily_model_cap"]} · reports stored: {st["reports"]} · release posts: '
             f'{"on" if bot.cfg["post_releases"] else "off"} (last {st["last_release"] or "none"}) · '
-            f'channels: {", ".join(bot.cfg["channels"])}', ephemeral=True)
+            f'open orders: {bot.orders.active()} · channels: {", ".join(bot.cfg["channels"])}', ephemeral=True)
 
 
 def main(argv=None):

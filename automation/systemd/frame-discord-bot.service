@@ -17,8 +17,9 @@ PrivateTmp=true
 # Not strict: the maintainer handoff runs the T3 CLI, which writes under ~/.t3.
 ProtectSystem=full
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-MemoryMax=384M
-TasksMax=32
+# Room for the T3 CLI, which starts and checks the owner's orders.
+MemoryMax=1G
+TasksMax=128
 
 [Install]
 WantedBy=default.target

@@ -774,12 +774,33 @@ def t3_cli(home=Path.home() / '.t3'):
     return cli, home
 
 
-def notify_pm(thread, message, run=subprocess.run):
+def t3_thread(args, message=None, timeout=120, run=subprocess.run):
+    """`t3 thread …` on the active T3 version; its output."""
     cli, home = t3_cli()
-    p = run([str(cli), 'thread', 'send', thread, '-'], input=message, capture_output=True, text=True, timeout=120,
+    p = run([str(cli), 'thread', *args], input=message, capture_output=True, text=True, timeout=timeout,
             env={**os.environ, 'T3CODE_HOME': str(home)})
     if p.returncode:
-        raise RuntimeError(f't3 thread send exited {p.returncode}')
+        raise RuntimeError(f't3 thread {args[0]} exited {p.returncode}')
+    return p.stdout
+
+
+def notify_pm(thread, message, run=subprocess.run):
+    t3_thread(['send', thread, '-'], message, run=run)
+
+
+def start_thread(project, title, message, branch, provider, model, effort, run=subprocess.run):
+    """A new top-level thread in its own worktree from origin/main; its id. The model is always
+    named: the project's default may be one that needs the user's explicit request."""
+    if not (project and provider and model):
+        raise RuntimeError('project, provider and model are required')
+    out = t3_thread(['start', project, '-', '--title', title, '--worktree', 'origin/main', '--branch', branch,
+                     '--provider', provider, '--model', model, '--option', f'effort={effort}', '--json'],
+                    message, timeout=240, run=run)
+    return json.loads(out)['threadId']
+
+
+def thread_state(thread, run=subprocess.run):
+    return json.loads(t3_thread(['show', thread, '--messages', '1', '--json'], timeout=60, run=run))['thread']
 
 
 # ------------------------------------------------------------------ run

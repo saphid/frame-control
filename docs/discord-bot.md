@@ -1,8 +1,10 @@
 # Discord bot
 
-The Frame Control Discord server has a bot with its own account. Mention it (`@Frame Control`), type `@frame`, or reply to it and it answers. It answers questions from the public docs, reads screenshots, takes bug reports and ideas into intake triage, posts releases, and lets one verified owner hand a message or a bot improvement to the PM thread.
+The Frame Control Discord server has a bot with its own account. Mention it (`@Frame Control`), type `@frame`, or reply to it and it answers. It answers questions from the public docs, reads screenshots, takes bug reports and ideas into intake triage, posts releases, and lets one verified owner give it work, which runs in its own T3 thread.
 
-Code: `automation/discord_bot_core.py` (all logic, no Discord import), `automation/frame_discord_bot.py` (Discord glue), `automation/discord_bot_post.py` (posts an approved reply as the bot), `automation/systemd/frame-discord-bot.service`. Tests: `tests/test_discord_bot.py`, plus the `discord-bot` source tests in `tests/test_intake_triage.py`.
+It puts 👀 on a message it has picked up, answers in a Discord thread on that message, and adds ✅ when it's finished. For a question that is the answer. For an order it is the merged PR, or the result if there is no PR.
+
+Code: `automation/discord_bot_core.py` (all logic, no Discord import), `automation/discord_orders.py` (the owner's orders, and the command their agents report with), `automation/frame_discord_bot.py` (Discord glue), `automation/discord_bot_post.py` (posts an approved reply as the bot), `automation/systemd/frame-discord-bot.service`. Tests: `tests/test_discord_bot.py`, plus the `discord-bot` source tests in `tests/test_intake_triage.py`.
 
 ## Why a dedicated bot and not Hermes
 
@@ -16,8 +18,8 @@ The code lives in this repo, not a new one, because it reuses `cases.pii_problem
 
 | Command | Who | What happens |
 |---|---|---|
-| `@Frame Control` or a reply to the bot | anyone, allowed channels | Answers in a reply to the message. Questions are answered from the same corpus and with the same citation check as `/ask`. Greetings and thanks get one or two sentences. For a problem, an idea or a request for work, it gives what the docs say and adds buttons that open the `/report` form, prefilled for the person who wrote the message. Up to two PNG, JPEG, WebP or GIF images (5 MB each) are described by the model first, and the answer is written from that description. |
-| `@Frame Control` or a reply to the bot | owner, any channel the bot can see | The same answers, plus one thing: when the owner asks for work or suggests an idea, the owner's words go to the PM thread and the bot replies with the reference. If the owner is replying to a member's message, its link goes along. The PM message asks for an issue and review first and authorises no deploy, restart or Frame change. |
+| `@Frame Control` or a reply to the bot | anyone, allowed channels | Answers in a thread on the message, or in the thread it was asked in. Questions are answered from the same corpus and with the same citation check as `/ask`. Greetings and thanks get one or two sentences. For a problem, an idea or a request for work, it gives what the docs say and adds buttons that open the `/report` form, prefilled for the person who wrote the message. Up to two PNG, JPEG, WebP or GIF images (5 MB each) are described by the model first, and the answer is written from that description. |
+| `@Frame Control` or a reply to the bot | owner, any channel the bot can see | The same answers. When the owner asks for work or suggests an idea, it becomes an order: see [Orders](#orders). |
 | `/ask question` | anyone, allowed channels | Finds the closest passages (BM25 over README, public `docs/*.md`, the support matrix and a compat-db summary) and asks the model to answer **only** from them. The public reply quotes the question, gives the answer and lists numbered source links. With no match, no model is called. If the model is down, over the daily cap or can't answer from the passages, the bot replies with links to the closest docs. |
 | `/report kind` | anyone, allowed channels | Opens a form (title, details). The report goes into the bot's private outbox, and the member gets a private reply with a reference and up to 3 open GitHub issues that look similar. Intake triage picks it up as the `discord-bot` source. |
 | **Report as bug** (message menu) | owner | Files someone else's message the same way. The form is prefilled and the owner edits it first. |
@@ -26,6 +28,24 @@ The code lives in this repo, not a new one, because it reuses `cases.pii_problem
 | `/framebot-status` | owner | Passage count, model calls today against the cap, stored reports, release posting state. |
 | release posts | optional | Every 10 minutes the bot checks the public Frame Control releases feed. It posts new stable releases to the configured `#releases` announcement channel. The first check records a baseline and sends nothing. |
 
+## Orders
+
+Each order the owner gives runs by itself in a new T3 thread. The owner can open it, but never has to.
+
+1. **Understand.** The bot reads the order, the messages it replies to (up to 5), the 15 messages before it and up to 4 images. A model with no tools says what "it" means. If it could be quite different things, the bot asks one question first. Otherwise it answers "On it", with what it understood, and starts.
+2. **Start.** `t3 thread start` makes a thread titled "Discord · …" in the project `t3_project`, in its own worktree from `origin/main`. The model is always named, because a project's default model may be one that needs the owner's explicit request. The thread's first step is to join the PM's group (`t3_group`).
+3. **Work.** The agent looks for the same work already under way, files or finds an issue, and opens one PR. It never merges, deploys, releases, restarts a service or changes the Frame. The PR shepherd and the PM take the PR from there, under the usual rules.
+4. **Report.** The agent reports with `discord_orders.py report`, and the bot posts it. The command refuses text with a T3 link, a machine name, a local path, a secret, an outside link, a member's name or anything else `cases.pii_problems` blocks. The agent sees the reason and rewrites it. T3 is never mentioned in Discord.
+5. **Follow.** The bot checks open PRs every 5 minutes with a public read. It says when the PR is merged and adds ✅. For a change to the app, it says which release has it.
+
+In the order's Discord thread the owner just talks. While the order is open, every message from the owner goes to its agent, except replies to other people. After that, mention or reply to the bot to carry on in the same T3 thread. If the agent needs a decision, the bot posts the question and pings the owner. That is the only ping it ever sends. A message to a busy agent is read when its current turn ends, so "stop" doesn't interrupt it.
+
+If an agent stops without reporting, or waits in T3 for an answer, the bot tells it once to decide or report. If it stops again, the bot says so in Discord. An order that fails keeps 👀 and gets no ✅.
+
+The agent has the access any T3 thread has. The bot marks everything except the owner's words as untrusted background, and calls people Member 1, 2 and so on. The limits in step 3 are instructions to the agent, not a sandbox.
+
+Without `t3_project`, orders go to the PM thread as one message, as before.
+
 ## The owner, and nobody else
 
 Only one identity is privileged: the exact Discord user `owner_user_id`, acting in the guild `guild_id`, through the application `application_id`. All three are required in the config, and the bot refuses to start without them. Nothing else counts: not the server owner, **Manage Server** or Administrator, roles, display names or DMs. A `maintainer_ids` list in the config stops the bot from starting, so nobody can believe it grants access.
@@ -33,19 +53,19 @@ Only one identity is privileged: the exact Discord user `owner_user_id`, acting 
 - **At startup, before any command sync**, the bot checks that its token belongs to `application_id` and that it can see `guild_id`. If either check fails, it stops (exit 2) and syncs nothing. It then looks the owner up as a member of the guild. If that fails, the bot still runs, but every privileged path stays closed until a restart verifies the owner.
 - **Each use is checked in code** (`discord_bot_core.owner_allowed`). The command has to come from that guild, that application and that user, and the owner has to have been verified at startup. Anything else fails, including any error while checking. The check runs when the command is invoked and **again when its form is submitted**.
 - **Discord hides the commands** from everyone except administrators (`default_member_permissions` 0, no permission granted). They are guild-only. That is cosmetic: the code check above is what enforces access.
-- **Nothing privileged acts on its own.** The owner's paths only send a message to the PM thread, or file a report into the same outbox as everyone else's. The PM workflow decides what happens next, under its usual review rules.
+- **Only an order starts work.** The owner's other paths send a message to the PM thread, or file a report into the same outbox as everyone else's. An order starts an agent, but its PR goes through the usual review and merge rules.
 
 ## Safety
 
 - **Channels.** Mentions from members, `/ask` and `/report` work only in the listed channels and their threads. A thread is checked by its parent channel, because any member can name a thread.
-- **It reads only to notice its name.** The bot uses `guilds`, `guild_messages` and the privileged Message Content intent. Without that intent Discord blanks the text of `@frame hi` typed by hand, because only a mention picked from its list counts. `on_message` drops every message that doesn't mention the bot, reply to it with the ping on, or contain its typed name (`@frame`, `@framecontrol`, `@frame bot`). Dropped text is not logged, stored or sent to the model. Bots, webhooks and `@everyone` are ignored too. The intent has to be on for the application (Developer Portal, Bot, **Message Content Intent**); if it's off, the bot can't connect.
-- **A model never decides who is privileged.** The model labels a message (question, problem, request and so on) without being told who wrote it. Code then checks the exact owner id before anything goes to the PM. A member who asks for work, or claims to be the owner, gets the report buttons.
+- **It reads only to notice its name.** The bot uses `guilds`, `guild_messages` and the privileged Message Content intent. Without that intent Discord blanks the text of `@frame hi` typed by hand, because only a mention picked from its list counts. `on_message` drops every message that doesn't mention the bot, reply to it with the ping on, or contain its typed name (`@frame`, `@framecontrol`, `@frame bot`), except the owner's messages in an order's thread. Dropped text is not logged or stored. The one time it reads messages not addressed to it is as background: the last 3 in a thread that began with a question to the bot, and the 15 before an owner's order. Bots, webhooks and `@everyone` are ignored too. The intent has to be on for the application (Developer Portal, Bot, **Message Content Intent**); if it's off, the bot can't connect.
+- **A model never decides who is privileged.** The model labels a message (question, problem, request and so on) without being told who wrote it. Code then checks the exact owner id before any work starts. A member who asks for work, or claims to be the owner, gets the report buttons.
 - **The model has no tools.** The question goes in as JSON data and the instructions call it untrusted. The answer has to cite the passages it was given. Code drops answers without valid citations, strips links, bare domains, invites and mentions (`@everyone`, user, role and channel mentions) and caps the length. Every post uses `AllowedMentions.none()`, so even a missed mention pings nobody. Links come only from the corpus.
-- **No GitHub, Frame or fleet access.** The bot holds no GitHub token. It reads public issues and releases unauthenticated. It never calls `frame_mcp`, SSH to the headset, or a shell. It runs two subprocesses, both with fixed arguments: the `op-agent` token read at startup and `t3 thread send` (input on stdin) for the owner's handoff and improvement requests. A test checks that nothing else is reachable.
+- **No GitHub, Frame or fleet access.** The bot holds no GitHub token. It reads public issues and releases unauthenticated. It never calls `frame_mcp`, SSH to the headset, or a shell. Its subprocesses have fixed arguments: the `op-agent` token read at startup, and `t3 thread start`, `send` and `show` (input on stdin) for the owner's orders, handoffs and improvement requests. A test checks that nothing else is reachable.
 - **Reports reach GitHub only through triage.** Triage dedupes and judges each report. Its privacy guard blocks emails, handles, ids, links and copied private text, and it also blocks the reporter's Discord names, which the bot records for that purpose. The issue cap and the PM approval rules apply unchanged. One in-scope idea is enough to search for an existing issue or open a new enhancement. Reporters are stored as a salted hash, never as a Discord id. Names made only of ordinary words (docs vocabulary, or shorter than 4 characters) aren't recorded for the guard. Otherwise a member named "crash" could hold back every crash issue.
 - **No self-modification from public reports.** Intake treats public reports as data. It can flag an existing issue for the PM to review. Neither the Discord monitor nor the bot can give a report the `agent:fix` label. Any fix to the bot is a change under `automation/`. That is a risky route for the PR shepherd (`ROUTE_RISKY` in `frame_pipeline.py`): it gets AI review and lands only with Alex's explicit yes, never by auto-merge. Restarting the service runs the installed code without fetching a different revision.
-- **Rate limits.** Mentions: 8 per member per 10 minutes, 90 per hour overall, 40 per hour for the owner; past that, one "slow down" per 10 minutes, then silence. `/ask`: 4 per member per 10 minutes, 60 per hour overall. `/report`: 3 per member per hour, 30 per hour overall. Handoff: 10 per hour. `/framebot-improve`: 10 per day. On top of that, `daily_model_cap` (300) limits model calls per UTC day.
-- **Private state.** `~/.local/state/frame-discord-bot/` is 0700 and `bot.sqlite3` is 0600. It holds reports, names for the guard, posted releases, daily model-call counts and a log of owner requests (kind, title, sent or not).
+- **Rate limits.** Mentions: 8 per member per 10 minutes, 90 per hour overall, 40 per hour for the owner, of which 12 can be new orders; past that, one "slow down" per 10 minutes, then silence. `/ask`: 4 per member per 10 minutes, 60 per hour overall. `/report`: 3 per member per hour, 30 per hour overall. Handoff: 10 per hour. `/framebot-improve`: 10 per day. On top of that, `daily_model_cap` (300) limits model calls per UTC day.
+- **Private state.** `~/.local/state/frame-discord-bot/` is 0700 and `bot.sqlite3` is 0600. It holds reports, names for the guard, posted releases, daily model-call counts, a log of owner requests (kind, title, sent or not), and orders with their updates. Images sent along with an order are in `orders/`.
 - **Public corpus only.** Pipeline docs (intake, bug intake, PR shepherd, releasing, `docs/ops/`, `docs/evidence/`) are left out. From the compat-db, only package, label, result counts, the latest result and date, and a guard-checked short note are used. Reporter and source fields are never used.
 
 ## Model and cost
@@ -87,6 +107,9 @@ Install reviewed updates from `main` explicitly and restart the service. Its dai
 | `releases_channel_id` | required when enabled | exact Discord ID of the guild's `#releases` announcement channel |
 | `model`, `effort`, `daily_model_cap` | `claude-sonnet-5-5`, `low`, `300` | answering model and its daily ceiling |
 | `pm_thread` | triage's | PM thread for owner handoffs and improvement requests; read from `~/.config/frame-control-cases/config.json` when empty |
+| `t3_project` | (empty) | T3 project id for the owner's orders; empty sends them to the PM thread |
+| `t3_group` | (none) | `{"id": …, "name": …}` of the T3 group the order threads join |
+| `t3_provider`, `t3_model`, `t3_effort` | `claudeAgent`, `claude-opus-5-6`, `high` | what runs an order |
 | `maintainer_ids` | not allowed | if set, the bot refuses to start |
 
 ## Going live
