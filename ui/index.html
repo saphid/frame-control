@@ -2473,9 +2473,14 @@ async function importAndroidFiles(files, dev, probe = false) {
   const dlg = $("androidImportDlg");
   let token = null, running = false;
   const controller = new AbortController();
-  const finished = new Promise(resolve => dlg.addEventListener("close", () => { controller.abort(); resolve(); }, {once:true}));
+  const finished = new Promise(resolve => dlg.addEventListener("close", () => {
+    controller.abort();
+    $("androidImportGo").disabled = true;
+    $("androidImportGo").onclick = null;
+    for (const id of ["androidImportName", "androidImportFiles", "androidImportNote", "androidImportWarnings", "androidImportState"]) $(id).textContent = "";
+    resolve();
+  }, {once:true}));
   $("androidImportName").textContent = "Reading your backup…";
-  for (const id of ["androidImportFiles", "androidImportNote", "androidImportWarnings", "androidImportState"]) $(id).textContent = "";
   $("androidImportGo").hidden = false;
   $("androidImportGo").disabled = true;
   $("androidImportGo").textContent = "Import game";
@@ -2537,11 +2542,13 @@ async function importAndroidFiles(files, dev, probe = false) {
         const started = await api("/api/android/backup", {action:"install", token, display:$("apkDisplay").value}, dev);
         token = null;  // the job owns the uploaded files now
         return started;
-      } catch (e) { $("androidImportState").textContent = e.message; throw e; }
+      } catch (e) { if (dlg.open) $("androidImportState").textContent = e.message; throw e; }
     }, j => {
+      if (!dlg.open) return;
       $("androidImportState").textContent = j.error || j.message || j.stage || "Importing…";
       if (j.percent != null) $("androidImportProgress").value = j.percent;
     });
+    if (!dlg.open) return true;
     $("androidImportState").textContent = result?.message || $("androidImportState").textContent || "Setup did not finish. Import the backup again to retry.";
     if (result?.warnings?.length) $("androidImportWarnings").textContent = result.warnings.join(" ");
   } catch (e) {
