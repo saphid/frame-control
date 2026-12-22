@@ -165,6 +165,7 @@ from server_ssh import (  # noqa: E402
     ensure_master,
     error_body,
     fetch_file,
+    fixed_to_headset,
     install_queue,
     job_status,
     open_setup,
@@ -677,10 +678,10 @@ def shot_local_path(shot_id, device_id=None):
     return SHOTS_DIR / f"headset-{headset}" / m[1] / m[2] / m[3]
 
 
-def list_shots():
+def list_shots(target=None):
     shots = []
-    device_id = agent_target()["id"]
-    for line in ssh(LIST_SHOTS, timeout=20).splitlines():
+    device_id, fixed = target or (agent_target()["id"], {})
+    for line in ssh(LIST_SHOTS, timeout=20, **fixed).splitlines():
         rel, _, rest = line.partition("\t")
         parts = rel.split("/")  # account/760/remote/appid/screenshots/file
         size, _, mtime = rest.partition("\t")
@@ -705,7 +706,7 @@ def list_shots():
     return {"shots": shots, "folder": str(SHOTS_DIR)}
 
 
-def shot_image(query):
+def shot_image(query, fixed=None):
     q = parse_qs(query)
     shot_id = (q.get("id") or [""])[0]
     full = shot_path(shot_id)
@@ -716,7 +717,7 @@ def shot_image(query):
     else:
         remote = f"cat {full}"
     ctype = "image/png" if shot_id.endswith(".png") else "image/jpeg"
-    return ssh(remote, timeout=30, text=False), ctype
+    return ssh(remote, timeout=30, text=False, **(fixed or {})), ctype
 
 
 def save_shots(body):
@@ -957,12 +958,11 @@ def _clips_frame(args, timeout):
     return steam_frame(*args, timeout=timeout, script="frame_clips.py")
 
 
-def list_clips():
+def list_clips(meant=None):
     _clips_here()
     try:
-        device = agent_target()["id"]
-        with working(device):
-            return frame_clips.list_clips(_clips_frame, device_id=device)
+        with reading(meant), working():
+            return frame_clips.list_clips(_clips_frame, device_id=agent_target()["id"])
     except frame_clips.ClipError as e:
         raise Failure(str(e), e.status)
 
@@ -3382,7 +3382,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/licenses":
                 self.send_json({"notices": licenses()})
             elif path == "/api/panels":
-                self.send_json(panels())
+                self.send_json(panels(fixed_to_headset(self.headers.get("X-Frame-Device"))[1]))
             elif path in ("/api/touch", "/api/input"):
                 agent = _touch  # both controls use gamescope; KDE Connect starts only for Unicode
                 if parse_qs(url.query).get("start") == ["1"]:
@@ -3456,27 +3456,31 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/webinstall/job":
                 self.send_json(webinstall_job(url.query))
             elif path == "/api/shots":
-                self.send_json(list_shots())
+                self.send_json(list_shots(fixed_to_headset(self.headers.get("X-Frame-Device"))))
             elif path == "/api/shots/image":
-                self.send_bytes(*shot_image(url.query))
+                fixed = fixed_to_headset(self.headers.get("X-Frame-Device"))[1]
+                self.send_bytes(*shot_image(url.query, fixed))
             elif path == "/api/record":
                 if not HEADSET_RUNTIME:
                     _clips_here()
                 self.send_json((headset_recorder if HEADSET_RUNTIME else recorder).status())
             elif path == "/api/clips":
-                self.send_json(list_clips())
+                self.send_json(list_clips(self.headers.get("X-Frame-Device")))
             elif path == "/api/autosync":
                 _clips_here()
                 self.send_json(autosync.state())
             elif path == "/api/stream":
-                self.stream_video(url.query)
-            elif path == "/api/screenshot" and parse_qs(url.query).get("view") == ["panel"]:
-                self.send_bytes(panel_capture(url.query), "image/png", headers=[("X-Capture-Source", "panel")])
-            elif path == "/api/screenshot" and parse_qs(url.query).get("view") == ["headset"]:
-                self.send_bytes(headset_view(), "image/png", headers=[("X-Capture-Source", "steamvr")])
+                self.stream_video(url.query, self.headers.get("X-Frame-Device"))
             elif path == "/api/screenshot":
-                self.send_bytes(ssh(SCREENSHOT, timeout=20, text=False), "image/png",
-                                headers=[("X-Capture-Source", "gamescope")])
+                view, meant = parse_qs(url.query).get("view"), self.headers.get("X-Frame-Device")
+                if view == ["headset"]:
+                    with working(meant):  # several steps on the headset, which count as work anyway
+                        data, source = headset_view(), "steamvr"
+                elif view == ["panel"]:
+                    data, source = panel_capture(url.query, fixed_to_headset(meant)[1]), "panel"
+                else:
+                    data, source = ssh(SCREENSHOT, timeout=20, text=False, **fixed_to_headset(meant)[1]), "gamescope"
+                self.send_bytes(data, "image/png", headers=[("X-Capture-Source", source)])
             else:
                 self.send_json({"error": "not found"}, 404)
         except ClientGone:
@@ -3595,16 +3599,18 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # the page went away
 
-    def stream_video(self, query):
-        """Raw H.264 of the headset view until the page disconnects (see stream_command)."""
+    def stream_video(self, query, meant=None):
+        """Raw H.264 of the headset view until the page disconnects (see stream_command). `meant`:
+        the headset the page is showing. The stream stays on that one, and neither starting nor
+        watching it holds up a switch (fixed_to_headset)."""
         global _stream_proc
         remote = stream_command(query)
-        ensure_master()
+        _, fixed = fixed_to_headset(meant)
         # stderr goes to a file: nothing reads it while streaming, and a full
         # pipe would stall ffmpeg. It's only read if the stream fails to start.
         errors = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen([*SSH, FRAME, remote], stdin=subprocess.PIPE,
+            proc = subprocess.Popen([*fixed["route"], remote], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=errors)
         except BaseException:
             errors.close()

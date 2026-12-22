@@ -1079,14 +1079,15 @@ class Link:
                 self.alias, self.opts = device["alias"], self.first_route(device)
                 self.apply(self.alias, self.opts)
                 self.routed = self.route_key(device)
-        with self.cond:
-            self.state.update(phase="connecting", reason=why, device=self.public_device(device), route_generation=gen,
-                              via=None, error=None, retry_at=None, attempt=self.state["attempt"] + 1, started=now(),
-                              finished=None, probes=[],
-                              stages=[{"id": i, "label": label, "state": "pending", "detail": "",
-                                       "started": None, "ended": None} for i, label in STAGES])
-            self.version += 1
-            self.cond.notify_all()
+            # Under the same lock as the route: a request is checked against the headset that is named here.
+            with self.cond:
+                self.state.update(phase="connecting", reason=why, device=self.public_device(device), route_generation=gen,
+                                  via=None, error=None, retry_at=None, attempt=self.state["attempt"] + 1, started=now(),
+                                  finished=None, probes=[],
+                                  stages=[{"id": i, "label": label, "state": "pending", "detail": "",
+                                           "started": None, "ended": None} for i, label in STAGES])
+                self.version += 1
+                self.cond.notify_all()
         ok = False
         try:
             self.attempt_device = device  # its names, for scrubbing this attempt's log lines

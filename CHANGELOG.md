@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Live view and screenshots** only show the headset the page is on. If another
+  window had just switched headsets, a picture could come from the other one. Now
+  it's refused, except in the moment just after a reload, before the page has
+  connected. Live isn't covered while it shares the picture of a running OBS
+  stream. Tested with simulated headsets.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your
