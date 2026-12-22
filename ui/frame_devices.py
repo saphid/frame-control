@@ -347,6 +347,24 @@ def _edit_config(path, change):
         raise OSError(f"{path} kept changing while Frame Control tried to update it")
 
 
+def let_ssh_read(path=None):
+    """ssh refuses a config that others can write to. Take away that right, and change nothing else: a file that ssh
+    accepts stays as it is, a read-only one too."""
+    path = Path(path or ssh_config())
+    try:
+        if frame_host.WINDOWS:
+            if path != Path.home() / ".ssh" / "config" or not path.exists():
+                return  # ssh only checks its own default config, and only without -F
+            r = frame_host.run_ssh(["ssh", "-G", "localhost"], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", stdin=subprocess.DEVNULL, timeout=10)
+            if r.returncode and frame_host.BAD_PERMISSIONS in (r.stderr or ""):
+                repair_permissions(path)
+        elif path.stat().st_mode & 0o022:
+            path.chmod(path.stat().st_mode & 0o7755)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def repair_permissions(path=None):
     """Give ~/.ssh/config make_private's ACL by swapping in a byte-for-byte copy: for a
     file Windows' OpenSSH refuses ("Bad owner or permissions"). -> True only if the copy
@@ -431,11 +449,34 @@ def remove_block(alias, path=None):
     return _edit_config(Path(path or ssh_config()), change)
 
 
+def reads_by_itself(config):
+    """Whether it's the config file that ssh takes without -F: the one in the account's home folder, whatever $HOME says."""
+    if frame_host.WINDOWS:
+        home = Path.home()
+    else:
+        import pwd
+        try:
+            home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except KeyError:
+            home = None
+    return bool(home) and Path(config) == home / ".ssh" / "config"
+
+
+def ask_ssh(config, *args):
+    """What ssh answers with this config file. With -F it leaves out the computer's own, /etc/ssh/ssh_config, so that's only
+    for a file it wouldn't read by itself, or one it refuses, say because others can write to it."""
+    for option in ([], ["-F", str(config)]) if reads_by_itself(config) else (["-F", str(config)],):
+        r = frame_host.run_ssh(["ssh", *option, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=10)
+        if r.returncode == 0:
+            break
+    return r
+
+
 def effective_port(alias, config):
-    """The port ssh uses for ALIAS with this config file (`ssh -F FILE -G ALIAS`), else 22."""
+    """The port ssh uses for ALIAS with this config file, else 22."""
     try:
-        out = frame_host.run_ssh(["ssh", "-F", str(config), "-G", alias], capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=10).stdout
+        out = ask_ssh(config, "-G", alias).stdout
     except (OSError, subprocess.TimeoutExpired):
         return 22
     m = re.search(r"^port (\d+)$", out, re.M)
@@ -543,14 +584,19 @@ def key_entry(line, name):
     return (f[1], f[2], fp) if fp else None
 
 
-def pinned_keys(device_id):
-    """[(type, fingerprint)] of the keys saved for a headset (plain entries only)."""
+def pinned_entries(device_id):
+    """[(type, blob, fingerprint)] of the keys saved for a headset (plain entries only)."""
     try:
         lines = known_hosts(device_id).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return []
     name = host_key_alias(device_id)
-    return [(e[0], e[2]) for e in (key_entry(line, name) for line in lines) if e]
+    return [e for e in (key_entry(line, name) for line in lines) if e]
+
+
+def pinned_keys(device_id):
+    """[(type, fingerprint)] of the keys saved for a headset."""
+    return [(kind, fp) for kind, _, fp in pinned_entries(device_id)]
 
 
 def pin_key(device_id, key_type, blob):

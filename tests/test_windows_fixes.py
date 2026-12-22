@@ -89,6 +89,28 @@ class ConfigWrites(unittest.TestCase):
             self.assertTrue(fd.repair_permissions(self.config))
         self.assertEqual(self.config.read_bytes(), data)
 
+    def test_setup_repairs_the_config_that_windows_ssh_refuses(self):
+        """ssh checks only its own default config, and only if it isn't given one with -F."""
+        default = self.ssh / ".ssh" / "config"
+        default.parent.mkdir()
+
+        def ssh(args, **_):
+            refused = "-F" not in args
+            return mock.Mock(returncode=255 if refused else 0, stderr=REFUSED if refused else "")
+        REFUSED = "Bad owner or permissions on C:\\Users\\bob/.ssh/config\r\n"
+        with mock.patch.object(frame_host, "WINDOWS", True), mock.patch.object(Path, "home", return_value=self.ssh), \
+                mock.patch.object(frame_host, "run_ssh", side_effect=ssh) as run_ssh, mock.patch.object(fd, "repair_permissions") as repair:
+            fd.let_ssh_read(default)  # there's none yet
+            repair.assert_not_called()
+            for path in (default, self.config):
+                path.write_text("Host a\n", encoding="utf-8")
+                fd.let_ssh_read(path)
+            repair.assert_called_once_with(default)
+            run_ssh.side_effect = None
+            run_ssh.return_value = mock.Mock(returncode=0, stderr="")
+            fd.let_ssh_read(default)
+            repair.assert_called_once_with(default)
+
     def test_repair_fails_without_the_acl_and_leaves_the_file(self):
         self.config.write_bytes(b"Host a\n")
         before = self.config.stat().st_ino

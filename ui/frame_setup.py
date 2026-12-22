@@ -502,6 +502,18 @@ def discover_headsets(extra_hosts=(), port=22, devkit_port=DEVKIT_PORT, timeout=
     }
 
 
+def terminal_address(text):
+    """An address for setup in a terminal, checked: HOST, HOST:PORT or [IPV6]:PORT. A port that's given stays, also 22."""
+    try:
+        host, port = frame_connect.split_port(text)
+    except (AttributeError, ValueError) as e:
+        raise frame_devices.DeviceError(f"{text!r} isn't an address: {e}") from None
+    host = frame_devices.check_host(host)
+    if text in (host, f"[{host}]"):
+        return host
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _ensure_one_key(path, kind, comment):
     """Create an SSH keypair if absent, or derive its .pub if only the private key exists."""
     pub_path = path.with_suffix(".pub")
@@ -588,7 +600,7 @@ def config_block_lines(alias, host, port=22, user=DEFAULT_USER):
         frame_devices.begin_mark(alias),
         f"Host {alias}",
         f"  HostName {frame_devices.ssh_host(host)}",
-        *([f"  Port {port}"] if port != 22 else []),
+        f"  Port {port}",  # also 22: without it, a Port further down in the file would apply
         f"  User {user}",
         f"  IdentityFile ~/.ssh/{ED25519_KEY_NAME}",
         f"  IdentityFile ~/.ssh/{DEVKIT_KEY_NAME}",
