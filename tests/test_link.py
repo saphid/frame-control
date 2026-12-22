@@ -328,6 +328,48 @@ class Connecting(unittest.TestCase):
         self.assertGreater(s["retry_at"], time.time())
         self.assertEqual([st["state"] for st in s["stages"]][:2], ["done", "failed"])
 
+    def test_web_install_needs_setup_only_for_an_unconfigured_alias(self):
+        import server
+        self.link.explain = server.unreachable
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "Unknown host")), \
+                mock.patch.object(server, "LINK", self.link), mock.patch.dict(server._web_plans, {"test": {}}):
+            for host, expected in [("frame", ("not_set_up", "setup")), ("frame.tail.ts.net", ("unreachable", "wake"))]:
+                with self.subTest(host=host), mock.patch.object(fl, "ssh_g", return_value=(host, 22, "tester", False)):
+                    self.link.connect(["start"])
+                    self.assertEqual(self.link.snapshot()["probes"][0]["state"], "unresolved")
+                    with self.assertRaises(server.Failure) as caught:
+                        server.webinstall_start({"id": "test"})
+                    self.assertEqual(caught.exception.status, 409)
+                    frame = caught.exception.extra["frame"]
+                    self.assertEqual((frame["state"], frame["action"]), expected)
+                    self.assertIn("test", server._web_plans)
+
+    def test_disabled_tailscale_explains_only_a_failed_saved_route(self):
+        d = self.reg.add_device("frame-t", port=self.port, hosts=[])
+        self.reg.add_address(d["id"], "remote.invalid", kind="tailscale")
+        with mock.patch.dict(NET, tailscale={"installed": True, "up": False, "state": "Stopped"}):
+            self.link.connect(["start"])
+            error = self.link.snapshot()["error"]
+            self.assertIn("Tailscale is off", error["message"])
+            self.assertNotIn("auth", error)
+            import server
+            with mock.patch.object(server, "LINK", self.link):
+                self.assertEqual(server._webinstall_frame_status()["state"], "unreachable")
+            self.reg.add_address(d["id"], "127.0.0.1", kind="lan")
+            self.hosts({"127.0.0.1": "ok"})
+            self.link.connect(["retry"])
+            self.assertEqual(self.link.snapshot()["phase"], "connected")
+            self.assertIsNone(self.link.snapshot()["error"])
+
+    def test_no_default_route_is_distinct_from_authentication(self):
+        self.device("nothing.invalid")
+        with mock.patch.dict(NET, gateway=None, local_ip=None):
+            self.link.connect(["start"])
+            self.assertIn("default IPv4 route", self.link.snapshot()["error"]["message"])
+            with mock.patch.dict(NET, networking_disabled=True):
+                self.link.connect(["retry"])
+                self.assertIn("networking is disabled", self.link.snapshot()["error"]["message"])
+
     def test_refused_key_stops_at_login(self):
         self.device("localhost")
         self.hosts({"localhost": "denied"})
