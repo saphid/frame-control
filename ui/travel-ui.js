@@ -43,6 +43,7 @@
     const status = $('travelStatus'), button = $('travelToggle');
     if (!status || !button) return null;
     let seq = 0, timer = null, next = 'on', changing = false;
+    let shown;  // the headset the card and its button are about
 
     function render(s) {
       const d = describe(s);
@@ -59,7 +60,7 @@
       const mine = ++seq, device = win.connDevice;
       try {
         const s = await api('/api/travel', { action: 'status' });
-        if (mine === seq && device === win.connDevice) render(s);
+        if (mine === seq && device === win.connDevice) { shown = device; render(s); }
       } catch (e) {
         if (mine === seq) render({ error: e.message });
       }
@@ -74,12 +75,14 @@
 
     button.addEventListener('click', async () => {
       if (next === 'status') { render(null); await refresh(); return; }
-      const action = next, device = win.connDevice;
+      // The button acts on the headset it describes, or not at all.
+      if (shown !== win.connDevice) { reset(); return; }
+      const action = next, device = shown;
       changing = true;
       ++seq;  // discard any status read that started before the click
       const label = action === 'on' ? 'Turn on travel mode' : 'Turn off travel mode';
       const s = await act(label, async () => {
-        const r = await api('/api/travel', { action });
+        const r = await api('/api/travel', { action }, device);
         if (r.error || r.live !== (action === 'on')) {
           throw new Error(r.error || 'SteamVR did not confirm the change.');
         }
@@ -90,11 +93,18 @@
       else { render(null); await refresh(); }
     });
 
+    // The headset changed: forget the old one's answer now, not at the next poll.
+    function reset() {
+      ++seq;
+      render(null);
+      if (visible()) refresh();
+    }
+
     function show() { if (visible()) { refresh(); schedule(); } else schedule(); }
     win.addEventListener('hashchange', show);
     doc.addEventListener('visibilitychange', show);
     show();
-    return { refresh, render };
+    return { refresh, render, reset };
   }
 
   return { describe, attach };

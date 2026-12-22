@@ -4613,7 +4613,7 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
 });
 </script>
 <script src="/travel-ui.js"></script>
-<script>window.FrameTravelUI?.attach({$, api, act});</script>
+<script>window.frameTravel = window.FrameTravelUI?.attach({$, api, act});</script>
 <script src="/audio-routes.js"></script>
 <script src="/vr-compare.js"></script>
 <script>window.frameVrComparison = FrameVrCompare({$, api, connection: () => HOST.mobile ? {local: true} : connUI.link.s});</script>

@@ -258,6 +258,7 @@
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
       shared.online = null;
+      win.frameTravel?.reset();
       if (refreshing) finishRefresh();
       resetComfort();
       desktopBattery.invalidate();
