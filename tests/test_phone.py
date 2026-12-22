@@ -6,6 +6,7 @@ MONITOR_FIXTURE is real dbus-monitor output from it with a simulated phone.
 Run: python3 -m unittest discover -s tests -p test_phone.py
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
 import re
@@ -754,6 +755,22 @@ class Server(unittest.TestCase):
                     self.server.phone(body)
                 self.assertEqual(caught.exception.status, 400)
         ssh.assert_not_called()
+
+    def test_post_refuses_phone_actions_for_previous_headset(self):
+        link = SimpleNamespace(active_device=lambda: {"id": "B"})
+        with mock.patch.object(self.server, "LINK", link), mock.patch.object(self.server, "run_helper") as helper:
+            for body in ({"action": "unpair", "device": PHONE}, {"action": "disable"}):
+                with self.subTest(action=body["action"]):
+                    data = json.dumps(body).encode()
+                    handler = self.server.Handler.__new__(self.server.Handler)
+                    handler.command, handler.path = "POST", "/api/phone"
+                    handler.headers = {"Host": "127.0.0.1", "X-Frame-UI": self.server.UI_KEY,
+                                       "Content-Length": str(len(data)), "X-Frame-Device": "A"}
+                    handler.rfile = io.BytesIO(data)
+                    handler.send_json, handler.send_error_json = mock.Mock(), mock.Mock()
+                    handler.do_POST()
+                    self.assertEqual(handler.send_error_json.call_args.args[1], 409)
+                    helper.assert_not_called()
 
     def test_status_is_a_retried_poll(self):
         self.assertIn(("/api/phone", "status"), self.server.POLLS)

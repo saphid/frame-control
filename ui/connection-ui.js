@@ -262,6 +262,7 @@
       resetComfort();
       desktopBattery.invalidate();
       win.frameControlCenter?.reset();
+      win.framePhoneCard?.reset();
     }
 
     function pairedDevice(id, generation) {

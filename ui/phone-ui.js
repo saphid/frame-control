@@ -58,20 +58,22 @@
   }
 
   function mount(deps) {
-    const { document, api, online, location } = deps;
+    const { document, api, online, location, getDevice } = deps;
     const setTimer = deps.setTimer || setTimeout;
     const clearTimer = deps.clearTimer || clearTimeout;
     const $ = id => document.getElementById(id);
-    let last = null, timer = null, busy = false, sequence = 0, pendingPrivacy = null;
+    let last = null, target = null, timer = null, busy = false, sequence = 0, pendingPrivacy = null;
 
     function showError(message) {
       $('phoneError').hidden = !message;
       $('phoneError').textContent = message || '';
     }
 
-    function show(s) {
+    function show(s, device) {
+      if (device !== getDevice()) return reset();
       if (!online()) return unavailable();
       last = s;
+      target = device;
       $('phoneToggle').disabled = $('phonePrivacy').disabled = false;
       $('phoneToggle').textContent = s.enabled ? 'Turn off' : 'Turn on';
       if (s.enabled) pendingPrivacy = null;
@@ -87,7 +89,7 @@
     }
 
     function unavailable(e) {
-      last = null;
+      last = target = null;
       $('phoneStatus').textContent = e && !e.offline ? 'Could not check phone status. Retrying…' : 'Waiting for the Frame…';
       $('phoneCounts').hidden = true;
       $('phoneRequests').innerHTML = $('phonePhones').innerHTML = '';
@@ -95,24 +97,35 @@
       showError(e && !e.offline && e.message);
     }
 
+    function reset() {
+      ++sequence;
+      busy = false;
+      pendingPrivacy = null;
+      $('phonePrivacy').value = '';
+      $('phoneToggle').textContent = 'Turn on';
+      $('phoneCounts').textContent = '';
+      unavailable();
+      // A pending poll for the previous headset may never finish.
+      if (open() && !timer) timer = setTimer(tick, POLL_MS);
+    }
+
     async function run(body) {
       if (busy || !last) return;
-      ++sequence;
+      if (target !== getDevice() || !online()) return reset();
+      const mine = ++sequence, device = target;
       busy = true;
-      const controls = [...document.querySelectorAll('#phone button, #phone select')];
-      const previous = controls.map(el => el.disabled);
-      controls.forEach(el => { el.disabled = true; });
+      for (const control of document.querySelectorAll('#phone button, #phone select')) control.disabled = true;
       let result, error;
       try {
-        result = await api('/api/phone', body);
+        result = await api('/api/phone', body, device);
       } catch (e) {
         error = e;
-      } finally {
-        busy = false;
-        controls.forEach((el, i) => { el.disabled = previous[i]; });
       }
+      if (mine !== sequence) return;
+      busy = false;
+      if (device !== getDevice()) return reset();
       if (error && (error.offline || error.stale)) return unavailable();
-      show(result || last);
+      show(result || last, device);
       if (error) showError(error.message);
     }
 
@@ -125,10 +138,10 @@
         ++sequence;
         unavailable();
       } else if (!busy) {
-        const mine = ++sequence;
+        const mine = ++sequence, device = getDevice();
         try {
-          const state = await api('/api/phone', { action: 'status' });
-          if (mine === sequence && open()) show(state);
+          const state = await api('/api/phone', { action: 'status' }, device);
+          if (mine === sequence && open()) show(state, device);
         } catch (e) {
           if (mine === sequence && open()) unavailable(e);
         }
@@ -158,7 +171,7 @@
         }
       });
     }
-    return { refresh, state: () => last };
+    return { refresh, reset, state: () => last };
   }
 
   return { mount, statusText, requestsHtml, phonesHtml, esc, POLL_MS };

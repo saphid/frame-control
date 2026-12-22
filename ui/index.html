@@ -4374,9 +4374,11 @@ api("/api/host").then(h => {
 </script>
 <script src="/phone-ui.js"></script>
 <script>
-const phoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
-window.addEventListener("hashchange", () => phoneCard.refresh());
-phoneCard.refresh();
+window.framePhoneCard = FramePhoneUI.mount({document, api, location,
+  getDevice: () => window.connDevice || null,
+  online: () => online === true && !!(window.connDevice || HOST.mobile || connUI.link.s?.local)});
+window.addEventListener("hashchange", () => window.framePhoneCard.refresh());
+window.framePhoneCard.refresh();
 </script>
 <script src="/nxnative.js"></script>
 <script>FrameNxNative.mount({document, api, mobile: () => !!HOST.mobile, onInstallApk: openInstallChooser, onInstalled: () => { loadAndroid(); loadTitles(); }});</script>

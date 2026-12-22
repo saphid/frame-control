@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const PhoneUI = require('../ui/phone-ui.js');
+const Connection = require('../ui/connection-ui.js');
 
 const ROOT = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(ROOT, 'ui/index.html'), 'utf8');
@@ -14,12 +15,14 @@ function fakePage() {
     addEventListener(kind, fn) { this.handlers[kind] = fn; } });
   for (const id of ['phoneToggle', 'phonePrivacy', 'phoneStatus', 'phoneCounts', 'phoneError', 'phoneRequests', 'phonePhones', 'phoneTest']) els[id] = el();
   const timers = [];
-  const calls = [];
-  const env = { hash: '#comfort', online: true, reply: { enabled: false, privacy: 'full', phones: [], pairingRequests: [] } };
+  const calls = [], targets = [];
+  const env = { hash: '#comfort', online: true, connDevice: 'A', reply: { enabled: false, privacy: 'full', phones: [], pairingRequests: [] } };
   const card = PhoneUI.mount({
-    document: { getElementById: id => els[id], querySelectorAll: () => [] },
-    api: async (url, body) => {
+    document: { getElementById: id => els[id], querySelectorAll: () => [els.phoneToggle, els.phoneTest, els.phonePrivacy] },
+    getDevice: () => env.connDevice,
+    api: async (url, body, device) => {
       calls.push([url, body]);
+      targets.push(device);
       if (env.reply instanceof Error) throw env.reply;
       return env.reply;
     },
@@ -28,17 +31,78 @@ function fakePage() {
     setTimer: (fn, ms) => { timers.push([fn, ms]); return timers.length; },
     clearTimer: () => {},
   });
-  return { els, timers, calls, env, card };
+  return { els, timers, calls, targets, env, card };
 }
 
 test('the card is on the tools page with its script', () => {
   assert.match(html, /<section class="panel" id="phone"/);
   assert.match(html, /<a href="#phone"><span>Phone notifications<\/span>/);
   assert.ok(html.indexOf('<script src="/phone-ui.js"></script>') < html.indexOf('FramePhoneUI.mount('));
-  const Connection = require('../ui/connection-ui.js');
   assert.equal(Connection.SECTION_PAGE.phone, 'tools');
   assert.equal(Connection.TOOL_TITLES.phone, 'Phone notifications');
 });
+
+const headsetA = { enabled: true, worker: true, daemon: true, name: 'KDE A', privacy: 'app',
+  pairingRequests: [{ id: 'new', name: 'Request A', key: '12345678' }],
+  phones: [{ id: 'p', name: 'Phone A', reachable: true }] };
+
+for (const closed of [false, true]) {
+  test(`switching headsets clears the ${closed ? 'closed' : 'open'} card and ignores late replies`, async () => {
+    const { els, env, card, targets, timers } = fakePage();
+    const connection = Connection.mount({ window: env, bind: false, api: async () => ({ devices: [] }) });
+    env.framePhoneCard = card;
+    const select = id => connection.onConnection({ phase: 'connecting', now: 1, device: { id, name: id } });
+    select('A');
+    env.hash = '#phone';
+    env.reply = headsetA;
+    await card.refresh();
+    assert.match(els.phonePhones.innerHTML, /Phone A/);
+    let resolve;
+    env.reply = new Promise(done => { resolve = done; });
+    const late = closed ? els.phoneTest.handlers.click() : card.refresh();
+    if (closed) {
+      env.hash = '#tools';
+      await card.refresh();
+    }
+    select('B');
+    assert.equal(card.state(), null);
+    assert.doesNotMatch(els.phoneStatus.textContent, /KDE A/);
+    assert.equal(els.phonePhones.innerHTML + els.phoneRequests.innerHTML, '');
+    assert.ok(els.phoneToggle.disabled && els.phoneTest.disabled && els.phonePrivacy.disabled);
+    assert.deepEqual(targets, ['A', 'A']);
+    env.reply = { enabled: false, privacy: 'full' };
+    env.hash = '#phone';
+    await (closed ? card.refresh() : timers.at(-1)[0]());
+    assert.deepEqual(targets, ['A', 'A', 'B']);
+    resolve(headsetA);
+    await late;
+    assert.equal(card.state().enabled, false);
+    assert.equal(els.phonePhones.innerHTML, '');
+    assert.equal(els.phoneToggle.disabled, false);
+    assert.equal(els.phoneTest.disabled, true);
+    assert.equal(els.phonePrivacy.value, 'full');
+    connection.destroy();
+  });
+}
+
+for (const action of ['unpair', 'disable']) {
+  test(`${action} cannot act on B while the card still shows A`, async () => {
+    const { els, env, card, targets, calls } = fakePage();
+    env.hash = '#phone';
+    env.reply = headsetA;
+    await card.refresh();
+    const click = () => action === 'disable' ? els.phoneToggle.handlers.click()
+      : els.phonePhones.handlers.click({ target: { closest: () => ({ dataset: { phoneAction: action, device: 'p' } }) } });
+    env.connDevice = 'B';
+    await click();
+    assert.equal(calls.length, 1);
+    env.connDevice = 'A';
+    await card.refresh();
+    await click();
+    assert.equal(calls.at(-1)[1].action, action);
+    assert.deepEqual(targets, ['A', 'A', 'A']);
+  });
+}
 
 test('everything a phone names is escaped', () => {
   const evil = '<img src=x onerror=alert(1)>"\'';
