@@ -161,6 +161,103 @@ test("2-step wizard discovers headset, polls waiting_for_pairing_mode, and compl
   assert.equal(document.getElementById("setupDoneBtn").textContent, "Done");
 });
 
+function preview(host) {
+  return { review: {
+    target: { host, alias: "frame", user: "steamos", port: 22 }, before: [],
+    after: ["begin", "Host frame", "  HostName " + host, "end"],
+    device: null, addresses: [], keys: { id_rsa_frame_devkit: "create", id_ed25519_frame: "reuse" },
+  } };
+}
+
+test("review requires a separate click, resets on edit and ignores a closed preview", async () => {
+  const { document } = makeDom();
+  const get = id => document.getElementById("setup" + id);
+  const calls = [];
+  let finish;
+  const ctrl = wizard.mount({ document, api: async (path, body) => {
+    calls.push(body);
+    return new Promise(resolve => { finish = resolve; });
+  } });
+  await ctrl.open({ host: "frame.local", autoDiscover: false });
+  const first = get("PairBtn").onclick();
+  finish(preview("frame.local"));
+  await first;
+  assert.match(get("Review").innerHTML, /Before.*After/s);
+  assert.match(get("Review").innerHTML, /frame.local.*Create key pair.*Reuse both/s);
+  assert.equal(get("PairBtn").textContent, "Pair with Headset");
+  get("Host").value = "192.0.2.50";
+  get("Host").oninput();
+  assert.equal(get("Review").hidden, true);
+  const delayed = get("PairBtn").onclick();
+  ctrl.close();
+  finish(preview("192.0.2.50"));
+  await delayed;
+  assert.deepEqual(calls.map(c => c.action), ["preview", "preview"]);
+  assert.equal(ctrl.state.review, null);
+});
+
+test("interrupted setup restores the target without contacting it and can be forgotten", async () => {
+  const { document } = makeDom();
+  const calls = [];
+  const get = id => document.getElementById("setup" + id);
+  const ctrl = wizard.mount({ document, api: async (path, body) => {
+    calls.push(body || path);
+    if (body?.action === "dismiss") return { ok: true, interrupted: null };
+    return { interrupted: { alias: "second", host: "frame.local", port: 2222, user: "deck", attempt_id: "one" } };
+  } });
+  await ctrl.checkFirstRun();
+  assert.deepEqual(calls, ["/api/setup/status"]);
+  assert.equal(get("Host").value, "frame.local");
+  assert.equal(get("Alias").value, "second");
+  assert.equal(get("Port").value, "2222");
+  assert.equal(get("User").value, "deck");
+  assert.match(get("RecoveryText").textContent, /already be approved/);
+  await get("Discard").onclick();
+  assert.deepEqual(calls[1], { action: "dismiss", attempt_id: "one" });
+  assert.equal(get("Recovery").hidden, true);
+  assert.equal(get("Host").value, "");
+});
+
+test("manual setup recovers after session dismissal, then forgets the refused retry", async () => {
+  const storage = makeStorage();
+  let interrupted = { alias: "frame", host: "192.0.2.40", port: 2222, user: "deck", attempt_id: "first" };
+  const dismissals = [];
+  const api = async (path, body) => {
+    if (path === "/api/setup/status") return { interrupted };
+    if (body.action === "preview") return preview(body.host);
+    if (body.action === "dismiss") {
+      dismissals.push(body.attempt_id);
+      if (dismissals.length === 1) return { ok: false, interrupted };
+      if (body.attempt_id === interrupted.attempt_id) interrupted = null;
+      return { ok: !interrupted, interrupted };
+    }
+    interrupted = { ...interrupted, attempt_id: "second" };
+    return { status: "refused", interrupted };
+  };
+  const first = wizard.mount({ ...makeDom(), storage, api });
+  await first.checkFirstRun();
+  first.close();
+  const { document } = makeDom();
+  const get = id => document.getElementById("setup" + id);
+  const next = wizard.mount({ document, storage, api });
+  await next.checkFirstRun();
+  assert.equal(get("WizardDlg").open, false);
+  await next.open({ alias: "frame", autoDiscover: false });
+  assert.equal(get("Host").value, "192.0.2.40");
+  assert.equal(get("User").value, "deck");
+  assert.equal(get("Recovery").hidden, false);
+  await get("PairBtn").onclick();
+  assert.equal((await get("PairBtn").onclick()).status, "refused");
+  assert.equal(next.state.pending.attempt_id, "second");
+  await get("Discard").onclick();
+  assert.equal(get("Recovery").hidden, false);
+  assert.equal(get("Host").value, "192.0.2.40");
+  await get("Discard").onclick();
+  assert.deepEqual(dismissals, ["second", "second"]);
+  assert.equal(interrupted, null);
+  assert.equal(get("Recovery").hidden, true);
+});
+
 test("paired but asleep: retry the connection without another registration, finish only after status", async () => {
   const { document } = makeDom();
   const get = id => document.getElementById(id);
@@ -168,9 +265,12 @@ test("paired but asleep: retry the connection without another registration, fini
   const calls = [];
   const ctrl = wizard.mount({ document, api: async (path, body) => {
     calls.push(body.action || path);
+    if (body.action === "preview") return preview(body.host);
+    if (!body.action) assert.deepEqual(body.review, preview(body.host).review);
     return { ok: true, device, route_generation: 1, ssh_verified: false };
   }});
   await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
+  await get("setupPairBtn").onclick();
   await get("setupPairBtn").onclick();
   assert.equal(get("setupStep2Badge").textContent, "2");
   assert.notEqual(get("setupPairStatus").className, "sw-status ok");
@@ -178,7 +278,7 @@ test("paired but asleep: retry the connection without another registration, fini
   assert.match(get("setupPairStatus").textContent, /wake/i);
   assert.equal(get("setupPairBtn").textContent, "Retry connection");
   await get("setupPairBtn").onclick();
-  assert.deepEqual(calls, ["/api/setup/pair-devkit", "retry"]);
+  assert.deepEqual(calls, ["preview", "/api/setup/pair-devkit", "retry"]);
   assert.equal(get("setupHost").value, "192.0.2.40");
   ctrl.connectionChanged({ phase: "connected", device: { id: "old" }, route_generation: 1 }, true);
   assert.notEqual(get("setupDoneBtn").textContent, "Done");
@@ -211,7 +311,7 @@ test("a key warning opens the existing review for that headset only, without los
   get("setupHost").oninput();
   ctrl.connectionChanged(failed);
   assert.equal(get("setupCheckKeyBtn").hidden, true);
-  assert.equal(get("setupPairBtn").textContent, "Pair with Headset");
+  assert.equal(get("setupPairBtn").textContent, "Review changes");
   assert.equal(get("setupPairStatus").hidden, true);
 });
 
@@ -621,7 +721,7 @@ test("stop ends the wait, not headset approval; reconcile late answers without r
   const get = id => document.getElementById(id);
   const paired = [];
   let finish;
-  const ctrl = wizard.mount({ document, api: () => new Promise(resolve => { finish = resolve; }), onPaired: res => paired.push(res) });
+  const ctrl = wizard.mount({ document, api: (path, body) => body.action === "preview" ? preview(body.host) : new Promise(resolve => { finish = resolve; }), onPaired: res => paired.push(res) });
   await ctrl.open({ host: "192.0.2.40", autoDiscover: false });
   assert.match(get("setupWizardDlg").innerHTML, /passwordless SSH access/i);
   assert.match(get("setupWizardDlg").innerHTML, /Remove.*does not revoke/i);
@@ -631,6 +731,7 @@ test("stop ends the wait, not headset approval; reconcile late answers without r
     [{ ok: false, status: "refused" }, /refused/i],
     [{ ok: false, status: "timeout" }, /could not confirm/i],
   ]) {
+    await get("setupPairBtn").onclick();
     const pending = get("setupPairBtn").onclick();
     assert.equal(get("setupHost").disabled, true);
     get("setupCancelPairBtn").onclick();
@@ -727,6 +828,7 @@ test("embedded host:port and [ipv6]:port send embeddedPort without colliding wit
   const { document } = makeDom();
   const calls = [];
   const api = async (endpoint, body) => {
+    if (endpoint === "/api/setup/status") return {};
     calls.push([endpoint, body]);
     if (endpoint === "/api/setup/discover") return { candidates: [] };
     return { ok: true, status: "paired", alias: body.alias, host: body.host, message: "Paired!" };

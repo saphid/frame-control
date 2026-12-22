@@ -2985,6 +2985,7 @@ def setup_status():
     status = frame_setup.setup_status(link=LINK, default_alias=FRAME)
     if PRIVATE:
         status["needs_setup"] = False
+        status.pop("interrupted", None)
     return status
 
 
@@ -3015,9 +3016,14 @@ def setup_pair_devkit(body):
     wait_mode = body.get("wait_for_pairing_mode") is True
     pairing_wait = body.get("pairing_wait", frame_setup.MAX_PAIRING_WAIT if wait_mode else 0)
     try:
+        if body.get("action") not in (None, "preview", "dismiss") or ("action" in body and "approval" in body):
+            raise Failure("Invalid setup action", 400)
+        if body.get("action") == "dismiss":
+            cleared = LINK.reg.clear_setup(body.get("attempt_id"))
+            return {"ok": cleared, "interrupted": LINK.reg.snapshot().get("setup_pending")}
         if "approval" in body:
             return frame_setup.activate_pairing(body["approval"], LINK, _work_lock, busy=lambda: _work[0])
-        return frame_setup.pair_devkit(
+        result = frame_setup.pair_devkit(
             host=body.get("host"),
             alias=body.get("alias"),
             port=body.get("port"),
@@ -3025,11 +3031,16 @@ def setup_pair_devkit(body):
             devkit_port=frame_setup.DEVKIT_PORT,
             wait_for_pairing_mode=wait_mode,
             defer_activation=body.get("defer_activation") is True,
+            preview=body.get("action") == "preview",
+            review=body.get("review"),
             pairing_wait=pairing_wait,
             link=LINK,
             busy=lambda: _work[0],
             work_lock=_work_lock,
         )
+        if body.get("review") and body.get("defer_activation") is True:
+            result["interrupted"] = LINK.reg.snapshot().get("setup_pending")
+        return result
     except frame_setup.SetupError as e:
         raise Failure(str(e), 400) from None
 
