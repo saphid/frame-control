@@ -205,6 +205,11 @@ def libraries():
     return out
 
 
+def prefix_dir(library, appid):
+    """The game's Proton prefix. People move compatdata to an SD card and leave a link, so this is where it really is."""
+    return (library / f"steamapps/compatdata/{appid}/pfx").resolve()
+
+
 def game(appid):
     """Where the game is installed and its Proton prefix, from its app manifest."""
     found = []
@@ -230,7 +235,7 @@ def game(appid):
         found.append({"appid": appid, "name": field("name") or str(appid), "dir": root,
                       "build": build if re.fullmatch(r"[1-9][0-9]{0,11}", build) else None,
                       "complete": flags.isdigit() and int(flags) & ~APP_RUNNING == 4,  # fully installed, nothing else
-                      "prefix": apps / f"compatdata/{appid}/pfx"})
+                      "prefix": prefix_dir(lib, appid)})
     if not found:
         raise Fail(f"app {appid} isn't installed on this Frame")
     if len(found) > 1:
@@ -641,9 +646,7 @@ def uninstall(appid):
         raise Fail(f"UEVR isn't installed for app {appid}")
     if game_pid(r["exe"]):
         raise Fail("the game is running; quit it first")
-    prefix = Path(r["prefix"]).resolve()  # older receipts name the library as Steam does, maybe through a link
-    if not prefix.match(f"steamapps/compatdata/{appid}/pfx"):
-        raise Fail(f"receipt names a prefix that isn't app {appid}'s")
+    prefix = Path(r["prefix"]).resolve()  # older receipts name it as Steam does, maybe through a link
     folders = (UEVR["dir"], PYTHON["dir"])
     base = managed_dir({"prefix": prefix})
     if (r.get("appid") != appid or r.get("mod") != "UEVR"
@@ -651,7 +654,8 @@ def uninstall(appid):
         raise Fail("receipt lists a path Frame Control didn't create")
     fresh = r.get("remove_if_empty") == [str(base)]
     # Steam may have moved the game since, with or without its prefix, so look in each library it has now.
-    prefixes = [lib.resolve() / f"steamapps/compatdata/{appid}/pfx" for lib in libraries()]
+    # Nothing is touched anywhere else, whatever the receipt says.
+    prefixes = list(dict.fromkeys(prefix_dir(lib, appid) for lib in libraries()))
     bases = [managed_dir({"prefix": p}) for p in prefixes]
     for base in bases:  # all of them, before anything is removed
         files = file_hashes(base)

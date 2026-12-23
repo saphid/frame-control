@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 from functools import partial
-from time import monotonic_ns
+from itertools import count
 
 import frame_devices
 import frame_host
@@ -19,6 +19,7 @@ LIMIT = 100
 _lock = threading.Lock()
 _unsaved = set()
 _latest_poll = {}
+_polls = count(1)  # which read began first. A clock can't say: on Windows it stands still for 16 ms at a time
 
 
 def _path(device):
@@ -98,7 +99,7 @@ def begin(device):
         with _lock:
             _unsaved.add(device)
         return partial(record, None)
-    return partial(record, device, started=monotonic_ns(), epoch=epoch)
+    return partial(record, device, started=next(_polls), epoch=epoch)
 
 
 def _stale(device, state, sample, counters, started):

@@ -212,7 +212,8 @@ class InstallUninstall(FakeLibrary):
         frame_mods.install(APPID)
         receipt, link = frame_mods.receipt_path(APPID), self.steam.parent / "link"
         link.symlink_to(self.steam)
-        receipt.write_text(receipt.read_text().replace(str(self.steam.resolve()), str(link)))
+        named = f"/steamapps/compatdata/{APPID}/pfx"
+        receipt.write_text(receipt.read_text().replace(str((self.steam / named[1:]).resolve()), str(link) + named))
         self.assertEqual(frame_mods.uninstall(APPID)["message"], "Removed UEVR.")
         self.assertFalse((self.managed() / "uevr-1.05").exists())
 
@@ -223,13 +224,13 @@ class InstallUninstall(FakeLibrary):
             with self.subTest(prefix_moves=prefix_moves, library_stays=library_stays):
                 frame_mods.install(APPID)
                 card = Path(tempfile.mkdtemp(dir=self.steam.parent)).resolve()  # where it was: only the receipt still says so
-                old = card / f"steamapps/compatdata/{APPID}/pfx/drive_c/frame-control"
-                shutil.copytree(self.managed(), old)
+                old, managed = card / f"steamapps/compatdata/{APPID}/pfx/drive_c/frame-control", self.managed().resolve()
+                shutil.copytree(managed, old)
                 shutil.rmtree(old if prefix_moves else self.managed())
                 receipt = frame_mods.receipt_path(APPID)
-                receipt.write_text(receipt.read_text().replace(str(self.steam.resolve()), str(card)))
+                receipt.write_text(receipt.read_text().replace(str(managed.parents[1]), str(old.parents[1])))
                 libraries.write_text(f'"path" "{card}"' if library_stays else "")
-                here = self.managed() if prefix_moves else old
+                here = managed if prefix_moves else old
                 if prefix_moves or library_stays:
                     mine = here / "uevr-1.05/mine.txt"
                     mine.write_text("keep")
@@ -298,9 +299,24 @@ class InstallUninstall(FakeLibrary):
         r = frame_mods.read_receipt(APPID)
         r["prefix"] = "/"
         frame_mods.receipt_path(APPID).write_text(json.dumps(r))
-        with self.assertRaisesRegex(frame_mods.Fail, "isn't app"):
+        with self.assertRaisesRegex(frame_mods.Fail, "didn't create"):
             frame_mods.uninstall(APPID)
         self.assertTrue((self.managed() / "uevr-1.05").is_dir())
+
+
+class InstallUninstallThroughLinks(InstallUninstall):
+    """The same with links on the way: the home folder's path has one, as on a Mac, and compatdata was moved to an SD card."""
+
+    def setUp(self):
+        real = tempfile.TemporaryDirectory()
+        self.addCleanup(real.cleanup)
+        link = Path(real.name) / "link"
+        link.symlink_to(real.name)
+        with mock.patch.object(tempfile, "tempdir", str(link)):
+            super().setUp()
+        compatdata = self.steam / "steamapps/compatdata"
+        compatdata.rename(link / "sdcard")
+        compatdata.symlink_to(link / "sdcard")
 
 
 class Downloads(FakeLibrary):
