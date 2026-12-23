@@ -204,8 +204,9 @@ class History(unittest.TestCase):
             self.assertEqual(history.history("other")["last"]["percent"], 43)
 
     def test_late_failure_and_previous_boot_reply_cannot_revert_new_boot(self):
-        fail, late = history.begin("a"), history.begin("a")
-        history.begin("a")(sample=dict(sample(77, boot="new"), uptime=1))
+        with patch.object(history, "monotonic_ns", lambda: 5, create=True):  # they may begin in the same step of the clock
+            fail, late, newest = history.begin("a"), history.begin("a"), history.begin("a")
+        newest(sample=dict(sample(77, boot="new"), uptime=1))
         late(sample=dict(sample(90, boot="old"), uptime=600))
         fail()
         data = history.history("a")
