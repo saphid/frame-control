@@ -59,6 +59,15 @@ class Storage(unittest.TestCase):
         self.assertEqual(result['libraries'][1]['recordedBytes'], 200)
         self.assertEqual(before, {p: p.read_bytes() for p in self.home.rglob('*') if p.is_file()})
 
+    def test_proton_runtimes_count_as_tools_and_proton_pulse_as_a_game(self):
+        self.app(1161040, 'Proton BattlEye Runtime', '80')
+        self.app(1826330, 'Proton EasyAntiCheat Runtime', '120')
+        self.app(381310, 'Proton Pulse', '500')
+        lib = self.inventory()['libraries'][0]
+        self.assertEqual((lib['gameBytes'], lib['toolBytes']), (500, 200))
+        self.assertEqual({a['appid']: a['kind'] for a in lib['apps']},
+                         {'1161040': 'tool', '1826330': 'tool', '381310': 'game'})
+
     def test_partial_and_corrupt_metadata_never_become_empty_success(self):
         self.write('libraryfolders.vdf', '"libraryfolders" {')
         self.app(1, 'Good', '12')

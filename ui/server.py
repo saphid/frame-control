@@ -69,13 +69,17 @@ import frame_macview  # noqa: E402
 import frame_pcview  # noqa: E402
 import frame_steam_pipewire  # noqa: E402
 import frame_media  # noqa: E402
+import frame_pixelvr  # noqa: E402
 import frame_panels  # noqa: E402
+import frame_panel_groups  # noqa: E402
 import frame_quest  # noqa: E402
 import frame_meta  # noqa: E402
 import frame_power  # noqa: E402
+import frame_charge_history  # noqa: E402
 import frame_report  # noqa: E402
 import frame_setup  # noqa: E402
 import frame_store  # noqa: E402
+import frame_game_reports  # noqa: E402
 import frame_telemetry  # noqa: E402
 import frame_update_health  # noqa: E402
 import frame_titles  # noqa: E402
@@ -89,6 +93,7 @@ import frame_utilities  # noqa: E402
 import frame_wireless_doctor  # noqa: E402
 import frame_wireless_traffic  # noqa: E402
 import frame_wired_doctor  # noqa: E402
+import frame_pc_library  # noqa: E402
 import frame_compat_db  # noqa: E402
 import frame_extensions  # noqa: E402
 import frame_decky  # noqa: E402
@@ -113,7 +118,6 @@ from server_ssh import (  # noqa: E402
     LOCAL,
     MUX,
     MUX_BASE,
-    NOT_HEADSET_WORK,
     PRIVATE,
     SSH,
     SSH_TAIL,
@@ -166,6 +170,7 @@ from server_ssh import (  # noqa: E402
     error_body,
     fetch_file,
     fixed_to_headset,
+    headset_work,
     install_queue,
     job_status,
     open_setup,
@@ -288,7 +293,7 @@ APPID = re.compile(r"^\d{1,10}$", re.ASCII)
 FLATPAK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+){2,}$", re.ASCII)
 MAX_UPLOAD = 8 * 1024**3
 MAX_JSON = 1024**2
-MAX_ARTWORK_JSON = 17 * 1024**2  # 12 MiB image as base64 + JSON envelope
+MAX_UPLOAD_JSON = 17 * 1024**2  # 12 MiB image or song ZIP as base64 + JSON envelope
 
 # gamescope writes the PNG asynchronously; wait until its size stops changing.
 SCREENSHOT = r"""
@@ -367,8 +372,32 @@ def _read_status(**options):
                                   timeout=20, **options))
 
 
-def _public_status(sample, device=None):
-    """What the page and MCP clients get. `device`: the headset that answered, if known (for problem reports)."""
+def _history_device():
+    if LOCAL:
+        return "local"  # This server and its data directory live on the Frame.
+    return LINK.active_device()["id"] if LINK else "alias-" + FRAME
+
+
+def charge_history(body, meant=None):
+    # working(meant) has validated this ID. Another server can still change
+    # the registry before we reach the history file.
+    device = meant if LINK and meant else _history_device()
+    if device == "none" or body.get("action") not in ("read", "clear"):
+        raise Failure("Select a headset and choose read or clear", 400)
+    try:
+        return frame_charge_history.history(device, clear=body["action"] == "clear")
+    except (OSError, ValueError, RecursionError):
+        raise Failure("Couldn’t access local charge history. Retry or clear this headset’s history.", 409)
+
+
+def _public_status(sample, device=None, record=None):
+    """What the page and MCP clients get. `device`: the headset that answered, if known (for problem reports).
+    `record`: what keeps its charge history, if it's certain whose reading this is."""
+    if "sleepCounters" in sample:
+        if record:
+            record(sample=sample)
+        else:
+            sample.pop("sleepCounters")
     osr = sample.get("os")
     if isinstance(osr, dict):
         # The headset's hash is for usage statistics only; the page and MCP clients don't get it.
@@ -380,13 +409,47 @@ def _public_status(sample, device=None):
 
 
 def status(_body):
+    """What the headset in use says. Its versions (for a problem report) and its charge history go to the headset that
+    answered. If the app switched while it was read, nobody knows which one that was, so neither is kept."""
+    link = LINK
+    device = _history_device()
+    record = frame_charge_history.begin(None if HEADSET_RUNTIME else device)  # the VR panel couldn't show or clear it
+    dispatched = None
+
     def route():
-        with LINK.route_lock:
-            return LINK.gen, LINK.routed_device and LINK.routed_device["id"]
-    asked = route() if LINK else None
-    sample = _read_status()
-    # Switched while it was being read: nobody knows which headset answered.
-    return _public_status(sample, asked[1] if asked and asked == route() else None)
+        with link.route_lock:
+            return link.gen, link.routed_device and link.routed_device["id"]
+
+    def before_send():
+        # ensure_master may reapply the route or finish connecting. Capture
+        # the actual dispatch route only after that work has completed.
+        nonlocal dispatched
+        with link.route_lock:
+            routed = link.routed_device
+            if (routed and routed["id"] == device and device != "none"
+                    and routed["alias"] == link.applied[0] == FRAME):
+                dispatched = (link.gen, link.applied)
+
+    def current(failed=False):
+        if link is not LINK or device != _history_device():
+            return False
+        if not link:
+            return True
+        with link.route_lock:
+            if failed:  # nothing was read, so a new connection to the same headset meanwhile changes nothing
+                return (device != "none" and link.gen == (dispatched or asked)[0]
+                        and link.routed_device is not None and link.routed_device["id"] == device)
+            return (dispatched is not None and link.gen == dispatched[0]
+                    and link.applied is dispatched[1] and link.routed_device["id"] == device)
+
+    asked = route() if link else None
+    try:
+        sample = _read_status(before_send=before_send) if link else _read_status()
+    except (Failure, OSError):
+        if current(failed=True):
+            record()
+        raise
+    return _public_status(sample, asked[1] if asked and asked == route() else None, record if current() else None)
 
 
 def attempt_status(device_id, status_id):
@@ -395,17 +458,19 @@ def attempt_status(device_id, status_id):
     route = link.status_route(device_id, status_id) if link else None
     if not route:
         return {"stale": True}
+    record = frame_charge_history.begin(device_id)
     alias, opts = route
     command = (*MUX_BASE, "-o", "ControlPath=none", *opts, *SSH_TAIL, alias)
     try:
         sample = _read_status(route=command)
-    except Failure:
+    except (Failure, OSError):
         if link is LINK and link.status_route(device_id, status_id) == route:
+            record()
             raise
         return {"stale": True}
     if link is not LINK or link.status_route(device_id, status_id) != route:
         return {"stale": True}
-    return {"status_id": status_id, "sample": _public_status(sample, device_id)}
+    return {"status_id": status_id, "sample": _public_status(sample, device_id, record)}
 
 
 def decky(body):
@@ -573,7 +638,7 @@ def run_helper(name, files, body, timeout=65):
     raise Failure(f"Couldn't copy Frame Control's {name} helper to the headset")
 
 
-COMFORT_FILES = ("frame_comfort.py", "frame_status.py", "frame_steam.py")
+COMFORT_FILES = ("frame_comfort.py", "frame_status.py", "frame_steam.py", "frame_drain.py")
 TRAVEL_FILES = ("frame_travel.py", "frame_steam.py")
 
 
@@ -709,7 +774,7 @@ def list_shots(target=None):
         except OSError:
             saved = False
         shots.append({"id": shot_id, "appid": parts[3], "file": parts[-1], "size": size_int, "time": when,
-                      "saved": saved})
+                      "saved": saved, "localPath": str(local) if saved else None})
     shots.sort(key=lambda s: s["time"], reverse=True)
     return {"shots": shots, "folder": str(SHOTS_DIR)}
 
@@ -938,6 +1003,17 @@ def headset_calls(body):
     return controller.action(body)
 
 
+def headset_glance():
+    """Read just the two local sensors used by the docked headset view."""
+    if not HEADSET_RUNTIME:
+        raise Failure('Battery and audio glance requires the local VR panel', 400)
+    import frame_status
+    battery = frame_status.battery(system_only=True)
+    if battery:
+        battery = {k: battery[k] for k in ('percent', 'status')}
+    return {'battery': battery, 'volume': frame_status.volume()}
+
+
 def headset_quick(body):
     """Narrow actions for the local SteamVR panel, never exposed to the phone server."""
     if not HEADSET_RUNTIME:
@@ -1061,7 +1137,7 @@ def steam_frame(*args, timeout=40, script="frame_steam.py", source=None):
             try:
                 parsed = json.loads(line)
                 if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) and parsed["error"]:
-                    raise Failure(parsed["error"]) from None
+                    raise Failure(parsed["error"], 400 if parsed.get("status") == 400 else 502) from None
             except (ValueError, KeyError, TypeError):
                 continue
         raise
@@ -1074,12 +1150,37 @@ def steam_frame(*args, timeout=40, script="frame_steam.py", source=None):
     return data
 
 
-def running_frame(*args, timeout=40):
-    """frame_running.py on the Frame, with frame_steam.py (its DevTools client) as a module."""
+def steam_helper(script, *args, timeout=40):
+    """Run a bundled helper with frame_steam.py (its DevTools client) as a module."""
     source = ("import sys, types\nm = types.ModuleType('frame_steam'); sys.modules['frame_steam'] = m\n"
               f"exec({(HERE / 'frame_steam.py').read_text(encoding='utf-8')!r}, m.__dict__)\n"
-              + (HERE / "frame_running.py").read_text(encoding="utf-8"))
+              + (HERE / script).read_text(encoding="utf-8"))
     return steam_frame(*args, timeout=timeout, source=source)
+
+
+def running_frame(*args, timeout=40):
+    return steam_helper("frame_running.py", *args, timeout=timeout)
+
+
+def launcher_action(body):
+    action = body.get("action")
+    listing = action == "list"
+    name = body.get("after", "") if listing else body.get("file")
+    if not (listing and name == "") and (not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]{0,200}\.desktop", name)):
+        raise Failure("Invalid shortcut filename", 400)
+    if listing:
+        args = (action, name) if name else (action,)
+    else:
+        revision = body.get("revision")
+        if (action not in ("hide", "undo") or not isinstance(revision, str)
+                or not re.fullmatch("[a-f0-9]{64}", revision)):
+            raise Failure("Invalid shortcut request", 400)
+        args = (action, name, revision)
+    result = steam_helper("frame_launcher.py", *args)
+    if result.get("conflict"):
+        raise Failure(result["conflict"], 409)
+    return result
 
 
 def running_games():
@@ -1113,12 +1214,16 @@ def force_quit(body):
 
 
 def steam(body):
-    """Steam games: install an owned game, or open its store page in the headset."""
+    """Install, open the store or inspect input settings on the headset."""
     appid, action = str(body.get("appid", "")), body.get("action")
     if not APPID.fullmatch(appid):
         raise Failure("bad appid", 400)
+    if action == "input":
+        if not 0 < int(appid) < 2**32:
+            raise Failure("bad appid", 400)
+        return steam_frame(action, appid, timeout=15)
     if action not in ("install", "store"):
-        raise Failure("action must be install or store", 400)
+        raise Failure("action must be install, store or input", 400)
     if action == "store":
         return steam_frame(action, appid)
     # Starts Steam's download; Steam reports the rest in the headset.
@@ -1129,6 +1234,74 @@ def steam(body):
         raise
     frame_telemetry.install_finished("steam", True, steam_appid=appid)
     return res
+
+
+ROOM_VIEW_LIMIT = 40  # seconds on the headset: 12 of listening, and what a slow SteamVR needs to let it begin
+_room_view_lock = threading.Lock()
+
+
+def _room_view_check(script, report):
+    """The Room View check as a job. The headset says each second how much longer it listens, then what it counted."""
+    if not _room_view_lock.acquire(blocking=False):
+        raise Failure('A Room View check is already running. Wait for it to end, then try again.', 409)
+    try:
+        with tempfile.TemporaryFile() as errors:
+            proc = _record_channel(f'timeout -k 2 {ROOM_VIEW_LIMIT} python3 -', errors)
+            deadline, out = time.monotonic() + ROOM_VIEW_LIMIT + 10, b''
+            late = threading.Timer(ROOM_VIEW_LIMIT + 10, _kill_proc, (proc,))
+            late.daemon = True
+            try:
+                late.start()
+                with contextlib.suppress(OSError), proc.stdin:  # ssh may have ended already: it says why below
+                    proc.stdin.write(script.encode())
+                for line in proc.stdout:
+                    if line.startswith(b'left '):
+                        report('Listening', left=int(line[5:]))
+                    else:
+                        out += line
+                proc.wait()
+            finally:
+                late.cancel()
+                _kill_proc(proc)
+                proc.stdout.close()
+                _live_tunnels.discard(proc)
+            if time.monotonic() >= deadline:
+                raise frame_host.link_failure(Failure(f'Timed out talking to {FRAME}'))
+            if proc.returncode in (124, 137):  # `timeout` ended it
+                raise Failure('SteamVR took too long to answer. Check it in the headset, then try again.')
+            if proc.returncode:
+                errors.seek(0)
+                raise openssh_failure('ssh', subprocess.CompletedProcess((), proc.returncode, out, errors.read()), text=False)
+            return _vr_result(out)
+    finally:
+        _room_view_lock.release()
+
+
+def _vr_result(out):
+    try:
+        result = json.loads(out)
+    except ValueError:
+        raise Failure('Unexpected response from Frame', 502) from None
+    if not isinstance(result, dict):
+        raise Failure('Unexpected response from Frame', 502)
+    if result.get('error'):
+        raise Failure(str(result['error']))
+    return result
+
+
+def tracking(body):
+    if body == {"action": "check"}:
+        action = "check"
+    elif body == {"action": "hands", "consent": True} and body["consent"] is True:
+        action = "hands"
+    else:
+        raise Failure("Choose check or allow one hand test.", 400)
+    version = frame_telemetry.app_version()
+    if LOCAL and version == "dev":
+        version = "version unavailable"
+    source = (HERE / "frame_tracking.py").read_text(encoding="utf-8")
+    result = _parse_remote_dict(ssh(f"timeout 22 python3 - {action}", stdin=source, timeout=30))
+    return {**result, "appVersion": version}
 
 
 def vr(body):
@@ -1146,29 +1319,44 @@ def vr(body):
         for name, source in sources.items():
             script += f"p = m.ROOT / {name + '.py'!r}; t = p.with_suffix('.' + str(os.getpid()) + '.tmp')\nt.write_text({source!r}, encoding='utf-8'); os.replace(t, p)\n"
     script += f"try:\n print(json.dumps(m.dispatch({body!r})))\nexcept Exception as e:\n print(json.dumps({{'error': str(e)}}))\n"
-    try:
-        result = json.loads(ssh('python3 -', stdin=script, timeout=20))
-    except ValueError:
-        raise Failure('Unexpected response from Frame', 502) from None
-    if not isinstance(result, dict):
-        raise Failure('Unexpected response from Frame', 502)
-    if result.get('error'):
-        raise Failure(str(result['error']))
-    return result
+    if action == 'room-view-test':
+        return start_job('Check Room View events', lambda report: _room_view_check(script, report), progress=True)
+    # Not for the HUD: its steps have limits of their own, and cut off halfway it could leave a window nobody can close.
+    return _vr_result(ssh('timeout 15 python3 -' if action == 'comfort-check' else 'python3 -', stdin=script, timeout=20))
 
 
 # Downloads are about 20 MB; starting waits for the game, the injection and SteamVR.
-MOD_TIMEOUT = {"status": 40, "install": 600, "start": 900, "uninstall": 60}
+MOD_TIMEOUT = {"status": 40, "install": 600, "start": 900, "uninstall": 60,
+               "import-song": 120, "remove-song": 60}
 
 
 def mods(body):
-    """UEVR for one installed Unreal game: status, install, start (inject) or uninstall."""
+    """Send only the selected local archive, never a user-supplied filesystem path."""
     appid, action = str(body.get("appid", "")), body.get("action")
-    if not APPID.fullmatch(appid):
+    if not APPID.fullmatch(appid) or appid.startswith("0"):
         raise Failure("bad appid", 400)
-    if action not in MOD_TIMEOUT:
+    if not isinstance(action, str) or action not in MOD_TIMEOUT:
         raise Failure("action must be " + ", ".join(MOD_TIMEOUT), 400)
-    return steam_frame(action, appid, timeout=MOD_TIMEOUT[action], script="frame_mods.py")
+    args = [action, appid]
+    if action not in ("status", "uninstall"):
+        build = body.get("build")
+        if not isinstance(build, str) or not re.fullmatch(r"[1-9][0-9]{0,11}", build):
+            raise Failure("Check the installed build first", 400)
+        args.append(build)
+    if action != "status" and (appid == "620" or action.endswith("-song") != (appid == "620980")):
+        raise Failure("Unsupported mod action for this game", 400)
+    source = "import sys, types\n"
+    if action.endswith("-song"):
+        payload = body.get("archive" if action == "import-song" else "id")
+        pattern = r"[a-zA-Z0-9+/]+={0,2}" if action == "import-song" else r"[0-9a-f]{64}"
+        if not isinstance(payload, str) or len(payload) > 16 << 20 or not re.fullmatch(pattern, payload):
+            raise Failure("Invalid song ZIP or id", 400)
+        source += f"SONG_PAYLOAD = {payload!r}\n"
+    for name in (["frame_steam", "frame_songs"] if appid == "620980" else ["frame_steam"]):
+        module = (HERE / (name + ".py")).read_text(encoding="utf-8")
+        source += f"m = types.ModuleType({name!r}); sys.modules[{name!r}] = m\nexec({module!r}, m.__dict__)\n"
+    source += (HERE / "frame_mods.py").read_text(encoding="utf-8")
+    return steam_frame(*args, timeout=MOD_TIMEOUT[action], source=source)
 
 
 def steam_search(query, view="search"):
@@ -1206,6 +1394,15 @@ def steam_search(query, view="search"):
 
 def set_volume(body):
     # Validate everything before touching the headset.
+    if HEADSET_RUNTIME and set(body) == {"step"}:
+        # Apply the step to the live sink, even if hardware buttons changed it since the last poll.
+        if body["step"] == -5:
+            ssh("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
+        elif body["step"] == 5:
+            ssh("wpctl set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ 5%+")
+        else:
+            raise Failure("Volume step must be -5 or 5", 400)
+        return {"message": "Volume updated"}
     level = None
     if "level" in body:
         value = body["level"]
@@ -1344,18 +1541,25 @@ def power(what, password):
     """Sleep, restart or shut down from the Frame itself: sudo takes the Developer Mode password on stdin."""
     if not isinstance(password, str) or not password or "\n" in password or "\r" in password:
         raise Failure("enter the Developer Mode password", 400)
+    # The connection may disappear before systemctl returns.
+    record = frame_charge_history.begin(_history_device())
+    record(request=what, outcome="submitted")
     try:
         r = subprocess.run(["sudo", "-S", "-k", "-p", "", "systemctl", what], input=password + "\n",
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except subprocess.TimeoutExpired:
+        record(request=what, outcome="timeout")
         raise Failure(f"systemctl {what} didn't answer")
     except OSError as exc:
+        record(request=what, outcome="failed")
         raise Failure(f"systemctl {what} failed: {exc}") from exc
     if r.returncode != 0:
+        record(request=what, outcome="failed")
         err = r.stderr.strip()
         raise Failure("that password wasn't accepted" if "incorrect password" in err or "Sorry" in err
                       else err or f"systemctl {what} failed", 400)
-    return {"message": {"suspend": "Going to sleep", "reboot": "Restarting", "poweroff": "Shutting down"}[what]}
+    record(request=what, outcome="accepted")
+    return {"message": {"suspend": "Sleep requested", "reboot": "Restart requested", "poweroff": "Shutdown requested"}[what]}
 
 
 def open_thing(body):
@@ -1368,7 +1572,7 @@ def open_thing(body):
         raise Failure("open that from the app", 400)
     # The headset and address in use, as every other command gets them (one snapshot).
     with _route_lock:
-        alias, opts = LINK.named_route() if LINK else (FRAME, list(HOST_OPTS))
+        device, alias, opts = LINK.terminal_target() if LINK else (_history_device(), FRAME, list(HOST_OPTS))
     host = next((o.split("=", 1)[1].replace("%%", "%") for o in opts if o.startswith("HostName=")), None)
     if what in ("terminal", "reboot", "poweroff", "suspend", "rdp", "sftp") and host and host.endswith(".invalid"):
         raise Failure("No headset address to use: add one on the Devices tab", 400)
@@ -1377,7 +1581,9 @@ def open_thing(body):
             return {"message": f"Opened an SSH session in {terminal(['ssh', *opts, alias])}"}
         if what in ("reboot", "poweroff", "suspend"):
             # logind answers "challenge" over SSH, so sudo (and the password) is needed.
+            record = frame_charge_history.begin(device)
             where = terminal(["ssh", "-t", *opts, alias, "sudo", "systemctl", what])
+            record(request=what, outcome="terminal")
             return {"message": f"Confirm with the Developer Mode password in {where} to {what}"}
         if what == "steamlink":
             return {"message": frame_host.open_steam_link()}
@@ -1428,7 +1634,7 @@ def android(body):
 
             def work():
                 m = frame_apk_versions.install(pkg, url) if url else frame_catalog.install(pkg)
-                message = f"Installed {m['label']}. It's in the Steam library; launching it opens its own panel."
+                message = f"Installed {m['label']}. Steam shortcut added. Use Test on Frame to verify Android installation and launch."
                 return {"message": f"{message} {frame_android.layer_note(m)}".strip(), "app": m}
             return queue_job(f"Install {pkg}", work)
         if action == "refresh-art":
@@ -1446,9 +1652,12 @@ def android(body):
             m = frame_android.remove(pkg, keep_data=bool(body.get("keepData")))
             return {"message": f"Removed {m['label']}"}
         if action == "probe":
-            r = frame_catalog.probe_and_report(pkg)
-            word = {"runs": "runs", "crashes": "crashed", "instance_failed": "didn't start"}.get(r["result"], r["result"])
-            return {"message": f"{pkg} {word}" + (f": {r['detail']}" if r.get("detail") else ""), "probe": r}
+            def test(report, cancel):
+                r = frame_catalog.probe_and_report(pkg, progress=report, pause=cancel.wait)
+                word = {"runs": "runs", "crashes": "crashed", "instance_failed": "launch unconfirmed"}.get(r["result"], r["result"])
+                return {"message": f"{pkg} {word}" + (f": {r['detail']}" if r.get("detail") else ""), "probe": r}
+            # A slow start takes minutes: the page polls for what it waits for, and for as long as it lasts.
+            return start_job(f"Test {pkg}", test, progress=True, cancellable=True)
         if action == "report":
             # Any APK, not only catalogue or installed ones: package, did it work, how it was run.
             r = frame_catalog.add_report(pkg, body.get("version"), rating=body.get("rating"),
@@ -1713,7 +1922,7 @@ def _discard_android_backup(entry):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _android_backup(token=None):
+def _android_backup(token=None, discard=False):
     now = time.time()
     with _android_backups_lock:
         stale = [_android_backups.pop(t) for t, e in list(_android_backups.items())
@@ -1724,7 +1933,7 @@ def _android_backup(token=None):
     if not entry:
         raise Failure('This import expired. Choose the backup files again.', 400)
     device = LINK.active_device()['id'] if LINK else None
-    if entry['device'] != device:
+    if entry['device'] != device and not discard:  # its files are on this computer, whichever headset is in use
         raise Failure('The headset changed. Choose the backup files again for this Frame.', 409)
     entry['time'] = now
     return entry
@@ -1759,7 +1968,7 @@ def android_backup(body):
             return {'token': token}
     else:
         token = str(body.get('token') or '')
-        entry = _android_backup(token)
+        entry = _android_backup(token, action == 'discard')
     if action == 'inspect':
         try:
             paths = entry['paths']
@@ -1776,6 +1985,9 @@ def android_backup(body):
                 entry['dirs'].append(folder)
                 paths = frame_android_import.unpack_bundle(bundles[0], folder)
             entry['plan'] = frame_android_import.inspect(paths, discover=not entry['dirs'])
+            if body.get('checkRuntime') and entry['plan']['apk']:
+                ensure_master()
+                entry['plan']['checked']['runtime'] = frame_android_import.check_runtime(entry['plan'])
         except (frame_android.FrameError, OSError) as error:
             with _android_backups_lock:
                 _android_backups.pop(token, None)
@@ -2108,7 +2320,10 @@ def _webinstall_frame_status():
             "message": raw_msg or f"{name} didn't accept this computer's SSH key. Run Set Up Connection to pair again.",
             "action": "setup",
         }
-    if (dev.get("id") == "none" or cat == "frame_not_set_up"
+    # DNS failure on a saved address (e.g. MagicDNS while offline) doesn't
+    # mean the user needs to run setup again.
+    if (dev.get("id") == "none" or err.get("missing_alias")
+            or (cat == "frame_not_set_up" and not snap.get("probes"))
             or "no headset is set up" in raw_msg.lower()
             or "has no addresses" in raw_msg.lower()):
         return {
@@ -2387,8 +2602,42 @@ def _sweep_one(prefix, d, own=False):
 
 # ---- Panel switcher (same helper on the companion and in the headset) ----
 
-def panels_action(body):
+def panel_group_action(body):
+    """Only the companion asks for groups. Keep the generic list and agent API unchanged."""
+    device = LINK.active_device() if LINK else None
+    action = body.get('action')
+    if not device or device.get('transient'):
+        if action == 'list':
+            return {**panels_action(body), 'groupError': 'Pair this headset to save panel groups.'}
+        raise Failure('Choose a paired headset.', 409)
+    try:
+        if action in ('saveGroup', 'deleteGroup'):
+            groups = frame_panel_groups.groups_for(device['id'], action, body.get('name'), body.get('keys'))
+            return {'groups': groups}
+        groups = frame_panel_groups.groups_for(device['id'])
+    except (ValueError, OSError) as e:
+        message = str(e) if isinstance(e, ValueError) else 'Cannot access panel groups on this computer.'
+        if action == 'list':
+            return {**panels_action(body), 'groupError': message}
+        raise Failure(message, 409) from None
+    if action == 'list':
+        result = panels_action(body)
+        for panel in result['panels']:
+            if frame_panel_groups.eligible(panel['key']):
+                panel['revision'] = frame_panels.revision(panel)
+        return {**result, 'groups': groups}
+    name, key, revision = body.get('name'), body.get('key'), body.get('revision')
+    if (action != 'reopen' or not isinstance(name, str) or key not in groups.get(name, [])
+            or not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{64}', revision)):
+        raise Failure('Refresh and choose a panel in a saved group.', 409)
+    return panels_action({'action': 'focus', 'key': key}, expected=revision)
+
+
+def panels_action(body, expected=None):
     action = body.get("action", "list")
+    # A stale pad poll or a second companion tab can miss in-flight typing.
+    if action in ("focus", "open") and (server_input._focused_typing.is_set() or pad_status(_touch.status).get("queued")):
+        raise Failure("Wait for queued input to finish before switching panels.", 409)
     script = (HERE / "frame_panels.py").read_text(encoding="utf-8")
     if action == "open":
         # Installed in the user account so the page can outlive this SSH call.
@@ -2403,6 +2652,8 @@ def panels_action(body):
         if not isinstance(key, str) or not frame_panels.KEY.fullmatch(key):
             raise Failure("Choose an open panel.", 400)
         remote = "python3 - --focus " + shlex.quote(key)
+        if expected is not None:
+            remote += " --expected " + shlex.quote(expected)
     else:
         raise Failure("Unknown panel action", 400)
     try:
@@ -2437,7 +2688,8 @@ def _panel_error(stdout):
         return None
     if not isinstance(said, dict) or "error" not in said:
         return None
-    return Failure(str(said["error"]), 409 if said.get("needs") in frame_panels.MissingPrerequisite.NEEDS else 502)
+    expected = said.get("changed") is True or said.get("needs") in frame_panels.MissingPrerequisite.NEEDS
+    return Failure(str(said["error"]), 409 if expected else 502)
 
 
 # ---- Backup and recovery kit (frame_backup.py) ------------------------------
@@ -2609,6 +2861,13 @@ def _validate_media_name(name):
 
 def media(body):
     action = body.get("action")
+    if action == "check-pixelvr":
+        # A read-only check, independent of our own player's runtime installer.
+        try:
+            source = (HERE / "frame_pixelvr.py").read_text(encoding="utf-8")
+            return frame_pixelvr.report(ssh("/usr/bin/python3 -I -S -", stdin=source, timeout=15))
+        except (Failure, OSError, ValueError, RecursionError):
+            raise Failure("Could not check Pixel VR Player. Check the Frame connection and retry.") from None
     if action == "copy-local":
         path = _validate_local_file(body)
         _validate_media_name(path.name)
@@ -2632,7 +2891,7 @@ def media(body):
     with _MEDIA_LOCK:
         # Ship only our small stdlib modules, atomically, to the user account.
         sources = {name: (HERE / name).read_text(encoding="utf-8") for name in (
-            "frame_media.py", "frame_media_player.py", "frame_media_remote.py", "frame_splat.py")}
+            "frame_media.py", "frame_media_stats.py", "frame_media_player.py", "frame_media_remote.py", "frame_splat.py")}
         installer = """import json, os, pathlib, sys, tempfile
 root = pathlib.Path.home()/'.local/share/frame-control/media'
 root.mkdir(parents=True, exist_ok=True)
@@ -2941,11 +3200,13 @@ def power_action(body):
 
 
 POST = {
+    "/api/launcher": launcher_action,
     "/api/nxnative": nxnative_action,
     "/api/steam-pipewire": steam_pipewire_action,
     "/api/transfer": transfer_local,
     "/api/job/cancel": cancel_job,
     "/api/power": power_action,
+    "/api/charge-history": charge_history,
     "/api/android/backup": android_backup, "/api/backup": backup_action,
     "/api/decky": decky,
     "/api/decky/plugin": decky_plugin,
@@ -2961,9 +3222,12 @@ POST = {
     "/api/headset/cast": headset_cast,
     "/api/headset/phone-screen": headset_phone_screen,
     "/api/vr": vr,
+    "/api/steam/reports": frame_game_reports.handle,
+    "/api/tracking": tracking,
     "/api/comfort": comfort, "/api/phone": phone, "/api/travel": travel, "/api/media": media, "/api/agent/call": agent_call,
     "/api/agent/approval": agent_approval, "/api/assistant/chat": assistant_chat,
     "/api/input": remote_input, "/api/touch": remote_touch,
+    "/api/input/focus": server_input.focused_text,
     "/api/settings/artwork": frame_steamgriddb.save_settings,
     "/api/artwork/custom": custom_artwork_post,
     "/api/sources": source_manage, "/api/sources/install": source_install, "/api/android/display": android_display, "/api/android": android, "/api/imported": imported_action, "/api/quest": quest, "/api/meta": meta, "/api/queue": queue_action, "/api/titles": titles, "/api/launch": launch, "/api/running": force_quit, "/api/steam": steam, "/api/mods": mods, "/api/volume": set_volume, "/api/clipboard": clipboard,
@@ -3208,6 +3472,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({'error':'not found'}, 404)
                 else:
                     self.send_bytes((HERE/name).read_bytes(), 'text/javascript; charset=utf-8', framey=True)
+            elif path == "/api/headset/glance":
+                self.send_json(headset_glance())
             elif path == "/api/headset":
                 if LOCAL:
                     raise Failure("Manage this panel from Frame Control on your computer", 400)
@@ -3241,6 +3507,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'connection-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/capture-ui.js":
                 self.send_bytes((HERE / 'capture-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/game-input.js":
+                self.send_bytes((HERE / 'game-input.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == "/game-reports.js":
+                self.send_bytes((HERE / "game-reports.js").read_bytes(), "text/javascript; charset=utf-8")
             elif path == "/store-ui.js":
                 self.send_bytes((HERE / 'store-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/input-pad.js":
@@ -3259,7 +3529,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js"):
+            elif path in ("/charge-history.js", "/headset-glance.js", "/tracking-ui.js", "/pc-library.js", "/launcher.js", "/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/panel-groups.js", "/audio-routes.js", "/vr-compare.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]
@@ -3297,6 +3567,10 @@ class Handler(BaseHTTPRequestHandler):
                 args = parse_qs(url.query)
                 self.send_json(frame_wireless_doctor.diagnose(
                     (args.get("device") or [None])[0], local=LOCAL))
+            elif path == "/api/host/steam-libraries":
+                if LOCAL:
+                    raise Failure("Check Steam libraries on your computer", 400)
+                self.send_json(frame_pc_library.diagnose())
             elif path == "/api/host/wired":
                 args = parse_qs(url.query)
                 try:
@@ -3352,6 +3626,10 @@ class Handler(BaseHTTPRequestHandler):
                 with working(meant):
                     ensure_master()
                     apps = frame_android.list_apps()
+                    try:
+                        runtimes = frame_android.runtimes()
+                    except frame_android.FrameError:
+                        runtimes = []
                     backfill_art(apps=apps)
                     imported_error = None
                     try:
@@ -3365,6 +3643,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     art = {}
                 payload = {
+                    "runtimes": runtimes,
                     "apps": [dict(a, store_art=art[a['package']]) if a.get('package') in art else a
                              for a in apps],
                     "imported": imported_data["items"],
@@ -3569,17 +3848,29 @@ class Handler(BaseHTTPRequestHandler):
             if not (raw_len.isascii() and raw_len.isdigit()):
                 raise Failure("invalid Content-Length", 400)
             length = int(raw_len)
-            limit = MAX_ARTWORK_JSON if path == "/api/artwork/custom" else MAX_JSON
+            limit = MAX_UPLOAD_JSON if path in ("/api/artwork/custom", "/api/mods") else MAX_JSON
             if not 0 <= length <= limit:
                 raise Failure("Image is too large. Maximum file size is 12 MiB." if path == "/api/artwork/custom" else "request body too large", 413)
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise Failure("request body must be a JSON object", 400)
+            if path == '/api/launcher' and body.get('action') in ('hide', 'undo') and LINK and not meant:
+                raise Failure('Reconnect to the intended headset and check menus again.', 409)
+            if path == '/api/tracking' and LINK and not meant:
+                raise Failure('Select a headset before checking tracking.', 400)
             if path == '/api/power' and body.get('action') == 'start' and LINK and not meant:
                 raise Failure('Observation start needs the intended X-Frame-Device headset', 400)
+            if path == '/api/mods' and body.get('action') != 'status' and LINK and not meant:
+                raise Failure("This window doesn't know which headset it's on yet. Reopen the game and try again.", 409)
+            if path == '/api/charge-history' and LINK and not meant:
+                raise Failure('Waiting for headset selection. Retry in a moment.', 409)
+            if path == '/api/panels' and body.get('groups') is True:
+                if not meant:
+                    raise Failure('Choose a headset before using panel groups.', 400)
+                handler = panel_group_action
             # Not headset work: switching headsets mustn't wait for (or refuse) these.
-            with (contextlib.nullcontext() if path in NOT_HEADSET_WORK else working(meant)):
-                result = handler(body)
+            with (working(meant) if headset_work(path, body) else contextlib.nullcontext()):
+                result = handler(body, meant) if path == "/api/charge-history" else handler(body)
             self.send_json(result)
         except ClientGone:
             raise
@@ -3787,10 +4078,12 @@ class Handler(BaseHTTPRequestHandler):
                     frame_android._after_install(None, None, e, start)
                     raise Failure(str(e), 400)
                 try:
-                    frame_android.check_installable(info)
+                    frame_android.check_installable(info, connected=True)
+                    frame_android.check_runtime(info)
                 except frame_android.FrameError as e:
                     frame_android._after_install(info, None, e, start)
-                    raise Failure(str(e), 400, {"package": info["package"], "version_code": info.get("version_code"), "blocker": str(e)})
+                    raise Failure(str(e), 400, None if frame_telemetry.link_failed(e) else
+                                  {"package": info["package"], "version_code": info.get("version_code"), "blocker": str(e)})
                 ensure_master()
                 try:
                     display = self.headers.get("X-APK-Display", "auto")

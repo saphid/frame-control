@@ -17,12 +17,25 @@
   }
 
   function statusText(s) {
-    if (!s.enabled) return "Off. Nothing about phones runs on the Frame until you turn this on.";
-    const parts = [s.worker ? "On." : "Starting…"];
-    parts.push(s.daemon && s.name
-      ? `In the KDE Connect app on your phone, pair with “${s.name}”.`
-      : "Waiting for KDE Connect on the Frame.");
-    parts.push(`Shown ${s.shown || 0}, skipped ${s.skipped || 0} (rate limit).`);
+    if (s.updating) return "Updating the phone helper… Alerts may be missed until it's done.";
+    if (!s.enabled) return "Off. Turn on to pair an Android phone.";
+    if (s.stale) return "Waiting for the phone helper to check in…";
+    if (!s.worker) return "Starting…";
+    const parts = ["On."];
+    const phones = s.phones || [];
+    if (!s.daemon) {
+      parts.push("Waiting for KDE Connect on the Frame. Frame Control retries automatically.");
+    } else if (!phones.length && s.name) {
+      parts.push(`In the KDE Connect app on your phone, pair with “${s.name}”.`);
+    } else {
+      if (s.name) parts.push(`KDE Connect name: ${s.name}.`);
+      if (phones.some(p => !p.reachable)) {
+        parts.push("Check Wi-Fi and open KDE Connect on the disconnected phone. If it drops out when locked, check Android’s battery restrictions for KDE Connect.");
+      }
+      if (phones.some(p => p.reachable)) {
+        parts.push("Missing alerts? Check KDE Connect’s notification access on Android. Call alerts also need Phone permission.");
+      }
+    }
     return parts.join(" ");
   }
 
@@ -37,7 +50,7 @@
   }
 
   function phonesHtml(s) {
-    if (!s.enabled) return '';
+    if (!s.enabled || s.worker === false || s.daemon === false) return '';
     const phones = s.phones || [];
     if (!phones.length) return '<div class="sub">No paired phones yet.</div>';
     return '<h3>Paired phones</h3>' + phones.map(p => `<div class="item"><div class="grow"><div class="t">${esc(p.name)}</div>`
@@ -48,49 +61,104 @@
   }
 
   function mount(deps) {
-    const { document, api, online, location } = deps;
+    const { document, api, online, location, getDevice } = deps;
+    const log = deps.log || (() => {});
     const setTimer = deps.setTimer || setTimeout;
     const clearTimer = deps.clearTimer || clearTimeout;
     const $ = id => document.getElementById(id);
-    let last = null, timer = null, busy = false, sequence = 0, pendingPrivacy = null;
+    let last = null, target = null, timer = null, busy = false, sequence = 0, pendingPrivacy = null;
+    let unanswered = null;  // a change sent to a headset that hasn't been confirmed
 
-    function show(s) {
+    const on = s => !!(s.enabled || s.updating);  // an update only pauses it
+
+    function showError(message) {
+      $('phoneError').hidden = !message;
+      $('phoneError').textContent = message || '';
+    }
+
+    const took = (change, s) => change.action === 'options' ? s.privacy === change.privacy : on(s) === (change.action === 'enable');
+
+    function show(s, device) {
+      if (device !== getDevice()) return reset();
+      if (!online()) return unavailable();
+      if (s.updateAvailable && last?.updateTimedOut && s.updateTimedOut == null) s = {...s, updateTimedOut: true};
+      // Sleep ages the heartbeat. Give the helper two five-second checks to catch up.
+      if (s.stale) {
+        s = {...s, staleSince: last?.staleSince ?? Date.now()};
+        if (Date.now() - s.staleSince >= 10000) s.error = "The phone notifications worker isn't responding. Turn it off and on again.";
+      }
       last = s;
-      $('phoneToggle').textContent = s.enabled ? 'Turn off' : 'Turn on';
-      if (s.enabled) pendingPrivacy = null;
-      $('phonePrivacy').value = pendingPrivacy || (s.privacy === 'app' ? 'app' : 'full');
+      target = device;
+      $('phoneToggle').disabled = $('phonePrivacy').disabled = false;
+      $('phoneToggle').textContent = on(s) ? 'Turn off' : 'Turn on';
+      // A new error takes back what was chosen before it. Later polls repeat it, and don't.
+      if (on(s) || (s.error || null) !== (pendingPrivacy?.error || null) || pendingPrivacy?.device !== device) pendingPrivacy = null;
+      $('phonePrivacy').value = pendingPrivacy?.value || (s.privacy === 'full' ? 'full' : 'app');
       $('phoneStatus').textContent = statusText(s);
-      $('phoneError').hidden = !s.error;
-      $('phoneError').textContent = s.error || '';
+      $('phoneUpdateNotice').hidden = $('phoneUpdate').disabled = !s.updateAvailable;
+      $('phoneCounts').hidden = !s.enabled;
+      $('phoneCounts').textContent = `Shown ${s.shown || 0}, skipped ${s.skipped || 0}.`
+        + (s.restarts ? ` KDE Connect restarts: ${s.restarts}.` : '');
+      if (unanswered?.device === device && took(unanswered, s)) unanswered = null;
+      showError([unanswered?.device === device && "Your last change wasn't saved, because the connection dropped. Try again.",
+        s.updateAvailable && s.updateTimedOut
+          ? 'The previous helper is still running. Restart the Frame and reopen this card to finish updating.'
+          : s.error].filter(Boolean).join(' '));
       $('phoneRequests').innerHTML = requestsHtml(s);
       $('phonePhones').innerHTML = phonesHtml(s);
       $('phoneTest').disabled = !s.enabled;
     }
 
-    function failed(e) {
-      if (e.stale) return;
-      $('phoneError').hidden = false;
-      $('phoneError').textContent = e.offline ? 'Waiting for the Frame' : e.message;
+    function unavailable(e) {
+      last = target = null;
+      $('phoneStatus').textContent = e && !e.offline ? 'Could not check phone status. Retrying…' : 'Waiting for the Frame…';
+      $('phoneCounts').hidden = true;
+      $('phoneUpdateNotice').hidden = $('phoneUpdate').disabled = true;
+      $('phoneRequests').innerHTML = $('phonePhones').innerHTML = '';
+      $('phoneToggle').disabled = $('phonePrivacy').disabled = $('phoneTest').disabled = true;
+      showError(e && !e.offline && e.message);
+    }
+
+    function reset() {
+      ++sequence;
+      busy = false;
+      // A new route can still point to the headset this choice belongs to.
+      if (pendingPrivacy?.device !== getDevice()) pendingPrivacy = null;
+      $('phonePrivacy').value = pendingPrivacy?.value || '';
+      $('phoneToggle').textContent = 'Turn on';
+      $('phoneCounts').textContent = '';
+      unavailable();
+      // A pending poll for the previous headset may never finish.
+      if (open() && !timer) timer = setTimer(tick, POLL_MS);
     }
 
     async function run(body) {
-      if (busy) return;
-      ++sequence;
+      if (busy || !last) return;
+      if (target !== getDevice() || !online()) return reset();
+      const mine = ++sequence, device = target;
       busy = true;
-      const controls = [...document.querySelectorAll('#phone button, #phone select')];
-      const previous = controls.map(el => el.disabled);
-      controls.forEach(el => { el.disabled = true; });
-      let result;
-      try {
-        result = await api('/api/phone', body);
-      } catch (e) {
-        if (last) show(last);
-        failed(e);
-      } finally {
-        busy = false;
-        controls.forEach((el, i) => { el.disabled = previous[i]; });
-        if (result) show(result);
+      const change = unanswered = ['enable', 'disable', 'options'].includes(body.action) ? { ...body, device } : null;
+      if (body.action === 'update') {
+        $('phoneStatus').textContent = 'Updating phone notifications…';
+        log('Updating phone notifications…');
+        $('phoneRequests').innerHTML = $('phonePhones').innerHTML = '';
       }
+      for (const control of document.querySelectorAll('#phone button, #phone select')) control.disabled = true;
+      let result, error;
+      try {
+        result = await api('/api/phone', body, device);
+      } catch (e) {
+        error = e;
+      }
+      if (body.action === 'update') log(error ? `Updating phone notifications failed: ${error.message}` : 'Phone notifications update ended', error ? 'e' : '');
+      if (unanswered === change && !(error?.offline || error?.stale)) unanswered = null;
+      if (mine !== sequence) return;
+      busy = false;
+      if (device !== getDevice()) return reset();
+      if (error && (error.offline || error.stale)) return unavailable();
+      if (error && body.action === 'update') return unavailable(error);
+      show(result || last, device);
+      if (error) showError(error.message);
     }
 
     const open = () => location.hash === '#phone';
@@ -98,13 +166,16 @@
     async function tick() {
       timer = null;
       if (!open()) return;
-      if (online() && !busy) {
-        const mine = ++sequence;
+      if (!busy && !online()) {
+        ++sequence;
+        unavailable();
+      } else if (!busy) {
+        const mine = ++sequence, device = getDevice();
         try {
-          const state = await api('/api/phone', { action: 'status' });
-          if (mine === sequence && open()) show(state);
+          const state = await api('/api/phone', { action: 'status' }, device);
+          if (mine === sequence && open()) show(state, device);
         } catch (e) {
-          if (mine === sequence && open()) failed(e);
+          if (mine === sequence && open()) unavailable(e);
         }
       }
       if (open() && !timer) timer = setTimer(tick, POLL_MS);
@@ -116,13 +187,14 @@
       return tick();
     }
 
-    $('phoneToggle').addEventListener('click', () => run(last && last.enabled
+    $('phoneToggle').addEventListener('click', () => run(last && on(last)
       ? { action: 'disable' } : { action: 'enable', privacy: $('phonePrivacy').value }));
     $('phonePrivacy').addEventListener('change', () => {
-      if (last && last.enabled) run({ action: 'options', privacy: $('phonePrivacy').value });
-      else pendingPrivacy = $('phonePrivacy').value;
+      if (last && on(last)) run({ action: 'options', privacy: $('phonePrivacy').value });
+      else pendingPrivacy = { device: target, value: $('phonePrivacy').value, error: last?.error };
     });
     $('phoneTest').addEventListener('click', () => run({ action: 'test' }));
+    $('phoneUpdate').addEventListener('click', () => run({ action: 'update' }));
     for (const id of ['phoneRequests', 'phonePhones']) {
       $(id).addEventListener('click', e => {
         const button = e.target.closest('button[data-phone-action]');
@@ -132,7 +204,7 @@
         }
       });
     }
-    return { refresh, state: () => last };
+    return { refresh, reset, state: () => last };
   }
 
   return { mount, statusText, requestsHtml, phonesHtml, esc, POLL_MS };

@@ -104,7 +104,7 @@
     const shared = deps.shared || { state: null, online: null };
     const hooks = deps.hooks || {};
 
-    let view = "headset", eye = "left", live = false, liveTimer = null;
+    let view = "headset", eye = "both", live = false, liveTimer = null;
     let lastImg = null, lastSource = null, lastShot = null, viewGen = 0;
     let zoom = 1, panX = 0, panY = 0;
     let liveFailures = 0, liveGen = 0;
@@ -113,7 +113,7 @@
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
     const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0 };
     const autoSync = { s: null, copied: null };
-    const rec = { state: "idle", timer: null };
+    const rec = { state: "idle", timer: null, request: 0 };
     const clipsState = { list: [], gen: 0, exporting: new Set() };
     let shotsPollInterval = null;
     let autoSyncInterval = null;
@@ -128,10 +128,6 @@
       const changed = v !== view;
       view = v;
       if (doc?.querySelectorAll) doc.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("on", b.dataset.view === v));
-      if ($("eyeSeg")) {
-        $("eyeSeg").style.visibility = v === "headset" && !video.ctl ? "visible" : "hidden";
-        $("eyeSeg").style.display = v === "flat" ? "none" : "";
-      }
       if ($("viewHint")) $("viewHint").textContent = HINTS[v];
       if ($("panelPick")) $("panelPick").hidden = v !== "flat";
       if (v === "flat") watchPanels(); else clearTimer(desk.timer);
@@ -141,8 +137,7 @@
 
     function setEye(e) {
       eye = e;
-      if (doc?.querySelectorAll) doc.querySelectorAll("[data-eye]").forEach(b => b.classList.toggle("on", b.dataset.eye === e));
-      if (lastImg) draw();
+      if (lastImg) draw(true);
     }
 
     function setZoom(z, cx, cy) {
@@ -161,32 +156,49 @@
       viewer.classList.toggle("zoomed", zoom > 1);
     }
 
-    function draw() {
+    function draw(resetZoom = false) {
       const img = lastImg, c = $("canvas");
       if (!img || !c) return;
-      const sbs = lastSource === "steamvr" && img.naturalWidth >= img.naturalHeight * 1.5;
-      const crop = sbs && eye === "left";
-      const sw = crop ? img.naturalWidth / 2 : img.naturalWidth, sh = img.naturalHeight;
+      const w = img.naturalWidth, h = img.naturalHeight;
+      const stereo = lastSource === "steamvr" && w % 2 === 0;
+      const library = lastSource === "shot";
+      const wide = library && eye === "wide";
+      const single = stereo && (eye === "left" || eye === "right");
+      const sw = single ? w / 2 : wide ? Math.max(1, Math.min(w, Math.round(h * 16 / 9))) : w;
+      const sh = wide ? Math.max(1, Math.min(h, Math.round(w * 9 / 16))) : h;
+      const x = single ? (eye === "right" ? sw : 0) : Math.floor((w - sw) / 2);
+      const y = Math.floor((h - sh) / 2);
+      if ($("eyeSeg")) $("eyeSeg").hidden = !stereo && !library;
+      doc?.querySelectorAll?.("[data-eye]").forEach(b => {
+        const mode = b.dataset.eye;
+        b.hidden = mode === "wide" ? !library || w * 9 === h * 16 : mode !== "both" && !stereo;
+        b.classList.toggle("on", mode === eye);
+        b.setAttribute("aria-pressed", String(mode === eye));
+      });
+      if ($("shotSize")) $("shotSize").textContent = `Source ${w} × ${h} · Save ${sw} × ${sh}` +
+        (eye === "both" ? (stereo ? " · Both eyes" : " · Original file") : " · PNG crop");
       if (c.width !== sw || c.height !== sh) {
         c.width = sw; c.height = sh;
         if ($("viewer")) $("viewer").style.aspectRatio = `${sw} / ${sh}`;
-        setZoom(1);
+        resetZoom = true;
       }
+      if (resetZoom) setZoom(1);
       const ctx = c.getContext("2d");
-      ctx.drawImage(img, 0, 0, sw, sh, 0, 0, sw, sh);
+      ctx.clearRect(0, 0, sw, sh);
+      ctx.drawImage(img, x, y, sw, sh, 0, 0, sw, sh);
       if ($("asleep")) $("asleep").hidden = lastSource !== "steamvr" || !isBlank(ctx, sw, sh);
       c.hidden = false;
       if ($("viewerEmpty")) $("viewerEmpty").hidden = true;
       if ($("zoombar")) $("zoombar").hidden = false;
       if ($("srcBadge")) {
         $("srcBadge").hidden = false;
-        $("srcBadge").textContent = SOURCE_LABEL[lastSource] + (crop ? " · left eye" : "");
+        $("srcBadge").textContent = lastShot?.label || SOURCE_LABEL[lastSource];
       }
     }
 
     async function capture() {
       if (video.ctl) toggleLive(false);
-      const gen = viewGen;
+      const gen = ++viewGen;
       if (!live) $("viewer")?.classList.add("busy");
       let url = null;
       const headers = pictureHeaders();  // a panel comes from this headset's list, so its picture must too
@@ -201,12 +213,15 @@
         const r = await fetchFn(url_, { headers });
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
         const source = r.headers.get("X-Capture-Source") || "gamescope";
-        url = URLApi.createObjectURL(await r.blob());
+        const blob = await r.blob();
+        url = URLApi.createObjectURL(blob);
         const img = new ImageCtor();
         await new Promise((ok, bad) => { img.onload = ok; img.onerror = () => bad(new Error("not an image")); img.src = url; });
         if (gen !== viewGen) return true;
-        lastImg = img; lastSource = source; lastShot = null;
-        draw();
+        if (!live || source !== lastSource) eye = "both";
+        lastImg = img; lastSource = source;
+        lastShot = { blob, file: `frame-${view}-${new Date().toISOString().replace(/[:.]/g, "-")}.png` };
+        draw(!live);
         desk.shown = source === "panel" ? panelKey(shotPanel) : null;
         if (source === "panel" && $("srcBadge")) $("srcBadge").textContent = `Desktop · ${shotPanel?.name || "panel"}`;
         ctrlShow();
@@ -215,12 +230,13 @@
         if ($("copyBtn")) $("copyBtn").disabled = false;
         return true;
       } catch (e) {
+        if (gen !== viewGen) return false;
         log("Capture failed: " + e.message, "e");
         if (!live) toast("Capture failed: " + e.message, true);
         return false;
       } finally {
         if (url) URLApi.revokeObjectURL(url);
-        $("viewer")?.classList?.remove("busy");
+        if (gen === viewGen) $("viewer")?.classList?.remove("busy");
       }
     }
 
@@ -280,7 +296,7 @@
     async function startVideo() {
       const gen = ++video.gen, ctl = new AbortCtl();
       video.ctl = ctl;
-      if ($("eyeSeg")) $("eyeSeg").style.visibility = "hidden";
+      if ($("eyeSeg")) $("eyeSeg").hidden = true;
       if (!lastImg) $("viewer")?.classList.add("busy");
       let frames = 0, shown = 0, second = perf.now(), needKey = true, ts = 0;
       const c = $("canvas"), ctx = c.getContext("2d");
@@ -385,12 +401,14 @@
         if ($("srcBadge")) $("srcBadge").textContent = `${video.label || "Headset view"} · video (stopped)`;
         if ($("stamp")) $("stamp").hidden = true;
       }
-      if ($("eyeSeg")?.style) $("eyeSeg").style.visibility = view === "headset" ? "visible" : "hidden";
+      if ($("eyeSeg")) $("eyeSeg").hidden = !lastImg || !["steamvr", "shot"].includes(lastSource);
     }
 
     function clearViewerState() {
       viewGen++;
-      lastImg = null; lastShot = null;
+      $("viewer")?.classList?.remove("busy");
+      lastImg = null; lastShot = null; lastSource = null; eye = "both";
+      if ($("eyeSeg")) $("eyeSeg").hidden = true;
       if ($("canvas")) $("canvas").hidden = true;
       if ($("viewerEmpty")) $("viewerEmpty").hidden = false;
       if ($("zoombar")) $("zoombar").hidden = true;
@@ -428,7 +446,8 @@
       setTimer(() => URLApi.revokeObjectURL(a.href), 1000);
     }
 
-    const copyViewer = () => act("Copy image", () => copyImage(lastShot ? lastShot.blob
+    const original = () => lastShot && eye === "both";
+    const copyViewer = () => act("Copy image", () => copyImage(original() ? lastShot.blob
       : new Promise((ok, bad) => $("canvas").toBlob(b => b ? ok(b) : bad(new Error("couldn't encode the image")), "image/png"))));
 
     function copyText(text) {
@@ -490,8 +509,8 @@
 
     // ---- Steam screenshots & context menu ----
     function shotApp(appid) {
-      if (appid === STEAMVR_APPID) return "SteamVR";
-      const g = shared.state?.games?.find(x => x.appid === appid);
+      if (String(appid) === STEAMVR_APPID) return "SteamVR";
+      const g = shared.state?.games?.find(x => String(x.appid) === String(appid));
       return g ? g.name : `App ${appid}`;
     }
 
@@ -597,10 +616,10 @@
         const img = new ImageCtor();
         await new Promise((ok, bad) => { img.onload = ok; img.onerror = () => bad(new Error("not an image")); img.src = url; });
         if (gen !== viewGen) return;
-        lastImg = img; lastSource = "shot"; lastShot = { blob, file: s.file };
+        lastImg = img; lastSource = "shot"; eye = "both";
+        lastShot = { blob, file: s.file, label: `Screenshot · ${shotApp(s.appid)}` };
         desk.shown = null;
-        draw();
-        if ($("srcBadge")) $("srcBadge").textContent = `Screenshot · ${shotApp(s.appid)}`;
+        draw(true);
         if ($("stamp")) { $("stamp").hidden = false; $("stamp").textContent = new Date(s.time * 1000).toLocaleString(); }
         if ($("saveBtn")) $("saveBtn").disabled = false;
         if ($("copyBtn")) $("copyBtn").disabled = false;
@@ -739,10 +758,13 @@
     async function pollRec() {
       if (HOST.mobile) return;
       clearTimer(rec.timer);
-      let s;
-      try { s = await api("/api/record"); }
-      catch { if (rec.state !== "idle") rec.timer = setTimer(pollRec, 3000); return; }
-      showRec(s);
+      const request = ++rec.request;
+      try {
+        const s = await api("/api/record");
+        if (request === rec.request) showRec(s);
+      } catch {
+        if (request === rec.request && rec.state !== "idle") rec.timer = setTimer(pollRec, 3000);
+      }
     }
 
     // ---- Steam clips ----
@@ -876,12 +898,26 @@
         };
       }
       if ($("shotBtn")) $("shotBtn").onclick = () => capture();
+      if ($("testCapture")) $("testCapture").onclick = async () => {
+        if (live) toggleLive(false);
+        clearViewerState();
+        setView("headset");
+        if (loc) loc.hash = "view";
+        hooks.showPage?.();
+        $("testCapture").disabled = true;
+        try { await capture(); } finally { $("testCapture").disabled = false; }
+      };
       if ($("liveBtn")) $("liveBtn").onclick = () => toggleLive(!live);
       if ($("saveBtn")) {
-        $("saveBtn").onclick = () => lastShot ? download(lastShot.blob, lastShot.file) : $("canvas").toBlob(b => {
-          if (!b) return toast("Couldn't encode the image", true);
-          download(b, `frame-${view}-${new Date().toISOString().replace(/[:.]/g, "-")}.png`);
-        }, "image/png");
+        $("saveBtn").onclick = () => {
+          if (original()) return download(lastShot.blob, lastShot.file);
+          const name = lastShot ? lastShot.file.replace(/\.[^.]+$/, `-${eye}.png`)
+            : `frame-${view}-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
+          $("canvas").toBlob(b => {
+            if (!b) return toast("Couldn't encode the image", true);
+            download(b, name);
+          }, "image/png");
+        };
       }
       if ($("copyBtn")) $("copyBtn").onclick = copyViewer;
       if (doc?.querySelectorAll) {
@@ -915,12 +951,11 @@
           ];
           if (!s.saved || HOST.mobile) items.push(null, [`Save to ${HOST.computer}`, () => saveShots([s])]);
           else {
-            const sep = shots.folder.includes("\\") ? "\\" : "/";
             items.push(null);
             items.push([`Show in ${!HOST.fileManager || HOST.fileManager === "your file manager" ? "folder" : HOST.fileManager}`,
               () => act("Show screenshot", () => api("/api/open", { what: "shot", id: s.id }))]);
             items.push(["Copy file path", () => act("Copy file path", async () => {
-              await copyText(shots.folder + sep + s.file);
+              await copyText(s.localPath);
               return { message: "Copied the file path" };
             })]);
           }
@@ -945,6 +980,9 @@
       if ($("recBtn")) {
         $("recBtn").onclick = async e => {
           const start = rec.state !== "recording";
+          rec.request++;
+          showRec({ state: start ? "starting" : "stopping" });
+          clearTimer(rec.timer);
           const res = await act(start ? "Start recording" : "Stop recording",
             () => api("/api/record", { action: start ? "start" : "stop" }), e.currentTarget);
           if (res) showRec(res); else pollRec();
@@ -957,6 +995,23 @@
         const port = $("obsPort"), input = $("obsUrl");
         const destLan = $("obsDestLan"), destLocal = $("obsDestLocal"), receiver = $("obsReceiver");
         const transport = $("obsTransport"), copyUrl = $("obsCopyUrl");
+        const recover = $("obsRecover");
+        const fps = $("obsFps"), camera = $("obsCamera"), mic = $("obsMic"), delays = $("obsDelays");
+        const resetSync = () => { fps.value = camera.value = mic.value = delays.textContent = ""; };
+        fps.oninput = camera.oninput = mic.oninput = () => {
+          const rate = Number(fps.value);
+          const result = [];
+          for (const [field, name] of [[camera, "Camera delay"], [mic, "Mic sync offset"]]) {
+            if (field.value === "") continue;
+            const frames = Number(field.value);
+            if (!(rate >= 1) || !Number.isInteger(frames) || frames < 0) {
+              delays.textContent = "Enter the recording frame rate and whole frames early (zero or more).";
+              return;
+            }
+            result.push(`${name} +${Math.round(frames * 1000 / rate)} ms`);
+          }
+          delays.textContent = result.join(" · ");
+        };
         const direct = () => destLan.checked && transport.value !== "udp";
         // Restore the destination, but never opt back into cleartext LAN output.
         transport.value = "srt";
@@ -985,15 +1040,18 @@
           $("obsLanWarning").hidden = !lan || direct();
           $("obsSrtHint").hidden = !direct();
           $("obsUdpHint").hidden = direct();
+          $("obsRecoveryRow").hidden = lan && !direct();
         };
         destLan.onchange = destLocal.onchange = transport.onchange = () => {
           key = undefined;
+          recover.checked = false;
+          resetSync();
           if (!destLan.checked) transport.value = "srt";
           port.oninput();
           saveReceiver();
         };
-        receiver.onchange = () => { key = undefined; saveReceiver(); };
-        port.onchange = () => { key = undefined; };
+        receiver.onchange = () => { key = undefined; resetSync(); saveReceiver(); };
+        port.onchange = () => { key = undefined; resetSync(); };
         port.oninput();
         copyUrl.onclick = e => act("Copy OBS URL", async () => {
           if (!port.reportValidity()) return;
@@ -1005,6 +1063,7 @@
           key = passphrase;
         }, e.currentTarget);
         $("obsCopyFormat").onclick = e => act("Copy OBS format", () => copyText("mpegts"), e.currentTarget);
+        const isActive = s => ["starting", "running", "reconnecting"].includes(s.state);
         const showObs = next => {
           if (!next) return;
           revision++;
@@ -1016,7 +1075,10 @@
             toggleLive(true);
           }
           wrap.hidden = !next.supported;
-          const active = next.state === "starting" || next.state === "running";
+          const active = isActive(next);
+          if (next.state !== "running") resetSync();
+          recover.disabled = active || next.state === "stopping";
+          recover.checked = active && !!next.recovery;
           button.textContent = active ? "Stop OBS source" : "Start OBS source";
           button.disabled = next.state === "stopping";
           transport.disabled = port.disabled = destLan.disabled = destLocal.disabled = receiver.disabled = active || next.state === "stopping";
@@ -1033,16 +1095,19 @@
           }
           port.oninput();
           status.textContent = next.state === "starting" ? "Connecting to the Frame and waiting for video…"
+            : next.state === "reconnecting" ? `Wake the Frame. Reconnecting to the same destination (attempt ${next.retry} of 3)…`
             : next.state === "running" && next.transport === "srt" ? `Sending ${next.alias} view and sound directly to ${next.receiver}:${next.port} over encrypted SRT`
             : next.state === "running" ? `Sending ${next.alias} view and sound to udp://${next.receiver || "127.0.0.1"}:${next.port || 15099}`
             : next.state === "stopping" ? "Stopping the OBS source…"
             : next.state === "failed" ? next.error : "";
+          if (next.state === "running" && next.retry) status.textContent += ". Check the OBS picture, sound and sync again.";
+          if (next.state === "running" && next.recoveryUnavailable) status.textContent += ". Could not verify the Steam session. Automatic recovery is off.";
         };
         obs.onState(showObs);
         obs.status().then(next => { if (!revision) showObs(next); }).catch(() => {});
         button.onclick = async e => {
           const before = revision;
-          const stopping = obsState.state === "starting" || obsState.state === "running";
+          const stopping = isActive(obsState);
           if (!stopping && !port.reportValidity()) return;
           const target = destLan.checked ? receiver.value.trim() : "127.0.0.1";
           if (!stopping && destLan.checked) { receiver.value = target; saveReceiver(); }
@@ -1051,8 +1116,8 @@
             return;
           }
           const result = await act(stopping ? "Stop OBS source" : "Start OBS source",
-            () => stopping ? obs.stop() : direct() ? obs.start(Number(port.value), target, "srt", key)
-              : obs.start(Number(port.value), target), e.currentTarget);
+            () => stopping ? obs.stop() : obs.start(Number(port.value), target,
+              direct() ? "srt" : "udp", direct() ? key : undefined, recover.checked), e.currentTarget);
           if (result && revision === before) showObs(result);
         };
       }

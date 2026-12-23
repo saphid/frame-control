@@ -253,7 +253,18 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 _work_lock = threading.Lock()
 _work = [0]
 NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/telemetry", "/api/telemetry/event", "/api/contact", "/api/contact/prompt", "/api/queue",
-                    "/api/job/cancel", "/api/setup/discover", "/api/setup/pair-devkit"}
+                    "/api/job/cancel", "/api/webinstall/cancel", "/api/setup/discover", "/api/setup/pair-devkit", "/api/settings/artwork",
+                    "/api/voice", "/api/report", "/api/steam/reports"}
+# Of these paths, only the actions named here aren't. The page has the same list (COMPUTER_ACTIONS in ui/index.html).
+COMPUTER_ACTIONS = {
+    "/api/android/backup": ("discard",), "/api/autosync": ("settings",), "/api/backup": ("list", "verify", "open"), "/api/macview": ("permissions",),
+    "/api/meta": ("connect", "cancel-signin", "disconnect"), "/api/nxnative": ("add", "refresh", "remove"), "/api/quest": (), "/api/record": (),
+    "/api/sources": ("enable", "add", "remove", "set-token", "clear-token"), "/api/sources/details": ()}
+
+
+def headset_work(path, body):
+    """Whether this change is for the headset in use, so it's refused on another one and a switch waits for it."""
+    return path not in NOT_HEADSET_WORK and body.get("action") not in COMPUTER_ACTIONS.get(path, ())
 
 
 def _still_on(meant, read=False):
@@ -464,6 +475,11 @@ class _CancelHandle:
         if self._event.is_set():
             raise JobCancelled()
 
+    def wait(self, seconds):
+        """Sleeps, unless the job is cancelled."""
+        self._event.wait(seconds)
+        self.check()
+
     def begin_publication(self):
         with self._lock:
             self.check()
@@ -590,6 +606,11 @@ def start_job(label, work, progress=False, *, cancellable=False, request_id=None
     if cancellable:
         reply["cancellable"] = True
     return reply
+
+
+def _running_job():
+    """What a running job is called, if any. Without the jobs' lock, which may be held by somebody who wants this one."""
+    return next((j["label"] for j in list(_get("_jobs").values()) if not j["done"] and not j.get("queued")), None)
 
 
 def cancel_job(body):
@@ -894,7 +915,7 @@ def devices_post(body):
         # nothing and may take long, so nothing waits for that.
         reads = isinstance(body, dict) and body.get("action") == "identity-scan"
         with contextlib.nullcontext() if reads else _get("_work_lock"):
-            return fl.devices_action(link, body, _get("open_setup"), lambda: work[0])
+            return fl.devices_action(link, body, _get("open_setup"), lambda: work[0], _running_job)
     except fd.DeviceError as e:
         raise Failure(str(e), 400)
 
@@ -930,10 +951,20 @@ def connection_route():
     link = _get("LINK")
     if link and link.thread and link.thread.is_alive():
         link.ensure(wait=5)
-    with _get("_route_lock"):
-        alias, opts = link.ssh_route() if link else (_get("FRAME"), list(_get("HOST_OPTS")))
+    if link:
+        # Link applies changes under its own lock before taking _route_lock.
+        # Don't nest the locks in reverse order while a headset reconnects.
+        generation = link.gen
+        alias, opts = link.ssh_route()
+        if generation != link.gen:
+            raise Failure("The selected headset changed. Try again.", 409)
+    else:
+        with _get("_route_lock"):
+            alias, opts, generation = _get("FRAME"), list(_get("HOST_OPTS")), None
     try:
-        return _get("frame_link").safe_ssh_route(alias, opts)
+        route = _get("frame_link").safe_ssh_route(alias, opts)
+        route["routeGeneration"] = generation
+        return route
     except ValueError as e:
         raise Failure(str(e), 400) from e
 

@@ -12,7 +12,7 @@ function connectionFixture(extraHooks = {}) {
   c.fetch = async () => ({ ok: true, json: async () => ({}) });
   f.run('const UI_KEY="test";' + pick(html, 'const HEADSET_FREE =', '// What a panel shows'));
 
-  const disp = { list: [], port: null, seq: 0 };
+  const disp = { list: [], port: null, seq: 0 }, toasts = [];
   const storeUI = StoreUI.mount({
     document: c.document, window: c.window, location: c.location, $: f.el, esc: c.esc,
     api: (...a) => c.api(...a), shared: f.shared, bind: false,
@@ -27,7 +27,7 @@ function connectionFixture(extraHooks = {}) {
   const ui = ConnectionUI.mount({
     document: c.document, window: c.window, location: c.location, $: f.el, esc: c.esc,
     api: async path => path === '/api/devices' ? { devices: [], active: null, networks: [], kinds: {} } : { hostname: 'Frame', games: [], flatpaks: [], services: {}, os: {}, disk: {} },
-    shared: f.shared, startPolling: false, bind: false,
+    shared: f.shared, startPolling: false, bind: false, toast: text => toasts.push(text),
     hooks: {
       getDisp: () => disp,
       padReset: () => (extraHooks.padReset ? extraHooks.padReset() : inputPad.padReset()),
@@ -42,8 +42,35 @@ function connectionFixture(extraHooks = {}) {
   ui.link.rev = 0;
   ui.link.live = true;
   Object.assign(c, { ui, storeUI, inputPad, desk, disp, sourceState: storeUI.sourceState, pad: inputPad.pad, ctrl: inputPad.ctrl, desktopBattery: ui.desktopBattery });
-  return Object.assign(f, { ui, storeUI, inputPad, desk, disp });
+  return Object.assign(f, { ui, storeUI, inputPad, desk, disp, toasts });
 }
+
+test('switching headsets clears the media source and comparison before the next refresh', async t => {
+  const f = connectionFixture({resetMedia: () => f.context.resetMedia()});
+  t.after(() => f.ui.destroy());
+  const picker = f.el('mediaFile');
+  picker.replaceChildren = function() { this.children = []; this.value = ''; };
+  picker.add = function(option) { this.children.push(option); this.value = option.value; };
+  f.context.Option = function(text, value) { Object.assign(this, {text, value}); };
+  f.run(pick(html, 'let mediaRefreshSeq =', 'let apkLookup ='));
+  const movie = storage => ({
+    files: [{id:'movie', name:'movie.mp4', storage}],
+    player: {file:'movie.mp4', state:'ended', diagnostics:{sample:'same', storage}},
+  });
+  f.context.api = async () => movie('network');
+  await f.context.refreshMedia();
+  f.el('mediaPin').onclick();
+  assert.match(picker.children[0].text, /Network mount/);
+  f.ui.onConnection({phase:'connecting',device:{id:'b',name:'B'},devices_rev:1,now:0});
+  assert.equal(picker.value, '');
+  assert.deepEqual(picker.children.map(o => o.text), ['Refresh to load your media']);
+  assert.doesNotMatch(f.el('mediaState').textContent, /movie/);
+  assert.equal(f.el('mediaDiagnostics').hidden, true);
+  f.context.api = async () => movie('local');
+  await f.context.refreshMedia();
+  assert.equal(picker.children[0].text, 'movie.mp4 · Local');
+  assert.equal(f.el('mediaPin').textContent, 'Keep for comparison');
+});
 
 test('helper starts and status reads name the headset shown when requested',async()=>{
   const f=connectionFixture(),c=f.context,requests=[];
@@ -71,6 +98,122 @@ test('a late input failure cannot replay A keystrokes on B',async()=>{
   assert.equal(f.inputPad.pad.keys.size,0,'old modifier state must not follow the headset switch');
   rejectA(Error('lost A'));await tick();f.inputPad.pad.state='ready';f.inputPad.padSend({key:'for B'});await tick();
   assert.equal(writes.length,2);assert.equal(writes[1].device,'b');assert.equal(writes[1].events[0].key,'for B');
+  f.ui.destroy();
+});
+
+test('switching headsets closes the Android preview and disarms its install button', async () => {
+  const f = connectionFixture(), c = f.context, requests = [];
+  const dlg = f.el('androidImportDlg'), go = f.el('androidImportGo');
+  dlg.close = () => { dlg.open = false; f.listeners['androidImportDlg-close'](); };
+  c.AbortController = AbortController;
+  c.window.frameApp = { pathForFile: file => '/tmp/' + file.name };
+  c.fetch = async (_, opts) => {
+    const { action } = JSON.parse(opts.body), device = opts.headers['X-Frame-Device'];
+    requests.push([action, device]);
+    return { ok: true, json: async () => ({ token: 'preview', plan: {
+      label: 'Game A', apk: 'game-a.apk', obb: [], runtime: { name: 'Lepton A', api: 30 },
+    } }) };
+  };
+  f.run(pick(html, 'async function importAndroidFiles(', '// ---- sideloaded titles'));
+  const pending = c.importAndroidFiles([{ name: 'game-a.apk' }], 'a');
+  await tick();
+  assert.match(f.el('androidImportWarnings').textContent, /Lepton A ready .*API 30/);
+  assert.equal(go.disabled, false);
+  f.ui.onConnection({ phase: 'connected', device: { id: 'a', name: 'A' }, devices_rev: 0, now: 0 });
+  assert.equal(dlg.open, true);
+  f.ui.onConnection({ phase: 'connected', device: { id: 'b', name: 'B' }, devices_rev: 1, now: 0 });
+  assert.equal(dlg.open, false);
+  assert.equal(go.disabled, true);
+  assert.equal(go.onclick, null);
+  for (const id of ['androidImportWarnings', 'androidImportName', 'androidImportFiles']) {
+    assert.equal(f.el(id).textContent, '');
+  }
+  go.click();
+  await pending;
+  assert.deepEqual(requests, [['inspect', 'a'], ['discard', 'a']]);
+  f.ui.destroy();
+});
+
+function importFixture(device) {
+  const f = connectionFixture(), c = f.context, dlg = f.el('androidImportDlg');
+  dlg.close = () => { dlg.open = false; f.listeners['androidImportDlg-close'](); };
+  c.AbortController = AbortController;
+  c.window.connDevice = device;
+  c.window.frameApp = { pathForFile: file => '/tmp/' + file.name };
+  c.log = () => {};
+  c.plan = { label: 'Game A', apk: 'game-a.apk', obb: [], min_sdk: 29, runtime: { name: 'Lepton A', api: 30 } };
+  c.fetch = async () => ({ ok: true, json: async () => ({ token: 'preview', plan: c.plan }) });
+  c.runJob = (_label, _key, _start, onProgress) => { f.progress = onProgress; return new Promise(ok => { f.finish = ok; }); };
+  f.run(pick(html, 'async function importAndroidFiles(', '// ---- sideloaded titles'));
+  f.import = async () => { const done = c.importAndroidFiles([{ name: 'game-a.apk' }], device); await tick(); return { done }; };
+  return Object.assign(f, { dlg, state: f.el('androidImportState') });
+}
+
+test('a switch closes every window that is about one headset, and a reconnect none', () => {
+  const f = connectionFixture(), ids = ['titleDlg', 'androidImportDlg', 'apkAltDlg', 'pwDlg', 'repDlg', 'chargeDialog', 'modDlg'];
+  const open = () => ids.filter(id => f.el(id).open), on = id => f.ui.onConnection({ phase: 'connected', device: { id, name: id }, devices_rev: 0, now: 0 });
+  on('a');
+  for (const id of ids) { f.el(id).open = true; f.el(id).close = () => { f.el(id).open = false; }; }
+  on('a');
+  assert.deepEqual(open(), ids);
+  on('b');
+  assert.deepEqual(open(), []);
+  f.ui.destroy();
+});
+
+test('a page that learns its headset late drops the import preview, but not a running import', async () => {
+  for (const running of [false, true]) {
+    const f = importFixture(null);
+    f.ui.link.device = null;
+    f.context.window.frameStart = { wentOn: true };
+    const { done } = await f.import();
+    if (running) { f.el('androidImportGo').click(); await tick(); }
+    f.ui.onConnection({ phase: 'connected', device: { id: 'b', name: 'B' }, devices_rev: 1, now: 0 });
+    assert.equal(f.dlg.open, running);
+    assert.deepEqual(f.toasts, running ? [] : ['Connected to B. Choose the files again to import them.']);
+    if (running) {
+      f.progress({ stage: 'Installing the game app' });
+      assert.equal(f.state.textContent, 'Installing the game app');
+      f.finish({ message: 'Added Game A' });
+      await tick();
+      f.dlg.close();
+    }
+    await done;
+    assert.equal(f.el('androidImportWarnings').textContent, '');
+    f.ui.destroy();
+  }
+});
+
+test('an import that goes on after its dialog closed writes nothing into the next one', async () => {
+  const f = importFixture('a');
+  const { done } = await f.import();
+  f.el('androidImportGo').click();
+  await tick();
+  f.progress({ stage: 'Copying to A' });
+  assert.equal(f.state.textContent, 'Copying to A');
+  f.ui.onConnection({ phase: 'connected', device: { id: 'b', name: 'B' }, devices_rev: 1, now: 0 });
+  assert.equal(f.dlg.open, false);
+  f.progress({ stage: 'Still copying to A', percent: 50 });
+  f.finish({ message: 'Installed on A', warnings: ['A only'] });
+  await done;
+  assert.equal(f.state.textContent, '');
+  assert.equal(f.el('androidImportWarnings').textContent, '');
+  f.ui.destroy();
+});
+
+test('the import preview says when the runtime could not be checked', async () => {
+  const f = importFixture('a');
+  f.context.plan.runtime = null;
+  const { done } = await f.import();
+  assert.match(f.el('androidImportWarnings').textContent, /^Runtime not checked · App requires API 29\. .*before it installs/);
+  assert.equal(f.el('androidImportGo').disabled, false);
+  f.dlg.close();
+  await done;
+  Object.assign(f.context.plan, { apk: null, min_sdk: null });  // game data alone runs on what's installed
+  const { done: data } = await f.import();
+  assert.equal(f.el('androidImportWarnings').textContent, '');
+  f.dlg.close();
+  await data;
   f.ui.destroy();
 });
 

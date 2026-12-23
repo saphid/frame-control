@@ -44,6 +44,19 @@ class Panels(unittest.TestCase):
             panels.parse_overlays('SteamVR not running')
         self.assertEqual(panels.parse_overlays('---- OVERLAYS ----'), [])
 
+    def test_inline_flags_on_steamos_057_do_not_hide_dashboard_panels(self):
+        flags = 'flags=0x29a20000 smooth_scroll, is_premult, enable_keyboard, click_stab, no_back overlayhandle=0x12'
+        rows = panels.parse_overlays(f"""---- OVERLAYS ----
+'valve.steam.desktopgame.0' -- 'Gamescope', not_visible VROverlayType_Dashboard_Main {flags}
+'valve.steam.desktopgame.0.thumb' -- 'Thumb', visible VROverlayType_Dashboard_Thumbnail {flags}
+'valve.steam.gamepadui.main' -- 'SteamVR', size=0x0 visible VROverlayType_Dashboard_Main {flags}
+'unrelated' -- 'Other', visible VROverlayType_Dashboard_MainExtra {flags}
+""")
+        self.assertEqual(rows, [
+            {'key': 'valve.steam.desktopgame.0', 'title': 'Gamescope', 'visible': False},
+            {'key': 'valve.steam.gamepadui.main', 'title': 'SteamVR', 'visible': True},
+        ])
+
     @patch.object(panels, 'run', return_value=OVERLAYS)
     def test_focus_revalidates_and_dispatches_without_shell(self, run):
         key = 'valve.steam.desktopgame.12'
@@ -56,6 +69,19 @@ class Panels(unittest.TestCase):
             with self.assertRaises(panels.PanelError):
                 panels.focus(key)
         self.assertEqual(run.call_count, 1)  # only valid-looking 'missing' enumerates
+
+    def test_dashboard_recovery_rechecks_inline_flags_and_rejects_thumbnail_only(self):
+        key = 'valve.steam.gamepadui.main'
+        header = '---- OVERLAYS ----\n'
+        main = (f"'{key}' -- 'Steam', size=0x0 not_visible VROverlayType_Dashboard_Main "
+                "flags=0x69a28000 dashboard, smooth_scroll, is_premult overlayhandle=0x0000002800000019\n")
+        thumb = main.replace(key, key + '.thumb').replace('_Main ', '_Thumbnail ')
+        with patch.object(panels, 'run', side_effect=[header + thumb, header + thumb + main, '']) as run:
+            with self.assertRaises(panels.PanelError):
+                panels.focus(key)
+            self.assertEqual(panels.focus(key)['requested'], key)
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [[panels.VRCMD, '--overlays']] * 2 + [[panels.VRCMD, '--showdashboard', key]])
 
     def test_run_uses_utf8_replace_and_parse_overlays_guards_non_string(self):
         seen = {}

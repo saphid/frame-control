@@ -232,10 +232,85 @@ test('search finds settings by aliases, all words, category and guidance', () =>
   assert.ok(find('DPI').includes('display'));
   assert.ok(find('sleep inactivity').includes('power'));
   assert.ok(find('MOTION SICKNESS').includes('playspace'));
+  assert.ok(find('passthrough wheel','vr').includes('playspace'));
   assert.ok(find('font','apps').includes('display'));
   assert.deepEqual(find('font','vr'),[]);
   assert.deepEqual(find('<script>alert(1)</script>'),[]);
   assert.ok(find('   ').length > 20);
+});
+// The page's own VR checks. `reply` answers what is asked of the headset, `job` how its Room View check is going.
+function vrChecks() {
+  const {element:$,document} = fixture(), calls = [], logs = [], v = {$,calls,logs,reply:{job:'j1'},job:{done:false}};
+  document.createElement = () => ({});
+  $('vrShortcuts').replaceChildren = (...nodes) => { $('vrShortcuts').textContent = nodes.map(n=>n.textContent).join('\n'); };
+  v.context = vm.createContext({$,document,log:text=>logs.push(text),setTimeout:fn=>{v.tick=fn;},api:async (path,body)=>{
+    calls.push(body ? body.action : path);
+    return body ? v.reply : v.job;
+  }});
+  vm.runInContext(pageSource.slice(pageSource.indexOf('let vrCheckId ='),pageSource.indexOf('async function loadUtilities')),v.context);
+  // The page asks how the check is going, and hears this.
+  v.hears = async job => { v.job = job; await flush(); v.tick(); await flush(); };
+  return v;
+}
+test('shortcuts read, not bound and unreadable are told apart for each device', async () => {
+  const v = vrChecks(), {$} = v, list = $('vrShortcuts');
+  const said = async reply => { v.reply = reply; await $('vrCheck').onclick(); return list.textContent; };
+  assert.deepEqual(v.calls,[],'nothing is asked until it is pressed');
+  const all = {headsetDouble:true,headsetDashboard:true,gamepadDouble:true,leftDouble:true,rightDouble:true,leftHold:true,rightHold:true};
+  let text = await said(all);
+  assert.match(text,/^Double-press for Room View.*headset System.*left.*right.*gamepad/m);
+  assert.match(text,/^A single press/m);
+  assert.match(text,/hold to recenter.*left.*right.*can replace your saved center/);
+  assert.doesNotMatch(text,/Couldn’t|No Room View|doesn’t/);
+  text = await said({...all,headsetDouble:null,headsetDashboard:null,leftDouble:false,rightHold:false});
+  assert.match(text,/^Double-press for Room View[^\n]*: System on the right Frame controller, Back on a gamepad\.$/m);
+  assert.match(text,/^No Room View shortcut[^\n]*: System on the left Frame controller\.$/m);
+  assert.match(text,/^Couldn’t read the Room View shortcut: the headset System button\./m);
+  assert.doesNotMatch(text,/single press/);
+  assert.match(text,/hold to recenter[^\n]*: System on the left Frame controller\. This can replace your saved center/);
+  assert.match(text,/^Holding doesn’t recenter[^\n]*: System on the right Frame controller\./m);
+  text = await said(Object.fromEntries(Object.keys(all).map(key=>[key,null])));
+  assert.doesNotMatch(text,/^No |^Double|^Holding/m);
+  assert.match(text,/^Couldn’t read whether holding recenters[^\n]*left[^\n]*right[^\n]*can replace your saved center/m);
+  assert.match(await said(Promise.reject(Error('offline'))),/Reconnect/);
+  assert.equal($('vrCheck').disabled || $('vrTest').disabled,false);
+});
+test('the Room View check is always there, and says Now only once the headset listens', async () => {
+  const v = vrChecks(), {$,logs} = v, result = $('vrEventResult'), left = $('vrTestLeft');
+  const section = pageSource.slice(pageSource.indexOf('id="vrShortcuts"'),pageSource.indexOf('Check Room View events ('));
+  assert.doesNotMatch(section,/hidden/);
+  assert.match(section,/can’t switch headsets while/);
+  const check = $('vrTest').onclick();
+  assert.equal($('vrCheck').disabled && $('vrTest').disabled,true);
+  assert.match(logs[0],/Check Room View events/);
+  assert.match(result.textContent,/^Starting.*wait for “Now”/);
+  await v.hears({done:false});
+  assert.match(result.textContent,/^Starting/,'still connecting');
+  assert.equal(left.textContent,'');
+  await v.hears({done:false,left:11});
+  assert.match(result.textContent,/^Now: turn Room View on, then off/);
+  assert.equal(left.textContent,'11 s left.');
+  await v.hears({done:false,left:4});
+  assert.equal(left.textContent,'4 s left.');
+  await v.hears({done:true,left:0,result:{result:'cycle'}});
+  await check;
+  assert.match(result.textContent,/one show and one hide/);
+  assert.equal(left.textContent,'');
+  assert.match(logs[1],/check ended.*one show and one hide/);
+  assert.equal($('vrCheck').disabled || $('vrTest').disabled,false);
+  assert.deepEqual(v.calls,['room-view-test',...Array(4).fill('/api/job?id=j1')]);
+});
+test('each way the Room View check can end is told apart', async () => {
+  for (const [job,text] of [[{result:{result:'unexpected',changes:1,dashboards:2}},/1 Room View changes and 2 dashboard/],
+    [{result:{result:'unknown'}},/No events/],[{result:{result:'unavailable'}},/Check SteamVR is running/],
+    [{result:{result:'unsupported'}},/version of SteamVR/],[{error:'A Room View check is already running.'},/didn’t finish.*already running/]]) {
+    const v = vrChecks(), check = v.$('vrTest').onclick();
+    await v.hears({done:true,...job});
+    await check;
+    assert.match(v.$('vrEventResult').textContent,text);
+    assert.equal(v.logs.length,2);
+    assert.equal(v.$('vrTest').disabled,false);
+  }
 });
 test('metrics use real fields, preserve zero, and distinguish unavailable values', () => {
   const m = cc.metrics(sample());

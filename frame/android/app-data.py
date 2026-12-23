@@ -110,6 +110,11 @@ def _validate_target(package, instance):
         raise ValueError('invalid instance id')
 
 
+def data_api(root):
+    """The Android API that wrote the data in root: lepton-app.sh leaves the mark before a first start on Lepton 14."""
+    return 34 if os.path.lexists(str(root.parent / '.frame-lepton14')) else 30
+
+
 def inspect_archive(path, package, instance):
     _validate_target(package, instance)
     names, total, manifest = set(), 0, None
@@ -146,8 +151,11 @@ def inspect_archive(path, package, instance):
     skipped = manifest.get('skipped_link_count', 0)
     if type(skipped) is not int or skipped < 0:
         raise ValueError('invalid skipped link count in backup manifest')
+    api = manifest.get('lepton_api', 30)  # older backups don't say: there was only Lepton 11
+    if type(api) is not int:
+        raise ValueError('invalid Android version in backup manifest')
     return {'files': len(names) - 1, 'bytes': total, 'package': package, 'instance': instance,
-            'skipped_links': skipped}
+            'skipped_links': skipped, 'lepton_api': api}
 
 
 def backup(root, package, instance, output):
@@ -179,7 +187,7 @@ def backup(root, package, instance, output):
     with tarfile.open(fileobj=output, mode='w|gz', dereference=False) as archive:
         archive.add(str(source), arcname='data', filter=checked)
         # Written last so that it can list what was skipped.
-        manifest = json.dumps({'format': 1, 'package': package, 'instance': instance,
+        manifest = json.dumps({'format': 1, 'package': package, 'instance': instance, 'lepton_api': data_api(root),
                                'skipped_links': links, 'skipped_link_count': skipped}).encode()
         member = tarfile.TarInfo('manifest.json')
         member.size, member.mode = len(manifest), 0o600
@@ -205,6 +213,10 @@ def restore(root, package, instance, input_stream, *, commit_guard=None):
                     raise ValueError('compressed backup exceeds 20 GiB')
                 output.write(chunk)
         result = inspect_archive(archive_path, package, instance)
+        installed = data_api(root)
+        if result['lepton_api'] != installed:
+            raise ValueError(f"This backup is from Android API {result['lepton_api']}, but the installed app runs on "
+                             f'API {installed}. Android data cannot move between them. Nothing was changed')
         stage = work / 'stage'
         stage.mkdir(mode=0o700)
         with tarfile.open(archive_path, 'r:gz') as archive:

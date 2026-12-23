@@ -38,7 +38,7 @@ STATE = Path.home() / ".local/state/frame-control/phone"
 VRCMD = "/opt/steamvr/bin/linuxarm64/vrcmd"
 MONITOR = ["dbus-monitor", "--session", "type='signal',path_namespace='/modules/kdeconnect'"]
 
-ACTIONS = ("status", "enable", "disable", "options", "accept", "reject", "unpair", "ring", "test")
+ACTIONS = ("status", "enable", "disable", "update", "options", "accept", "reject", "unpair", "ring", "test")
 PRIVACY = ("full", "app")
 DEVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # What a paired phone may do on the Frame. Everything else it supports (mousepad, clipboard,
@@ -57,7 +57,10 @@ DEVICE_PATH = re.compile(r"/modules/kdeconnect/devices/([A-Za-z0-9_-]{1,64})(?:/
 
 TICK = 5  # seconds between checks that it's still on and KDE Connect still runs
 BEAT = 30  # seconds between heartbeats in the state file
-STALE = 90  # a heartbeat older than this: the worker is stuck
+STALE = 90  # allow a few missed heartbeats before checking for a stuck helper
+WORKER_VERSION = 1  # increment when an already running helper needs updating
+UPDATE_TIMEOUT = 30
+UPDATE_LOST = 45  # an update that hasn't ended by itself after this long never will
 
 
 # ---- requests -------------------------------------------------------------------
@@ -65,7 +68,7 @@ STALE = 90  # a heartbeat older than this: the worker is stuck
 def validate(body):
     """The request as this file acts on it; ValueError for anything else."""
     if not isinstance(body, dict) or body.get("action") not in ACTIONS:
-        raise ValueError("Choose status, enable, disable, options, accept, reject, unpair, ring or test")
+        raise ValueError("Choose a phone notification action")
     action = body["action"]
     out = {"action": action}
     if action in ("enable", "options"):
@@ -334,6 +337,11 @@ class Forwarder:
     def _paired(self, device):
         return prop(self.call, device, "pairStateAsInt") == "3"
 
+    def forget_notifications(self, device=None):
+        # KDE Connect numbers notifications from 1 again when it reloads the plugin.
+        self.seen = {k: t for k, t in self.seen.items()
+                     if k[0] != "notification" or (device is not None and k[1] != device)}
+
     def _repeat(self, key, window):
         now = self.clock()
         self.seen = {k: t for k, t in self.seen.items() if now - t < self.MEMORY}
@@ -355,7 +363,7 @@ class Forwarder:
         app, title, text = read("appName") or "", read("title") or "", read("text") or ""
         if self._repeat(("notification", device, public_id, hash((app, title, text))), self.MEMORY):
             return []
-        if self.privacy == "app":
+        if self.privacy != "full":
             return [(False, f"Notification from {app}" if app else "Notification")]
         body = " — ".join(x for x in (title, text) if x)
         return [(False, f"{app}: {body}" if app and body else app or body or "Notification")]
@@ -402,14 +410,28 @@ class Display:
         self.proc, self.message, self.wait_until = None, None, 0.0
         self.shown = self.skipped = 0
 
-    def add(self, urgent, message):
+    def add(self, urgent, message, source=None):
         if urgent:
-            self.urgent.append(message)
+            self.urgent.append((message, source))
             return
         if self.latest is not None:
             self.more += 1
             self.skipped += 1
-        self.latest = message
+        self.latest = (message, source)
+
+    def dismiss(self, device, public_id=None):
+        """Withdraw queued notifications, including retries. Leave visible overlays alone."""
+        def matches(item):
+            if not item or not item[1]:
+                return False
+            sender, number = item[1]
+            return sender == device and (public_id is None or public_id == number)
+
+        if matches(self.latest):
+            self.latest, self.more = None, 0
+        if matches(self.message):
+            self.message = None  # don't retry if the slot was busy
+        self.urgent = [item for item in self.urgent if not matches(item)]
 
     def busy(self):
         return self.proc is not None or bool(self.urgent) or self.latest is not None
@@ -439,7 +461,8 @@ class Display:
             if self.proc.poll() is None:
                 return None
             result = vrcmd_result(self.proc)
-            self.proc, message = None, self.message
+            message = self.message
+            self.proc, self.message = None, None
             if result == "busy" and message is None:
                 self.skipped += 1
             elif result == "busy":
@@ -452,16 +475,17 @@ class Display:
         if self.clock() < self.wait_until:
             return error
         if self.urgent:
-            message = self.urgent.pop(0)
+            message, source = self.urgent.pop(0)
         elif self.latest is not None:
             suffix = f" (+{self.more} more)" if self.more else ""
-            message = clip(self.latest, self.LIMIT - len(suffix)) + suffix
+            message, source = self.latest
+            message = clip(message, self.LIMIT - len(suffix)) + suffix
             self.latest, self.more = None, 0
         else:
             return error
         message = clip(message, self.LIMIT)
         try:
-            self.proc, self.message = self.start(message), message
+            self.proc, self.message = self.start(message), (message, source)
         except OSError:
             error = "SteamVR couldn't show a notification. Is SteamVR running?"
         return error
@@ -480,17 +504,57 @@ def write_json(path, data):
         tmp.unlink(missing_ok=True)
 
 
+def read_object(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    return data
+
+
 def read_json(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return read_object(path)
+    except (OSError, ValueError, RecursionError):
         return {}
-    return data if isinstance(data, dict) else {}
 
 
-def read_config():
+@contextlib.contextmanager
+def changing_config():
+    """One change of the settings at a time. Each reads them first, and mustn't undo another's."""
+    import fcntl
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG.with_name("phone.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def resume(started):
+    """Ends the pause of the update that began at `started`, with what was chosen meanwhile. Not if it was turned off."""
     c = read_json(CONFIG)
-    return {"enabled": c.get("enabled") is True, "privacy": c.get("privacy") if c.get("privacy") in PRIVACY else "full"}
+    if c.get("enabled") is False and c.get("updating") == started:
+        del c["updating"]
+        write_json(CONFIG, dict(c, enabled=True))
+
+
+def read_config(recover=False):
+    """updating: only paused, while an older helper stops."""
+    try:
+        c = read_object(CONFIG)
+    except FileNotFoundError:
+        return {"enabled": False, "privacy": "full"}
+    except (OSError, ValueError, RecursionError):
+        return {"enabled": False, "privacy": "app",
+                "error": "Couldn't read phone notification settings. App name only is selected for privacy."}
+    # Power loss can interrupt the temporary pause before the finally block.
+    # Ordinary settings writes replace this marker, including an explicit Off.
+    started = c.get("updating") if c.get("enabled") is False else None
+    updating = type(started) in (int, float)
+    if recover and updating and abs(time.time() - started) > UPDATE_LOST:  # abs: the clock may have gone back
+        with changing_config():
+            resume(started)
+        return read_config()
+    return {"enabled": c.get("enabled") is True, "privacy": "full" if c.get("privacy") == "full" else "app",
+            **({"updating": True} if updating else {})}
 
 
 def start_vrcmd(message):
@@ -626,9 +690,10 @@ def forward(call, display, monitor):
     except (OSError, AttributeError):  # AttributeError: a libc without inotify (not the Frame's)
         icons = None
 
-    def save(error=..., force=False):
+    def save(error=..., force=False, ready=None):
         """Counts and the last error (never content); written when they change, else every BEAT."""
-        new = {"shown": display.shown, "skipped": display.skipped, "restarts": restarts[0],
+        new = {"workerVersion": WORKER_VERSION, "ready": state.get("ready", False) if ready is None else ready,
+               "shown": display.shown, "skipped": display.skipped, "restarts": restarts[0],
                "error": state["error"] if error is ... else error}
         now = time.time()
         if force or new != state or now - written[0] >= BEAT:
@@ -651,6 +716,8 @@ def forward(call, display, monitor):
             try:
                 if running and not agent.listening():
                     restarts[0] += 1
+                    display.discard_pending()
+                    fwd.forget_notifications()
                 running = False
                 start_kdeconnect()
                 running = True
@@ -662,13 +729,13 @@ def forward(call, display, monitor):
                 save(str(e))
                 time.sleep(TICK)
                 continue
-            save(None)
             try:
                 ended = pump(proc, fwd, display, call, save, icons)
             finally:
                 proc.kill()
                 proc.wait()
                 proc.stdout.close()
+            save("Phone notification monitor stopped. Retrying…" if ended else None, ready=False)
             if ended:
                 time.sleep(1)  # dbus-monitor exited: start it again, not in a tight loop
     finally:
@@ -685,21 +752,35 @@ def pump(proc, fwd, display, call, save, icons=None):
     if icons:
         sel.register(icons, selectors.EVENT_READ)
     buf, held, checked = b"", [], time.monotonic()
+    starting = True
     try:
         while True:
             # A message is complete once the next starts, or output pauses.
             ended, events = False, sel.select(0.2 if held or display.busy() else TICK)
+            awaiting_argument = False
             if icons and any(key.fileobj is icons for key, _ in events):
                 icons.read()
             if any(key.fileobj is proc.stdout for key, _ in events):
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 ended = not chunk
+                if starting and chunk:  # dbus-monitor announces itself once subscribed
+                    save(None, ready=True)
+                    starting = False
                 *done, buf = (buf + chunk).split(b"\n")
                 held += [line.decode("utf-8", "replace") for line in done]
                 starts = [i for i, line in enumerate(held) if line and not line[0].isspace()]
                 cut = len(held) if ended else (starts[-1] if starts else 0)
             else:
-                cut = 0 if events else len(held)  # only icons: dbus-monitor hasn't paused yet
+                cut = 0
+            # A withdrawal must take effect before a newly free overlay slot is
+            # reused. These signals have fixed arity, even without a next header.
+            header = _HEADER.fullmatch(held[cut]) if cut < len(held) else None
+            if header and header[3] in ("notificationRemoved", "reachableChanged", "allNotificationsRemoved"):
+                awaiting_argument = header[3] != "allNotificationsRemoved" and cut + 1 == len(held)
+                if not awaiting_argument:
+                    cut = len(held)
+            elif not events and not buf:
+                cut = len(held)
             ready, held = held[:cut], held[cut:]
             # An action can change the setting while we're waiting on D-Bus
             # or while a previous SteamVR overlay owns the notification slot.
@@ -713,8 +794,11 @@ def pump(proc, fwd, display, call, save, icons=None):
                     save()
             for sig in parse_monitor(ready):
                 deliver(sig, fwd, display, call, save)
+            # A synchronous lookup in deliver() can outlast the current overlay.
+            # Read any signals that arrived meanwhile before reusing its slot.
+            pending = not ended and display.busy() and any(key.fileobj is proc.stdout for key, _ in sel.select(0))
             shown = display.shown
-            error = display.poll()
+            error = None if awaiting_argument or buf or pending else display.poll()
             if error or display.shown != shown:
                 save(error)
             if ended:
@@ -735,28 +819,46 @@ def deliver(sig, fwd, display, call, save):
         m = DEVICE_PATH.fullmatch(path)
         if m and interface == DEV and member == "pairStateChanged" and args == (3,):
             restrict_plugins(call, m[1])  # paired just now, perhaps from the phone's side
+        if m and interface == DEV and member == "reachableChanged" and args == (False,):
+            display.dismiss(m[1])
+            fwd.forget_notifications(m[1])
+        if m and interface == NOTIFICATIONS:
+            if member == "notificationRemoved" and len(args) == 1 and isinstance(args[0], str):
+                display.dismiss(m[1], args[0])
+            elif member == "allNotificationsRemoved":
+                display.dismiss(m[1])
         for urgent, message in fwd.handle(*sig):
-            display.add(urgent, message)
+            source = (m[1], args[0]) if interface == NOTIFICATIONS else None
+            display.add(urgent, message, source)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         save(str(e))
 
 
 # ---- the CLI ----------------------------------------------------------------------
 
+def needs_update(state):
+    version = state.get("workerVersion", 0)
+    return type(version) is int and version < WORKER_VERSION
+
+
 def status(call=None):
-    config, state = read_config(), read_json(STATE / "state.json")
-    out = {**config, "worker": worker_running(), "daemon": False, "name": None, "pairingRequests": [], "phones": [],
+    config, running = read_config(recover=True), worker_running()
+    # A worker we are about to start has no counters or error yet.
+    state = read_json(STATE / "state.json") if running or not config["enabled"] else {}
+    out = {**config, "worker": running, "daemon": False, "name": None, "pairingRequests": [], "phones": [],
            "shown": state.get("shown", 0), "skipped": state.get("skipped", 0),
-           "restarts": state.get("restarts", 0), "error": state.get("error")}
+           "restarts": state.get("restarts", 0), "error": state.get("error") if config["enabled"] else config.get("error")}
     if not config["enabled"]:
         return out  # nothing about phones runs while it's off
-    if not out["worker"]:
-        spawn_worker()  # re-arm after a headset restart
-        out["worker"] = True
-    else:
-        beat = state.get("heartbeat")
-        if not isinstance(beat, (int, float)) or time.time() - beat > STALE:
-            out["error"] = "The phone notifications worker isn't responding. Turn it off and on again."
+    out["updateAvailable"] = running and needs_update(state)
+    beat = state.get("heartbeat")
+    out["stale"] = running and (not isinstance(beat, (int, float)) or time.time() - beat > STALE)
+    out["worker"] = running and not out["stale"] and state.get("ready", True)
+    if not running:
+        try:
+            spawn_worker()  # re-arm after a headset restart
+        except OSError:
+            out["error"] = "Phone notifications couldn't start. Retrying…"
     out.update(snapshot(call or agent.dbus))
     return out
 
@@ -764,9 +866,32 @@ def status(call=None):
 def command(body, call=None):
     body = validate(body)
     call = call or agent.dbus
-    action, config = body["action"], read_config()
+    action = body["action"]
     if action == "status":
         return status(call)
+    if action == "update":
+        started = None
+        with changing_config():
+            config = read_json(CONFIG)
+            if config.get("enabled") is True and worker_running() and needs_update(read_json(STATE / "state.json")):
+                # Older helpers already stop when disabled. Finish on the Frame even if
+                # the card closes, but never undo a setting changed by another client.
+                started = time.time()
+                write_json(CONFIG, dict(config, enabled=False, updating=started))
+        if started is None:
+            return status(call)
+        deadline = time.monotonic() + UPDATE_TIMEOUT
+        timed_out = False
+        try:
+            while worker_running() and read_json(CONFIG).get("updating") == started:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                time.sleep(.1)
+        finally:
+            with changing_config():
+                resume(started)
+        return dict(status(call), updateTimedOut=timed_out)
     if action == "enable":
         agent.BASE.mkdir(parents=True, exist_ok=True)
         folder = os.path.expanduser(body["folder"])  # the server names it "~/..."
@@ -777,14 +902,21 @@ def command(body, call=None):
             raise RuntimeError("KDE Connect isn't on the Frame yet. Try again.") from None
         finally:
             agent.tidy_incoming(folder)
-        write_json(CONFIG, {"enabled": True, "privacy": body["privacy"]})
+        with changing_config():
+            write_json(CONFIG, {"enabled": True, "privacy": body["privacy"]})
         return status(call)  # starts the worker
     if action in ("disable", "options"):
-        write_json(CONFIG, {"enabled": action == "options" and config["enabled"],
-                            "privacy": body.get("privacy", config["privacy"])})
+        with changing_config():
+            config = read_config()
+            if action == "options" and config.get("updating"):  # the update goes on, and ends with this choice
+                write_json(CONFIG, dict(read_json(CONFIG), privacy=body["privacy"]))
+            else:
+                write_json(CONFIG, {"enabled": action == "options" and config["enabled"],
+                                    "privacy": body.get("privacy", config["privacy"])})
         return status(call)
+    config = read_config()
     if action == "test":
-        show("Frame Control: phone notifications are on")
+        show("Frame Control headset test alert")
         return status(call)
     if not config["enabled"]:
         raise ValueError("Turn on phone notifications first")

@@ -59,6 +59,52 @@ test('your privacy choices and contact email are asked for at once, and a switch
   assert.deepEqual(early.sent.map(x => x[1]), ['/api/telemetry']);
 });
 
+// Every address the page asks, by whose it is. A new one belongs in one of these lists.
+const COMPUTERS = `android/reports apk-versions connection connection/events contact contact/prompt decky/store devices devices/ extensions host host/steam-libraries host/wireless
+  host/wireless-traffic job job/cancel licenses power power/report queue report search settings/artwork setup/discover setup/pair-devkit setup/status
+  steam-pipewire steam/browse steam/details steam/reports steam/search telemetry telemetry/event titles/job voice webinstall/cancel webinstall/job`.split(/\s+/);
+const HEADSETS = `android android/display android/displays artwork/custom artwork/custom/image audio-routes charge-history clipboard clips clips/export comfort
+  decky decky/plugin flatpak headset headset/calls headset/glance headset/phone-screen imported input input/focus launch launcher media mods open panels phone report/preview running screenshot
+  shots shots/image shots/save sources/install status steam steam/owned storage stream titles touch tracking transfer travel upload volume vr vr/utilities
+  webinstall/check webinstall/start`.split(/\s+/);
+// Reading these is about this computer, and so are the first changes. The second ones are for the headset.
+const BOTH = {
+  'android/backup': ['discard', 'begin inspect install'], autosync: ['settings', 'now resume'],
+  backup: ['list verify open', 'backup restore plan preview session gamemode desktop-preview desktop-revert'], macview: ['permissions', 'enable show stop'],
+  meta: ['connect disconnect cancel-signin', 'install test'], nxnative: ['add refresh remove', 'install'], quest: ['', 'import'], record: ['', 'start stop'],
+  sources: ['enable add remove set-token clear-token', 'game-data'], 'sources/details': ['', '']
+};
+const words = list => list.split(' ').filter(Boolean);
+
+test('every request is known as this computer\'s or the headset\'s', () => {
+  const used = new Set();
+  for (const file of fs.readdirSync(ui).filter(name => /\.js$|^index\.html$/.test(name)))
+    for (const [, name] of fs.readFileSync(path.join(ui, file), 'utf8').matchAll(/["'`}]\/api\/([\w/-]+)/g)) used.add(name);
+  assert.deepEqual([...used].sort(), [...COMPUTERS, ...HEADSETS, ...Object.keys(BOTH)].sort());
+});
+
+test('what is about this computer goes out at once and a switch takes no answer away; the rest is for one headset', async () => {
+  const mine = [], theirs = [];
+  for (const name of COMPUTERS) mine.push([name], [name, {}]);
+  for (const name of HEADSETS) theirs.push([name], [name, {}]);
+  for (const [name, [own, other]] of Object.entries(BOTH)) {
+    mine.push([name], [name + '?a=1'], ...words(own).map(action => [name, { action }]));
+    theirs.push([name, {}], ...words(other).map(action => [name, { action }]));
+  }
+  for (const [list, kept] of [[mine, true], [theirs, false]]) for (const [name, body] of list) {
+    const p = page(), what = name + ' ' + JSON.stringify(body), url = '/api/' + name;
+    p.c.fetch = async asked => { p.asked ||= asked === url; return { ok: true, json: async () => ({ url: asked, devices: [], networks: [] }) }; };
+    p.c.api(url, body);
+    await tick();
+    assert.equal(!!p.asked, kept, what + ' before the page knows its headset');
+    p.on('A');
+    await tick();
+    const answer = p.c.api(url, body).then(r => r.url, e => e.message);
+    p.on('B');
+    assert.equal(await answer, kept ? url : 'Switched headsets', what);
+  }
+});
+
 test('one-time notices wait until the page can be used', async () => {
   for (const marked of [true, false]) {
     const p = page({ marked }), seen = [];
@@ -121,7 +167,7 @@ test('a headset named only after the page went on without: every list is dropped
   for (const [title, wait] of [['in time', false], ['after 3 seconds', true]]) {
     const p = page(), seen = [], report = { open: true, close() { this.open = false; } }, list = { innerHTML: "another headset's" };
     p.els.repDlg = report; p.els.andApps = list;
-    for (const name of ['forgetHeadsetTools', 'readHeadsetTool', 'padReset', 'ctrlReset', 'clearStoreOnSwitch', 'dropStoreLists', 'resetShots']) p.hooks[name] = () => seen.push(name);
+    for (const name of ['forgetHeadsetTools', 'readHeadsetTool', 'padReset', 'ctrlReset', 'clearStoreOnSwitch', 'dropStoreLists', 'forgetFocus', 'resetShots']) p.hooks[name] = () => seen.push(name);
     p.begin();
     if (wait) p.timers.at(-1).fn();
     const outcome = (...a) => p.c.api(...a).then(() => 'shown', e => e.stale ? 'dropped' : e.message);
@@ -133,7 +179,7 @@ test('a headset named only after the page went on without: every list is dropped
     assert.equal(list.innerHTML.includes('Waiting for Frame B'), wait, title);
     p.on('B');
     p.c.connUI.onConnection({ ...state('B'), phase: 'connected' });
-    assert.deepEqual(seen, wait ? ['dropStoreLists', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
+    assert.deepEqual(seen, wait ? ['dropStoreLists', 'forgetFocus', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
     assert.equal(report.open, true);
     p.on('A');
     assert.equal(report.open, false, 'a switch closes it, as before');
@@ -175,6 +221,23 @@ test('a late name drops your games but not a search of the Steam store', async (
   found({ results: [game(900, 'found it')] });
   await search;
   assert.match($('gmGrid').innerHTML, /found it/);
+});
+
+test('the Quest and Meta lists say what is on the headset in use', async () => {
+  const els = {}, $ = id => els[id] ??= { innerHTML: '', textContent: '', value: '', style: {}, classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, querySelectorAll: () => [] };
+  const answers = { '/api/quest': { quest: { serial: 'Q' }, apps: [{ package: 'org.example.game', apks: [] }] }, '/api/meta': { connected: true },
+    '/api/meta?library=1': { connected: true, apps: [{ id: '1', name: 'Game', package: 'org.example.game' }] }, '/api/android': { apps: [{ package: 'org.example.game' }] } };
+  const installing = new Set(), store = StoreUI.mount({ $, window: {}, document: null, bind: false, shared: { devGen: 0 }, installing, api: async path => answers[path] ?? {} });
+  const shown = () => [/On the Frame/.test($('questApps').innerHTML), /Install again/.test($('metaApps').innerHTML)];
+  await store.loadQuest(); await store.loadMeta();
+  assert.deepEqual(shown(), [false, false]);
+  await store.loadAndroid();
+  assert.deepEqual(shown(), [true, true], 'read after the list');
+  store.dropLists();
+  assert.deepEqual(shown(), [false, false], 'that was the other headset');
+  installing.add('quest:org.example.game');
+  await store.loadAndroid();
+  assert.deepEqual(shown(), [false, true], 'a running import keeps its button');
 });
 
 test('the page gives the connection code everything it uses', () => {

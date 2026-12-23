@@ -122,6 +122,7 @@ test('First-day essentials stays hidden when offline or invalid, shows on connec
   assert.match(listHtml, /Installed ✓/);
   assert.match(listHtml, /Installing…/);
   assert.match(listHtml, /data-quick="org\.chromium\.Chromium"/);
+  assert.match(listHtml, /Chromium XR is a separate install/);
   assert.doesNotMatch(listHtml, /data-quick="com\.moonlight_stream\.Moonlight"/);
   assert.match(listHtml, /2 on Frame/);
 
@@ -153,6 +154,15 @@ test('First-day essentials dismiss persists in localStorage and quick actions wi
   assert.equal(store.get('frameControl.firstDayDismissed'), '1');
   f.run('renderFirstDay()');
   assert.equal(f.el('firstDayCard').hidden, true);
+});
+
+test('Live web install distinguishes an unconfigured alias from a saved address failing DNS', () => {
+  const { f, c } = webInstallFixture();
+  const error = { message: 'Could not resolve hostname' };
+  c.link.s = { phase: 'failed', device: { id: 'alias-frame' }, error: { ...error, missing_alias: true } };
+  assert.equal(f.run('wiLiveFrameState().action'), 'setup');
+  c.link.s = { phase: 'failed', device: { id: 'saved' }, error };
+  assert.equal(f.run('wiLiveFrameState().action'), 'wake');
 });
 
 test('Web-link dialog guides not-set-up headset to Set Up Connection', async () => {

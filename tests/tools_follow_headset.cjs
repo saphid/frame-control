@@ -27,17 +27,17 @@ const INFO = {
 };
 const STORE = [{ id: 5, name: 'Clock', version: '2', description: '', sha256: 'b'.repeat(64) }, { id: 6, name: 'Notes', version: '1', description: '', sha256: 'c'.repeat(64) }];
 
-function page() {
+function page({ named = true } = {}) {
   const f = workspaceFixture(), c = f.context, own = new Map(), changes = [], questions = [], held = [];
   const $ = id => {
-    if (!/^(decky|headset)/.test(id)) return f.el(id);
+    if (!/^(decky|headset|vrShortcuts)/.test(id)) return f.el(id);
     if (!own.has(id)) own.set(id, new Node());
     return own.get(id);
   };
   let server = 'A', moves = 0;
   const p = { $, changes, questions, held, reads: [], hold: false, holdStatus: false, refusals: null, info: structuredClone(INFO),
     get server() { return server; }, set server(id) { server = id; moves++; }, move() { moves++; }, during: () => {}, after: () => {},
-    fail: false, holdJob: null, timers: [] };
+    fail: false, holdJob: null, timers: [], vr: {} };
   Object.assign(c, {
     $, crypto: webcrypto, setTimeout: fn => p.timers.push(fn), sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     installing: new Set(), queued: new Set(), jobsRunning: 0, showJobs() {}, log() {}, toast() {}, loadQueue() {}, setOnline() {},
@@ -50,10 +50,14 @@ function page() {
         const refused = !!named && named !== p.server;
         changes.push({ path, action: body.action, on: refused ? 'nobody' : p.server });
         if (refused) await p.refusals;
+        if (path === '/api/vr') { const answer = p.vr[body.action]; await p.holdVr; return { ok: true, json: async () => answer }; }
         return refused ? { ok: false, status: 409, json: async () => ({ error: 'switched headsets' }) }
           : { ok: true, json: async () => ({ job: body.requestId || 'job' }) };
       }
-      if (path.startsWith('/api/job?')) { await p.holdJob; return { ok: true, json: async () => ({ done: true, message: 'done', result: {} }) }; }
+      if (path.startsWith('/api/job?')) {
+        await p.holdJob;
+        return { ok: true, json: async () => (path.endsWith('=room') ? p.vr.job : { done: true, message: 'done', result: {} }) };
+      }
       const no = { ok: false, status: 409, json: async () => ({ error: 'the connection changed' }) }, before = moves;
       const reply = { ...p.info[path], frameOS: 'SteamOS of ' + p.server, os: 'SteamOS of ' + p.server,
         utilities: [{ id: 7, name: 'App of ' + p.server, status: '', source: '', note: '', free: false, owned: true, canInstall: true }] };
@@ -67,10 +71,11 @@ function page() {
   c.document.createElement = tag => new Node(tag);
   c.esc = String;
   f.run('const UI_KEY = "1", resetPixelCheck = () => {}; let devGen = 0;' + part('const HEADSET_FREE =', '// What a panel shows')
-    + part('function failed(', 'function setOnline(') + part('async function loadUtilities(', '// ---- battery ----')
+    + part('function failed(', 'function setOnline(') + part('function renderPerformance(', '// ---- battery ----')
     + part('async function runJob(', 'async function runTransferJob(')
     + part('function deckyCompatibilityText(', "window.addEventListener('message', event =>"));
-  const shared = { get devGen() { return f.run('devGen'); }, set devGen(value) { c.next = value; f.run('devGen = next'); }, stateRead: {} };
+  f.run('const shared = {' + part('get devGen()', 'get statusReady()') + '};');
+  const shared = { get devGen() { return f.run('shared.devGen'); }, set devGen(value) { c.next = value; f.run('shared.devGen = next'); }, stateRead: {} };
   const hooks = { forgetHeadsetTools: () => f.run("typeof forgetHeadsetTools === 'function' && forgetHeadsetTools()"),
     loadDecky: () => c.loadDecky(), loadHeadsetPanel: () => c.loadHeadsetPanel(),
     readHeadsetTool: tool => f.run('typeof readHeadsetTool') === 'function' && c.readHeadsetTool(tool) };
@@ -78,8 +83,9 @@ function page() {
     api: async path => {
       if (path === '/api/devices') return { devices: [] };
       if (p.holdStatus) await new Promise(resolve => (p.status ??= []).push(resolve));
+      if (p.failStatus) throw Object.assign(new Error('timed out'), { offline: true });
       return { hostname: 'x' };
-    }, shared, hooks });
+    }, shared, hooks, renderPerformance: sample => c.renderPerformance(sample) });
   // As Link numbers them: each attempt to connect counts, and only a switch or an edited headset is a new route.
   let route = 0, attempt = 0, on = null;
   p.connect = (id, phase = 'connected') => {
@@ -94,7 +100,8 @@ function page() {
   p.store = () => { c.catalog = STORE; f.run('deckyCatalog = catalog; showDeckyStore()'); };
   p.tick = () => { for (const id of ['deckyAck', 'headsetAck']) { $(id).checked = true; $(id).onchange(); } };
   p.ui = ui;
-  p.arrive('A');
+  if (named) p.arrive('A');
+  else { c.window.frameStart = c.frameStart = { wentOn: true }; p.connect(null, 'connecting'); }
   return p;
 }
 const named = (node, text) => node.querySelectorAll('button').find(button => button.textContent === text);
@@ -405,3 +412,92 @@ test('Optional VR software forgets the old headset, and installs only what was r
   assert.deepEqual(p.changes.map(change => change.on), ['nobody', 'B']);
   p.ui.destroy();
 });
+
+// The VR checks. What they say is about one headset.
+const SHORTCUTS = { headsetDouble: true, gamepadDouble: false, leftDouble: null, rightDouble: null, leftHold: true, rightHold: false };
+const vrPage = options => {
+  const p = page(options);
+  p.vr = { 'comfort-check': SHORTCUTS, 'room-view-test': { job: 'room' }, job: { done: true, result: { result: 'cycle' } } };
+  p.said = () => [p.$('vrShortcuts'), ...p.$('vrShortcuts').children, p.$('vrEventResult'), p.$('vrTestLeft')].map(node => node.textContent).join('');
+  p.busy = () => [p.$('vrCheck').disabled, p.$('vrTest').disabled];
+  p.poll = async () => { p.timers.splice(0).forEach(run => run()); await settle(); };
+  p.both = async () => { await p.$('vrCheck').onclick(); p.$('vrTest').onclick(); await settle(); await p.poll(); };
+  return p;
+};
+
+test('VR checks: what they found stays while its headset sleeps, wakes, reconnects or gets another address', async () => {
+  const p = vrPage();
+  await settle();
+  await p.both();
+  const found = p.said();
+  assert.match(found, /headset System.*one show and one hide/);
+  p.failStatus = true;
+  await p.ui.refresh();
+  assert.equal(p.said(), found, 'after a failed status read');
+  p.failStatus = false;
+  for (const change of [() => {}, () => p.edited()]) { change(); p.arrive('A'); await settle(); assert.equal(p.said(), found); }
+  p.switchTo('B');
+  assert.equal(p.said(), '', 'and goes with a switch');
+  p.ui.destroy();
+});
+
+test('VR checks: a failed status read during the Room View check neither ends it nor lets a second one start', async () => {
+  const p = vrPage();
+  await settle();
+  p.vr.job = { done: false, left: 9 };
+  p.$('vrTest').onclick();
+  await settle();
+  await p.poll();
+  p.failStatus = true;
+  await p.ui.refresh();
+  assert.deepEqual(p.busy(), [true, true]);
+  assert.match(p.said(), /^Now.*9 s left/);
+  p.vr.job = { done: true, result: { result: 'cycle' } };
+  await p.poll();
+  assert.match(p.said(), /one show and one hide/);
+  assert.deepEqual(p.busy(), [false, false]);
+  p.ui.destroy();
+});
+
+for (const named of [true, false]) {
+  const when = named ? 'a switch' : "the page hears its headset's name late";
+  const move = p => (named ? p.switchTo('B') : p.arrive('A'));
+
+  test(`VR checks: a late answer never shows once ${when}`, async () => {
+    for (const [button, hold] of [['vrCheck', 'holdVr'], ['vrTest', 'holdVr'], ['vrTest', 'holdJob']]) {
+      const p = vrPage({ named });
+      await settle();
+      let answer;
+      p[hold] = new Promise(resolve => { answer = resolve; });
+      const check = p.$(button).onclick();
+      await settle();
+      await p.poll();
+      assert.notEqual(p.said(), '');
+      move(p);
+      assert.equal(p.said(), '');
+      assert.deepEqual(p.busy(), [false, false]);
+      answer();
+      await settle();
+      await p.poll();
+      await check;
+      assert.equal(p.said(), '', button);
+      assert.deepEqual(p.busy(), [false, false]);
+      p.ui.destroy();
+    }
+  });
+
+  test(`VR checks: nothing they found or said stays once ${when}`, async () => {
+    const p = vrPage({ named });
+    await settle();
+    await p.both();
+    assert.match(p.said(), /headset System.*one show and one hide/);
+    p.vr.job = { done: false, left: 7 };
+    p.$('vrTest').onclick();
+    await settle();
+    await p.poll();
+    assert.match(p.said(), /7 s left/);
+    move(p);
+    assert.equal(p.said(), '');
+    p.ui.destroy();
+  });
+}

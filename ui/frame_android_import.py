@@ -380,7 +380,7 @@ def inspect(paths, discover=False):
         info = android.apk_info(str(apk))
         if not splits:
             try:
-                android.check_installable(info, has_splits=False)
+                android.check_installable(info, has_splits=False, connected=True)
             except android.FrameError as error:
                 error.apk = {'package': info['package'], 'version_code': info.get('version_code'),
                              'blocker': str(error)}
@@ -406,12 +406,12 @@ def inspect(paths, discover=False):
                     'Choose only the arm64-v8a split for the Frame.'
                 )
             try:
-                android.check_installable(dict(info, abis=all_abis), has_splits=True)
+                android.check_installable(dict(info, abis=all_abis), has_splits=True, connected=True)
             except android.FrameError as error:
                 error.apk = {'package': info['package'], 'version_code': info.get('version_code'),
                              'blocker': str(error)}
                 raise
-        checked = quest.inspect(info['package'], str(apk), [str(p) for p in splits], info=info)
+        checked = quest.inspect(info['package'], str(apk), [str(p) for p in splits], info=info, connected=True)
         pkg = checked['package']
         if discover and len(files) == 1:
             try:
@@ -494,6 +494,21 @@ def inspect(paths, discover=False):
             'signatures': {str(p): (stats[p].st_size, stats[p].st_mtime_ns) for p in [*apks, *obb]}}
 
 
+def check_runtime(plan):
+    """The Lepton the app would run on, or None while the headset can't tell: installing checks it again."""
+    checked = plan['checked']
+    try:
+        tool = android.install_runtime(checked, android.read_meta(checked['package']))
+    except android.FrameError as error:
+        if getattr(error, 'frame_link_failed', False):
+            return None
+        if android.needs_newer_lepton(checked):  # an older version may run on this headset
+            error.apk = {'package': checked['package'], 'version_code': checked.get('version_code'),
+                         'blocker': str(error)}
+        raise
+    return tool if tool['state'] == 'ready' else None
+
+
 def public(plan):
     checked = plan['checked']
     signatures = plan['signatures']
@@ -550,7 +565,7 @@ def install(plan, display='auto', progress=None):
         if not plan['obb']:
             report('Done', 100)
             warnings = list(checked['warnings']) + list(meta.get('vr_issues') or [])
-            return {'message': f'Installed {label}. Open it from your Steam library.', 'app': meta,
+            return {'message': f'Added {label} to Steam. Use Test on Frame in Installed apps to verify Android installation and launch.', 'app': meta,
                     'needs_game_data': False, 'warnings': warnings}
         try:
             if not quest._running(pkg):

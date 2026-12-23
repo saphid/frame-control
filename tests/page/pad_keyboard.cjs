@@ -10,8 +10,8 @@ function between(start, end) {
   assert.ok(a >= 0 && b > a, start);
   return html.slice(a, b);
 }
-function fixture() {
-  const sent = [], listeners = {}, elements = {};
+function fixture(request, api) {
+  const sent = [], listeners = {}, elements = {}, notices = [], logged = [], shared = {devGen: 0};
   const on = (target, name, fn) => (listeners[target + ':' + name] ||= []).push(fn);
   const el = id => elements[id] ||= {
     id, textContent: '', value: '', hidden: false, disabled: false,
@@ -19,7 +19,7 @@ function fixture() {
     addEventListener: (name, fn) => on(id, name, fn),
   };
   const win = {
-    frameApp: {captureKeys() {}},
+    frameApp: {captureKeys() {}}, location: {hash: '#pad'},
     addEventListener: (name, fn) => on('window', name, fn),
   };
   const doc = {
@@ -33,13 +33,15 @@ function fixture() {
     document: doc,
     window: win,
     $: el,
-    api: (_path, body) => {
+    api: api || ((path, body) => {
       if (body?.events) sent.push(...body.events.map(e => JSON.parse(JSON.stringify(e))));
-      return new Promise(() => {});
-    },
+      return request ? request(body, path) : new Promise(() => {});
+    }),
     setTimeout: () => 0,
     clearTimeout() {},
-    shared: {devGen: 0},
+    toast: (...args) => notices.push(args),
+    log: text => logged.push(text),
+    shared,
   });
   ui.pad.state = 'ready';
   ui.pad.captured = true;
@@ -50,7 +52,7 @@ function fixture() {
     return e;
   }
   return {
-    ui,
+    ui, notices, logged, shared, win,
     context: {pad: ui.pad, document: doc, window: win},
     get events() { return [...sent, ...ui.pad.queue.map(e => JSON.parse(JSON.stringify(e)))]; },
     el,
@@ -92,7 +94,10 @@ function vectors() {
     [...codes].reverse().forEach((code,i)=>f.key(code,false,i===0?flags:
       code==='AltLeft'&&codes.includes('ControlLeft')?{ctrlKey:true}:{}));
   });
-  for (const [name,codes] of Object.entries({copy:[29,46],paste:[29,47],undo:[29,44],switch:[56,15],terminal:[29,56,20],super:[125]})) {
+  for (const [name,codes] of Object.entries({
+    copy:[29,46],paste:[29,47],terminalCopy:[29,42,46],terminalPaste:[29,42,47],undo:[29,44],switch:[56,15],
+    nextTab:[29,15],previousTab:[29,42,15],terminal:[29,56,20],super:[125],
+  })) {
     scenario('menu-'+name,tap(codes),f=>f.shortcut(name));
   }
   for (let i=1;i<=12;i++) scenario('menu-F'+i,tap([i<=10?58+i:76+i]),f=>f.shortcut('F'+i));
@@ -144,6 +149,123 @@ else {
       if (v.events.every(e=>'keyCode' in e)) assert.deepEqual(v.events.map(e=>[e.keyCode,e.down]),v.expected,v.name);
     }
   });
+  test('menu sends a complete chord together and never repeats it after a lost reply', async () => {
+    const requests = [];
+    const f = fixture(body => {
+      requests.push(body.events.map(e => [e.keyCode, e.down]));
+      return requests.length === 1 ? Promise.reject(Error('Lost reply')) : Promise.resolve({state:'ready',sent:true});
+    });
+    f.shortcut('switch');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [tap([56,15])]);
+    assert.equal(f.ui.pad.state, 'error');
+    f.ui.padShow({state:'ready'});
+    assert.deepEqual(requests, [tap([56,15])]);
+    f.shortcut('previousTab');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [tap([56,15]), tap([29,42,15])]);
+    assert.equal(f.ui.pad.sending, false);
+  });
+  test('held keys block a shortcut and refused input is discarded on reset', async () => {
+    const f = fixture(async () => ({state:'starting', sent:false}));
+    f.ui.pad.keys.add(29);
+    f.shortcut('nextTab');
+    assert.deepEqual(f.events, []);
+    f.ui.pad.keys.clear();
+    f.shortcut('nextTab');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.ui.pad.state, 'error');
+    assert.deepEqual(f.ui.pad.queue, []);
+    f.ui.padReset();
+    assert.equal(f.ui.pad.state, 'off');
+    assert.equal(f.ui.pad.sending, false);
+    assert.deepEqual(f.events.map(e=>[e.keyCode,e.down]), tap([29,15]));
+  });
+  test('dashboard works with typing off, recovers from failure and ignores old device replies', async () => {
+    const requests = [];
+    const f = fixture((body,path) => new Promise((resolve,reject) => requests.push({body,path,resolve,reject})));
+    f.ui.padReset();
+    const button = f.el('padDashboard');
+    const failed = button.onclick();
+    assert.equal(button.disabled, true);
+    assert.equal(requests[0].path, '/api/panels');
+    assert.deepEqual(requests[0].body, {action:'focus',key:'valve.steam.gamepadui.main'});
+    requests[0].reject(Error('Dashboard unavailable'));
+    await failed;
+    assert.equal(button.disabled, false);
+    assert.deepEqual(f.notices, [['Dashboard unavailable',true]]);
+    const retry = button.onclick();
+    requests[1].resolve({});
+    await retry;
+    assert.match(f.notices[1][0], /Asked SteamVR/);
+    const old = button.onclick();
+    f.shared.devGen++;
+    f.ui.padReset();
+    requests[2].reject(Error('Old headset'));
+    await old;
+    assert.equal(f.notices.length, 2);
+    assert.equal(button.disabled, false);
+    assert.equal(f.ui.pad.state, 'off');
+    assert.deepEqual(f.events, []);
+  });
+  test('dashboard waits for accepted paste to drain even after pointer lock changes', async () => {
+    const requests = [];
+    const f = fixture(async (body,path) => {
+      requests.push(path);
+      return {state:'ready',sent:true,queued:1};
+    });
+    f.ui.padText('a'.repeat(100));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.ui.pad.sending, false);
+    f.fire('document','pointerlockchange');
+    await f.el('padDashboard').onclick();
+    assert.equal(f.ui.pad.captured, false);
+    assert.match(f.notices[0][0], /Wait for queued input/);
+    assert.deepEqual(requests, ['/api/input']);
+    f.ui.padShow({state:'ready'});
+    await f.el('padDashboard').onclick();
+    assert.deepEqual(requests, ['/api/input','/api/panels']);
+  });
+  test('how typing went is said after a look at another page, and a late name takes the go-ahead back', async () => {
+    let finish;
+    const f = fixture(undefined, async (path,body) => body.action === 'check' ? {surface:'steam',preview:'token'}
+      : new Promise(resolve => { finish = resolve; }));
+    const ready = async () => { f.ui.padReset(); await f.el('focusCheck').onclick(); f.el('clipText').value = 'hello';
+      f.el('focusSafe').checked = true; f.el('focusSafe').onchange(); };
+    await ready();
+    assert.equal(f.el('focusType').disabled, false);
+    f.ui.forgetFocus();
+    assert.equal(f.el('focusActions').hidden, true);
+    assert.equal(f.el('focusSafe').checked, false);
+    await ready();
+    const typing = f.el('focusType').onclick();
+    f.fire('window','hashchange');
+    f.ui.forgetFocus();
+    finish({state:'partial'});
+    await typing;
+    assert.match(f.el('focusStatus').textContent, /Check for partial text/);
+    f.fire('window','hashchange');
+    assert.equal(f.el('focusStatus').textContent, '', 'seen, so it goes');
+
+    // Typing ends while another page is open, and the page learns its headset's name meanwhile.
+    await ready();
+    const away = f.el('focusType').onclick();
+    f.win.location.hash = '#capture';
+    f.fire('window','hashchange');
+    f.win.connDevice = 'a';
+    finish({state:'partial'});
+    await away;
+    f.ui.forgetFocus();
+    f.win.location.hash = '#home';
+    f.fire('window','hashchange');
+    f.win.location.hash = '#pad';
+    f.fire('window','hashchange');
+    assert.match(f.el('focusStatus').textContent, /Check for partial text/, 'it waits until somebody can see it');
+    assert.match(f.logged.at(-1), /ended\. .*Check for partial text/);
+    f.win.location.hash = '#home';
+    f.fire('window','hashchange');
+    assert.equal(f.el('focusStatus').textContent, '');
+  });
   test('Esc releases capture instead of claiming the browser can forward it',()=>{
     const f=fixture();f.key('ControlLeft',true,{ctrlKey:true});f.key('Escape',true);
     assert.equal(f.context.pad.captured,false);
@@ -163,8 +285,99 @@ else {
       getModifierState:name=>name==='AltGraph'}).prevented,undefined);
     assert.deepEqual(f.events,[]);
   });
+  test('pasted control characters cannot submit or switch fields, explicit Enter still works',()=>{
+    const f=fixture();
+    f.context.pad.captured=false;
+    for (const data of ['one\ntwo','a\rb','a\tb']) f.fire('padType','beforeinput',{inputType:'insertFromPaste',data});
+    assert.deepEqual(f.events,[]);
+    f.fire('padType','keydown',{key:'Enter',code:'Enter'});
+    assert.deepEqual(f.events,[{specialKey:12}]);
+  });
+  test('focus preview requires confirmation, stays separate from queues and resets on headset switch',async()=>{
+    const calls=[];
+    let result={surface:'steam',preview:'one'};
+    const f=fixture(undefined,async(path,body)=>{
+      assert.equal(path,'/api/input/focus');
+      calls.push(body);
+      return result;
+    });
+    f.context.pad.captured=false;
+    f.el('clipText').value='frame-42';
+    await f.el('focusCheck').onclick();
+    assert.deepEqual(calls,[{action:'check'}]);
+    assert.match(f.el('focusStatus').textContent,/Game Mode/);
+    await f.el('focusType').onclick();
+    assert.equal(calls.length,1);
+    f.el('focusSafe').checked=true;
+    f.el('focusSafe').onchange();
+    assert.equal(f.el('focusType').disabled,false);
+    result={state:'partial'};
+    await f.el('focusType').onclick();
+    assert.deepEqual(calls[1],{action:'type',text:'frame-42',preview:'one',safeField:true});
+    assert.match(f.el('focusStatus').textContent,/partial/);
+    assert.equal(f.el('focusActions').hidden,true);
+    await f.el('focusType').onclick();
+    assert.equal(calls.length,2);
+    assert.deepEqual(f.ui.pad.queue,[]);
+    result={surface:'viewer'};
+    await f.el('focusCheck').onclick();
+    assert.match(f.el('focusStatus').textContent,/PC focus/);
+    assert.equal(f.el('focusActions').hidden,true);
+    result={surface:'desktop',preview:'two'};
+    const late=f.el('focusCheck').onclick();
+    f.ui.padReset();
+    await late;
+    assert.equal(f.el('clipText').value,'');
+    assert.equal(f.el('focusActions').hidden,true);
+  });
+  test('pad controls stay idle until the confirmed request settles, including on failure',async()=>{
+    for (const action of ['focusType','focusTest']) {
+      const calls=[];
+      let finish;
+      const f=fixture(undefined,async(path,body)=>{
+        calls.push(path);
+        if (body.action==='check') return {surface:'desktop',preview:'one'};
+        if (path==='/api/input') return {state:'ready',sent:true};
+        return new Promise((resolve,reject)=>{finish=()=>action==='focusType'?resolve({state:'sent'}):reject(new Error());});
+      });
+      f.context.pad.captured=false;
+      await f.el('focusCheck').onclick();
+      f.el('clipText').value='ab';
+      f.el('focusSafe').checked=true;
+      f.el('focusSafe').onchange();
+      const pending=f.el(action).onclick();
+      const tab=()=>f.fire('#pad .pad-keys','click',{target:{closest:()=>({dataset:{padKey:'2'}})}});
+      tab();
+      f.shortcut('paste');
+      f.fire('padType','beforeinput',{inputType:'insertText',data:'x'});
+      assert.deepEqual(calls,['/api/input/focus','/api/input/focus']);
+      assert.deepEqual(f.ui.pad.queue,[]);
+      assert.equal(f.el('padBody').inert,true);
+      finish();
+      await pending;
+      assert.equal(f.el('padBody').inert,false);
+      tab();
+      assert.equal(calls.at(-1),'/api/input');
+    }
+  });
+  test('a competing client drops rejected presses and only retries releases',async()=>{
+    const sent=[];
+    const f=fixture(undefined,async(path,body)=>{
+      sent.push(body.events);
+      return sent.length===1 ? {state:'error',sent:false,focusBusy:true} : {state:'ready',sent:true};
+    });
+    f.ui.padSend({specialKey:2});
+    f.ui.padSend({singleclick:true});
+    f.ui.padSend({keyCode:29,down:false});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(sent,[[{specialKey:2}],[{keyCode:29,down:false}]]);
+    assert.deepEqual(f.ui.pad.queue,[]);
+    assert.equal(f.ui.pad.state,'ready');
+  });
   test('host-reserved shortcut note and controls live inside the typing tool',()=>{
     const section=between('id="pad"','</section>');
-    for(const text of ['padShortcut','padSendShortcut','Esc stops mouse/keyboard capture','Alt+Tab','Command sends Linux Super']) assert.ok(section.includes(text),text);
+    for(const text of ['padShortcut','padSendShortcut','Esc stops mouse/keyboard capture','Alt+Tab',
+      'value="nextTab"','value="previousTab"','Command sends Linux Super','id="padDashboard"',
+      'href="#panels"','href="#media"']) assert.ok(section.includes(text),text);
   });
 }

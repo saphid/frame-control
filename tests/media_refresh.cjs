@@ -26,16 +26,17 @@ function page() {
     log:(message, cls) => logs.push({message, cls}), toast:(message, error=false) => notifications.push({message, error}),
     setOnline(){}, setTimeout(){},
   };
-  const api = html.slice(html.indexOf('let devGen = 0;'), html.indexOf('// What a panel shows'));
+  const api = html.match(/^function esc\(s\).*$/m)[0] + '\n' + html.slice(html.indexOf('let devGen = 0;'), html.indexOf('// What a panel shows'));
   const act = html.slice(html.indexOf('async function act('), html.indexOf('\nfunction setOnline('));
   const media = html.slice(html.indexOf('function copyToDownloads('), html.indexOf('let apkLookup ='));
   vm.createContext(context);
-  vm.runInContext(api + '\n' + act + '\n' + media, context);
+  const shared = html.slice(html.indexOf('const sharedState = {'), html.indexOf('connUI = FrameConnectionUI.mount('));
+  vm.runInContext(api + '\n' + act + '\n' + media + '\n' + shared, context);
   return {
     get, requests, notifications, logs,
     refresh:selectId => context.refreshMedia(selectId),
     answer:(index, data, ok=true) => requests[index].resolve({ok, status:ok ? 200 : 500, json:async()=>data}),
-    switchHeadset() { context.window.connDevice = 'frame-b'; vm.runInContext('devGen++', context); },
+    switchHeadset() { context.window.connDevice = 'frame-b'; vm.runInContext('sharedState.devGen++', context); },
     flush:() => new Promise(resolve => setImmediate(resolve)),
   };
 }
@@ -47,6 +48,42 @@ const assertDisplay = (p, name, state='playing') => {
 };
 
 const cases = {
+  async pixel_startup() {
+    const p = page(), check = p.get('pixelCheck'), facts = p.get('pixelFacts');
+    const reason = p.get('pixelReason'), guide = p.get('pixelGuide');
+    const missing = {facts:'v1.10.0', reason:'Missing libavformat.so.61', update:'Update in Desktop Mode'};
+    const first = check.onclick();
+    assert.equal(check.disabled, true);
+    assert.equal(p.requests[0].path, '/api/media');
+    assert.deepEqual(JSON.parse(p.requests[0].options.body), {action:'check-pixelvr'});
+    assert.equal(p.requests[0].options.headers['X-Frame-Device'], 'frame-a');
+    p.answer(0, missing); await first;
+    assert.equal(facts.textContent, missing.facts);
+    assert.equal(reason.textContent, missing.reason);
+    assert.equal(p.get('pixelUpdate').textContent, missing.update);
+    assert.equal(guide.hidden, false);
+    const retry = check.onclick();
+    assert.equal(facts.textContent, '');
+    assert.equal(p.get('pixelUpdate').textContent, '');
+    assert.equal(guide.hidden, true);
+    p.answer(1, {error:'/home/private TOKEN=private'}, false); await retry;
+    assert.doesNotMatch(reason.textContent, /private|libav/);
+    assert.equal(check.disabled, false);
+    const old = check.onclick();
+    p.switchHeadset();
+    assert.equal(reason.textContent, '');
+    assert.equal(check.disabled, false);
+    const recovered = check.onclick();
+    p.answer(2, missing); await old;
+    assert.equal(check.disabled, true);
+    p.answer(3, {facts:'v1.11.0', reason:'Libraries found', update:''}); await recovered;
+    assert.equal(facts.textContent, 'v1.11.0');
+    assert.equal(reason.textContent, 'Libraries found');
+    assert.equal(guide.hidden, true);
+    p.switchHeadset();
+    assert.equal(facts.textContent, '');
+    assert.equal(reason.textContent, '');
+  },
   async newer_success() {
     const p=page(), old=p.refresh('old'), current=p.refresh('current');
     p.answer(1, snapshot('current')); await current;
@@ -112,6 +149,37 @@ const cases = {
     assert.ok(p.logs.some(l => l.message === 'Refresh media failed: List unavailable' && l.cls === 'e'), JSON.stringify(p.logs));
     assert.ok(p.notifications.some(n => n.message === 'Refresh media failed: List unavailable' && n.error === true), JSON.stringify(p.notifications));
     assert.equal(p.get('mediaChoose').disabled, false);
+  },
+  async compare_movies() {
+    const p=page(), table=p.get('mediaMetrics'), pin=p.get('mediaPin');
+    const read=async (storage, sample='same') => {
+      const data=snapshot('movie','ended');
+      data.files[0].storage=storage;
+      Object.assign(data.player, {layout:'sbs', frames:64, dropped:3, diagnostics:{
+        storage, sample, runId:p.requests.length, width:1920, height:1080, targetFps:30, decoder:'<decoder>',
+        firstFrameMs:151, maxReadMs:95, longReads:1, maxGapMs:99, longGaps:2,
+        maxSubmitMs:4, conversion:storage==='network' ? {drops:2,duplicates:0} : null,
+      }});
+      const done=p.refresh(); p.answer(p.requests.length-1,data); await done;
+    };
+    await read('local');
+    assert.match(table.innerHTML,/&lt;decoder&gt;/);
+    assert.match(table.innerHTML,/SteamVR refused.*<td>3<\/td>/);
+    assert.match(table.innerHTML,/1 \/ 95 ms/);
+    assert.match(table.innerHTML,/2 \/ 99 ms/);
+    pin.onclick();
+    assert.doesNotMatch(table.innerHTML,/<th>Kept/);
+    await read('network','different');
+    assert.match(p.get('mediaCompare').textContent,/Different/);
+    assert.doesNotMatch(table.innerHTML,/<th>Kept/);
+    await read('network');
+    assert.match(p.get('mediaFile').children[0].text,/Network mount/);
+    assert.match(table.innerHTML,/<td>Local<\/td><td>Network mount/);
+    assert.match(table.innerHTML,/<td>—<\/td><td>2 \/ 0/);
+    pin.onclick();
+    assert.doesNotMatch(table.innerHTML,/<th>Kept/);
+    const old=p.refresh(); p.answer(p.requests.length-1,snapshot('still')); await old;
+    assert.equal(p.get('mediaDiagnostics').hidden,true);
   },
 };
 (async()=>{

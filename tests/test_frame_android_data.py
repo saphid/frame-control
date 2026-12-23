@@ -209,6 +209,46 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(sorted(root.glob('.' + PKG + '.before-restore-*')), [Path(previous[-1])])
             self.assertTrue(other.exists())
 
+    def test_data_stays_on_the_android_that_wrote_it(self):
+        restore, backup = REMOTE['restore'], REMOTE['backup']
+        with tempfile.TemporaryDirectory() as tmp:
+            def app(name, api):
+                root = Path(tmp) / name / 'internal'
+                (root / PKG).mkdir(parents=True)
+                (root / PKG / 'save').write_text(name)
+                if api == 34:
+                    (root.parent / '.frame-lepton14').touch()
+                archive = io.BytesIO()
+                backup(root, PKG, META['instance'], archive)
+                return root, archive
+            eleven, from_eleven = app('eleven', 30)
+            fourteen, from_fourteen = app('fourteen', 34)
+            # What Frame Control wrote before it recorded the runtime: the same archive without it.
+            older = io.BytesIO()
+            from_eleven.seek(0)
+            with tarfile.open(fileobj=from_eleven) as source, tarfile.open(fileobj=older, mode='w:gz') as target:
+                for member in source:
+                    content = source.extractfile(member).read() if member.isfile() else None
+                    if member.name == 'manifest.json':
+                        manifest = json.loads(content)
+                        self.assertEqual(manifest.pop('lepton_api'), 30)
+                        content = json.dumps(manifest).encode()
+                        member.size = len(content)
+                    target.addfile(member, io.BytesIO(content) if content is not None else None)
+
+            for root, archive in ((eleven, from_fourteen), (fourteen, from_eleven), (fourteen, older)):
+                archive.seek(0)
+                before = sorted(root.rglob('*'))
+                with self.assertRaisesRegex(ValueError, 'cannot move between them. Nothing was changed'):
+                    restore(root, PKG, META['instance'], archive)
+                self.assertEqual((root / PKG / 'save').read_text(), root.parent.name)
+                self.assertEqual(sorted(root.rglob('*')), before)
+            for root, archive in ((eleven, from_eleven), (eleven, older), (fourteen, from_fourteen)):
+                archive.seek(0)
+                (root / PKG / 'save').write_text('newer')
+                restore(root, PKG, META['instance'], archive)
+                self.assertEqual((root / PKG / 'save').read_text(), root.parent.name)
+
     def make_archive(self, path, members, package=PKG):
         with tarfile.open(path, 'w:gz') as archive:
             payload = json.dumps({'format': 1, 'package': package, 'instance': META['instance']}).encode()

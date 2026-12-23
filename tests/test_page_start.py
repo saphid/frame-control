@@ -109,6 +109,14 @@ class ReportVersions(Two):
         link.use(self.ids["A"])
         self.assertIn("SteamOS: BUILD-A (9.A)", frame_report.diagnostics())
 
+    def test_a_headset_saved_during_an_install_keeps_its_versions(self):
+        """It was in use as just an ssh alias. Commands go to that until the install has ended, though its id is new."""
+        link = self.link()
+        with link.route_lock:
+            link.routed_device = {**link.routed_device, "id": "alias-frame"}
+        self.read()
+        self.assertIn("SteamOS: BUILD-A (9.A)", frame_report.diagnostics())
+
     def test_on_the_headset_itself_its_own_versions_are_used(self):
         with mock.patch.object(server, "LINK", None), mock.patch.object(frame_report, "link", None), \
                 mock.patch.object(server, "_read_status", lambda **_: {"os": {"build": "OWN", "version": "9"}}):
@@ -220,7 +228,8 @@ class WholePage(Two):
         self.assertTrue(before["inert"])
         self.assertFalse(before["focus"], "a field took the keyboard")
         self.assertEqual(before["note"], "visible", "it should say Loading by now")
-        local = {"/api/host", "/api/setup/status", "/api/android/reports", "/api/telemetry", "/api/contact"}  # about this computer
+        local = {"/api/" + name for name in ("host setup/status android/reports telemetry contact autosync meta queue search settings/artwork"
+                                             " sources").split()}  # about this computer
         self.assertLessEqual({p for p, _ in before["sent"]}, local)
         self.assertTrue(got["started"] and got["read"])
         self.assertEqual({d for p, d in after if p not in local}, {self.ids[name]})

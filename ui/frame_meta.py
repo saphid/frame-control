@@ -1402,6 +1402,8 @@ def run_test(pkg, wait=TEST_WAIT, app=None, report_result=True):
         return _run_test(pkg, wait, app, report_result)
     except MetaError:
         raise  # fixed texts already
+    except android.Refused as e:
+        raise MetaError(str(e)) from None
     except android.FrameError:
         # A failed ssh command's error is its output, which here can be the game's own log:
         # never shown, not even redacted.
@@ -1413,6 +1415,7 @@ def _run_test(pkg, wait, app, report_result):
     ctr = f"lepton-steamlaunch-{_instance_id(meta)}"
     label = meta.get('label') or (app or {}).get('title') or pkg
     if quest._running(pkg):
+        android._steam_entry(android._launch_meta(pkg)[0])  # a game that can't start again mustn't be closed
         closed, _ = quest._close(pkg)  # a fresh start gives a clean log
         if not closed:
             raise MetaError(f"{label} is open on the Frame and Frame Control couldn't close it, so it wasn't "

@@ -155,7 +155,7 @@
 
     const TOOL_TITLES = { ...DEFAULT_TOOL_TITLES, ...(deps.TOOL_TITLES || {}) };
     const workspace = { source: "all", scope: "installed", apps: "installed", scroll: new Map(), key: null, hash: null, y: 0, tool: null };
-    const tabDirty = { titles: true, owned: true, android: true, imported: true, displays: true, shots: true, clips: true };
+    const tabDirty = { titles: true, owned: true, android: true, imported: true, displays: true, shots: true, clips: true, panels: true };
     const tabsSeen = new Set();
     const tabsPending = new Set();
     let page = "apps";
@@ -167,7 +167,7 @@
 
     let refreshing = null, pollTimer = null;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
-    let comfortRevision = 0, comfortChanging = 0;
+    let comfortRevision = 0, comfortChanging = 0, drainOnly = false;
     let comfortGeneration = null;
     let comfortTimer = null;
     let retryInterval = null;
@@ -216,7 +216,9 @@
       }
       if ($("offline")) $("offline").hidden = ok;
       if (!ok) {
+        hooks.clearPanelSwitcher?.(false);
         desktopBattery.invalidate();
+        renderDrain(null);
         if ($("offMsg")) $("offMsg").textContent = why || "Can't reach the Frame";
         setConn(false, "Offline");
         if ($("battChip")) $("battChip").hidden = true;
@@ -260,6 +262,9 @@
       if (refreshing) finishRefresh();
       desktopBattery.invalidate();
       win.frameControlCenter?.reset();
+      hooks.resetMedia?.();
+      win.framePhoneCard?.reset();
+      win.frameLauncher?.reset();
     }
 
     function invalidateStatus() {
@@ -345,6 +350,7 @@
           desktopBattery.invalidate();
           renderPerformance(null);
           shared.stateRead = { valid: false, error: e };
+          if (!shared.state && hooks.renderFirstDay) hooks.renderFirstDay();  // the empty Apps page waited for this
           if (!e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
           renderHome();
           win.frameControlCenter?.unavailable(e);
@@ -385,6 +391,16 @@
       }
     }
 
+    function renderDrain(alert) {
+      if (!$("drainNotice")) return;
+      $("drainNotice").hidden = !alert;
+      if (!alert) return;
+      const text = alert.message + (alert.failed ? " SteamVR notification could not be confirmed." : "");
+      if ($("drainMessage").textContent !== text) $("drainMessage").textContent = text;
+      $("drainDismiss").onclick = () => changeComfort("Dismiss battery warning",
+        { action: "dismiss", id: alert.id }, $("drainDismiss"));
+    }
+
     function renderComfort(s) {
       // Switching away and back also starts a new history snapshot for that headset.
       const firstSnapshot = !comfortHydrated || comfortGeneration !== shared.devGen;
@@ -394,12 +410,18 @@
       for (const id of ["sessionMinutes", "breakMinutes", "stillMinutes", "batteryAlert", "heatAlert"]) {
         if ($(id)) $(id).disabled = !!s.active;
       }
-      if ($("sessionCancel")) $("sessionCancel").disabled = !s.active;
+      drainOnly = !!(s.active && s.monitor);
+      if ($("drainStart")) {
+        $("drainStart").disabled = !!s.active && !drainOnly;
+        $("drainStart").textContent = drainOnly ? "Stop monitoring" : "Monitor without a timer";
+      }
+      if ($("sessionCancel")) $("sessionCancel").disabled = !s.active || drainOnly;
+      renderDrain(s.drainWarning);
       if (s.id !== comfortSession) {
         comfortSession = s.id;
         comfortSeen.clear();
         // A finished session's settings (a one-minute test, say) mustn't replace the defaults.
-        if (s.active && s.options) {
+        if (s.active && s.options && !drainOnly) {
           for (const [key, value] of Object.entries(s.options)) {
             const el = $(key === "minutes" ? "sessionMinutes" : key);
             if (!el) continue;
@@ -416,7 +438,7 @@
         }
       }
       comfortActive = !!s.active;
-      let statusText = s.error || (s.active
+      let statusText = s.error || (drainOnly ? "Monitoring plugged-in drain · No timer" : s.active
         ? `${Math.ceil(s.remaining / 60)} min until Steam Home · ${s.activity == null ? "activity unknown" : s.activity === 3 ? "headset in standby" : "monitoring"}`
         : "No session running.");
       if (s.active && s.unavailable?.length) {
@@ -501,6 +523,7 @@
           if (revision === comfortRevision && generation === shared.devGen) renderComfort(result);
         } catch (e) {
           if (!e.stale && revision === comfortRevision && generation === shared.devGen) {
+            renderDrain(null);
             const message = "Session status unavailable: " + e.message;
             if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
           }
@@ -516,6 +539,12 @@
       if (comfortTimer) { clearTimer(comfortTimer); comfortTimer = null; }
       comfortBusy = false;
       comfortActive = false;
+      drainOnly = false;
+      if ($("drainStart")) {
+        $("drainStart").disabled = false;
+        $("drainStart").textContent = "Monitor without a timer";
+      }
+      renderDrain(null);
       comfortHydrated = false;
       comfortSession = null;
       comfortSeen.clear();
@@ -568,7 +597,7 @@
     function desktopBatterySample(b) {
       const alertEl = $("desktopBatteryAlert");
       if (!alertEl?.checked || HOST.mobile || !win.frameApp?.notify || (doc && doc.hidden) ||
-          (comfortActive && $("batteryAlert")?.checked)) {
+          (comfortActive && !drainOnly && $("batteryAlert")?.checked)) {
         desktopBattery.invalidate();
         return;
       }
@@ -606,6 +635,22 @@
       for (const k of Object.keys(tabDirty)) tabDirty[k] = true;
     }
 
+    // The Steam store, and which of its games you own. Without a store region, a search reads both.
+    function loadStore(gm) {
+      if (!tabDirty.owned) return;
+      const search = hooks.searchStore && gm && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading;
+      if (search) hooks.searchStore();
+      if (hooks.loadOwned && (!search || gm.country)) { tabDirty.owned = false; hooks.loadOwned(); }
+    }
+
+    function loadPanelTab() {
+      // Startup status can finish after navigation has already loaded the list
+      // and the user has started editing a group.
+      if (!tabDirty.panels || !hooks.loadPanelSwitcher) return;
+      tabDirty.panels = false;
+      hooks.loadPanelSwitcher();
+    }
+
     function loadActiveTab() {
       const gm = hooks.getGm ? hooks.getGm() : null;
       if (page === "games") {
@@ -617,10 +662,7 @@
           }
         }
         if (workspace.scope === "owned" && tabDirty.owned && hooks.loadOwned) { tabDirty.owned = false; hooks.loadOwned(); }
-        if (workspace.scope === "store" && tabDirty.owned) {
-          if (hooks.searchStore && gm && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading) hooks.searchStore();
-          else if (hooks.loadOwned) { tabDirty.owned = false; hooks.loadOwned(); }
-        }
+        if (workspace.scope === "store") loadStore(gm);
       } else if (page === "apps") {
         if ((workspace.apps === "installed" || workspace.apps === "browse") && tabDirty.android && hooks.loadAndroid) {
           tabDirty.android = false;
@@ -640,6 +682,7 @@
         if (workspace.tool === "androidSettings" && tabDirty.displays && hooks.loadDisplays) { tabDirty.displays = false; hooks.loadDisplays(); }
       } else if (page === "tools") {
         if (workspace.tool === "comfort") syncComfortForPage("comfort");
+        if (workspace.tool === "panels") loadPanelTab();
       }
     }
 
@@ -689,10 +732,7 @@
         }
       }
       if (workspace.scope === "owned" && tabDirty.owned && hooks.loadOwned) { tabDirty.owned = false; hooks.loadOwned(); }
-      if (workspace.scope === "store" && tabDirty.owned) {
-        if (hooks.searchStore && gm && (!gm.country || gm.error || (!gm.browseLoaded && !gm.storeQ)) && !gm.loading) hooks.searchStore();
-        else if (hooks.loadOwned) { tabDirty.owned = false; hooks.loadOwned(); }
-      }
+      if (workspace.scope === "store") loadStore(gm);
       if ($("getgames")) $("getgames").hidden = installed;
       if ($("steamScopeTitle")) $("steamScopeTitle").textContent = store ? "Steam store" : "Owned, not installed";
       if (restore) { workspace.key = `games:${workspace.scope}:${workspace.source}`; restoreWorkspaceScroll(workspace.key); }
@@ -793,7 +833,10 @@
       }
       if (tool === "steamPipewire" && hooks.loadSteamPipewire) hooks.loadSteamPipewire();
       if (tool === "macview" && hooks.loadMacView) hooks.loadMacView();
-      if (tool === "panels" && hooks.loadPanelSwitcher) hooks.loadPanelSwitcher();
+      if (tool === "panels") {
+        if (previousTool !== tool) tabDirty.panels = true;
+        loadPanelTab();
+      }
       if (tool === "extensions" && hooks.loadExtensions) hooks.loadExtensions();
       if (tool === "decky" && hooks.loadDecky) hooks.loadDecky();
       if (tool === "headsetPanel" && hooks.loadHeadsetPanel) hooks.loadHeadsetPanel();
@@ -1037,10 +1080,13 @@
       $("connRetryBtn").textContent = isFailed ? "Retry now" : "Reconnect";
       $("connRetryBtn").title = isFailed ? "" : "Try the addresses again, in order";
       $("connSetup").hidden = connected;
+      if ($("connSend")) $("connSend").hidden = !connected;
       const n = s.network || {}, ts = n.tailscale || {};
       const facts = [["Network", n.ssid || n.name || "—"],
         ["This computer", n.local_ip || "—"], ["Router", n.gateway || "No default route"],
-        ["Tailscale", ts.up ? `On${ts.ip ? " · " + ts.ip : ""}` : ts.installed ? "Installed, not running" : "Not installed"]];
+        ["Tailscale", ts.up ? `On${ts.ip ? " · " + ts.ip : ""}` : ts.state === "Stopped" ? "Off"
+          : ts.state === "NeedsLogin" ? "Sign in required" : ts.state === "NeedsMachineAuth" ? "Approval required"
+          : ts.state === "Starting" ? "Starting" : ts.installed === false ? "Command not found" : "Status unknown"]];
       $("connNet").innerHTML = facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
       $("connStages").innerHTML = (s.stages || []).map(st => `<li class="${st.state}"><span class="ic">${STAGE_ICON[st.state] || ""}</span>
         <span class="lb">${esc(st.id === "login" && s.device && s.device.user ? "Logging in as " + s.device.user : st.label)}</span>
@@ -1056,16 +1102,25 @@
     function onConnection(s) {
       const prev = link.s;
       link.s = s; link.live = !s.local; link.lastData = Date.now();
+      win.frameVrComparison?.connectionChanged();
       link.offset = Date.now() / 1000 - s.now;
       if (!link.live) return;
       const devId = s.device && s.device.id;
       const routeChanged = prev && s.route_generation !== prev.route_generation;
+      if (routeChanged || (link.device !== null && devId !== link.device)) {
+        win.frameApp?.obs?.stop().catch(() => {});
+      }
       const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
       const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
+      if (changed && (routeChanged || devId !== link.device || s.phase !== "connected")) {
+        hooks.clearPanelSwitcher?.(devId !== link.device);
+        if (workspace.tool === "panels") link.reload = true;
+      }
       if (link.device !== null && devId !== link.device) {
         closeTrust();
+        if ($("pcLibrary")) $("pcLibrary").open = false;
         log(`Now using ${s.device.name}`, "ok");
         invalidateStatus();
         if ($("desktopBatteryAlert")) $("desktopBatteryAlert").checked = false;
@@ -1078,15 +1133,22 @@
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
         win.frameCustomArtwork?.close();
         dropLists(s.device.name);
-        ["titleDlg", "apkAltDlg", "pwDlg", "repDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
+        ["titleDlg", "androidImportDlg", "apkAltDlg", "pwDlg", "repDlg", "chargeDialog", "modDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
         const wi = hooks.getWi ? hooks.getWi() : null;
         const preserveQueuedWi = wi && wi.open && wi.waitConnect && (!prev?.device || prev.device.id === "none" || !!prev.device.transient);
         if ($("wiDlg")?.open && (!wi || (!wi.job && !wi.starting && !preserveQueuedWi))) $("wiDlg").close();
       } else if (link.device === null && devId && win.frameStart?.wentOn) {
         // Named only now, after the page went on without (frameStart in index.html): what it read may be another
-        // headset's. Dialogs, drafts and whatever else was typed stay, unlike at a switch.
+        // headset's. Dialogs, drafts and whatever else was typed stay, unlike at a switch. Only an import's preview
+        // goes: it says what a headset without a name can run, and can't be installed any more. An import that's
+        // running, which can't be cancelled, keeps its progress.
         dropStatus();
+        if ($("androidImportDlg")?.open && !$("androidImportCancel").disabled) {
+          $("androidImportDlg").close();
+          toast(`Connected to ${s.device.name}. Choose the files again to import them.`);
+        }
         if (hooks.dropStoreLists) hooks.dropStoreLists();
+        if (hooks.forgetFocus) hooks.forgetFocus();
         dropLists(s.device.name);
       } else if (routeChanged || (refreshing && changed && win.frameSetupWizard?.state?.open)) {
         if (routeChanged) closeTrust();
@@ -1094,12 +1156,18 @@
       }
       // After the other headset's status is cleared: the dialog's offer reads it.
       renderPill(); renderConnDlg();
+      if ($("pcRoute")) {
+        $("pcRoute").textContent = s.phase === "connected" ? `${s.device.name} via ${routeLabel(s)} · ${viaText(s.via)}`
+          : s.phase === "failed" ? s.error?.message || "Offline" : "Checking the connection…";
+        $("pcSend").hidden = s.phase !== "connected";
+      }
       win.frameSetupWizard?.connectionChanged(s);
       if (changed) {
         if (s.phase === "connected") {
           log(`Connected to ${s.device.name} via ${viaText(s.via)} on ${netLabel(s)}`, "ok");
           if ($("offline")) $("offline").hidden = true;
-          const reload = link.reload;
+          // Recovery from offline already reloads the active tab in setOnline(true).
+          const reload = link.reload && shared.online !== false;
           link.reload = false;
           if (link.readTool && hooks.readHeadsetTool) hooks.readHeadsetTool(workspace.tool);
           link.readTool = false;
@@ -1532,6 +1600,7 @@
         };
       }
       if ($("offDetails")) $("offDetails").onclick = () => $("conn")?.click();
+      if ($("connSend")) $("connSend").onclick = () => $("connDlg")?.close();
       if ($("connClose")) $("connClose").onclick = () => $("connDlg")?.close();
       if ($("connDevices")) $("connDevices").onclick = () => { $("connDlg")?.close(); if (loc) loc.hash = "devices"; };
       if ($("connRetryBtn")) $("connRetryBtn").onclick = retryNow;
@@ -1581,6 +1650,10 @@
           finally { $("addGo").disabled = false; }
         };
       }
+      if ($("drainStart")) {
+        $("drainStart").onclick = () => changeComfort(drainOnly ? "Stop monitoring" : "Monitor plugged-in drain",
+          drainOnly ? { action: "cancel", id: comfortSession } : { action: "monitor" }, $("drainStart"));
+      }
       if ($("comfortForm")) {
         $("comfortForm").onsubmit = async e => {
           e.preventDefault();
@@ -1592,7 +1665,7 @@
       }
       if ($("sessionCancel")) {
         $("sessionCancel").onclick = async () => {
-          await changeComfort("Cancel session", { action: "cancel" }, $("sessionCancel"));
+          await changeComfort("Cancel session", { action: "cancel", id: comfortSession }, $("sessionCancel"));
         };
       }
       if ($("testNotification")) {

@@ -1,6 +1,6 @@
 // Exercise production Steam rendering and requests via ui/store-ui.js; only the DOM/transport are stubbed.
 const test = require('node:test'), assert = require('node:assert/strict'), vm = require('node:vm');
-const {workspaceFixture, css, StoreUI} = require('./workspace_fixture.cjs');
+const {workspaceFixture, css, StoreUI, ConnectionUI} = require('./workspace_fixture.cjs');
 const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject}; };
 const tick = async () => { for (let i=0;i<16;i++) await Promise.resolve(); };
 function fixture() {
@@ -344,4 +344,168 @@ test('native VR-only detail actions suppress the flat-to-VR mod while eligible i
   f.gm.store=[game(8,'Unknown Frame','game',0)];f.run('filterGames()');
   assert.match(f.el('gmGrid').innerHTML,/title="Frame compatibility has not been confirmed"/);
   assert.equal(StoreUI.FLABEL[0], 'Frame Unknown');
+});
+
+test('Steam sentiment and Frame rating do not supply play tests or transfer evidence', async () => {
+  const f = fixture();
+  const title = { ...game(77, 'Title'), review_summary:'Very Positive', categories:['Steam Cloud'] };
+  f.gm.store = [title];
+  f.run('filterGames()');
+  assert.match(f.el('gmGrid').innerHTML, /Steam reviews · Very Positive/);
+  f.context.api = async () => { throw Error('offline'); };
+  await f.storeUI.openSteamDetail(title.id);
+  const detail = f.el('steamDetailBody').innerHTML;
+  assert.match(detail, /Steam player reviews.*Very Positive/);
+  assert.match(detail, /Frame Verified/);
+  assert.match(detail, /Transfer unknown/);
+  assert.doesNotMatch(detail, /Shared saves|Progress appeared/);
+  for (const [id, rule, build] of [[413150,'Shared saves',16826371],[49520,'Separate saves',9218157]]) {
+    f.storeUI.renderSteamDetail(game(id, 'Title', 'game', 0));
+    const html = f.el('steamDetailBody').innerHTML;
+    assert.ok(html.includes(rule + ' for Windows ↔ Linux builds'));
+    assert.ok(html.includes('Public build ' + build));
+    assert.ok(html.includes('https://api.steamcmd.net/v1/info/' + id));
+    assert.match(html, /standalone ARM is unknown/);
+  }
+  for (const type of ['dlc', 'bundle', 'package']) {
+    f.storeUI.renderSteamDetail(game(413150, 'Other', type));
+    assert.doesNotMatch(f.el('steamDetailBody').innerHTML, /game-reports|Shared saves/);
+  }
+});
+
+test('reports distinguish enjoyment from input failures and scope progress to one direction', () => {
+  const { card } = require('../ui/game-reports.js');
+  const esc = fixture().context.esc;
+  const report = {version:'1.2', tested:'2025-04-03', enjoyment:'Recommend', launch:'Launched',
+    controls:'Unusable', performance:'Uneven', transfer:'Progress missing', sourceVersion:'2.1'};
+  const html = card('frame', report, '4356', esc);
+  const summary = html.split('<details>')[0];
+  assert.match(summary, /Standalone Frame \(ARM\).*Version \/ build 1.2 · Tested 2025-04-03/s);
+  assert.match(summary, /Enjoyment<\/dt><dd>Recommend.*Launch<\/dt><dd>Launched.*Controls<\/dt><dd>Unusable.*Performance<\/dt><dd>Uneven/s);
+  assert.match(summary, /Progress missing.*PC 2.1 → Standalone Frame \(ARM\) 1.2 only/s);
+  assert.match(html, /value="4356"/);
+  assert.match(summary, /Installed on Frame · Build 4356/);
+  assert.doesNotMatch(card('frame', report, '1.2', esc), /Check the tested version/);
+  assert.match(card('pc', {...report, controls:'', performance:''}, '', esc), /Controls<\/dt><dd>Not tested/);
+  assert.match(card('pc', report, '', esc), /Standalone Frame \(ARM\) 2.1 → PC 1.2 only/);
+  assert.match(card('frame', null, '', esc), /No test recorded/);
+  assert.match(card('pc', {unreadable:true}, '', esc), /Unreadable report/);
+});
+
+test('song management requires installed Beat Saber, while the Portal 2 PC card needs no local install',()=>{
+  const f=fixture();
+  f.gm.byId.set(620980,{vrOnly:true,installed:false});
+  assert.doesNotMatch(f.storeUI.gameButtons(620980,'Beat Saber',false,true), /data-mod/);
+  f.gm.byId.get(620980).installed=true;
+  assert.match(f.storeUI.gameButtons(620980,'Beat Saber',false,true), /data-mod="620980".*>Custom songs/);
+  f.gm.byId.set(620,{installed:false});
+  assert.match(f.storeUI.gameButtons(620,'Portal 2',false,true), /data-mod="620".*data-pc-only/);
+});
+
+test('mod dialog separates local builds, stale receipts, rollback and escaped map names',async()=>{
+  const f=fixture(), requests=[];
+  Object.assign(f.context,{onHeadset:()=>'',log(){},toast(){}});
+  f.el('songFile').files=[]; f.el('modDlg').contains=()=>true;
+  f.run(f.html.slice(f.html.indexOf('// ---- VR mods and local'), f.html.indexOf('// ---- Android display')));
+  const open=async(id,st)=>{
+    f.context.api=async(_,body)=>{requests.push(body);return st;};
+    f.listeners['body-click']({target:{closest:()=>({dataset:{mod:id,name:'Game'},hasAttribute:()=>false})}});
+    await tick();
+  };
+  await open('620',{build:'123'});
+  assert.equal(f.el('modPortal').hidden,false);
+  assert.equal(f.el('modInstall').hidden,true);
+  assert.match(f.el('modState').textContent,/No supported local/);
+  await open('1067310',{build:'2',installedBuild:'1',version:'1.04',eligible:true,prefix:true,installed:true,blocked:'Build changed'});
+  assert.match(f.el('modState').textContent,/1.04 for build 1.*Build changed/);
+  await open('1067310',{build:'2',installedBuild:null,version:'1.05',eligible:true,prefix:true,installed:true,blocked:'Remove it once and install it again.'});
+  assert.equal(f.el('modState').textContent,'Frame Control installed UEVR 1.05. Remove it once and install it again.');
+  assert.equal(f.el('modStart').hidden,true);
+  assert.equal(f.el('modRemove').hidden,false);
+  await open('620980',{build:'99',songBuild:'99',songs:[{name:'<b>',id:'a'.repeat(64),build:'99'}]});
+  assert.match(f.el('songList').innerHTML,/&lt;b&gt;/);
+  assert.equal(f.el('songPicker').hidden,false);
+  f.el('songList').onclick({target:{closest:()=>({dataset:{song:'a'.repeat(64)}})}});
+  await tick();
+  assert.equal(requests.at(-2).action,'remove-song');
+  assert.equal(requests.at(-2).build,'99');
+  await open('620980',{build:'100',songBuild:'99',songs:[]});
+  assert.equal(f.el('songPicker').hidden,true);
+});
+
+// The open dialog, with the page's own requests and connection code. `answer`: what the Frame says to a mod request.
+async function modPage(id,name,answer) {
+  const f=fixture(), cut=(from,to)=>f.html.slice(f.html.indexOf(from),f.html.indexOf(to,f.html.indexOf(from)));
+  f.asked=[]; f.said=[]; f.toasts=[];
+  Object.assign(f.context,{UI_KEY:'k',log:(...a)=>f.said.push(a),toast:(...a)=>f.toasts.push(a),
+    fetch:async(url,o)=>{
+      if(url!=='/api/mods')return {ok:true,json:async()=>({devices:[],networks:[]})};
+      const body=JSON.parse(o.body); f.asked.push([body.action,o.headers['X-Frame-Device']]);
+      const data=await answer(body);
+      return {ok:!data.error,status:data.error?400:200,json:async()=>data};
+    }});
+  f.el('songFile').files=[]; f.el('modDlg').contains=()=>false;
+  f.run(cut('const onHeadset =','\n')+cut('let devGen = 0;','// What a panel shows')+cut('// ---- VR mods and local','// ---- Android display'));
+  const shared={get devGen(){return f.run('devGen');},set devGen(v){f.run(`devGen = ${v}`);},stateRead:{}};
+  const conn=ConnectionUI.mount({$:f.el,window:f.context.window,api:f.context.api,shared,hooks:{},bind:false,startPolling:false,log(){},toast(){}});
+  f.on=(device,route)=>conn.onConnection({now:1,phase:'connecting',device:{id:device,name:'Frame '+device},route_generation:route,devices_rev:0});
+  f.on('A',1);
+  f.listeners['body-click']({target:{closest:()=>({dataset:{mod:id,name},hasAttribute:()=>false})}});
+  await tick();
+  return f;
+}
+
+test('every mod action reports its end by name, also with the dialog closed or the connection changed',async()=>{
+  const nothing=()=>{}, close=f=>f.el('modClose').onclick(), newRoute=f=>f.on('A',2), otherHeadset=f=>f.on('B',2);
+  for(const [happens,open] of [[nothing,true],[close,false],[newRoute,true],[otherHeadset,false]])
+    for(const end of [{message:'Installed UEVR'},{error:'download failed'}]) {
+      const held=deferred(); let installed=false;
+      const f=await modPage('5','Gravitas',async body=>body.action==='install'?held.promise:{build:'1',eligible:true,prefix:true,installed});
+      f.el('modInstall').onclick(); await tick();
+      happens(f);
+      installed=!end.error; held.resolve(end); await tick();
+      const note=end.message||end.error, text='Gravitas on Frame A: '+note;
+      assert.deepEqual(f.said,[[text,end.error?'e':'ok']]);
+      assert.deepEqual(f.toasts,[[text,!!end.error]]);
+      assert.equal(f.el('modDlg').open,open,'only a switch to another headset closes it');
+      if(open) assert.equal(f.el('modMsg').textContent,note);
+      assert.equal(f.asked.every(([,device])=>device==='A'),true);
+    }
+});
+
+test('a song chosen for one headset is never sent to another',async()=>{
+  let reader;
+  const f=await modPage('620980','Beat Saber',async()=>({build:'9',songBuild:'9',songs:[]}));
+  f.context.FileReader=class { readAsDataURL(){ reader=this; this.result='data:,QQ=='; } };
+  f.el('songFile').files=[{size:1}];
+  f.el('songImport').onclick(); await tick();
+  f.on('B',2);
+  reader.onload(); await tick();
+  assert.deepEqual(f.asked,[['status','A']]);
+  assert.deepEqual(f.said,[['Beat Saber on Frame A: Headset changed. Reopen the game.','e']]);
+});
+
+test('a song in the list says if its folder is missing, its button names it, and focus stays in the dialog after a removal',async()=>{
+  let songs=[{id:'a'.repeat(64),name:'One "1"',build:'9',present:true},{id:'b'.repeat(64),name:'Two',build:'9',present:false}];
+  const f=await modPage('620980','Beat Saber',async body=>{
+    if(body.action==='status')return {build:'9',songBuild:'9',songs};
+    songs=songs.slice(1); return {message:'Removed the selected song'};
+  });
+  const rows=f.el('songList').innerHTML.split('class="row"').slice(1);
+  assert.doesNotMatch(rows[0],/Not in the game/);
+  assert.match(rows[1],/Not in the game/);
+  assert.match(rows[0],/aria-label="Remove song One &quot;1&quot;"/);
+  f.el('songList').onclick({target:{closest:()=>({dataset:{song:'a'.repeat(64)}})}}); await tick();
+  assert.equal(f.el('modMsg').focused,true);
+  assert.match(f.html,/id="modMsg"[^>]*tabindex="-1"/);
+});
+
+test('Check again reads a game that was running when the dialog opened',async()=>{
+  let blocked='Beat Saber is running. Quit it first.';
+  const f=await modPage('620980','Beat Saber',async()=>({build:'9',songBuild:'9',songs:[],blocked}));
+  assert.equal(f.el('songPicker').hidden,true);
+  blocked=null;
+  f.el('modCheck').onclick(); await tick();
+  assert.equal(f.el('songPicker').hidden,false);
+  assert.match(f.el('modState').textContent,/CustomLevels found/);
 });

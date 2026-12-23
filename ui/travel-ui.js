@@ -42,27 +42,31 @@
   function attach({ $, api, act, win = window, doc = document }) {
     const status = $('travelStatus'), button = $('travelToggle');
     if (!status || !button) return null;
-    let seq = 0, timer = null, next = 'on', changing = false;
+    let seq = 0, timer = null, next = 'on', last = null, asking = 0;
+    let shown = false;  // the headset the card and its button are about, once it was read
+    const changing = new Set();  // headsets a change is under way on
 
     function render(s) {
+      last = s;
       const d = describe(s);
       if (status.textContent !== d.text) status.textContent = d.text;
       button.textContent = d.button;
-      button.disabled = !!d.busy;
+      button.disabled = !!d.busy || changing.has(win.connDevice);
       button.setAttribute('aria-pressed', d.on ? 'true' : 'false');
       next = d.next;
     }
 
     async function refresh() {
-      // A poll can read the old value before a pending write takes effect.
-      if (changing) return;
       const mine = ++seq, device = win.connDevice;
-      try {
-        const s = await api('/api/travel', { action: 'status' });
-        if (mine === seq && device === win.connDevice) render(s);
-      } catch (e) {
-        if (mine === seq) render({ error: e.message });
-      }
+      // A poll can read the old value before a pending write takes effect.
+      if (changing.has(device)) return;
+      asking = mine;
+      let s, error;
+      try { s = await api('/api/travel', { action: 'status' }); } catch (e) { error = e; }
+      if (mine !== seq) return;
+      asking = 0;
+      if (error) { shown = false; render({ error: error.message }); }
+      else if (device === win.connDevice) { shown = device; render(s); }
     }
 
     function visible() { return win.location.hash === '#travel' && !doc.hidden; }
@@ -73,28 +77,37 @@
     }
 
     button.addEventListener('click', async () => {
-      if (next === 'status') { render(null); await refresh(); return; }
-      const action = next, device = win.connDevice;
-      changing = true;
+      const device = win.connDevice, action = next;
+      // The button acts on the headset it describes, or not at all.
+      if (next === 'status' || shown !== device) { render(null); await refresh(); return; }
+      if (changing.has(device)) return;
+      changing.add(device);
       ++seq;  // discard any status read that started before the click
+      render(last);
       const label = action === 'on' ? 'Turn on travel mode' : 'Turn off travel mode';
       const s = await act(label, async () => {
-        const r = await api('/api/travel', { action });
+        const r = await api('/api/travel', { action }, device);
         if (r.error || r.live !== (action === 'on')) {
           throw new Error(r.error || 'SteamVR did not confirm the change.');
         }
         return { ...r, message: action === 'on' ? 'Travel mode on' : 'Travel mode off' };
-      }, button);
-      changing = false;
-      if (s && device === win.connDevice) render(s);
+      });
+      changing.delete(device);
+      if (device !== win.connDevice) return;  // the card is about another headset now
+      if (s) { shown = device; render(s); }
       else { render(null); await refresh(); }
     });
+
+    // The app switched headsets: what the card says is about the old one.
+    function forget() { ++seq; asking = 0; shown = false; render(null); }
+    // The new one is connected: a card on screen reads it, unless it already has or is asking.
+    function read() { if (visible() && shown === false && !asking) refresh(); }
 
     function show() { if (visible()) { refresh(); schedule(); } else schedule(); }
     win.addEventListener('hashchange', show);
     doc.addEventListener('visibilitychange', show);
     show();
-    return { refresh, render };
+    return { refresh, render, forget, read };
   }
 
   return { describe, attach };

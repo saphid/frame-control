@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 
+import frame_charge_history
 import frame_devices
 import frame_host
 import frame_network
@@ -772,7 +773,11 @@ class Link:
         self.devices_changed()
 
     def named_route(self):
-        """(alias, options) for a terminal window: like every command's, but with the
+        _, alias, opts = self.terminal_target()
+        return alias, opts
+
+    def terminal_target(self):
+        """Device ID, alias and options for a terminal window, with the
         address by name, not the IP it answered from. A zone's % can't be passed through
         Windows' console, and ssh resolves the name itself."""
         device = self.active_device()
@@ -781,7 +786,7 @@ class Link:
             device = routed  # as every command has it now (a frozen route, a login change deferred)
         via = self.state.get("via") if self.state.get("phase") == "connected" else None
         host = via["host"] if via else (device["addresses"][0]["host"] if device.get("addresses") else None)
-        return device["alias"], self.host_opts(device, host)
+        return device["id"], device["alias"], self.host_opts(device, host)
 
     def ssh_route(self):
         """(alias, options) for an external SSH helper (such as the OBS relay): the active
@@ -1175,12 +1180,14 @@ class Link:
         bits = [net["name"]]
         if net.get("local_ip"):
             bits.append(f"this computer is {net['local_ip']}")
-        bits.append("Tailscale on" if ts.get("up") else "Tailscale off" if ts.get("installed") else "no Tailscale")
+        bits.append("Tailscale on" if ts.get("up") else "Tailscale off" if ts.get("state") == "Stopped"
+                    else "Tailscale status unknown" if ts.get("installed") else "Tailscale command not found")
         self.stage("network", "done" if net.get("gateway") or ts.get("up") else "failed", " · ".join(bits))
         if not net.get("gateway") and not ts.get("up"):
             with self.cond:
                 self.state["error"] = {"stage": "network", "raw": "",
-                                       "message": "This computer isn't connected to a network."}
+                                       "message": frame_network.NETWORK_DISABLED if net.get("networking_disabled")
+                                       else "No default IPv4 route detected. Checking direct connections."}
             # Keep going anyway: a headset on a direct link or loopback could still answer.
 
         # 2. find the headset
@@ -1293,7 +1300,21 @@ class Link:
         i = next((idx for idx, r in enumerate(results) if r and r["state"] == worst), 0)
         raw = probe_raw(ranked[i][0]["host"], port, results[i] or {"state": worst})
         message = self.explain(raw) or "The Frame isn't answering."
-        self.fail("find", message, raw)
+        # Only diagnose a route when no SSH handshake was possible. A direct
+        # cable or LAN can work without a default route or Tailscale.
+        if worst != "refused":
+            if net.get("networking_disabled"):
+                message = frame_network.NETWORK_DISABLED
+            elif any(a["kind"] == "tailscale" for a, _ in ranked) and not ts.get("up"):
+                message = f'No address answered. {frame_network.tailscale_problem(ts)} You can also try a local address.'
+            elif not net.get("gateway") and not ts.get("up"):
+                message = "No address answered and no default IPv4 route was detected. Check Wi-Fi or Ethernet, then retry."
+        # With no SSH configuration, ssh -G returns the alias itself. A
+        # configured HostName can instead be temporarily missing from DNS.
+        if worst == "unresolved" and device.get("transient") and ranked[i][0]["host"] == device["alias"]:
+            self.fail("find", message, raw, missing_alias=True)
+        else:
+            self.fail("find", message, raw)
         return False
 
     def finish_bare(self, a, net):
@@ -1915,9 +1936,10 @@ def login_change(reg, did, body):
     return (user is not None and user != d["user"]) or (port is not None and port != d["port"])
 
 
-def devices_action(link, body, open_setup, busy=lambda: 0):
+def devices_action(link, body, open_setup, busy=lambda: 0, job=lambda: None):
     """POST /api/devices {"action": ..., "id": device id, ...}. -> {"message", ...devices_view}.
-    busy() counts installs in progress: nothing may move them to another headset."""
+    busy() counts installs in progress: nothing may move them to another headset. job() names one, for whoever
+    asks from another window, where the activity bar doesn't show it."""
     if not isinstance(body, dict):
         raise frame_devices.DeviceError("request body must be a JSON object")
     reg = link.reg
@@ -1931,8 +1953,9 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
         or (action == "update" and login_change(reg, did, body))
         or (action == "address-update" and body.get("newHost") not in (None, body.get("host")))))
     if moves and busy():
+        name = job()
         raise frame_devices.DeviceError(
-            f"Wait for what's running on {active['name']} to finish (see the activity bar), then try again")
+            f"Wait for what's running on {active['name']} to finish ({name or 'see the activity bar'}), then try again")
     pairing = None
     if action in ("use", "retry") and "pairing_id" in body:
         pairing = link.saved_pairing(body)
@@ -1976,6 +1999,7 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
             link.override = None
             link.invalidate()
         frame_devices.forget_pin(did)
+        frame_charge_history.forget(did, "alias-" + d["alias"])
         removed = False
         if body.get("config"):
             try:
@@ -2083,10 +2107,8 @@ def tailscale_find(link, device_id=None):
     ts = frame_network.tailscale_status()
     device = link.reg.get(device_id) if device_id else link.active_device()
     known = {a["host"].rstrip(".").lower() for a in device.get("addresses") or []}
-    if not ts.get("installed"):
-        return {"up": False, "peers": [], "message": "Tailscale isn't installed on this computer."}
     if not ts.get("up"):
-        return {"up": False, "peers": [], "message": "Tailscale isn't running on this computer. Start it, then look again."}
+        return {"up": False, "peers": [], "message": frame_network.tailscale_problem(ts)}
     peers = []
     raw_peers = ts.get("peers")
     for p in raw_peers if isinstance(raw_peers, (list, tuple)) else ():

@@ -73,11 +73,12 @@ window.frameStart = (() => {
   <div class="stats">
     <div class="stat"><div class="k">Storage free</div><div class="v" id="sDisk">—</div><div class="meter"><i id="mDisk"></i></div></div>
     <div class="stat"><div class="k">Memory used</div><div class="v" id="sMem">—</div><div class="meter"><i id="mMem"></i></div></div>
-    <div class="stat"><div class="k">Temperature</div><div class="v" id="sTemp">—</div><div class="d" id="dTemp">&nbsp;</div></div>
+    <div class="stat hottest"><div class="k">Hottest sensor</div><div class="v" id="sTemp">—</div><div class="d heat-context" id="dTemp">&nbsp;</div></div>
     <div class="stat"><div class="k">Wi-Fi</div><div class="v" id="sWifi">—</div><div class="d" id="dWifi">&nbsp;</div></div>
     <div class="stat"><div class="k">Uptime</div><div class="v" id="sUp">—</div><div class="d" id="dUp">&nbsp;</div></div>
     <div class="stat"><div class="k">SteamOS</div><div class="v" id="sOs">—</div><div class="d" id="dOs">&nbsp;</div></div>
   </div>
+  <button type="button" class="small" data-charge-history>Charge &amp; sleep history</button>
   <div class="chips" id="services" aria-label="Running on the headset"></div>
 </div>
 
@@ -232,10 +233,6 @@ window.frameStart = (() => {
           <button data-view="flat" title="The app panel in use, flat: it stays still however the wearer looks around">Desktop</button>
         </div>
         <select id="panelPick" class="small" hidden aria-label="Which panel to show"></select>
-        <div class="seg" id="eyeSeg" aria-label="Crop">
-          <button data-eye="left" class="on" title="One eye, like pointing a camera into one lens">Left eye</button>
-          <button data-eye="both" title="Both eyes side by side">Both eyes</button>
-        </div>
         <div class="spacer"></div>
         <span class="view-actions">
           <button class="action" id="shotBtn">Capture</button>
@@ -245,6 +242,15 @@ window.frameStart = (() => {
           <button id="copyBtn" disabled title="Copy the image to the clipboard (or right-click it)">Copy</button>
           <button id="saveBtn" disabled>Save</button>
         </span>
+      </div>
+      <div class="toolbar" id="eyeSeg" hidden>
+        <div class="seg" role="group" aria-label="Preview and save">
+          <button data-eye="both" class="on" aria-pressed="true">Original</button>
+          <button data-eye="left" aria-pressed="false">Left eye</button>
+          <button data-eye="right" aria-pressed="false">Right eye</button>
+          <button data-eye="wide" aria-pressed="false">Crop to 16∶9</button>
+        </div>
+        <span class="sub" id="shotSize" role="status"></span>
       </div>
       <div class="viewer" id="viewer">
         <div class="empty" id="viewerEmpty">
@@ -308,12 +314,22 @@ window.frameStart = (() => {
           <p id="obsSrtHint" hidden>Copy the private URL and open it in OBS <strong>before</strong> starting here. The URL includes a passphrase. Share it privately and protect OBS logs and scene files. Copy again after reloading Frame Control. Allow inbound UDP from the headset. Live uses a separate stream.</p>
           <p id="obsLanWarning" hidden>The stream is not encrypted or password-protected. Use it only on a home or private network you trust, preferably wired. The receiving computer's firewall must allow OBS to receive UDP on this port. On Wi-Fi, expect occasional picture glitches.</p>
           <p id="obsUdpHint">Start the source here, then open it in OBS.</p>
+          <p id="obsRecoveryRow"><label><input id="obsRecover" type="checkbox" autocomplete="off"> Reconnect after sleep for this session</label><br>
+            Up to three retries. Room video and headset sound may resume automatically. Stop cancels retries.</p>
           <label>Port <input id="obsPort" type="number" required min="1024" max="65535" step="1" value="15099" style="width:100px"></label>
           <p>Input: <input id="obsUrl" readonly value="udp://127.0.0.1:15099" aria-label="OBS input URL" style="width:260px"> <button class="small" id="obsCopyUrl">Copy URL</button> <span id="obsUrlNote" hidden>Enter this in OBS on the receiving computer.</span></p>
           <p>Input Format: <code>mpegts</code> <button class="small" id="obsCopyFormat">Copy format</button></p>
           <p>Use one receiver. If another program uses this port, choose a different port here and in OBS, then restart the source. Sending does not confirm OBS is receiving.</p>
           <p>If OBS stays blank after Start or a restart, hide and show its Media Source, or reopen its properties and click OK. The stream includes output sound and may show your room through passthrough. OBS Virtual Camera carries video only.</p>
-          <p>Local UDP took about 0.9 seconds to reach OBS on Linux. To line up a camera, start its <strong>Video Delay (Async)</strong> filter at 900 ms and give a microphone the same <strong>Sync Offset</strong> in Advanced Audio Properties. SRT and other setups can differ. Check with a test recording.</p>
+          <details>
+            <summary>Align a camera and separate microphone</summary>
+            <p>With both delays at zero, record a controller tap visible in the camera and headset view. In an editor, count how many frames before the headset tap you see the camera tap and hear the mic peak. Leave any late or unused source blank.</p>
+            <label>Recording fps <input id="obsFps" type="number" min="1" step="any" style="width:85px"></label>
+            <label>Camera frames early <input id="obsCamera" type="number" min="0" style="width:75px"></label>
+            <label>Mic frames early <input id="obsMic" type="number" min="0" style="width:75px"></label>
+            <p id="obsDelays" role="status"></p>
+            <p>In OBS, use Filters → <strong>Video Delay (Async)</strong> on the camera and Advanced Audio Properties → <strong>Sync Offset</strong> on the mic. Record again to check. Remeasure after each reconnect.</p>
+          </details>
         </details>
       </div>
       <p class="sub"><a href="https://github.com/saphid/frame-control/blob/main/docs/obs-headset-source.md" target="_blank" rel="noopener noreferrer">Set up the headset view and sound in OBS →</a></p>
@@ -330,22 +346,25 @@ window.frameStart = (() => {
 
   <section id="shots">
     <div class="shelf-head"><h2>Screenshots</h2><span class="count" id="shotCount"></span><span class="spacer"></span>
+      <button class="small" id="testCapture">Test capture</button>
       <button class="small" id="shotsRefresh">Refresh</button>
       <button class="small" id="shotsFolder" title="Open the SteamFrame folder in your Pictures">Show folder</button>
       <button class="action small" id="shotsSaveNew" disabled>Save new to this computer</button>
     </div>
+    <p class="sub">In SteamVR, hold the system button and press the trigger. On a keyboard, Steam defaults to <b>F12</b>. <b>Test capture</b> previews both eyes here without saving or adding a Steam screenshot.</p>
     <div class="shot-grid" id="shotGrid"><div class="sub">Loading…</div></div>
     <div class="sub sync-note" id="shotsSyncNote" hidden></div>
-    <div class="hint">Screenshots you take in the headset with Steam's screenshot shortcut. New ones appear on their own. Click one to open it in the viewer, Copy puts it on the clipboard, and Save copies it to <code>~/Pictures/SteamFrame</code>. Right-click for more.</div>
+    <div class="hint">Open a screenshot to preview a crop. Save on the card keeps the original<span id="shotDestination"> under Steam’s game ID in <code>~/Pictures/SteamFrame</code></span>.</div>
   </section>
   <section id="clips">
     <div class="shelf-head"><h2>Steam clips</h2><span class="count" id="clipCount"></span><span class="spacer"></span>
       <button class="small" id="clipsRefresh">Refresh</button>
       <button class="small" id="videosFolder" title="Open the SteamFrame folder in your Videos">Show folder</button>
     </div>
+    <p class="sub">Set capture shortcuts in <b>Steam → Settings → Game Recording</b>. Export saves the full clip or background recording, even past 60 seconds. The separate <b>Record</b> button stops after 20 minutes.</p>
     <div class="list" id="clipList"><div class="sub">Loading…</div></div>
     <div class="sub sync-note" id="clipsSyncNote" hidden></div>
-    <div class="hint">Clips and background recordings from Steam's game recording in the headset. Export joins one into a single <code>.mp4</code> in <code>~/Videos/SteamFrame</code>, however long it is, without re-encoding it. Recordings you make with <b>Record</b> go there too.</div>
+    <div class="hint">Export joins the original streams into one <code>.mp4</code> in <code>~/Videos/SteamFrame</code> without re-encoding.</div>
   </section>
 
   </div>
@@ -354,6 +373,24 @@ window.frameStart = (() => {
   <div class="workspace-heading"><div><span class="eyebrow">Play on your Frame</span><h1>Games</h1><p>Your Steam library and games you add yourself.</p></div><button class="action add-install" data-open-install>＋ Add / Install</button></div>
   <div class="library-controls"><div class="library-nav"><div class="scope-tabs" id="libraryScope" aria-label="Game library"><button data-scope="installed" aria-pressed="true">Installed</button><button data-scope="owned" aria-pressed="false">Owned</button><button data-scope="store" aria-pressed="false">Store</button></div><form class="library-store-search" id="libraryStoreSearch"><input type="search" id="libraryStoreQ" aria-label="Search the Steam store from your library" placeholder="Find a game on Steam…" maxlength="100"><button class="action" type="submit">Search Steam</button></form></div>
     <div class="scope-tabs" id="librarySources" aria-label="Installed content source"><button data-library-source="all" aria-pressed="true">All</button><button data-library-source="steam" aria-pressed="false">Steam</button><button data-library-source="sideloaded" aria-pressed="false">Sideloaded</button></div></div>
+  <details id="pcLibrary" hidden style="overflow-wrap:anywhere">
+    <summary>Missing PC games? Check this computer’s Steam libraries</summary>
+    <div class="panel">
+      <div class="shelf-head"><h2 id="pcName" style="white-space:normal">This computer</h2><span class="spacer"></span>
+        <button class="small" id="pcRefresh">Check again</button></div>
+      <p class="sub">Installed shows games on the Frame. To check the streaming source, enter the PC name shown for the game in Steam on your headset.</p>
+      <div class="row"><label for="pcSelected">Selected PC</label>
+        <input id="pcSelected" style="max-width:260px" type="text" placeholder="Name shown in Steam" maxlength="255" autocomplete="off">
+        <span id="pcMatch" role="status" class="sub"></span></div>
+      <h3>Steam libraries on this computer</h3>
+      <div id="pcDrives" role="status"></div>
+      <h3>Frame Control connection</h3>
+      <div id="pcRoute" role="status">Checking the connection…</div>
+      <p class="sub">This SSH route carries files and controls. Steam can stream over a different route.</p>
+      <div class="row"><button class="small" id="pcConnection">Connection details</button>
+        <a href="#transfer" id="pcSend" hidden>Send to Frame →</a></div>
+    </div>
+  </details>
   <section class="panel now-running" id="nowRunning" aria-labelledby="nowRunningTitle" hidden>
     <div class="shelf-head"><h2 id="nowRunningTitle">Running now</h2><span class="spacer"></span><button class="small" id="runningCheck">Check again</button></div>
     <div class="list" id="runningList"></div>
@@ -370,6 +407,7 @@ window.frameStart = (() => {
         <div class="lib-tools"><input id="libQ" type="search" aria-label="Filter your apps" placeholder="Filter your apps">
           <details id="libFilterMenu" class="library-filter-menu"><summary id="libFilterLabel">Filters</summary><div class="store-chips" id="libFilters"><button data-lib="all" aria-pressed="true">All apps</button><button data-lib="vr" aria-pressed="false">VR</button><button data-lib="flat" aria-pressed="false">Flat-screen</button><button data-lib="running" aria-pressed="false">Running</button><button data-lib="imported" aria-pressed="false">Imported</button></div></details>
           <button type="button" class="small" id="importExistingBtn" data-import-existing title="Find apps already sideloaded on this Frame before Frame Control">Import existing…</button></div></div>
+      <div class="row"><span class="sub" role="status" id="androidRuntimes"></span><button type="button" class="small" id="runtimeRetry">Check runtimes</button></div>
       <div id="androidLoadError" class="inline-error" role="status" hidden><span id="androidLoadMessage"></span><button id="androidRetry">Retry</button></div><div class="lib-grid" id="andApps"><div class="sub">Loading…</div></div>
     </div>
   <section class="panel" id="sideloaded">
@@ -538,7 +576,7 @@ window.frameStart = (() => {
 
   <div class="page" data-page="tools">
 <div class="workspace-heading"><div><a href="#tools" id="toolBack" class="workspace-link" hidden>← All tools</a><h1 id="toolTitle">Tools</h1><p id="toolSubtitle">Choose a task for your Frame.</p></div></div>
-<div id="toolDirectory"><section class="tool-group"><h2>Content & files</h2><div class="quick-routes"><a href="#transfer"><span>Send to Frame</span><small>Add files, APKs or your own games</small></a><a href="#media"><span>Media player</span><small>Play your own videos and media</small></a><a href="#linuxApps"><span>Linux apps</span><small>Install and manage desktop apps</small></a></div></section><section class="tool-group"><h2>Play & control</h2><div class="quick-routes"><a href="#capture"><span>Capture & Live</span><small>See and control the headset view</small></a><a href="#pad" title="Type on the headset (T)"><span>Type on the headset</span><small>Keyboard, trackpad and clipboard</small></a><a href="#panels"><span>Panel switcher</span><small>Bring an open panel into view</small></a><a href="#vrTools"><span>VR tools</span><small>Performance HUD and VR utilities</small></a><a href="#travel"><span>Travel mode</span><small>Steadier tracking on planes and trains</small></a><a href="#comfort"><span>Family & comfort</span><small>Session reminders and breaks</small></a><a href="#phone"><span>Phone notifications</span><small>Android notifications and calls in the headset</small></a><a href="#macview" id="macToolLink" hidden><span>Mac in the headset</span><small>Share Mac windows and displays</small></a><a href="#steamPipewire" id="steamPipewireLink" hidden><span>Steam desktop sharing</span><small>Linux: launch Steam or re-pick a screen</small></a><a href="#macview" id="pcToolLink" hidden><span>PC in the headset</span><small>Experimental: share this PC's screen</small></a></div></section><section class="tool-group" id="wirelessToolGroup" hidden><h2>This PC</h2><div class="quick-routes"><a href="#wireless"><span>Wireless Adapter doctor</span><small>Read-only Windows adapter and interference checks</small></a></div></section><section class="tool-group"><h2>Your Frame</h2><div class="quick-routes"><a href="#powerReport"><span>Power &amp; heat report</span><small>Read-only observation and offline downloads</small></a><a href="#storage"><span>Game storage</span><small>Free space and Steam install sizes</small></a><a href="#backup" id="backupToolLink"><span>Backup &amp; recovery</span><small>Back up saves, preview the desktop or return to VR</small></a></div><a class="workspace-link" href="#settings">Connection, display &amp; preferences →</a></section><section class="tool-group"><h2>Modding & extensions</h2><div class="quick-routes"><a href="#extensions"><span>Extensions</span><small>Add local tools to Frame Control</small></a><a href="#decky"><span>Decky Loader</span><small>Experimental Steam plugin loader</small></a><a href="#headsetPanel"><span>Frame Control in VR</span><small>Open tools inside the headset</small></a></div></section><section class="tool-group"><h2>Assistant</h2><a class="workspace-link" href="/assistant">Open assistant &amp; AI agents →</a><p class="sub">Use your own model endpoint or review a proposed MCP action.</p></section></div>
+<div id="toolDirectory"><section class="tool-group"><h2>Content & files</h2><div class="quick-routes"><a href="#transfer"><span>Send to Frame</span><small>Add files, APKs or your own games</small></a><a href="#media"><span>Media player</span><small>Play your own videos and media</small></a><a href="#linuxApps"><span>Linux apps</span><small>Install and manage desktop apps</small></a></div></section><section class="tool-group"><h2>Play & control</h2><div class="quick-routes"><a href="#capture"><span>Capture & Live</span><small>See and control the headset view</small></a><a href="#pad" title="Type on the headset (T)"><span>Type on the headset</span><small>Keyboard, trackpad and clipboard</small></a><a href="#panels"><span>Panel switcher</span><small>Bring an open panel into view</small></a><a href="#vrTools"><span>VR tools</span><small>Tracking diagnostics, HUD and VR utilities</small></a><a href="#travel"><span>Travel mode</span><small>Steadier tracking on planes and trains</small></a><a href="#comfort"><span>Family & comfort</span><small>Session reminders and breaks</small></a><a href="#phone"><span>Phone notifications</span><small>Android notifications and calls in the headset</small></a><a href="#macview" id="macToolLink" hidden><span>Mac in the headset</span><small>Share Mac windows and displays</small></a><a href="#steamPipewire" id="steamPipewireLink" hidden><span>Steam desktop sharing</span><small>Linux: launch Steam or re-pick a screen</small></a><a href="#macview" id="pcToolLink" hidden><span>PC in the headset</span><small>Experimental: share this PC's screen</small></a></div></section><section class="tool-group" id="wirelessToolGroup" hidden><h2>This PC</h2><div class="quick-routes"><a href="#wireless"><span>Wireless Adapter doctor</span><small>Read-only Windows adapter and interference checks</small></a></div></section><section class="tool-group"><h2>Your Frame</h2><div class="quick-routes"><a href="#powerReport"><span>Power &amp; heat report</span><small>Read-only observation and offline downloads</small></a><a href="#storage"><span>Game storage</span><small>Free space and Steam install sizes</small></a><a href="#backup" id="backupToolLink"><span>Backup &amp; recovery</span><small>Back up saves, preview the desktop or return to VR</small></a></div><a class="workspace-link" href="#settings">Connection, display &amp; preferences →</a></section><section class="tool-group"><h2>Modding & extensions</h2><div class="quick-routes"><a href="#extensions"><span>Extensions</span><small>Add local tools to Frame Control</small></a><a href="#decky"><span>Decky Loader</span><small>Experimental Steam plugin loader</small></a><a href="#headsetPanel"><span>Frame Control in VR</span><small>Open tools inside the headset</small></a></div></section><section class="tool-group"><h2>Assistant</h2><a class="workspace-link" href="/assistant">Open assistant &amp; AI agents →</a><p class="sub">Use your own model endpoint or review a proposed MCP action.</p></section></div>
   <div class="grid-3" id="toolWorkspace">
   <section class="panel" id="extensions">
     <div class="shelf-head"><h2>Extensions</h2><span class="spacer"></span><button class="small" id="extensionsRefresh">Refresh</button></div>
@@ -643,8 +681,56 @@ window.frameStart = (() => {
       <button class="small" id="hudStop">Close HUD</button>
     </div>
     <div class="hint">The HUD is ours and uses the Frame’s built-in tools. Place its panel with SteamVR’s Float in World or controller docking controls. It updates every two seconds until closed.</div>
-    <h3>Playspace and seated comfort</h3>
-    <p class="sub" id="comfortNote">Tracking-origin controls are not available yet: reversible changes still need an idle-headset test. Use SteamVR’s recenter and room setup for now. A seated origin only affects apps that use seated tracking; it cannot force a game into seated mode.</p>
+    <div id="vrCompare">
+      <div class="row"><h3>Compare VR views</h3><button class="small" id="vrReset" disabled>Reset samples</button></div>
+      <p class="sub">Keep the same game, host and route. Open each view in the headset and press Sample under its name. Keep it visible until the reading appears. Changing the setup clears the readings.</p>
+      <div class="row">
+        <label>Game route
+          <select id="vrRoute">
+            <option value="">Choose a route…</option>
+            <option value="local">Standalone on Frame</option>
+            <option>Steam Wireless Adapter</option>
+            <option>Wi-Fi</option>
+            <option>Other stream</option>
+          </select>
+        </label>
+        <label id="vrHostLabel" hidden>Streaming host
+          <input id="vrHost" type="text" maxlength="64" autocomplete="off" placeholder="PC name or nickname">
+        </label>
+      </div>
+      <table aria-label="Headset timing by view">
+        <thead><tr><th scope="col">Headset timing</th>
+          <th scope="col">Game<button class="small action" id="vrGame" aria-label="Sample game" disabled>Sample</button></th>
+          <th scope="col">Dashboard<button class="small action" id="vrDashboard" aria-label="Sample dashboard" disabled>Sample</button></th>
+          <th scope="col">Desktop<button class="small action" id="vrDesktop" aria-label="Sample desktop" disabled>Sample</button></th>
+        </tr></thead>
+        <tbody id="vrReadings"></tbody>
+      </table>
+      <div class="hint" role="status" id="vrResult"></div>
+      <div class="hint">Each sample measures SteamVR on the Frame for about 200 ms. A positive difference means longer frames than in the game. SteamVR can’t tell us a menu’s own FPS or the streaming route. If only menus stutter, leave game quality unchanged.</div>
+    </div>
+    <h3>Tracking diagnostics</h3>
+    <p class="sub">Keep your controllers and trackers still for two seconds. Check visibility, room calibration and eye and hand support on this Frame. No settings change.</p>
+    <div class="row">
+      <button class="small" id="trackingCheck">Check tracking</button>
+      <button class="small" id="trackingReset" hidden>Clear results</button>
+      <span class="sub" role="status" id="trackingStatus"></span>
+    </div>
+    <div id="trackingReport"></div>
+    <div id="handTest" hidden>
+      <p class="hint">For a recovery test, put controllers down, show your hands, move them out of view and bring them back. Run again holding still to check jitter. This uses wrist tracking on the Frame for 12 seconds. Only totals and timings return here. No camera images, gaze or joint recordings.</p>
+      <button class="small" id="handStart">Allow one 12-second hand test</button>
+      <div id="handReport" aria-live="polite"></div>
+    </div>
+    <h3>Passthrough and seated play</h3>
+    <p class="sub">Read this Frame’s SteamVR defaults without switching views or moving the playspace. Custom bindings and streamed games may differ.</p>
+    <button class="small" id="vrCheck">Check button shortcuts</button>
+    <div id="vrShortcuts" role="status"></div>
+    <p class="sub"><strong>Practice while parked.</strong> Pause the game and stop sharing or recording first. Room View can expose your surroundings. Start with it off, try the shortcut (or your own binding) to see the room, then repeat to return. Steer and shift to check for stray triggers. You can’t switch headsets while events are being checked.</p>
+    <button class="small" id="vrTest">Check Room View events (12 s)</button>
+    <p><span id="vrEventResult" role="status"></span> <span id="vrTestLeft"></span></p>
+    <p class="sub"><strong>Keep a fallback.</strong> If the shortcut is awkward or fires unexpectedly, pause and lift the headset to see the room. Keep a controller within reach.</p>
+    <p class="sub"><strong>Seated or reclined?</strong> Choose seated mode in the game, face forward and use its reset view control. SteamVR’s seated reset affects games using a seated origin and keeps the horizon level. To play on your side, look for tilt or roll in the game.</p>
     <div class="hint">For motion comfort, choose snap-turn, teleport movement and a movement vignette in each game’s settings. SteamVR has no verified universal snap-turn or locomotion-vignette switch.</div>
     <details style="margin-top:16px"><summary>Optional VR software</summary>
       <p class="sub">None of Frame Control’s features needs these apps. Compatibility reports and account ownership are separate. Paid apps can only be installed here when already owned.</p>
@@ -671,6 +757,14 @@ window.frameStart = (() => {
       <p class="hint">No session timer needed. Off when this page opens or you switch headsets. Uses normal status refreshes while the page is visible; no extra polling or headset changes. Two readings must confirm low charge and battery drain. One alert until charge recovers to 20%, with at least ten minutes between alerts.</p>
       <p id="desktopBatteryStatus" class="hint" role="status">Off.</p>
     </div>
+    <h3>Battery drain while plugged in</h3>
+    <p class="hint">Get one SteamVR notification after a minute of steady drain on USB power. Monitoring continues on the Frame until you stop it or restart the headset.</p>
+    <button class="small" id="drainStart" type="button">Monitor without a timer</button>
+    <div class="notice" id="drainNotice" style="margin-top:12px" hidden>
+      <span class="grow" id="drainMessage" style="min-width:min(240px,100%)" role="status"></span>
+      <button class="small" id="drainDismiss" type="button">Dismiss battery warning</button>
+    </div>
+    <h3>Timed session</h3>
     <form id="comfortForm">
       <div class="row" style="flex-wrap:wrap;gap:12px">
         <label>Session limit (minutes) <input id="sessionMinutes" type="number" min="1" max="240" value="30" required style="width:75px"></label>
@@ -678,7 +772,7 @@ window.frameStart = (() => {
         <label>Check in after <input id="stillMinutes" type="number" min="0" max="240" value="30" required style="width:75px"> active minutes</label>
       </div>
       <div class="row" style="flex-wrap:wrap;margin:14px 0;gap:14px">
-        <label><input id="batteryAlert" type="checkbox" checked> Alert on low battery</label>
+        <label><input id="batteryAlert" type="checkbox" checked> Alert on low battery and plugged-in drain</label>
         <label><input id="heatAlert" type="checkbox" checked> Alert on overheating</label>
         <button class="action small" id="sessionStart" type="submit">Start session</button>
         <button class="small" id="sessionCancel" type="button" disabled>Cancel session</button>
@@ -687,23 +781,28 @@ window.frameStart = (() => {
     </form>
     <p id="comfortStatus" role="status">Checking session…</p>
     <p id="comfortNotificationStatus" class="hint" role="status" hidden></p>
-    <p class="hint">A one-minute warning, then Steam Home. Games stay running: save and pause first. Keep this app open and connected for notifications.</p>
+    <p class="hint">Timed sessions give a one-minute warning, then open Steam Home. Games stay running: save and pause first. Keep this app open and connected for notifications.</p>
     <details class="hint"><summary>How sessions and alerts work</summary>
       <p>This is a reminder, not a parental lock. The timer continues on the Frame if you disconnect; a headset restart cancels it. Cancel before changing settings. Set break/check-in to 0 to turn them off.</p>
-      <p>Battery, heat and check-in alerts appear on connected companions during a session. Headset warnings and break reminders continue without a companion. iOS may suspend phone notifications in the background. Breaks and check-ins count SteamVR activity, not confirmed wear time.</p>
+      <p>Low battery, heat and check-in alerts appear on connected companions during a session. Plugged-in drain also shows a SteamVR notification without opening the dashboard. Headset warnings and break reminders continue without a companion. iOS may suspend phone notifications in the background. Breaks and check-ins count SteamVR activity, not confirmed wear time.</p>
     </details>
     <div id="comfortEvents" class="hint"></div>
     <span id="comfortAnnouncement" class="sr-only" aria-live="polite"></span>
   </section><section class="panel" id="phone" style="margin:20px 0;padding:16px">
-    <div class="shelf-head"><h2>Phone notifications</h2><span class="spacer"></span><button class="small" id="phoneToggle">Turn on</button></div>
-    <p class="sub">See your Android phone's notifications and calls in the headset, through the KDE Connect app.</p>
+    <div class="shelf-head"><h2>Phone notifications</h2><span class="spacer"></span><button class="small" id="phoneToggle" disabled>Turn on</button></div>
+    <p class="sub">Frame Control runs KDE Connect in the background for Android notifications and call alerts. You can close KDE settings on the Frame. After a headset restart, reopen this card once.</p>
     <div class="row"><label>Show <select id="phonePrivacy"><option value="full">App, title and text</option><option value="app">App name only</option></select></label>
-      <button class="small" id="phoneTest" disabled>Send a test notification</button></div>
+      <button class="small" id="phoneTest" disabled>Test headset alert</button></div>
     <p id="phoneStatus" role="status">Checking…</p>
+    <div class="row" id="phoneUpdateNotice" hidden>
+      <span class="sub grow" id="phoneUpdateHint">A phone notifications update is ready. Waiting and incoming alerts may be missed during the update.</span>
+      <button class="small" id="phoneUpdate" aria-describedby="phoneUpdateHint">Finish update</button>
+    </div>
+    <p id="phoneCounts" class="sub" hidden></p>
     <p id="phoneError" class="hint" role="alert" hidden></p>
     <div id="phoneRequests" class="list"></div>
     <div id="phonePhones" class="list"></div>
-    <p class="hint">Install KDE Connect from Google Play or F-Droid and keep the phone on the Frame's Wi-Fi. A paired phone can only send notifications, calls, battery and signal, and ping or ring. Notification text shows in captures and streams: choose App name only while streaming. <a href="https://github.com/saphid/frame-control/blob/main/docs/phone-notifications.md" target="_blank" rel="noopener noreferrer">Setup and limits</a></p>
+    <p class="hint">Install KDE Connect on your phone from Google Play or F-Droid and keep it on the Frame's Wi-Fi. The test runs on the headset only. A paired phone can only send notifications, calls, battery and signal, and ping or ring. Notification text shows in captures and streams. Choose App name only while streaming. <a href="https://github.com/saphid/frame-control/blob/main/docs/phone-notifications.md" target="_blank" rel="noopener noreferrer">Setup and limits</a></p>
   </section><section class="panel" id="pad">
     <div class="shelf-head"><h2>Keyboard and trackpad</h2><span class="sub" id="padState"></span><span class="spacer"></span>
       <button class="small" id="padOn">Turn on</button>
@@ -736,8 +835,12 @@ window.frameStart = (() => {
       <select id="padShortcut">
         <option value="copy">Ctrl+C — Copy</option>
         <option value="paste">Ctrl+V — Paste headset clipboard</option>
+        <option value="terminalCopy">Ctrl+Shift+C — Copy in terminal</option>
+        <option value="terminalPaste">Ctrl+Shift+V — Paste in terminal</option>
         <option value="undo">Ctrl+Z — Undo</option>
         <option value="switch">Alt+Tab — Switch window</option>
+        <option value="nextTab">Ctrl+Tab — Next tab</option>
+        <option value="previousTab">Ctrl+Shift+Tab — Previous tab</option>
         <option value="terminal">Ctrl+Alt+T — Open terminal</option>
         <option value="super">Super / Windows / Command</option>
         <optgroup label="Function keys">
@@ -755,10 +858,31 @@ window.frameStart = (() => {
       install and no internet needed. Accents and emoji go through KDE Connect, which comes with Frame Control and starts
       the first time you type one (it copies Valve's build for the Frame, 3.6 MB, into your home folder there). <a href="#" data-about>Licences</a></div>
     </div>
-    <div class="shelf-head" style="margin-top:18px"><h2>Clipboard</h2></div>
-    <textarea id="clipText" placeholder="Text to put on the Frame's clipboard…"></textarea>
+    <div class="shelf-head" style="margin-top:18px"><h2>SteamVR controls</h2><span class="spacer"></span>
+      <button class="small" id="padDashboard">Show Steam dashboard</button>
+    </div>
+    <div class="hint">Opening the dashboard keeps the app running. For WebXR, bring the browser forward
+      with the <a href="#panels">Panel switcher</a> and use the player's Exit VR control. Esc and tab shortcuts
+      go to the focused panel and may leave VR running. For local SBS or over-under files, open <a href="#media">Media player</a>.</div>
+    <div class="shelf-head" style="margin-top:18px"><h2>Send text</h2></div>
+    <textarea id="clipText" aria-label="Non-secret text" autocomplete="off" spellcheck="false"
+              placeholder="Enter non-secret text here…"></textarea>
+    <div class="shelf-head" style="margin-top:12px"><h3>Type into the focused panel</h3><span class="spacer"></span>
+      <button class="small" id="focusCheck">Check focus</button>
+    </div>
+    <div class="hint">If paste fails, place the cursor in a safe field in the headset. Type one line of up to 500 US keyboard characters. Never send passwords or secrets.</div>
+    <p id="focusStatus" role="status"></p>
+    <div id="focusActions" hidden>
+      <div id="focusLimit" role="status" class="hint err" hidden>Use one line of 1–500 printable ASCII characters. The desktop clipboard also accepts Unicode and line breaks.</div>
+      <label><input type="checkbox" id="focusSafe"> I see the cursor in a safe text field. Focus can change inside a panel.</label>
+      <div class="row" style="margin-top:8px">
+        <button class="small" id="focusTest" disabled>Type test “x”</button>
+        <button class="action small" id="focusType" disabled>Type text above</button>
+      </div>
+    </div>
+    <h3 style="margin-top:18px">Desktop clipboard</h3>
     <div class="row" style="margin-top:8px">
-      <button class="action small" id="clipSend">Send text</button>
+      <button class="action small" id="clipSend">Copy text to desktop</button>
       <button class="small" id="clipMac">Send this computer's clipboard</button>
       <button class="small" id="clipFrom">Copy the headset's clipboard here</button>
     </div>
@@ -865,10 +989,29 @@ window.frameStart = (() => {
       <div class="row" style="margin-top:12px"><button class="action small" id="mediaPlay">Play</button>
         <button class="small" id="mediaStop">Stop</button></div>
       <p class="sub" id="mediaState" role="status" aria-live="polite">Choose a file to begin.</p>
+      <div id="mediaDiagnostics" hidden>
+        <div class="row"><b class="grow">Playback details</b>
+          <button class="small" id="mediaPin">Keep for comparison</button></div>
+        <p class="sub" id="mediaCompare"></p>
+        <table id="mediaMetrics" aria-label="Movie playback measurements"></table>
+        <p class="hint">Refresh for a new reading. Long waits and gaps span at least two frames.
+          Waiting for FFmpeg includes decoding and its own pacing. SteamVR can refuse frames in standby.</p>
+      </div>
       <div class="hint">H.264/H.265 video; SBS/OU PNG or JPEG photos. Screens follow your head.
         Small .splat files show a stationary stereo preview (up to 20,000 Gaussians).
         Native HEIC/MPO photos, large splat scenes, seeking and subtitles aren't supported yet.
         Stop works from here; playback also ends after four hours.</div>
+      <h3>Pixel VR Player closes on startup?</h3>
+      <p class="sub">Check the default installation on this Frame for missing FFmpeg libraries.
+        This won’t start the player or change any files.</p>
+      <button class="small" id="pixelCheck">Check Pixel VR Player</button>
+      <div role="status" aria-live="polite">
+        <div class="hint" id="pixelFacts"></div>
+        <p class="sub" id="pixelReason"></p>
+        <p class="sub" id="pixelUpdate"></p>
+      </div>
+      <a id="pixelGuide" href="https://github.com/Pixelplanet/Pixel-VR-Player#updating"
+         target="_blank" rel="noopener noreferrer" hidden>Publisher’s update guide ↗</a>
     </section>
 
     <section class="panel" id="apps">
@@ -880,6 +1023,15 @@ window.frameStart = (() => {
       </div>
       <div class="row" style="margin-top:8px" id="fpQuick"></div>
       <div class="hint" id="fpMsg" role="status" aria-live="polite">Quick picks are verified ARM64 builds for the Steam Frame. Some Flathub apps are x86_64-only.</div>
+      <div class="shelf-head" style="margin-top:24px">
+        <h2>VR launcher</h2><span class="spacer"></span>
+        <button class="small" id="launcherCheck">Check menus</button>
+      </div>
+      <p class="sub">Hide a personal shortcut from the VR program picker and keep it in KDE.
+        This saves a private copy on the Frame and excludes the shortcut from gamescope.
+        Steam library shortcuts are separate.</p>
+      <p class="hint" id="launcherStatus" role="status" aria-live="polite"></p>
+      <div class="list" id="launcherRows"></div>
     </section>
 
 
@@ -923,6 +1075,7 @@ window.frameStart = (() => {
         <button data-open="reboot" data-confirm="Restart the Frame?"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>Restart</button>
         <button data-open="poweroff" data-confirm="Shut the Frame down?" class="danger"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v9"/><path d="M6.3 7.3a8 8 0 1 0 11.4 0"/></svg>Shut down</button>
       </div>
+      <button type="button" class="small" data-charge-history>Charge &amp; sleep history</button>
       <div class="hint desk-only">Sleep, Restart and Shut down open a terminal window for the Developer Mode password.</div>
       <div class="hint mobile-only">Sleep, Restart and Shut down ask for the Developer Mode password. SSH, SFTP, Steam Link and remote desktop open in the app that handles them.</div>
       <div class="row mobile-only" style="margin-top:14px"><button class="small" id="changeHeadset">Change headset…</button></div>
@@ -939,8 +1092,8 @@ window.frameStart = (() => {
         <button class="small" id="panelsRefresh">Refresh</button></div>
       <div class="list" id="panelList"><div class="sub">Refresh to see open panels.</div></div>
       <div class="row" style="margin-top:12px"><button class="small action" id="panelsOpen">Open in headset</button></div>
-      <div class="hint">Choose a panel to show it in SteamVR. The headset switcher stays available from Steam's dashboard.
-        Saved spatial layouts are not available yet.</div>
+      <div class="hint">Show requests one SteamVR panel at a time. Groups reopen existing panels only.
+        Use SteamVR for size, placement and returning to your game.</div>
     </section>
 
     <section class="panel" id="storage" hidden>
@@ -1175,16 +1328,39 @@ window.frameStart = (() => {
 </dialog>
 
 <dialog id="modDlg" aria-labelledby="modTitle">
-  <h2 id="modTitle">Play in VR with UEVR</h2>
-  <p id="modState" class="sub"></p>
-  <p class="sub">UEVR by praydog turns many Unreal Engine games into VR games. Frame Control downloads
-    the official UEVR 1.05 release and python.org's Windows Python, which it uses to load UEVR into the game
-    (about 20 MB), checks their hashes, and keeps them in this game's Proton prefix, not the game's folder.
-    Remove takes them out again.</p>
-  <p class="sub">Tested on the Frame with one game so far. Whether a game looks and plays right in VR varies;
-    UEVR's own menu in the headset has the per-game settings.</p>
-  <div class="row rep-actions"><span class="sub" id="modMsg"></span><span class="spacer"></span>
+  <h2 id="modTitle">VR mod</h2>
+  <div id="modBuild" class="sub"></div>
+  <p id="modState" role="status"></p>
+  <div id="modUEVR" hidden>
+    <p class="sub">On Frame · Install downloads praydog’s UEVR 1.05 and Windows Python 3.14.7
+      (about 20 MB) from their publishers. Frame Control verifies both and installs them in this game’s
+      Proton prefix. Remove keeps your settings.</p>
+    <p class="sub" id="modEvidence"></p>
+  </div>
+  <div id="modPortal" hidden>
+    <p><strong>PC streaming</strong> · BurntToast33/portal2vr_dxvk2.7.1 v0.2.1-preview</p>
+    <p class="sub">The author targeted the Windows build current on July 7, 2026. No numeric build ID
+      was published there. Check the PC’s Steam build separately. Updates can cause startup crashes.</p>
+    <p class="sub">Documented VR and video flags · <code>-vr -window -novid -width 1280 -height 720</code>.
+      Frame Control applies no flags. The author describes motion aiming, grabbing and left-stick recentering.
+      Frame controls and crosshair alignment are unverified.</p>
+    <p class="sub"><strong>Rollback on PC</strong> · Quit, restore your previous launch options and backups,
+      remove only files added by the mod, then verify Portal 2 in Steam.</p>
+  </div>
+  <div id="modSongs" hidden>
+    <p class="sub">Use the Steam account that owns Beat Saber. If signed out, sign in through Steam. Import and removal need no separate account.
+      Choose one ZIP you have permission to use. Only basic Standard maps with v2 Info.dat at the root
+      (up to 12 MiB) are supported. Import and removal were checked on Frame. Playback is unverified.</p>
+    <div id="songList"></div>
+    <div class="row" id="songPicker">
+      <input id="songFile" type="file" accept=".zip,application/zip" aria-label="Local song ZIP">
+      <button type="button" class="action small" id="songImport" disabled>Import song</button>
+    </div>
+  </div>
+  <p class="sub" id="modMsg" role="status" tabindex="-1"></p>
+  <div class="row rep-actions"><span class="spacer"></span>
     <button type="button" class="small" id="modClose">Close</button>
+    <button type="button" class="small" id="modCheck">Check again</button>
     <button type="button" class="small" id="modRemove" hidden>Remove UEVR</button>
     <button type="button" class="action small" id="modInstall" hidden>Install UEVR</button>
     <button type="button" class="play small" id="modStart" hidden>▶ PLAY IN VR</button></div>
@@ -1326,6 +1502,7 @@ window.frameStart = (() => {
   <h2 id="connTitle">Connection</h2>
   <div class="conn-now"><span class="dot" id="connDot"></span><div class="grow"><b id="connState"></b>
     <div class="sub" id="connWhy"></div></div></div>
+  <a href="#transfer" id="connSend" hidden>Send to Frame →</a>
   <div class="conn-offer" id="connOffer" hidden></div>
   <h3>Addresses <span class="h3-note">Frame Control tries them all at once; the first in the list wins a tie</span></h3>
   <div class="list" id="connAddrs"></div>
@@ -1384,8 +1561,23 @@ window.frameStart = (() => {
 </dialog>
 <div class="toast" id="toast" popover="manual"></div>
 
+<dialog class="dlg" id="chargeDialog" aria-labelledby="chargeTitle">
+  <div class="shelf-head"><h2 id="chargeTitle">Charge &amp; sleep history</h2><span class="spacer"></span><button class="small" id="chargeClose" autofocus>Close</button></div>
+  <p class="hint" id="chargeScope"></p>
+  <p id="chargeLatest" role="status"></p>
+  <p class="hint" id="chargeShutdown"></p>
+  <p class="hint">Frame Control can’t confirm shutdown or see charge during gaps. A new boot can also mean a restart.</p>
+  <ol id="chargeEvents" aria-label="Recent changes, newest first" tabindex="0"></ol>
+  <div class="row"><button class="small" id="chargeReload">Refresh history</button><span class="spacer"></span><button class="small danger" id="chargeClear">Clear history…</button></div>
+</dialog>
+<script src="/audio-routes.js"></script>
+<script src="/control-center.js"></script>
 <script src="/connection-ui.js"></script>
+<script src="/panel-groups.js"></script>
+<script defer src="/pc-library.js"></script>
 <script src="/capture-ui.js"></script>
+<script src="/game-input.js"></script>
+<script src="/game-reports.js"></script>
 <script src="/store-ui.js"></script>
 <script src="/input-pad.js"></script>
 <script>
@@ -1696,6 +1888,8 @@ function headsetButtons() {
 }
 // After a switch, the tools forget the other headset, and what was ticked for it.
 function forgetHeadsetTools() {
+  window.trackingCheckUI?.reset();
+  resetVrChecks();
   headsetSwitches++;
   ++deckyStatusRequest; ++headsetStatusRequest;  // an answer still on its way is about the other headset
   deckyInfo = headsetInfo = null;
@@ -1706,12 +1900,14 @@ function forgetHeadsetTools() {
   $('deckyManagedList').replaceChildren();
   deckyButtons(); showDeckyStore(); headsetButtons();
   $('vrUtilities').innerHTML = '<div class="sub">Load this optional list to check the Frame account.</div>';
+  window.frameTravel?.forget();
 }
 // Once after a switch, when the new headset is connected: the open tool reads it, unless it already has or is asking.
 // If that fails, it says why, and Refresh is there.
 function readHeadsetTool(tool) {
   if (tool === 'decky' && !deckyInfo && !deckyReading) loadDecky();
   if (tool === 'headsetPanel' && !headsetInfo && !headsetReading) loadHeadsetPanel();
+  if (tool === 'travel') window.frameTravel?.read();
 }
 $('headsetAck').onchange = headsetButtons;
 $('headsetRefresh').onclick = loadHeadsetPanel;
@@ -1816,10 +2012,11 @@ function applyHostWording(h) {
     link.href = "/wireless-doctor?key=" + encodeURIComponent(UI_KEY);
   }
   window.frameControlCenter?.host(h);
+  $("pcLibrary").hidden = !!h.mobile;
   $("desktopBatteryComfort").hidden = !!h.mobile || !window.frameApp?.notify;
   // The iPhone app: the server runs on the Frame, and saving goes to the phone's Photos.
   document.body.classList.toggle("mobile", !!h.mobile);
-  $("shotsFolder").hidden = !!h.mobile;
+  $("shotsFolder").hidden = $("shotDestination").hidden = !!h.mobile;
   $("recBtn").hidden = $("clips").hidden = !!h.mobile;  // recordings are saved to a computer
   $("syncLink").hidden = !!h.mobile;  // and so are automatic copies
   $("quest").hidden = !!h.mobile;
@@ -1858,17 +2055,31 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 // Bumped when the app moves to another headset: answers to requests made before
 // then are about the old one, so they're dropped rather than shown.
 let devGen = 0;
-// Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
-const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|telemetry|contact|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
-async function api(path, body, device, statusId) {
-  if (globalThis.frameStart?.waiting && !HEADSET_FREE.test(path)) await frameStart.ready;
+// About this computer, the catalogue or a job, whichever headset is in use: these don't wait for one, and a switch doesn't
+// take their answer away.
+const HEADSET_FREE = new RegExp("^/api/(power|devices|connection|host|setup|job|titles/job|webinstall/(job|cancel)|apk-versions|telemetry|contact|"
+  + "android/(catalog|reports)|steam/(search|browse|details|reports)|settings/artwork|voice|steam-pipewire|extensions|licenses|decky/store|search|queue|report(?!/))\\b");
+// So is reading these, and the changes named here. Their other changes are for the headset. server_ssh.py has the same list.
+const COMPUTER_ACTIONS = {
+  "/api/android/backup": ["discard"], "/api/autosync": ["settings"], "/api/backup": ["list", "verify", "open"], "/api/macview": ["permissions"],
+  "/api/meta": ["connect", "cancel-signin", "disconnect"], "/api/nxnative": ["add", "refresh", "remove"], "/api/quest": [], "/api/record": [],
+  "/api/sources": ["enable", "add", "remove", "set-token", "clear-token"], "/api/sources/details": []
+};
+function headsetFree(path, body) {
+  const own = COMPUTER_ACTIONS[path.split("?")[0]];
+  return HEADSET_FREE.test(path) || !!own && (body === undefined || own.includes(body.action));
+}
+async function api(path, body, device, statusId, isCurrent) {
+  const free = headsetFree(path, body);
+  if (globalThis.frameStart?.waiting && !free) await frameStart.ready;
   if (device === undefined) device = window.connDevice;
   const gen = devGen, unnamed = body === undefined && !device && globalThis.frameStart?.wentOn;
-  const checkGeneration = status => {
-    if (gen !== devGen && !HEADSET_FREE.test(path)) {
+  const checkGeneration = (status, answer) => {
+    if (gen !== devGen && !free) {
       const err = new Error("Switched headsets");
       err.offline = err.stale = true;  // leave the panel for the new headset's answer
       err.status = status;
+      err.answer = answer;
       throw err;
     }
   };
@@ -1886,10 +2097,10 @@ async function api(path, body, device, statusId) {
                                                          : "Frame Control's local server isn't running. Restart the app (Frame → Restart Server).");
   }
   const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
-  checkGeneration(r.status);
+  checkGeneration(r.status, data);
   // A read without a name, because the page went on without one: its answer may be another headset's, so ask again now.
   // What starts something isn't asked twice.
-  if (unnamed && window.connDevice && !HEADSET_FREE.test(path) && !/[?&](re)?start=1/.test(path)) return api(path);
+  if (unnamed && window.connDevice && !free && !/[?&](re)?start=1/.test(path)) return api(path, undefined, undefined, undefined, isCurrent);
   if (!r.ok) {
     const err = new Error(data.error || `HTTP ${r.status}`);
     err.status = r.status;
@@ -1897,7 +2108,7 @@ async function api(path, body, device, statusId) {
     err.offline = !!data.offline;
     err.frame = data.frame || null;
     err.retryable = !!data.retryable;
-    if (err.offline) setOnline(false, err.message);
+    if (err.offline && (!isCurrent || isCurrent())) setOnline(false, err.message);
     throw err;
   }
   return data;
@@ -1953,6 +2164,86 @@ function renderPerformance(s) {
 }
 $("hudStart").onclick = () => act("Open HUD", () => api("/api/vr", {action: "hud-start"}), $("hudStart"));
 $("hudStop").onclick = () => act("Close HUD", () => api("/api/vr", {action: "hud-stop"}), $("hudStop"));
+let vrCheckId = 0;
+function vrChecksBusy(busy) { $("vrCheck").disabled = $("vrTest").disabled = busy; }
+function resetVrChecks() {
+  vrCheckId++;
+  $("vrShortcuts").replaceChildren();
+  $("vrEventResult").textContent = $("vrTestLeft").textContent = "";
+  vrChecksBusy(false);
+}
+const VR_BUTTONS = {headset: "the headset System button", left: "System on the left Frame controller",
+                    right: "System on the right Frame controller", gamepad: "Back on a gamepad"};
+// Each answer is true, false or null: SteamVR's files couldn't tell.
+function vrShortcutLines(d) {
+  const lines = [];
+  const say = (press, answer, text) => {
+    const names = Object.keys(VR_BUTTONS).filter(id => id + press in d && d[id + press] === answer).map(id => VR_BUTTONS[id]);
+    if (names.length) lines.push(text(names.join(", ")));
+  };
+  say("Double", true, names => `Double-press for Room View (passthrough): ${names}.`);
+  if (d.headsetDashboard === true) lines.push("A single press of the headset System button opens the dashboard.");
+  if (d.gamepadDouble === true) lines.push("A wheel needs to send that same gamepad input to SteamVR.");
+  say("Double", false, names => `No Room View shortcut by default: ${names}.`);
+  say("Double", null, names => `Couldn’t read the Room View shortcut: ${names}. Check it in SteamVR’s bindings.`);
+  say("Hold", true, names => `Face forward and hold to recenter in SteamVR: ${names}. This can replace your saved center.`);
+  say("Hold", false, names => `Holding doesn’t recenter by default: ${names}. Check the game’s view settings.`);
+  say("Hold", null, names => `Couldn’t read whether holding recenters: ${names}. If it does, it can replace your saved center.`);
+  return lines;
+}
+$("vrCheck").onclick = async () => {
+  const id = vrCheckId, list = $("vrShortcuts");
+  vrChecksBusy(true);
+  list.textContent = "Checking SteamVR defaults…";
+  try {
+    const d = await api("/api/vr", {action:"comfort-check"});
+    if (id !== vrCheckId) return;
+    list.replaceChildren(...vrShortcutLines(d).map(text => {
+      const p = document.createElement("p");
+      p.textContent = text;
+      return p;
+    }));
+  } catch {
+    if (id === vrCheckId) list.textContent = "Couldn’t check shortcuts. Reconnect and try again, or check bindings in SteamVR.";
+  } finally {
+    if (id === vrCheckId) vrChecksBusy(false);
+  }
+};
+$("vrTest").onclick = async () => {
+  const id = vrCheckId, result = $("vrEventResult"), left = $("vrTestLeft");
+  const now = "Now: turn Room View on, then off. Then check for accidental switches.";
+  vrChecksBusy(true);
+  result.textContent = "Starting. Stay parked and wait for “Now” here before you use the shortcut.";
+  log("Check Room View events…");
+  try {
+    const {job} = await api("/api/vr", {action:"room-view-test"});
+    let j = {};
+    for (let misses = 0; !j.done;) {
+      await new Promise(ok => setTimeout(ok, 500));
+      if (id !== vrCheckId) return;
+      try { j = await api(`/api/job?id=${encodeURIComponent(job)}`); misses = 0; }
+      catch (e) { if (++misses >= 20 || /no such job/.test(e.message)) throw e; continue; }
+      if (id !== vrCheckId) return;
+      if (j.left == null || j.done) continue;
+      if (result.textContent !== now) result.textContent = now;  // once: a screen reader says it each time it's set
+      left.textContent = `${j.left} s left.`;
+    }
+    if (j.error) throw new Error(j.error);
+    const data = j.result;
+    result.textContent = data.result === "cycle" ? "SteamVR reported one show and one hide. Confirm you saw both views and no accidental switches before driving."
+      : data.result === "unexpected" ? `SteamVR reported ${data.changes} Room View changes and ${data.dashboards} dashboard openings. Check your view and bindings before retrying.`
+      : data.result === "unknown" ? "No events reported. SteamVR may omit them. Check both views yourself before relying on the shortcut."
+      : data.result === "unsupported" ? "This check doesn’t know this version of SteamVR. Check both views yourself."
+      : "Event check unavailable. Check SteamVR is running and try again.";
+    log(`Room View check ended. ${result.textContent}`, data.result === "cycle" ? "ok" : "");
+  } catch (e) {
+    if (id !== vrCheckId) return;
+    result.textContent = `The check didn’t finish. ${e.message}`;
+    log(`Check Room View events failed: ${e.message}`, "e");
+  } finally {
+    if (id === vrCheckId) { left.textContent = ""; vrChecksBusy(false); }
+  }
+};
 async function loadUtilities() {
   $("vrUtilitiesRefresh").disabled = true;
   try {
@@ -2036,8 +2327,9 @@ function render(s) {
   if (h) { $("sDisk").textContent = gb(h.free); meter($("mDisk"), 100 * (1 - h.free / h.total), 80, 92); }
   const m = s.memory;
   if (m) { const used = m.total - m.available; $("sMem").textContent = `${gb(used)} / ${gb(m.total)}`; meter($("mMem"), 100 * used / m.total, 75, 90); }
-  $("sTemp").textContent = s.temp == null ? "—" : `${s.temp.toFixed(0)}°C`;
-  $("dTemp").textContent = s.temp == null ? "" : s.temp > 75 ? "Running hot" : s.temp > 60 ? "Warm" : "Normal";
+  const heat = FrameControlCenter.metrics(s);
+  $("sTemp").textContent = heat.temperature;
+  $("dTemp").textContent = heat.temperatureContext;
   $("sWifi").textContent = s.wifi ? `${s.wifi.signal ?? "?"}%` : "—";
   $("dWifi").textContent = s.wifi?.ssid ?? "Not on Wi-Fi";
   $("sUp").textContent = s.uptime ? dur(s.uptime) : "—";
@@ -2377,6 +2669,58 @@ function sendMedia(file, path, dev = window.connDevice) {
   });
 }
 let mediaRefreshSeq = 0;
+let mediaReading, mediaBaseline;
+function resetMedia() {
+  mediaBaseline = null;
+  renderMediaStats(null);
+  $("mediaFile").replaceChildren();
+  $("mediaFile").add(new Option("Refresh to load your media", ""));
+  $("mediaState").textContent = "Choose a file to begin.";
+}
+function mediaStorage(kind) {
+  return kind === "network" ? "Network mount" : kind === "local" ? "Local" : "Unknown";
+}
+function renderMediaStats(player) {
+  mediaReading = player?.diagnostics ? player : null;
+  const p = mediaReading, saved = mediaBaseline;
+  $("mediaDiagnostics").hidden = !p && !saved;
+  if (!p && !saved) {
+    $("mediaMetrics").innerHTML = $("mediaCompare").textContent = "";
+    return;
+  }
+  $("mediaPin").textContent = saved ? "Clear comparison" : "Keep for comparison";
+  $("mediaPin").disabled = !saved && !p?.diagnostics.sample;
+  const otherRun = saved && p && saved.diagnostics.runId !== p.diagnostics.runId;
+  const match = otherRun && saved.diagnostics.sample === p.diagnostics.sample && saved.layout === p.layout;
+  $("mediaCompare").textContent = !saved && !p.diagnostics.sample ? "File sample unavailable for comparison." :
+    !saved ? "Keep a reading, then play the same movie from another location." :
+    !otherRun ? `Kept ${saved.file} in this tab. Play the other copy to compare.` :
+    !match ? `Different file sample or layout. Kept ${saved.file} for comparison.` :
+    "Size, first 64 KiB and layout match. Compare readings at similar frame counts.";
+  const ms = value => value == null ? "—" : value + " ms";
+  const rows = [
+    ["Storage", d => mediaStorage(d.storage)],
+    ["Source", (d, r) => `${d.width}×${d.height} · ${r.layout}`],
+    ["Video rate", d => [d.sourceFps && d.sourceFps + " fps", d.mbps && d.mbps + " Mb/s"].filter(Boolean).join(" · ") || "—"],
+    ["Selected decoder", d => d.decoder],
+    ["Frame attempts", (_, r) => r.frames],
+    ["SteamVR refused", (_, r) => r.dropped],
+    ["FFmpeg drops / repeats", d => d.conversion ? `${d.conversion.drops} / ${d.conversion.duplicates}` : "—"],
+    ["First frame wait", d => ms(d.firstFrameMs)],
+    ["Long waits / worst", d => `${d.longReads} / ${ms(d.maxReadMs)}`],
+    ["Long gaps / worst", d => `${d.longGaps} / ${ms(d.maxGapMs)}`],
+    ["Longest submission", d => ms(d.maxSubmitMs)],
+  ];
+  const runs = match ? [saved, p] : [p || saved];
+  $("mediaMetrics").innerHTML =
+    `<thead><tr><th>Target ${esc(runs[0].diagnostics.targetFps)} fps</th>${match || !p ? "<th>Kept</th>" : ""}${p ? "<th>Latest</th>" : ""}</tr></thead>` +
+    "<tbody>" + rows.map(([label, read]) => `<tr><th scope="row">${label}</th>` +
+      runs.map(r => `<td>${esc(read(r.diagnostics, r))}</td>`).join("") + "</tr>").join("") + "</tbody>";
+}
+$("mediaPin").onclick = () => {
+  mediaBaseline = mediaBaseline ? null : mediaReading;
+  renderMediaStats(mediaReading);
+};
 async function refreshMedia(selectId) {
   const seq = ++mediaRefreshSeq, gen = devGen;
   let data;
@@ -2389,10 +2733,14 @@ async function refreshMedia(selectId) {
   const selected = selectId || $("mediaFile").value;
   $("mediaFile").replaceChildren();
   if (!data.files.length) $("mediaFile").add(new Option("Send media to begin", ""));
-  for (const file of data.files) $("mediaFile").add(new Option(file.name, file.id));
+  for (const file of data.files) {
+    const suffix = file.storage ? " · " + mediaStorage(file.storage) : "";
+    $("mediaFile").add(new Option(file.name + suffix, file.id));
+  }
   if (data.files.some(f => f.id === selected)) $("mediaFile").value = selected;
   const p = data.player;
   $("mediaState").textContent = p.error || `${p.state}${p.file ? ": " + p.file : ""}`;
+  renderMediaStats(p);
   return data;
 }
 $("mediaChoose").onclick = () => $("mediaInput").click();
@@ -2423,6 +2771,8 @@ $("mediaPlay").onclick = () => act("Play media", async () => {
   if (!id) throw new Error("Send or select a media file first");
   const result = await api("/api/media", { action: "play", id,
     layout: $("mediaLayout").value, theatre: $("mediaTheatre").checked });
+  ++mediaRefreshSeq;
+  renderMediaStats(null);
   $("mediaState").textContent = "Starting…";
   setTimeout(() => refreshMedia().catch(e => { $("mediaState").textContent = e.message; }), 1500);
   return result;
@@ -2432,6 +2782,30 @@ $("mediaStop").onclick = () => act("Stop media", async () => {
   await refreshMedia();
   return result;
 }, $("mediaStop"));
+
+function resetPixelCheck() {
+  $("pixelCheck").disabled = false;
+  $("pixelFacts").textContent = $("pixelReason").textContent = $("pixelUpdate").textContent = "";
+  $("pixelGuide").hidden = true;
+}
+$("pixelCheck").onclick = async () => {
+  const gen = devGen;
+  resetPixelCheck();
+  $("pixelCheck").disabled = true;
+  $("pixelReason").textContent = "Checking the player and SteamOS…";
+  try {
+    const result = await api("/api/media", {action: "check-pixelvr"});
+    if (gen !== devGen) return;
+    $("pixelFacts").textContent = result.facts;
+    $("pixelReason").textContent = result.reason;
+    $("pixelUpdate").textContent = result.update;
+    $("pixelGuide").hidden = !result.update;
+  } catch {
+    if (gen === devGen) $("pixelReason").textContent = "Check unavailable. Check the Frame connection and try again.";
+  } finally {
+    if (gen === devGen) $("pixelCheck").disabled = false;
+  }
+};
 
 let apkLookup = 0;
 async function checkApkAlternatives(apk, dev = window.connDevice) {
@@ -2541,9 +2915,14 @@ async function importAndroidFiles(files, dev, probe = false) {
   const dlg = $("androidImportDlg");
   let token = null, running = false;
   const controller = new AbortController();
-  const finished = new Promise(resolve => dlg.addEventListener("close", () => { controller.abort(); resolve(); }, {once:true}));
+  const finished = new Promise(resolve => dlg.addEventListener("close", () => {
+    controller.abort();
+    $("androidImportGo").disabled = true;
+    $("androidImportGo").onclick = null;
+    for (const id of ["androidImportName", "androidImportFiles", "androidImportNote", "androidImportWarnings", "androidImportState"]) $(id).textContent = "";
+    resolve();
+  }, {once:true}));
   $("androidImportName").textContent = "Reading your backup…";
-  for (const id of ["androidImportFiles", "androidImportNote", "androidImportWarnings", "androidImportState"]) $(id).textContent = "";
   $("androidImportGo").hidden = false;
   $("androidImportGo").disabled = true;
   $("androidImportGo").textContent = "Import game";
@@ -2557,7 +2936,7 @@ async function importAndroidFiles(files, dev, probe = false) {
     let read;
     const paths = files.map(f => window.frameApp?.pathForFile?.(f) || "");
     if (paths.every(Boolean)) {
-      read = await api("/api/android/backup", {action:"inspect", paths, probe}, dev);
+      read = await api("/api/android/backup", {action:"inspect", paths, probe, checkRuntime:true}, dev);
       if (read.android === false) { dlg.close(); await finished; return false; }
       token = read.token;
     } else {
@@ -2568,7 +2947,7 @@ async function importAndroidFiles(files, dev, probe = false) {
         $("androidImportProgress").hidden = false;
         await upload(file, "android-backup", dev, token, percent => { $("androidImportProgress").value = percent; }, controller.signal);
       }
-      read = await api("/api/android/backup", {action:"inspect", token}, dev);
+      read = await api("/api/android/backup", {action:"inspect", token, checkRuntime:true}, dev);
     }
     if (!dlg.open) return true;
     const plan = read.plan;
@@ -2581,7 +2960,11 @@ async function importAndroidFiles(files, dev, probe = false) {
     $("androidImportNote").textContent = plan.obb.length
       ? "Frame Control will start the game, copy its data to the right place, and close it. Then you can open it from your Steam library."
       : "No game-data files selected. If your backup includes .obb files, cancel and choose them with the APK. In the desktop app, matching files beside the APK are found automatically.";
-    $("androidImportWarnings").textContent = (plan.warnings || []).join(" ");
+    $("androidImportWarnings").textContent = [
+      plan.apk && (plan.runtime ? `${plan.runtime.name} ready · Android API ${plan.runtime.api}` : "Runtime not checked") + (plan.min_sdk ? ` · App requires API ${plan.min_sdk}` : "")
+        + (plan.runtime ? ". First launch has not been tested." : ". Frame Control checks it before it installs anything."),
+      ...(plan.warnings || []),
+    ].filter(Boolean).join(" ");
     $("androidImportState").textContent = "";
     $("androidImportProgress").hidden = true;
     $("androidImportGo").textContent = plan.obb.length ? "Import game & data" : "Install game app";
@@ -2602,11 +2985,13 @@ async function importAndroidFiles(files, dev, probe = false) {
         const started = await api("/api/android/backup", {action:"install", token, display:$("apkDisplay").value}, dev);
         token = null;  // the job owns the uploaded files now
         return started;
-      } catch (e) { $("androidImportState").textContent = e.message; throw e; }
+      } catch (e) { if (dlg.open) $("androidImportState").textContent = e.message; throw e; }
     }, j => {
+      if (!dlg.open) return;
       $("androidImportState").textContent = j.error || j.message || j.stage || "Importing…";
       if (j.percent != null) $("androidImportProgress").value = j.percent;
     });
+    if (!dlg.open) return true;
     $("androidImportState").textContent = result?.message || $("androidImportState").textContent || "Setup did not finish. Import the backup again to retry.";
     if (result?.warnings?.length) $("androidImportWarnings").textContent = result.warnings.join(" ");
   } catch (e) {
@@ -2830,43 +3215,105 @@ $("runningCheck").onclick = () => loadRunning().then(() => { if (!runningGames.l
                                                      e => { if (!e.stale) toast(`Couldn't check what's running: ${e.message}`, true); });
 
 
-// ---- VR mod (UEVR) for one installed game; frame_mods.py does the work ----
-const mod = { appid: null, name: "" };
-function showMod(st, note) {
+// ---- VR mods and local Beat Saber maps ----
+let mod;
+function showMod(st, note = "") {
   const busy = note === null;
-  $("modTitle").textContent = `${mod.name} in VR`;
-  $("modState").textContent = !st ? "Checking the game on the Frame…"
-    : !st.eligible ? "This doesn't look like an Unreal Engine game, so UEVR can't run it."
-    : !st.prefix ? "Play the game once first, so Steam sets up its Proton prefix."
-    : st.injected ? "UEVR is running in the game now. Put on the headset."
-    : st.installed ? `UEVR ${st.version} is installed for this game.${st.running ? " The game is running; Play in VR adds UEVR to it." : ""}`
-    : `UEVR ${st.version} isn't installed for this game yet.`;
-  $("modMsg").textContent = busy ? "Working… this can take a few minutes" : note || "";
-  const ok = st && st.eligible && st.prefix;
-  $("modInstall").hidden = !ok || st.installed; $("modStart").hidden = !ok || !st.installed || st.injected;
-  $("modRemove").hidden = !st || !st.installed;
-  for (const b of ["modInstall", "modStart", "modRemove"]) $(b).disabled = busy || (b === "modRemove" && st && st.running);
+  const songs = mod.appid === "620980", portal = mod.appid === "620";
+  $("modTitle").textContent = mod.name + (songs ? " · Custom songs" : " in VR");
+  $("modBuild").textContent = st ? `On Frame · Steam ${mod.appid} · Build ${st.build || "unknown"}` : "";
+  $("modPortal").hidden = !portal;
+  $("modSongs").hidden = !songs;
+  $("modUEVR").hidden = !st || songs || portal || !(st.eligible || st.installed);
+  $("modEvidence").textContent = (mod.appid === "1067310" && st?.build === "4226881"
+    ? "Gravitas · Public build 4226881. UEVR 1.05 previously submitted frames to SteamVR. Controls and image unverified."
+    : "Experimental · No verified VR test for this build.") + " Steam launches the game with its current options.";
+  let state;
+  if (portal) state = "On Frame · No supported local VR mod.";
+  else if (!st) state = note ? "Couldn’t check this installation." : "Checking the game on the Frame…";
+  else if (st.blocked) state = st.blocked;
+  else if (songs) state = st.songBuild === st.build ? "Windows x64 · CustomLevels found."
+    : `Import is checked only on build ${st.songBuild}. You can still remove unchanged songs.`;
+  else if (st.injected) state = "UEVR is running.";
+  else if (st.installed) state = "Build matches the installation receipt.";
+  else state = st.running ? "Quit the game before installing UEVR." : "UEVR is available for this Unreal Engine game.";
+  const receipt = st?.installed ? `Frame Control installed UEVR ${st.version || "(unknown version)"}${st.installedBuild ? ` for build ${st.installedBuild}` : ""}. ` : "";
+  $("modState").textContent = receipt + state;
+  $("modMsg").textContent = busy ? "Working… this can take a few minutes." : note;
+  const ok = !portal && !songs && st && !st.blocked && st.eligible && st.prefix;
+  $("modInstall").hidden = !ok || st.installed;
+  $("modStart").hidden = !ok || !st.installed || st.injected;
+  $("modRemove").hidden = !st?.installed;
+  $("modCheck").hidden = portal;
+  $("modCheck").disabled = $("modStart").disabled = busy;
+  $("modRemove").disabled = $("modInstall").disabled = busy || !!st?.running;
+  $("songList").innerHTML = (st?.songs || []).map(song =>
+    `<div class="row"><span class="spacer">${esc(song.name)} · Build ${esc(song.build)} · ${esc(song.id.slice(0, 8))}${song.present ? "" : " · Not in the game’s folder. Import it again, or remove it from this list."}</span>
+    <button type="button" class="small" data-song="${esc(song.id)}" aria-label="Remove song ${esc(song.name)}" ${busy || st.blocked ? "disabled" : ""}>Remove song</button></div>`).join("");
+  $("songPicker").hidden = !songs || !st || !!st.blocked || st.songBuild !== st.build;
+  $("songFile").disabled = busy;
+  $("songImport").disabled = busy || !$("songFile").files.length;
 }
-async function modAction(action, label) {
-  const appid = mod.appid;
-  showMod(mod.st, null);
-  const res = await act(`${label} for ${mod.name}`, () => api("/api/mods", { action, appid }));
-  if (appid !== mod.appid) return;
-  try { mod.st = await api("/api/mods", { action: "status", appid }); } catch {}
-  showMod(mod.st, res ? res.message : "Didn't work; the log has the reason");
+async function refreshMod(current, note = "") {
+  try {
+    const st = await api("/api/mods", {action: "status", appid: current.appid});
+    if (mod === current) { current.st = st; showMod(st, note); }
+  } catch (err) {
+    if (mod === current) { current.st = null; showMod(null, [note, err.message].join(" ")); }
+  }
 }
-document.body.addEventListener("click", async e => {
+async function modAction(action, extra = {}) {
+  const current = mod, where = onHeadset();
+  if (!current.st || current.busy) return;
+  current.busy = true;
+  showMod(current.st, null);
+  let note, bad = false;
+  try {
+    if (action === "import-song") {
+      const file = $("songFile").files[0];
+      if (!file?.size || file.size > 12 * 1024 * 1024) throw new Error("Choose a ZIP up to 12 MiB.");
+      extra.archive = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("Couldn’t read the ZIP."));
+        reader.onload = () => resolve(reader.result.split(",")[1]);
+        reader.readAsDataURL(file);
+      });
+    }
+    if (window.connDevice !== current.device) throw new Error("Headset changed. Reopen the game.");
+    // An answer that arrives after the connection changed still says how this ended.
+    const res = await api("/api/mods", {action, appid: current.appid, build: current.st.build, ...extra}).catch(err => {
+      if (!err.answer) throw err;
+      if (err.answer.error) throw new Error(err.answer.error);
+      return err.answer;
+    });
+    note = res.message;
+    if (mod === current) $("songFile").value = "";
+  } catch (err) { note = err.message; bad = true; }
+  current.busy = false;
+  const result = `${current.name}${where}: ${note}`;  // the dialog may be closed by now
+  log(result, bad ? "e" : "ok"); toast(result, bad);
+  if (mod !== current || !$("modDlg").open) return;
+  await refreshMod(current, note);
+  if (!$("modDlg").contains(document.activeElement)) $("modMsg").focus();  // the button that was pressed may be gone
+}
+document.body.addEventListener("click", e => {
   const b = e.target.closest("[data-mod]"); if (!b) return;
-  mod.appid = b.dataset.mod; mod.name = b.dataset.name; mod.st = null;
-  showMod(null, "");
+  mod = {appid: b.dataset.mod, name: b.dataset.name, device: window.connDevice};
+  $("songFile").value = "";
+  showMod(null);
   $("modDlg").showModal();
-  const appid = mod.appid;
-  try { const st = await api("/api/mods", { action: "status", appid }); if (appid === mod.appid) { mod.st = st; showMod(st, ""); } }
-  catch (err) { if (appid === mod.appid) $("modState").textContent = err.message; }
+  if (!b.hasAttribute("data-pc-only")) refreshMod(mod);
 });
-$("modInstall").onclick = () => modAction("install", "Install UEVR");
-$("modStart").onclick = () => modAction("start", "Start UEVR");
-$("modRemove").onclick = () => modAction("uninstall", "Remove UEVR");
+$("songFile").onchange = () => { $("songImport").disabled = !$("songFile").files.length; };
+$("songImport").onclick = () => modAction("import-song");
+$("songList").onclick = e => {
+  const b = e.target.closest("[data-song]");
+  if (b) modAction("remove-song", {id: b.dataset.song});
+};
+$("modInstall").onclick = () => modAction("install");
+$("modStart").onclick = () => modAction("start");
+$("modRemove").onclick = () => modAction("uninstall");
+$("modCheck").onclick = () => { showMod(null); refreshMod(mod); };
 $("modClose").onclick = () => $("modDlg").close();
 
 // ---- Android display (wm size / wm density / font_scale per Lepton instance) ----
@@ -3063,16 +3510,36 @@ api("/api/host").then(applyHostWording).catch(() => {});
 
 // ---- Panel switcher: our UI over SteamVR's panel API ----
 let panelSeq = 0;
+let panelGroup = "";
+const panelDraft = () => !!$("panelList").querySelector("form");  // a group that is being made
+const reloadPanels = () => panelDraft() ? undefined : loadPanelSwitcher();  // by itself, after a reconnect for example
+function clearPanelSwitcher(switched) {
+  if (!switched && panelDraft()) return;
+  ++panelSeq;
+  if (switched) panelGroup = "";
+  $("panelList").innerHTML = '<div class="wait">Waiting for the Frame</div>';
+}
 async function loadPanelSwitcher() {
-  const seq = ++panelSeq;
+  const seq = ++panelSeq, device = window.connDevice, list = $("panelList");
+  list.innerHTML = '<div class="wait">Reading open panels…</div>';
+  const request = body => api("/api/panels", {...body, groups: !!device}, device, undefined, () => seq === panelSeq);
+  const showRow = p => `<div class="item"><div class="grow"><div class="t">${esc(p.title)}</div></div>
+    <button class="small" data-panel="${esc(p.key)}">Show</button></div>`;
   try {
-    const s = await api("/api/panels", {action: "list"});
+    const s = await request({action: "list"});
     if (seq !== panelSeq) return;
-    $("panelList").innerHTML = s.panels.length ? s.panels.map(p =>
-      `<div class="item"><div class="grow"><div class="t">${esc(p.title)}</div></div>
-       <button class="small" data-panel="${esc(p.key)}">Show</button></div>`).join("")
-      : '<div class="sub">No open panels.</div>';
-  } catch (e) { if (seq === panelSeq) failed($("panelList"), e); }
+    if (s.groups) {
+      const select = name => {
+        if (seq !== panelSeq) return;
+        panelGroup = name;
+        return loadPanelSwitcher();
+      };
+      renderPanelGroups(s, panelGroup, {list, esc, request, select, showRow});
+    } else {
+      list.innerHTML = (s.groupError ? `<p class="sub">${esc(s.groupError)}</p>` : "") +
+        (s.panels.map(showRow).join("") || '<div class="sub">No open panels.</div>');
+    }
+  } catch (e) { if (seq === panelSeq) failed(list, e); }
 }
 $("panelsRefresh").onclick = loadPanelSwitcher;
 $("panelsOpen").onclick = e => act("Open panel switcher in headset",
@@ -3418,8 +3885,7 @@ $("backupList").onclick = async e => {
     $("restorePlan").querySelector("details").open = incomplete;
   } catch (err) {
     if (seq !== restoreSeq) return;
-    if (err.stale) $("restorePlan").textContent = "The connection changed. Verify this backup again.";
-    else $("restorePlan").textContent = backupMessage(err.message, "Check the backup folder and verify again.");
+    $("restorePlan").textContent = backupMessage(err.message, "Check the backup folder and verify again.");
   }
 };
 // Verify reads the local copy even when there is no connected headset.
@@ -4164,7 +4630,7 @@ function wiLiveFrameState(fallback = wi.frame) {
       ready: false, state: "auth", device: name,
       message: msg || `${name} didn't accept this computer's SSH key. Run Set Up Connection to pair again.`, action: "setup",
     };
-    if (dev.id === "none" || /no headset is set up|has no addresses/i.test(msg)) return {
+    if (dev.id === "none" || err.missing_alias || /no headset is set up|has no addresses/i.test(msg)) return {
       ready: false, state: "not_set_up", device: name,
       message: msg || "No Steam Frame is set up on this computer yet. Run Set Up Connection first.", action: "setup",
     };
@@ -4399,7 +4865,7 @@ const sharedState = {
   get stateReceivedAt() { return stateReceivedAt; }, set stateReceivedAt(v) { stateReceivedAt = v; },
   get stateRead() { return stateRead; }, set stateRead(v) { stateRead = v; },
   get online() { return online; }, set online(v) { online = v; },
-  get devGen() { return devGen; }, set devGen(v) { devGen = v; },
+  get devGen() { return devGen; }, set devGen(v) { devGen = v; resetPixelCheck(); window.trackingCheckUI?.reset(); },
   get statusReady() { return statusReady; }, set statusReady(v) { statusReady = v; },
   get telemetryReady() { return telemetryReady; }, set telemetryReady(v) { telemetryReady = v; },
   get volTimer() { return volTimer; }, set volTimer(v) { volTimer = v; },
@@ -4426,7 +4892,9 @@ connUI = FrameConnectionUI.mount({
     clearViewerState: () => captureUI?.clearViewerState(),
     resetShots: () => captureUI?.resetShots(),
     resetClips: () => captureUI?.resetClips(),
+    resetMedia,
     padReset: () => inputPad?.padReset(),
+    forgetFocus: () => inputPad?.forgetFocus(),
     ctrlReset: () => inputPad?.ctrlReset(),
     padStart: () => inputPad?.padStart(),
     getPadState: () => inputPad?.pad?.state || "off",
@@ -4438,7 +4906,7 @@ connUI = FrameConnectionUI.mount({
     loadTitles, loadRunning, loadDisplays,
     loadShots: q => captureUI?.loadShots(q),
     loadClips: () => captureUI?.loadClips(),
-    loadSteamPipewire, loadMacView, loadPanelSwitcher, loadExtensions,
+    loadSteamPipewire, loadMacView, loadPanelSwitcher: reloadPanels, clearPanelSwitcher, loadExtensions,
     loadDecky, loadHeadsetPanel, forgetHeadsetTools, readHeadsetTool, loadBackups, loadStorage, loadPower,
     renderFirstDay: s => storeUI?.renderFirstDay(s),
     wiConnectionUpdated, startPage: frameStart.go,
@@ -4479,7 +4947,7 @@ storeUI = FrameStoreUI.mount({
 });
 
 inputPad = FrameInputPad.mount({
-  document, window, $, toast, api, clientPreferences, shared: sharedState,
+  document, window, $, toast, log, api, clientPreferences, shared: sharedState,
   hooks: {
     getView: () => captureUI.view,
     getLive: () => captureUI.live,
@@ -4530,10 +4998,13 @@ api("/api/host").then(h => {
 <script src="/wireless-traffic.js"></script>
 <script src="/phone-ui.js"></script>
 <script>
-const phoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
-window.addEventListener("hashchange", () => phoneCard.refresh());
-phoneCard.refresh();
+window.framePhoneCard = FramePhoneUI.mount({document, api, location, log,
+  getDevice: () => window.connDevice || null,
+  online: () => online === true && !!(window.connDevice || HOST.mobile || connUI.link.s?.local)});
+window.addEventListener("hashchange", () => window.framePhoneCard.refresh());
+window.framePhoneCard.refresh();
 </script>
+<script src="/launcher.js"></script>
 <script src="/nxnative.js"></script>
 <script>FrameNxNative.mount({document, api, mobile: () => !!HOST.mobile, onInstallApk: openInstallChooser, onInstalled: () => { loadAndroid(); loadTitles(); }});</script>
 <script src="/artwork-settings.js"></script>
@@ -4554,10 +5025,14 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
   toast,
 });
 </script>
+<script src="/charge-history.js"></script>
+<script>FrameChargeHistory.mount({document, api, $, closeDevPop, host: HOST, name: () => window.connName || "Steam Frame"});</script>
+<script src="/tracking-ui.js"></script>
+<script>window.trackingCheckUI = window.FrameTrackingUI?.attach({$, api, esc});</script>
 <script src="/travel-ui.js"></script>
-<script>frameStart.then(() => window.FrameTravelUI?.attach({$, api, act}));</script>
-<script src="/audio-routes.js"></script>
-<script src="/control-center.js"></script>
+<script>frameStart.then(() => { window.frameTravel = window.FrameTravelUI?.attach({$, api, act}); });</script>
+<script src="/vr-compare.js"></script>
+<script>window.frameVrComparison = FrameVrCompare({$, api, connection: () => HOST.mobile ? {local: true} : connUI.link.s});</script>
 <script>
 window.frameControlCenter = FrameControlCenter.mount({document, api, refresh, refreshAudio: refreshAfterAudio,
   getContext: () => ({sample: state, online, generation: devGen, device: window.connDevice}),

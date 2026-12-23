@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ui'))
 import frame_android_import as backup
@@ -285,6 +285,82 @@ class StagingTests(unittest.TestCase):
                          {'android': False})
 
 
+class RuntimePreviewTests(unittest.TestCase):
+    """The import preview says which Lepton an app would run on, if the headset can tell."""
+    setUp = BackupTests.setUp
+    tearDown = StagingTests.tearDown
+    ELEVEN = {'name': 'Lepton 11', 'appid': 3029110, 'api': 30, 'state': 'ready'}
+    FOURTEEN = {'name': 'Lepton 14', 'appid': 5181730, 'api': 34, 'state': 'missing'}
+
+    def make(self, min_sdk):
+        self.apk.write_bytes(apk({'AndroidManifest.xml': manifest(PKG, 0x7f010000, 0x7f010001, min_sdk)}))
+
+    def inspect(self, **body):
+        return server.android_backup({'action': 'inspect', 'checkRuntime': True, **(body or {'paths': [str(self.apk)]})})
+
+    def test_a_sleeping_headset_neither_blocks_the_preview_nor_loses_the_upload(self):
+        down = subprocess.CompletedProcess(['ssh'], 255, '', 'ssh: connect to host frame port 22: Connection timed out\n')
+        order = []
+        for min_sdk in (29, 32):
+            self.make(min_sdk)
+            token = server.android_backup({'action': 'begin'})['token']
+            for path in [self.apk, *self.obb]:
+                class Request:
+                    headers = {'X-Filename': path.name, 'X-Mode': 'android-backup',
+                               'X-Android-Backup': token, 'Content-Length': str(path.stat().st_size)}
+                    rfile = io.BytesIO(path.read_bytes())
+                server.Handler.upload(Request())
+            with patch.object(backup.android.frame_host, 'run_ssh', side_effect=lambda *a, **k: order.append('ssh') or down), \
+                    patch.object(server, 'ensure_master', side_effect=lambda: order.append('connect')):
+                plan = self.inspect(token=token)['plan']
+            self.assertIsNone(plan['runtime'])
+            self.assertEqual(plan['min_sdk'], min_sdk)
+            self.assertTrue(all(Path(p).exists() for p in server._android_backups[token]['paths']))
+        self.assertEqual(order, ['connect', 'ssh'] * 2)
+
+    def test_the_apk_itself_is_still_checked_without_the_headset(self):
+        with patch.object(backup.android, 'ssh', side_effect=AssertionError('needs no headset')):
+            for min_sdk, files, why in ((36, {}, 'API 36'), (32, {'lib/x86/libgame.so': b'x'}, 'arm64')):
+                self.apk.write_bytes(apk({'AndroidManifest.xml': manifest(PKG, 0x7f010000, 0x7f010001, min_sdk), **files}))
+                with self.assertRaisesRegex(server.Failure, why) as refused:
+                    self.inspect()
+                self.assertIn(why, refused.exception.apk['blocker'])
+
+    def test_a_missing_lepton_is_said_and_is_not_the_apps_fault(self):
+        self.make(32)
+        with patch.object(backup.android, 'runtimes', return_value=[self.ELEVEN, self.FOURTEEN]), \
+                patch.object(backup.android, 'read_meta', return_value=None), \
+                patch.object(backup.android, 'ssh', return_value=''), \
+                patch.object(server.frame_catalog, 'add_report') as report:
+            with self.assertRaisesRegex(server.Failure, 'API 32.*Lepton 14 download missing') as refused:
+                self.inspect()
+            self.assertEqual(refused.exception.apk['package'], PKG)  # the page offers older versions
+            with self.assertRaisesRegex(backup.android.Refused, 'API 32.*Lepton 14 download missing'):
+                backup.android.install(str(self.apk))
+            report.assert_not_called()
+            self.make(36)
+            with self.assertRaisesRegex(backup.android.FrameError, 'API 36'):
+                backup.android.install(str(self.apk))
+            report.assert_called_once()  # no headset runs that one
+
+    def test_a_lost_headset_at_install_stays_a_lost_headset(self):
+        self.make(32)
+        down = subprocess.CompletedProcess(['ssh'], 255, '', 'ssh: connect to host frame port 22: Connection timed out\n')
+        with patch.object(backup.android.frame_host, 'run_ssh', return_value=down), \
+                patch.object(server.frame_catalog, 'add_report') as report:
+            with self.assertRaises(backup.android.FrameError) as lost:
+                backup.android.install(str(self.apk))
+            self.assertTrue(lost.exception.frame_link_failed)
+            self.assertNotIn('API', str(lost.exception))
+            handler = object.__new__(server.Handler)
+            handler.headers = {'X-Filename': 'app.apk', 'X-Mode': 'apk', 'Content-Length': str(self.apk.stat().st_size)}
+            handler.rfile = io.BytesIO(self.apk.read_bytes())
+            with self.assertRaises(server.Failure) as lost:
+                handler.upload()
+            self.assertIsNone(lost.exception.apk)  # nothing to offer older versions for
+        report.assert_not_called()
+
+
 class BundleTests(unittest.TestCase):
     setUp = BackupTests.setUp
     tearDown = StagingTests.tearDown
@@ -325,6 +401,18 @@ class BundleTests(unittest.TestCase):
         folders = list(server._android_backups[read['token']]['dirs'])
         server.android_backup({'action': 'discard', 'token': read['token']})
         self.assertTrue(all(not Path(p).exists() for p in folders))
+
+    def test_cancelling_after_a_switch_still_removes_the_files(self):
+        source, active = self.bundle({'base.apk': apk_bytes(PKG, version_code=210)}, suffix='.apks'), ['a']
+        link = Mock(active_device=lambda: {'id': active[0]})
+        with patch.object(backup.android, 'ssh'), patch.object(server, 'LINK', link):
+            token = server.android_backup({'action': 'inspect', 'paths': [str(source)]})['token']
+            folders = list(server._android_backups[token]['dirs'])
+            active[0] = 'b'
+            with self.assertRaisesRegex(server.Failure, 'headset changed'):
+                server.android_backup({'action': 'install', 'token': token})
+            server.android_backup({'action': 'discard', 'token': token})
+        self.assertTrue(folders and not any(Path(p).exists() for p in folders))
 
     def test_browser_upload_bundle_is_staged_and_removed_with_extraction(self):
         source = self.bundle()

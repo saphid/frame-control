@@ -318,6 +318,7 @@ test('empty installed library opens Browse even when its route is already in the
   const storeUI = mountStore(f);
   f.navigate('#appStore');
   f.connUI.selectApps('installed');
+  f.shared.stateRead = { valid: true, error: null };
   storeUI.renderLibrary();
   assert.match(f.el('andApps').innerHTML, /data-store-go="browse"/);
   assert.equal(f.el('appStore').hidden, true);
@@ -325,6 +326,29 @@ test('empty installed library opens Browse even when its route is already in the
   assert.equal(f.context.location.hash, '#appStore');
   assert.equal(f.el('appStore').hidden, false);
   assert.equal(f.el('appsInstalled').hidden, true);
+});
+
+test('the buttons of an empty Apps page come once the card above them has its place', () => {
+  for (const [read, card] of [[{ valid: true, error: null }, true], [{ valid: false, error: new Error('no answer') }, false]]) {
+    const f = workspaceFixture(), storeUI = mountStore(f);
+    storeUI.renderLibrary();
+    assert.doesNotMatch(f.el('andApps').innerHTML, /data-import-existing/, 'the status may still bring the card');
+    storeUI.renderFirstDay();
+    assert.doesNotMatch(f.el('andApps').innerHTML, /data-import-existing/);
+    const other = workspaceFixture(), next = mountStore(other);  // another headset, before this one's status came
+    next.renderLibrary();
+    next.dropLists();
+    other.el('andApps').innerHTML = 'Waiting for B';
+    other.shared.stateRead = read;
+    other.shared.state = { hostname: 'B', flatpaks: [] };
+    next.renderFirstDay();
+    assert.equal(other.el('andApps').innerHTML, 'Waiting for B', "B's apps haven't been read");
+    f.shared.stateRead = read;
+    f.shared.state = read.valid ? { hostname: 'Frame', flatpaks: [] } : null;
+    storeUI.renderFirstDay();
+    assert.equal(!f.el('firstDayCard').hidden, card);
+    assert.match(f.el('andApps').innerHTML, /data-import-existing/);
+  }
 });
 
 test('owned scope excludes installed games and keeps unknown compatibility visible', () => {
@@ -895,7 +919,8 @@ test('R3: Store scope and Apps Browse refresh dirty data, and onConnection marks
   store.calls.length = 0;
   store.context.gm.error = 'Temporary failure';
   store.run('markTabsDirty(); loadActiveTab();');
-  assert.deepEqual(store.calls.filter(c => c[0] === 'searchStore' || c[0] === 'owned'), [['searchStore']]);
+  assert.deepEqual(store.calls.filter(c => c[0] === 'searchStore' || c[0] === 'owned'), [['searchStore'], ['owned']],
+    'after a failed search too, the page finds out again which games are owned');
 
   // onConnection marks all tabs dirty immediately alongside resetComfort() when headset changes.
   const conn = workspaceFixture();
@@ -966,4 +991,91 @@ test('R4 & R5: readShots and loadOwned restore dirty flags on matching-generatio
   staleOwned.reject(Error('old headset'));
   await pOwned;
   assert.equal(o.connUI.tabDirty.owned, false, 'stale loadOwned failure must not dirty new headset');
+});
+
+test('Android launch checks keep the install separate, retry and clear on replacement or device switch', async () => {
+  const f = workspaceFixture();
+  const app = { package: 'org.example.player', label: 'Player', shortcut: 42, version_code: 7 };
+  const runtime = { name: 'Lepton 11', state: 'ready', api: 30, build: 'TEST' };
+  let probe = { install: 'Version 7 confirmed', launch: 'Not confirmed', detail: 'No foreground activity' };
+  let during = () => {}, answer = () => ({ probe });
+  const toasts = [], stopped = [];
+  const store = mountStore(f, {
+    toast: text => toasts.push(text),
+    act: async (_label, fn) => fn(),
+    api: async (path, body) => {
+      if (path === '/api/job/cancel') { stopped.push(body.job); return { message: 'Cancelling' }; }
+      assert.equal(path, '/api/android');
+      if (!body) return { apps: [app], runtimes: [runtime, { name: 'Lepton 14', state: 'missing', appid: 5181730 }] };
+      assert.deepEqual(body, { action: 'probe', package: app.package });
+      return { job: 'test' };
+    },
+    runJob: async (_label, _key, start, onProgress, onError, onStart) => {
+      const started = await start();
+      assert.equal(started.job, 'test');
+      onStart(started);
+      during('Checking the Steam shortcut');
+      for (const stage of ['Waiting for Android to start', 'Waiting for Android to start', 'Waiting for the app to open']) {
+        onProgress({ stage });
+        during(stage);
+      }
+      try { return answer(); } catch (e) { onError(e); }
+    },
+  });
+  await store.loadAndroid();
+  assert.match(f.el('androidRuntimes').textContent, /Lepton 11 .*API 30 .*TEST.*Lepton 14 .*Download missing/);
+  store.openInstalledApp(app.package);
+  const details = () => f.el('installedDetailBody').innerHTML;
+  const button = { dataset: { and: 'probe', pkg: app.package } };
+  const check = () => f.listeners['body-click']({ target: { closest: s => s === '[data-and]' ? button : null } });
+  assert.match(details(), /First launch.*Not verified/);
+  const seen = [];
+  during = stage => { seen.push(stage); assert.ok(details().includes(`${stage}…`), 'the page says what is awaited'); };
+  await check();
+  assert.equal(seen.length, 4);
+  assert.deepEqual(toasts, [], 'the open details already say it');
+  assert.match(details(), /Android install.*Version 7 confirmed/);
+  assert.match(details(), /No foreground activity/);
+  probe = { install: 'Version 7 confirmed', launch: 'Opened from Steam' };
+  await check();
+  assert.match(details(), /Opened from Steam/);
+  assert.doesNotMatch(details(), /No foreground activity/);
+  app.version_code = 8;
+  await store.loadAndroid();
+  assert.doesNotMatch(details(), /Opened from Steam/);
+  answer = () => { throw Error('Lepton 11 download missing'); };
+  await check();
+  assert.match(details(), /First launch.*Not verified[\s\S]*Lepton 11 download missing/);
+  answer = () => null;  // stopped, from here
+  during = stage => {
+    assert.match(details(), /data-stop-test="test">Stop test/, 'from its first step on');
+    if (stage !== 'Waiting for the app to open') return;
+    f.listeners['body-click']({ target: { closest: s => s === '[data-stop-test]' ? { dataset: { stopTest: 'test' } } : null } });
+  };
+  await check();
+  assert.deepEqual(stopped, ['test']);
+  assert.match(details(), /Test stopped/);
+  assert.match(details(), /data-and="probe"/, 'it can be tested again');
+  answer = () => ({ probe });
+  f.el('installedDetail').open = false;
+  during = () => {};
+  await store.offerTest(app);
+  assert.deepEqual(toasts, ['Checking the Steam shortcut', 'Waiting for Android to start', 'Waiting for the app to open']
+    .map(stage => `Testing Player: ${stage}…`));
+  store.clearOnSwitch();
+  assert.equal(f.el('androidRuntimes').textContent, '', "A's runtimes must not stay on B's page");
+  app.version_code = 7;
+  await store.loadAndroid();
+  store.openInstalledApp(app.package);
+  assert.match(details(), /First launch.*Not verified/);
+
+  // The page learns only during the test that it's on another headset. That one has the same app.
+  answer = () => ({ probe: { install: 'Confirmed on A', launch: 'Opened on A' } });
+  during = stage => { if (stage === 'Waiting for the app to open') { store.dropLists(); onOther = store.loadAndroid(); } };
+  let onOther;
+  await check();
+  await onOther;
+  store.openInstalledApp(app.package);
+  assert.doesNotMatch(details(), /on A|Waiting for/);
+  assert.match(details(), /First launch.*Not verified/);
 });

@@ -381,9 +381,9 @@ class Commands(unittest.TestCase):
 
     def test_finish_remuxes_without_reencoding(self):
         cmd = clips.finish_command("rec-20261020-201950")
-        self.assertIn("-i rec-20261020-201950.mkv -map 0 -c copy -movflags +faststart rec-20261020-201950.mp4", cmd)
+        self.assertIn("-i rec-20261020-201950.mkv -map 0 -c copy -movflags +faststart", cmd)
         self.assertNotIn("libx264", cmd)
-        self.assertEqual(clips.cleanup_command("rec-20261020-201950"), f'rm -f "$HOME/{clips.WORK}/rec-20261020-201950".*')
+        self.assertEqual(clips.cleanup_command("rec-20261020-201950"), f'rm -f "$HOME/{clips.WORK}/rec-20261020-201950.mp4"')
 
     def test_stitch_command(self):
         self.assertEqual(clips.stitch_command(["a.mp4", "b.mp4"], "out.mp4"),
@@ -403,6 +403,8 @@ with open(os.path.join(home, "ffmpeg-calls.jsonl"), "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 out = sys.argv[-1]
 if "-c" in sys.argv and sys.argv[sys.argv.index("-c") + 1] == "copy":   # the remux after a recording
+    if os.environ.get("FAKE_SKIP_REMUX") or ("-n" in sys.argv and os.path.exists(out)):
+        sys.exit(0)  # FFmpeg 6.1.1 can exit successfully without writing the requested output
     src = sys.argv[sys.argv.index("-i") + 1]
     open(out, "wb").write(open(src, "rb").read() + b"+mp4")
     sys.exit(0)
@@ -427,6 +429,14 @@ f.write(b"v"); f.flush()
 with open(os.path.join(home, "ffmpeg.pid.tmp"), "w") as p:
     p.write(str(os.getpid()))
 os.replace(os.path.join(home, "ffmpeg.pid.tmp"), os.path.join(home, "ffmpeg.pid"))
+assert sys.argv[sys.argv.index("-progress") + 1] == "pipe:1"
+print("frame=0\nout_time_us=500000\nprogress=continue", flush=True)
+if os.environ.get("FAKE_NO_VIDEO"):
+    print("progress=end", flush=True)
+    sys.exit(1)
+if os.environ.get("FAKE_DELAY"):
+    time.sleep(float(os.environ["FAKE_DELAY"]))
+print("frame=1\nprogress=continue", flush=True)
 end = time.time() + float(os.environ.get("FAKE_FFMPEG_RUN", "60"))
 while not stop and time.time() < end:
     f.write(b"v"); f.flush(); time.sleep(0.05)
@@ -484,20 +494,6 @@ class Recording(unittest.TestCase):
         rec = clips.Recorder(self.open_channel, self.run_cmd, self.fetch,
                              lambda fn: threading.Thread(target=fn, daemon=True).start(),
                              release=self.released.append, folder=self.here)
-        start = rec.start
-
-        def started():
-            # "started" means ffmpeg was launched; wait until it's running, as it would be by a person's Stop.
-            pid = self.frame / "ffmpeg.pid"
-            for f in (pid, self.frame / "ffmpeg-ended"):
-                f.unlink(missing_ok=True)
-            got = start()
-            for _ in range(200):
-                if pid.exists() or (self.frame / "ffmpeg-ended").exists():
-                    break
-                time.sleep(0.02)
-            return got
-        rec.start = started
         return rec
 
     def wait_for(self, rec, states, timeout=20):
@@ -530,7 +526,8 @@ class Recording(unittest.TestCase):
         self.assertEqual(list((self.frame / clips.WORK).iterdir()), [])                 # cleaned on the Frame
         self.assertIsNotNone(self.channels[0].poll())                                   # the channel has gone
         self.assertEqual(self.released, self.channels)
-        self.assertEqual(self.ran[-1], clips.cleanup_command(saved.stem))
+        cache_name = Path(self.ffmpeg_calls()[0][-1]).stem
+        self.assertEqual(self.ran[-1], clips.cleanup_command(cache_name))
 
     def test_channel_closing_stops_ffmpeg_on_the_frame(self):
         # The computer's ssh going away closes the channel just as Stop does.
@@ -579,6 +576,72 @@ class Recording(unittest.TestCase):
         done = self.wait_for(rec, ("saved", "failed"))
         self.assertIn("(no sound)", done["message"])
 
+    def test_wait_for_video_after_audio_and_recover_from_empty_start(self):
+        rec = self.recorder()
+        self.env["FAKE_NO_VIDEO"] = "1"
+        with self.assertRaisesRegex(clips.ClipError, "No video frames"):
+            rec.start()
+        self.assertEqual(rec.status()["state"], "failed")
+        self.assertEqual(self.released, self.channels)
+        self.assertFalse(self.here.exists())
+        del self.env["FAKE_NO_VIDEO"]
+        self.env["FAKE_DELAY"] = "0.2"
+        before = time.monotonic()
+        started = rec.start()
+        self.assertGreaterEqual(time.monotonic() - before, .2)
+        self.assertEqual(started["state"], "recording")
+        rec.stop()
+        self.wait_for(rec, ("saved",))
+
+    def test_collision_and_failed_copy_leave_existing_files_alone(self):
+        rec = self.recorder()
+        started = rec.start()
+        original = write(self.here / (started["name"] + ".mp4"), b"keep")
+        rec.stop()
+        saved = self.wait_for(rec, ("saved",))
+        self.assertEqual(original.read_bytes(), b"keep")
+        self.assertTrue(Path(saved["file"]).read_bytes().endswith(b"+mp4"))
+        rec.fetch = lambda remote, local: local.write_bytes(b"short")
+        second = rec.start()
+        rec.stop()
+        self.assertIn("Incomplete", self.wait_for(rec, ("failed",))["error"])
+        cached, = (self.frame / clips.WORK).glob("*.mp4")
+        self.assertTrue(cached.name.startswith(second["name"]))
+        self.assertIn(cached.name, rec.status()["error"])
+        self.assertEqual(len(list(self.here.iterdir())), 2)
+
+    def test_repeated_timestamp_keeps_interrupted_cache_and_saves_new_video(self):
+        name = "rec-20261221-010203"
+        cache = self.frame / clips.WORK
+        old = write(cache / (name + ".mp4"), b"keep")
+        rec = self.recorder()
+        with mock.patch.object(clips, "recording_name", return_value=name):
+            rec.start()
+            rec.stop()
+            done = self.wait_for(rec, ("saved", "failed"))
+        self.assertEqual(done["state"], "saved", done)
+        self.assertEqual(Path(done["file"]), self.here / old.name)
+        self.assertTrue(Path(done["file"]).read_bytes().endswith(b"+mp4"))
+        self.assertEqual(list(cache.iterdir()), [old])
+        self.assertEqual(old.read_bytes(), b"keep")
+
+    def test_remux_collision_or_missing_output_keeps_the_new_mkv(self):
+        cache = self.frame / clips.WORK
+        name = "rec-20261221-010203"
+        fresh = write(cache / (name + ".mkv"), b"fresh")
+        old = write(cache / (name + ".mp4"), b"keep")
+        with self.assertRaises(RuntimeError):
+            self.recorder().save(name)
+        self.assertEqual(old.read_bytes(), b"keep")
+        self.assertEqual(fresh.read_bytes(), b"fresh")
+        old.unlink()
+        self.env["FAKE_SKIP_REMUX"] = "1"
+        with self.assertRaises(RuntimeError):
+            self.recorder().save(name)
+        self.assertEqual(fresh.read_bytes(), b"fresh")
+        self.assertEqual(list(cache.iterdir()), [fresh])
+        self.assertFalse(self.here.exists())
+
     def test_one_at_a_time(self):
         rec = self.recorder()
         with self.assertRaisesRegex(clips.ClipError, "Not recording"):
@@ -621,7 +684,7 @@ class Recording(unittest.TestCase):
         self.assertEqual(done["state"], "failed")
         self.assertIn("The recording is empty", done["error"])
         self.assertFalse(self.here.exists() and any(self.here.iterdir()))
-        self.assertEqual(list((self.frame / clips.WORK).iterdir()), [])
+        self.assertTrue(list((self.frame / clips.WORK).glob("*.mkv")))
 
     def test_start_cleanup_closes_error_file_and_releases_proc_on_unexpected_errors(self):
         opened_files = []
@@ -669,7 +732,7 @@ class Recording(unittest.TestCase):
                               release=self.released.append, folder=self.here)
         with mock.patch.object(clips.tempfile, "TemporaryFile", side_effect=track_temp), \
                 mock.patch.object(clips, "_line_reader", return_value=mock.Mock()), \
-                mock.patch.object(clips, "_next_line", return_value="started"), \
+                mock.patch.object(clips, "_next_line", side_effect=["frame=2", "progress=continue"]), \
                 mock.patch.object(clips, "_end") as end_mock2:
             with self.assertRaises(RuntimeError):
                 rec3.start()

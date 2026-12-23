@@ -580,7 +580,7 @@ class Library(unittest.TestCase):
         public = meta._public(app)
         self.assertEqual(public['min_sdk'], 32)
         self.assertIn('needs Android API 32', public['incompatible'])
-        self.assertIn("isn't a setting you can change", public['incompatible'])
+        self.assertIn("Choose an arm64-v8a build", public['incompatible'])
 
     def test_binary_query_when_the_list_doesnt_say_what_data_there_is(self):
         fake = connected(self)
@@ -814,7 +814,7 @@ class Install(unittest.TestCase):
         fake = connected(self)
         real = android.apk_info
         with patch.object(android, 'apk_info', side_effect=lambda p: dict(real(p), min_sdk=31)):
-            with self.assertRaisesRegex(android.FrameError, "API 31.*isn't a setting you can change"):
+            with self.assertRaisesRegex(android.FrameError, "API 31.*Choose an arm64-v8a build"):
                 meta.install('111')
         downloaded = len(fake.downloads())
         self.assertGreater(downloaded, 0)  # the manifest is only available after this first APK download
@@ -831,7 +831,7 @@ class Install(unittest.TestCase):
         fake = connected(self)
         fake.entitlements['data']['viewer']['user']['active_entitlements']['nodes'][0]['item'][
             'latest_supported_binary']['min_sdk'] = 32
-        with self.assertRaisesRegex(meta.MetaError, "API 32.*isn't a setting you can change"):
+        with self.assertRaisesRegex(meta.MetaError, "API 32.*Choose an arm64-v8a build"):
             meta.install('111')
         self.assertEqual(fake.downloads(), [])
         self.assertEqual(self.order, [])
@@ -1118,6 +1118,8 @@ class RunTest(unittest.TestCase):
         def launch(pkg):
             self.running = True
         for target, name, effect in ((android, '_meta_or_fail', lambda pkg: dict(self.META)),
+                                     (android, '_launch_meta', lambda pkg: (dict(self.META, shortcut=42), '/home/steamos/game')),
+                                     (android, 'shortcut_tool', lambda cmd: json.dumps([{'appid': 42}])),
                                      (android, 'launch', launch), (android, 'ssh', ssh),
                                      (android, 'running_instances', lambda strict=False: {ctr: '5555'} if self.running else {}),
                                      (quest, '_running', lambda pkg: self.running),
@@ -1270,6 +1272,26 @@ class RunTest(unittest.TestCase):
             with self.assertRaisesRegex(meta.MetaError, "couldn't close it, so it wasn't tested.*Close it from Steam"):
                 meta.run_test(PKG, wait=5)
         self.assertEqual(launched, [])
+        self.assertEqual(self.reports, [])
+
+    def test_a_game_that_cannot_start_again_is_not_closed(self):
+        connected(self)
+        self.running = True
+        why = 'Lepton 11 download missing. Install or verify Lepton 11 (Steam app 3029110) on the Frame, then retry.'
+        with patch.object(android, '_launch_meta', side_effect=android.Refused(why)):
+            with self.assertRaises(meta.MetaError) as e:
+                meta.run_test(PKG, wait=5)
+        self.assertEqual(str(e.exception), why)
+        self.assertTrue(self.running)
+        with patch.object(android, 'shortcut_tool', lambda *a: json.dumps([{'appid': 1}])), self.assertRaises(meta.MetaError) as e:
+            meta.run_test(PKG, wait=5)
+        self.assertIn('Steam shortcut missing', str(e.exception))
+        self.assertTrue(self.running)
+        self.running = False
+        with patch.object(android, 'launch', side_effect=android.Refused(why)):
+            with self.assertRaises(meta.MetaError) as e:
+                meta.run_test(PKG, wait=5)
+        self.assertEqual(str(e.exception), why)
         self.assertEqual(self.reports, [])
 
     def test_failed_hang_cleanup_is_said(self):

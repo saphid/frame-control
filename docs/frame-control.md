@@ -37,8 +37,8 @@ the next try, filling everything in once it answers. Flatpak and Android install
 counts them while they run.
 
 - **Headset view**: what the lenses show, as SteamVR composites it (the room,
-  floating panels, dashboard and controllers). Shows the left eye, like pointing
-  a camera into one lens, or both eyes, as a single shot; saves as PNG. **Live**
+  floating panels, dashboard and controllers). Saves the original stereo PNG
+  by default. Preview either eye to save a single-eye crop. **Live**
   is 720p video at about 30 fps: `ffmpeg` on the Frame encodes SteamVR's
   headset-view device (`/dev/video99`) to H.264 over SSH, and the page decodes
   it with WebCodecs. Live video is one eye; Capture still gets both. The viewer
@@ -52,7 +52,7 @@ counts them while they run.
 - **Record** what the headset shows, with its sound, to an `.mp4` in
   `~/Videos/SteamFrame`, and **Steam clips**: export clips and background
   recordings from Steam's game recording at any length, without re-encoding.
-  See [recording.md](recording.md). Not tested on a headset yet.
+  See [recording.md](recording.md) for headset tests and limits.
 - **Backup & recovery** (Tools): copy supported saves and settings to
   `~/Documents/Frame Control Backups/<time>/`. Private Android app data is
   optional. Backups are unencrypted and may contain sign-ins. Check the receipt
@@ -122,6 +122,17 @@ counts them while they run.
   an SSH tunnel; see [mac-in-headset.md](mac-in-headset.md).
 - **Flatpaks**: install and remove them (quick picks: Moonlight, Firefox, VLC,
   Remmina).
+- **Apps → Linux apps → VR launcher**. Choose **Check menus**, then **Hide in VR**
+  beside a personal shortcut. Reopen the VR program picker to refresh it.
+  Frame Control checks Steam's program scan and KDE's menu separately. The
+  dashboard can filter the scan further. Only supported user-owned files in
+  `~/.local/share/applications` with no visibility rules can be hidden.
+  This adds `NotShowIn=gamescope;` and affects other gamescope launchers that
+  respect that rule. Steam library shortcuts stay unchanged.
+  **Undo** removes only the marked rule. After a shortcut update, check again
+  to keep the new fields. An update that replaces the whole file can remove
+  the rule. Private snapshots remain in `~/.local/share/frame-control-launcher`
+  on the Frame, including after Undo.
 - **Devices**: several headsets, each with several addresses (LAN IPs per
   network, its `.local` mDNS name, its Tailscale IP or MagicDNS name). The app
   tries them all at once and learns which worked on which network. Add, edit,

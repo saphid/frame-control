@@ -3,9 +3,11 @@ import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import http.client
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -47,6 +49,21 @@ class ReadsAcrossASwitch(HeadsetPair):
         body = json.loads(reply.read())
         conn.close()
         return reply.status, body
+
+    def test_a_refused_switch_names_the_running_job_which_can_be_stopped(self):
+        with server._jobs_lock:
+            server._new_job_locked("Install another", queued=True)
+        job = server.start_job("Test org.example.player", lambda cancel: cancel.wait(60) or {}, cancellable=True)["job"]
+        status, reply = self.switch(self.b)
+        self.assertEqual(status, 400, reply)
+        self.assertRegex(reply["error"], r"^Wait for what's running on .* to finish \(Test org\.example\.player\), then try again$")
+        self.assertEqual(self.post("/api/job/cancel", {"job": job})[0], 200)
+        for _ in range(200):
+            if self.switch(self.b)[0] == 200:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.link.active_device()["id"], self.b)
+        self.assertTrue(server._jobs[job]["cancelled"])
 
     def test_the_headset_it_names_answers(self):
         for path in READS:
@@ -91,6 +108,28 @@ class ReadsAcrossASwitch(HeadsetPair):
         self.assertEqual(work, [0, 0, 0])  # and a switch doesn't wait for them
         for path in ("/api/telemetry", "/api/contact"):
             self.assertEqual(self.get(path, self.a)[0], 200)
+
+    def test_what_changes_only_this_computer_belongs_to_no_headset(self):
+        page = (ROOT / "ui/index.html").read_text(encoding="utf-8")
+        both = json.loads(re.search(r"const COMPUTER_ACTIONS = (\{.*?\n\});", page, re.S)[1])
+        self.assertEqual(both, {path: list(actions) for path, actions in server.server_ssh.COMPUTER_ACTIONS.items()})
+        self.assertEqual(self.switch(self.b)[0], 200)
+        work = []
+        own = [(path, action) for path, actions in both.items() for action in actions]
+        own += [(path, None) for path in ("/api/settings/artwork", "/api/voice", "/api/report", "/api/webinstall/cancel", "/api/steam-pipewire",
+                                       "/api/steam/reports")]
+        # Every path that's never the headset's: one too many here lets an install run across a switch.
+        self.assertEqual({path for path in server.POST if not server.headset_work(path, {})},
+                         {"/api/" + name for name in ("contact contact/prompt devices job/cancel queue report settings/artwork setup/discover setup/pair-devkit"
+                                                      " steam-pipewire steam/reports telemetry telemetry/event voice webinstall/cancel").split()})
+        others = [("/api/android/backup", "install"), ("/api/autosync", "now"), ("/api/autosync", "resume"), ("/api/backup", "desktop-revert"), ("/api/backup", "restore"), ("/api/macview", "enable"), ("/api/macview", "show"), ("/api/meta", "install"),
+                  ("/api/meta", "test"), ("/api/nxnative", "install"), ("/api/quest", "import"), ("/api/record", "start"), ("/api/sources", "game-data"),
+                  ("/api/sources/install", None), ("/api/report/preview", None), ("/api/autosync", None), ("/api/autosync", ["settings"])]
+        for path, action in own + others:
+            with self.subTest(path=path, action=action), \
+                    mock.patch.dict(server.POST, {path: lambda body: work.append(server._work[0]) or {"got": 1}}):
+                self.assertEqual(self.post(path, {"action": action}, self.a)[0], 200 if (path, action) in own else 409)
+        self.assertEqual(work, [0] * len(own))  # and a switch doesn't wait for them
 
     def test_a_slow_read_never_holds_up_a_switch(self):
         reading, go_on, taken = threading.Event(), threading.Event(), []

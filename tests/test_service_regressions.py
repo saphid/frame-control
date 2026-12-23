@@ -60,7 +60,7 @@ class TargetTests(unittest.TestCase):
         self.real_devices_action = server.frame_link.devices_action
         self.stack.enter_context(mock.patch.object(server.frame_link, 'devices_action', self.switch))
 
-    def switch(self, link, body, setup, busy):
+    def switch(self, link, body, setup, busy, job):
         if busy():
             raise server.frame_devices.DeviceError('Wait for work')
         self.active.update(id='b', name='Headset B')
@@ -198,6 +198,7 @@ class TargetTests(unittest.TestCase):
             return []
         with mock.patch.object(server, 'ensure_master'), \
                 mock.patch.object(android, 'list_apps', side_effect=listing), \
+                mock.patch.object(android, 'runtimes', return_value=[]), \
                 mock.patch.object(server, 'backfill_art') as backfill, \
                 mock.patch.object(server.apk_search, 'artwork_for', return_value={}):
             handler.do_GET()
@@ -566,6 +567,11 @@ class FinalGetStartTests(unittest.TestCase):
 
 class UpdateTests(unittest.TestCase):
     """Execute generated remote file operations in a temporary home with synthetic Steam."""
+    def setUp(self):
+        runtime = mock.patch.object(android, 'runtimes', return_value=[{'api': 30, 'state': 'ready'}])
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
     def exercise(self, failure, repair_failure=None, *, existing_art=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

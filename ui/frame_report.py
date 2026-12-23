@@ -38,8 +38,9 @@ link = None  # the connector (frame_link.Link), set by server.main; None on the 
 
 
 def steamos():
-    """The SteamOS versions of the headset in use, or {} until it has answered: never another one's."""
-    return frame.get(link.active_device()['id'] if link else None, {})
+    """The SteamOS versions of the headset in use, or {} until it has answered: never another one's. They're kept under
+    the id commands go to. That one stays while something installs, also if the headset is saved then and gets a new id."""
+    return frame.get((link.routed_device or link.active_device())['id'] if link else None, {})
 
 
 def u16(s):

@@ -6,6 +6,7 @@ MONITOR_FIXTURE is real dbus-monitor output from it with a simulated phone.
 Run: python3 -m unittest discover -s tests -p test_phone.py
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -325,9 +327,10 @@ class Forwarding(unittest.TestCase):
 
     def test_privacy_full_and_app(self):
         self.assertEqual(self.post(), [(False, "Messages: Sam — See you at 6")])
-        self.fwd.privacy = "app"
-        self.assertEqual(self.post(public_id="2", appName="Mail", title="Bank", text="Code 1234"),
-                         [(False, "Notification from Mail")])
+        for number, privacy in enumerate(("app", None), 2):  # and anything unknown
+            self.fwd.privacy = privacy
+            self.assertEqual(self.post(public_id=str(number), appName="Mail", title="Bank", text="Code 1234"),
+                             [(False, "Notification from Mail")])
         self.assertEqual(self.ring(), [(True, "Incoming call")])
 
     def test_silent_and_gone_notifications_are_skipped(self):
@@ -391,18 +394,121 @@ class Display(unittest.TestCase):
 
     def setUp(self):
         self.now, self.started = [0.0], []
+        self.display = phone.Display(self.start, clock=lambda: self.now[0])
+        self.bus = FakeBus()
+        self.fwd = phone.Forwarder(self.bus.call)
 
-        def start(message):
-            self.started.append(message)
-            self.proc = self.Vrcmd()
-            return self.proc
-        self.display = phone.Display(start, clock=lambda: self.now[0])
+    def start(self, message):
+        self.started.append(message)
+        self.proc = self.Vrcmd()
+        return self.proc
 
     def finish(self, out=None):
         if out is not None:
             self.proc.out = out
         self.proc.done = True
         return self.display.poll()
+
+    def send(self, member, *args, device=PHONE):
+        path = phone.device_path(device)
+        if member == "reachableChanged":
+            self.bus.devices[device]["isReachable"] = args[0]
+            sig = (path, phone.DEV, member, args)
+        else:
+            sig = (path + "/notifications", phone.NOTIFICATIONS, member, args)
+        phone.deliver(sig, self.fwd, self.display, self.bus.call, self.fail)
+
+    def test_dismiss_while_queued_and_after_busy_slot(self):
+        self.display.add(True, "Incoming call")
+        self.display.poll()
+        self.send("notificationPosted", "1")
+        self.send("notificationRemoved", "1")
+        self.finish()
+        self.assertEqual(self.started, ["Incoming call"])
+        self.bus.notifications[PHONE, "2"] = self.bus.notifications[PHONE, "1"]
+        self.send("notificationPosted", "2")
+        self.display.poll()
+        self.finish("VROverlayError_KeyInUse")
+        self.send("allNotificationsRemoved")
+        self.now[0] += phone.Display.RETRY
+        self.display.poll()
+        self.assertEqual(len(self.started), 2)
+        self.assertFalse(self.display.busy())
+
+    def test_dismissal_only_affects_that_phone_and_notification(self):
+        self.send("notificationPosted", "1")
+        self.send("notificationRemoved", "2")
+        self.send("notificationRemoved", "1", device=ASKING)
+        self.send("allNotificationsRemoved", device=ASKING)
+        self.display.poll()
+        self.assertEqual(self.started, ["Messages: Sam — See you at 6"])
+
+    @unittest.skipIf(sys.platform == "win32", "the Frame monitors a pipe with selectors")
+    def test_pump_handles_final_withdrawal_before_reusing_overlay_slot(self):
+        for interface, member, argument in (
+                (phone.NOTIFICATIONS, "notificationRemoved", '   string "1"\n'),
+                (phone.NOTIFICATIONS, "allNotificationsRemoved", ""),
+                (phone.DEV, "reachableChanged", "   boolean false\n")):
+            with self.subTest(member=member):
+                self.started.clear()
+                self.display = phone.Display(self.start)
+                self.fwd = phone.Forwarder(self.bus.call)
+                self.display.add(True, "Prior alert")
+                self.display.poll()
+                self.send("notificationPosted", "1")
+                self.assertIsNotNone(self.display.latest)
+                self.proc.done = True
+                path = phone.device_path(PHONE) + ("/notifications" if interface == phone.NOTIFICATIONS else "")
+                signal = f"signal time=1 path={path}; interface={interface}; member={member}\n{argument}"
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as stream, mock.patch.object(
+                        phone, "read_config", return_value={"enabled": True, "privacy": "full"}):
+                    with os.fdopen(writer, "wb") as output:
+                        output.write(signal.encode())
+                    self.assertTrue(phone.pump(SimpleNamespace(stdout=stream), self.fwd, self.display,
+                                               self.bus.call, lambda *args, **kwargs: None))
+                self.assertEqual(self.started, ["Prior alert"])
+                self.assertFalse(self.display.busy())
+
+    @unittest.skipIf(sys.platform == "win32", "the Frame monitors a pipe with selectors")
+    def test_pump_reads_dismissal_arriving_during_another_notification_lookup(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.send("notificationPosted", "1")
+        self.bus.notifications[PHONE, "2"] = {"silent": True}
+        header = f"signal time=1 path={phone.device_path(PHONE)}/notifications; interface={phone.NOTIFICATIONS}"
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb", buffering=0) as output, \
+                mock.patch.object(phone, "read_config", return_value={"enabled": True, "privacy": "full"}):
+            def lookup(path, member, *args):
+                if path.endswith("/notifications/2") and member == f"{phone.NOTIFICATION}.silent":
+                    self.assertIsNotNone(self.display.latest)
+                    output.write(f'{header}; member=notificationRemoved\n   string "1"\n'.encode())
+                    self.proc.done = True  # the slot frees up while the worker is still in this lookup
+                    output.close()
+                return self.bus.call(path, member, *args)
+
+            self.fwd.call = lookup
+            output.write(f'{header}; member=notificationPosted\n   string "2"\n'.encode())
+            self.assertTrue(phone.pump(SimpleNamespace(stdout=stream), self.fwd, self.display, lookup, lambda *a, **kw: None))
+            self.assertTrue(output.closed)
+        self.assertEqual(self.started, ["Prior alert"])
+        self.assertFalse(self.display.busy())
+
+    def test_disconnect_drops_waiting_text_and_allows_fresh_alert_with_reused_id(self):
+        self.send("notificationPosted", "1")
+        self.send("reachableChanged", False)
+        self.display.poll()
+        self.assertEqual(self.started, [])
+        self.send("reachableChanged", True)
+        self.bus.notifications[PHONE, "1"]["silent"] = True
+        self.send("notificationPosted", "1")
+        self.display.poll()
+        self.assertEqual(self.started, [])
+        self.bus.notifications[PHONE, "1"]["silent"] = False
+        self.send("notificationPosted", "1")
+        self.display.poll()
+        self.assertEqual(self.started, ["Messages: Sam — See you at 6"])
 
     def test_one_at_a_time_and_a_backlog_collapses(self):
         for i in range(5):
@@ -583,6 +689,207 @@ class OnTheFrame(unittest.TestCase):
             worker.join(10)
         self.assertNotIn("Sam", (phone.STATE / "state.json").read_text())
 
+    def test_starting_until_the_notification_monitor_subscribes(self):
+        bus = FakeBus()
+        gate = self.dir / "subscribe"
+        self.dir.joinpath("dbus-monitor.py").write_text(
+            f"import os,time\nwhile not os.path.exists({str(gate)!r}): time.sleep(.02)\n"
+            "print('signal time=1 path=/bus; interface=bus; member=NameAcquired', flush=True)\ntime.sleep(60)\n")
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        worker = threading.Thread(target=phone.watch, kwargs={"call": bus.call, "monitor": self.monitor})
+        worker.start()
+        try:
+            self.wait_for(lambda: (phone.STATE / "state.json").exists())
+            starting = phone.status(bus.call)
+            self.assertFalse(starting["worker"])
+            self.assertFalse(starting["updateAvailable"])
+            gate.touch()
+            self.wait_for(lambda: phone.status(bus.call)["worker"])
+        finally:
+            phone.write_json(phone.CONFIG, {"enabled": False, "privacy": "app"})
+            worker.join(10)
+
+    def test_update_waits_for_release_and_preserves_pairing_and_privacy(self):
+        bus = FakeBus()
+        original = {"enabled": True, "privacy": "app", "extra": "keep"}
+        phone.write_json(phone.CONFIG, original)
+        phone.write_json(phone.STATE / "state.json", {"heartbeat": time.time()})
+        with mock.patch.object(phone, "worker_running", return_value=True) as running, \
+                mock.patch.object(phone, "spawn_worker") as spawn:
+            pending = phone.status(bus.call)
+            self.assertTrue(pending["updateAvailable"])
+            self.assertIsNone(pending["error"])
+            spawn.assert_not_called()
+
+            def release(_):
+                other = phone.status(bus.call)  # another card polling during the pause
+                self.assertEqual((other["enabled"], other["updating"], other["privacy"]), (False, True, "app"))
+                spawn.assert_not_called()
+                running.return_value = False
+
+            with mock.patch.object(time, "sleep", release):
+                result = phone.command({"action": "update"}, bus.call)
+            spawn.assert_called_once()
+        self.assertEqual(phone.read_json(phone.CONFIG), original)
+        self.assertFalse(result["worker"])
+        self.assertEqual(bus.changes, [])
+        self.assertEqual([p["id"] for p in result["phones"]], [PHONE])
+
+    def test_failure_to_start_after_update_reports_the_gap(self):
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        with mock.patch.object(phone, "worker_running", side_effect=[True, False, False]), \
+                mock.patch.object(phone, "spawn_worker", side_effect=OSError("private path")):
+            result = phone.command({"action": "update"}, FakeBus().call)
+        self.assertFalse(result["worker"])
+        self.assertIn("couldn't start", result["error"])
+        self.assertNotIn("private path", result["error"])
+        self.assertEqual(phone.read_config(), {"enabled": True, "privacy": "app"})
+
+    def test_update_timeout_restores_settings_and_leaves_old_worker_running(self):
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        phone.write_json(phone.STATE / "state.json", {"workerVersion": 0, "heartbeat": time.time()})
+        with mock.patch.object(phone, "worker_running", return_value=True), \
+                mock.patch.object(phone, "spawn_worker") as spawn, mock.patch.object(phone, "UPDATE_TIMEOUT", 0):
+            result = phone.command({"action": "update"}, FakeBus().call)
+        spawn.assert_not_called()
+        self.assertEqual((result["enabled"], result["worker"], result["privacy"]), (True, True, "app"))
+        self.assertTrue(result["updateTimedOut"])
+
+    def test_update_respects_a_second_clients_change(self):
+        for enabled in (True, False):
+            phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+            changed = {"enabled": enabled, "privacy": "app"}
+            with mock.patch.object(phone, "worker_running", return_value=True), \
+                    mock.patch.object(time, "sleep", lambda _: phone.write_json(phone.CONFIG, changed)):
+                result = phone.command({"action": "update"}, FakeBus().call)
+            self.assertEqual(phone.read_config(), changed)
+            self.assertEqual(result["enabled"], enabled)
+            self.assertEqual(result.get("updateAvailable", False), enabled)
+
+    def test_a_choice_made_during_the_update_holds_and_the_update_goes_on(self):
+        for chosen, other in (("app", "full"), ("full", "app")):
+            with self.subTest(chosen):
+                phone.write_json(phone.CONFIG, {"enabled": True, "privacy": other, "extra": "keep"})
+                phone.write_json(phone.STATE / "state.json", {"heartbeat": time.time()})
+                with mock.patch.object(phone, "worker_running", return_value=True) as running, \
+                        mock.patch.object(phone, "spawn_worker") as spawn:
+                    def choose(_):
+                        seen = phone.command({"action": "options", "privacy": chosen}, FakeBus().call)
+                        self.assertEqual((seen["updating"], seen["privacy"]), (True, chosen))
+                        self.assertFalse(phone.read_config()["enabled"])  # the old helper still has to stop
+                        running.return_value = False
+                    with mock.patch.object(time, "sleep", choose):
+                        result = phone.command({"action": "update"}, FakeBus().call)
+                    spawn.assert_called_once()
+                self.assertNotIn("updating", result)
+                self.assertEqual(phone.read_json(phone.CONFIG), {"enabled": True, "privacy": chosen, "extra": "keep"})
+
+    def test_turning_it_off_during_the_update_holds(self):
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        with mock.patch.object(phone, "worker_running", return_value=True), mock.patch.object(phone, "spawn_worker") as spawn, \
+                mock.patch.object(time, "sleep", lambda _: phone.command({"action": "disable"}, FakeBus().call)):
+            result = phone.command({"action": "update"}, FakeBus().call)
+        spawn.assert_not_called()
+        self.assertEqual((result["enabled"], "updating" in result), (False, False))
+        self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app"})
+
+    def test_a_choice_is_not_undone_by_the_end_of_an_update(self):
+        """The end reads the settings and then replaces them. A choice made in between has to wait."""
+        started = time.time()
+        phone.write_json(phone.CONFIG, {"enabled": False, "updating": started, "privacy": "full"})
+        reading, write, choice = threading.Event(), phone.write_json, []
+
+        def slowly(path, data):
+            if not choice:
+                choice.append(threading.Thread(target=phone.command, args=({"action": "options", "privacy": "app"}, FakeBus().call)))
+                choice[0].start()
+                reading.wait(0.3)
+            write(path, data)
+        with mock.patch.object(phone, "spawn_worker"), mock.patch.object(phone, "write_json", slowly):
+            with phone.changing_config():
+                phone.resume(started)
+            choice[0].join(10)
+        self.assertEqual(phone.read_config(), {"enabled": True, "privacy": "app"})
+
+    def test_status_recovers_only_an_interrupted_update_after_its_deadline(self):
+        original = {"enabled": True, "privacy": "app", "extra": "keep"}
+        paused = dict(original, enabled=False, updating=time.time())
+        phone.write_json(phone.CONFIG, paused)
+        with mock.patch.object(phone, "spawn_worker") as spawn:
+            self.assertFalse(phone.status(FakeBus().call)["enabled"])
+            spawn.assert_not_called()
+            phone.command({"action": "options", "privacy": "app"}, FakeBus().call)
+            self.assertEqual(phone.read_json(phone.CONFIG), paused)
+            with mock.patch.object(time, "time", return_value=paused["updating"] + phone.UPDATE_TIMEOUT + 1):
+                self.assertFalse(phone.status(FakeBus().call)["enabled"])  # the update itself may just be ending
+            with mock.patch.object(time, "time", return_value=paused["updating"] - 3600):
+                self.assertTrue(phone.status(FakeBus().call)["enabled"])  # the clock went back while it was off
+            spawn.reset_mock()
+            phone.write_json(phone.CONFIG, paused)
+            with mock.patch.object(time, "time", return_value=paused["updating"] + phone.UPDATE_LOST + 1):
+                result = phone.status(FakeBus().call)
+                self.assertTrue(result["enabled"])
+                self.assertEqual(phone.read_json(phone.CONFIG), original)
+                spawn.assert_called_once()
+                phone.write_json(phone.CONFIG, paused)
+                phone.command({"action": "disable"}, FakeBus().call)
+                self.assertFalse(phone.status(FakeBus().call)["enabled"])
+                spawn.assert_called_once()
+
+    def test_current_and_newer_workers_ignore_update_even_after_sleep(self):
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        for version in (phone.WORKER_VERSION, phone.WORKER_VERSION + 1):
+            phone.write_json(phone.STATE / "state.json", {"workerVersion": version, "ready": True, "heartbeat": 1})
+            with mock.patch.object(phone, "worker_running", return_value=True), mock.patch.object(phone, "write_json") as write:
+                result = phone.command({"action": "update"}, FakeBus().call)
+                self.assertFalse(result["updateAvailable"])
+                self.assertTrue(result["stale"])
+                self.assertFalse(result["worker"])
+                self.assertIsNone(result["error"])
+                write.assert_not_called()
+
+    def test_missing_settings_keep_first_run_defaults(self):
+        result = phone.command({"action": "status"})
+        self.assertEqual((result["enabled"], result["privacy"], result["error"]), (False, "full", None))
+        self.assertFalse(phone.CONFIG.exists())
+
+    def test_unreadable_settings_warn_and_disable_saves_app_only(self):
+        phone.CONFIG.parent.mkdir(parents=True)
+        for data in (b'\xff', b'{"privacy":', b'[]', b'null', None):
+            with self.subTest(data=data):
+                phone.CONFIG.write_bytes(data if data is not None else b'{"enabled":true,"privacy":"app"}')
+                original = Path.read_text
+
+                def read(path, *args, **kwargs):
+                    if path == phone.CONFIG and data is None:
+                        raise PermissionError("private path")
+                    return original(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", read):
+                    result = phone.command({"action": "status"})
+                    self.assertEqual((result["enabled"], result["privacy"]), (False, "app"))
+                    self.assertIn("Couldn't read", result["error"])
+                    self.assertNotIn("private path", result["error"])
+                    phone.command({"action": "disable"})
+                self.assertEqual(phone.read_json(phone.CONFIG), {"enabled": False, "privacy": "app"})
+                self.assertIsNone(phone.status()["error"])
+
+    def test_worker_uses_app_only_for_unknown_privacy_and_stops_on_bad_settings(self):
+        bus = FakeBus()
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "unknown"})
+        worker = threading.Thread(target=phone.watch, kwargs={"call": bus.call, "monitor": self.monitor})
+        worker.start()
+        try:
+            self.wait_for(lambda: len(self.shown()) == 3)
+            self.assertEqual(self.shown()[1:], ["Incoming call", "Notification from Messages"])
+            self.assertEqual(phone.status(bus.call)["privacy"], "app")
+            phone.CONFIG.write_bytes(b'broken')
+            self.wait_for(lambda: not phone.worker_running())
+            self.assertEqual(phone.CONFIG.read_bytes(), b'broken')
+        finally:
+            phone.write_json(phone.CONFIG, {"enabled": False, "privacy": "app"})
+            worker.join(10)
+
     def test_status_off_starts_nothing_and_on_rearms_the_worker(self):
         bus = FakeBus()
         with mock.patch.object(phone, "spawn_worker") as spawn:
@@ -593,8 +900,35 @@ class OnTheFrame(unittest.TestCase):
             phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
             on = phone.command({"action": "status"}, call=bus.call)
             spawn.assert_called_once()
-        self.assertEqual((on["enabled"], on["privacy"], on["worker"], on["name"]), (True, "app", True, "Steam Frame"))
+        self.assertEqual((on["enabled"], on["privacy"], on["worker"], on["name"]), (True, "app", False, "Steam Frame"))
         self.assertEqual([p["id"] for p in on["pairingRequests"]], [ASKING])
+
+    def test_a_privacy_choice_that_cannot_be_read_shows_least(self):
+        """Full text is for somebody who chose it, or never chose. Turning it off and on again must not change that."""
+        self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "full"})  # never chose
+        phone.CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        for content in (b"", b'{"enabled": tr', b"\xff\xfe", b"[]", b"{}", b'{"enabled": true}', b'{"privacy": "none"}', b'{"privacy": null}'):
+            with self.subTest(content):
+                phone.CONFIG.write_bytes(content)
+                self.assertEqual(phone.read_config()["privacy"], "app")
+                phone.command({"action": "disable"}, call=FakeBus().call)
+                self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app"})
+        phone.CONFIG.unlink()
+        with mock.patch.object(type(phone.CONFIG), "read_text", side_effect=PermissionError):
+            self.assertEqual(phone.read_config()["privacy"], "app")
+
+    def test_rearm_does_not_report_previous_worker_counts_or_error(self):
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        state = phone.STATE / "state.json"
+        phone.write_json(state, {"shown": 9, "skipped": 2, "restarts": 7, "error": "Previous error"})
+        with mock.patch.object(phone, "spawn_worker"):
+            first = phone.status(FakeBus().call)
+        self.assertFalse(first["worker"])  # still waiting for the monitor to subscribe
+        self.assertEqual((first["shown"], first["skipped"], first["restarts"], first["error"]), (0, 0, 0, None))
+        phone.write_json(state, {"heartbeat": time.time(), "shown": 1, "restarts": 2})
+        with mock.patch.object(phone, "worker_running", return_value=True):
+            current = phone.status(FakeBus().call)
+        self.assertEqual((current["shown"], current["restarts"]), (1, 2))
 
     def test_enable_installs_then_turns_on_and_failures_leave_it_off(self):
         calls = []
@@ -679,6 +1013,22 @@ class Server(unittest.TestCase):
                     self.server.phone(body)
                 self.assertEqual(caught.exception.status, 400)
         ssh.assert_not_called()
+
+    def test_post_refuses_phone_actions_for_previous_headset(self):
+        link = SimpleNamespace(active_device=lambda: {"id": "B"})
+        with mock.patch.object(self.server, "LINK", link), mock.patch.object(self.server, "run_helper") as helper:
+            for body in ({"action": "unpair", "device": PHONE}, {"action": "disable"}):
+                with self.subTest(action=body["action"]):
+                    data = json.dumps(body).encode()
+                    handler = self.server.Handler.__new__(self.server.Handler)
+                    handler.command, handler.path = "POST", "/api/phone"
+                    handler.headers = {"Host": "127.0.0.1", "X-Frame-UI": self.server.UI_KEY,
+                                       "Content-Length": str(len(data)), "X-Frame-Device": "A"}
+                    handler.rfile = io.BytesIO(data)
+                    handler.send_json, handler.send_error_json = mock.Mock(), mock.Mock()
+                    handler.do_POST()
+                    self.assertEqual(handler.send_error_json.call_args.args[1], 409)
+                    helper.assert_not_called()
 
     def test_status_is_a_retried_poll(self):
         self.assertIn(("/api/phone", "status"), self.server.POLLS)

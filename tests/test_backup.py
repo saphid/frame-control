@@ -1003,6 +1003,29 @@ class Local(unittest.TestCase):
         self.assertEqual(verified['coverage'], 'empty')
         self.assertEqual(backup.restore_plan(name)['saved'], [])
 
+    def test_private_data_from_another_android_is_refused_in_the_plan(self):
+        package = 'org.example.game'
+        part_id = 'android:' + package
+        result = self.make()
+        name, manifest_file = Path(result['path']).name, Path(result['path']) / 'manifest.json'
+        app = {'package': package, 'label': 'Game', 'running': False, 'instance': android.instance_id(package)}
+        saved = json.loads(manifest_file.read_text())
+        part = next(p for p in saved['parts'] if p['id'] == part_id)
+        self.assertEqual(part['lepton_api'], 30)
+
+        def status(app_api, saved_api):
+            part.pop('lepton_api', None)
+            if saved_api:
+                part['lepton_api'] = saved_api
+            manifest_file.write_text(json.dumps(saved))
+            installed = dict(app, **({'lepton_api': app_api} if app_api else {}))
+            with patch.object(android, 'list_apps', return_value=[installed]):
+                return next(p['status'] for p in backup.restore_plan(name)['parts'] if p['id'] == part_id)
+        # None: recorded before Frame Control knew two runtimes, so Lepton 11.
+        for app_api, saved_api, want in ((None, None, 'ok'), (30, None, 'ok'), (None, 30, 'ok'), (34, 34, 'ok'),
+                                         (34, None, 'refused'), (34, 30, 'refused'), (None, 34, 'refused')):
+            self.assertEqual(status(app_api, saved_api), want, (app_api, saved_api))
+
     def test_empty_file_alone_is_not_a_save(self):
         self.reset()
         write(self.home, '.config/unity3d/Game/progress', b'')

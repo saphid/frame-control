@@ -53,7 +53,7 @@ MIN = {'update_health': 20, 'connected': 20, 'adopters': 30, 'retention': 30, 'i
 # install_finished causes that are not Frame Control's fault (ui/frame_telemetry.py
 # EXPECTED_CATEGORIES and NON_EXCEPTION_CATEGORIES).
 EXPECTED_FAILURES = ('frame_unreachable', 'frame_not_set_up', 'frame_auth', 'apk_needs_newer_android',
-                     'cancelled', 'desktop_closed', 'flatpak_wrong_arch', 'rdp_client_missing')
+                     'cancelled', 'desktop_closed', 'flatpak_wrong_arch', 'lepton_not_ready', 'rdp_client_missing')
 VERSION_RE = re.compile(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?')
 
 

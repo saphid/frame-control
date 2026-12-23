@@ -7,12 +7,18 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 
 HOME = Path.home()
 STEAM = HOME / '.local/share/Steam'
 MAX_TEXT = 2 * 1024 * 1024
-TOOLS = re.compile(r'^(Steam Linux Runtime|Proton|Steamworks Common|FEX$|Lepton Development$)')
+TOOL_APP_IDS = {
+    '1161040',  # Proton BattlEye Runtime
+    '1826330',  # Proton EasyAntiCheat Runtime
+}
+TOOLS = re.compile(r'^(Steam Linux Runtime|Proton (?:[0-9]+(?:\.[0-9]+)*|Experimental|Hotfix|Next)(?:$| - )'
+                   r'|Steamworks Common|FEX$|Lepton Development$)')
 
 
 def state(error):
@@ -25,6 +31,8 @@ def state(error):
 
 def read_vdf(path):
     """Small strict KeyValues reader; reject truncated/malformed input explicitly."""
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ValueError('not a regular file')
     with open(path, encoding='utf-8', errors='strict') as stream:
         text = stream.read(MAX_TEXT + 1)
     if len(text) > MAX_TEXT:
@@ -84,7 +92,7 @@ def capacity(path):
                 'filesystem': None}
 
 
-def inventory(home=None, steam=None):
+def inventory(home=None, steam=None, *, installed_only=False, seen=None):
     home, steam = Path(home or HOME), Path(steam or STEAM)
     paths = [steam]
     discovery = 'ok'
@@ -96,16 +104,23 @@ def inventory(home=None, steam=None):
             if not key.isdigit():
                 continue
             path = value.get('path') if isinstance(value, dict) else value
-            if not isinstance(path, str) or not os.path.isabs(path) or '\x00' in path:
+            if not isinstance(path, str) or '\x00' in path:
                 raise ValueError('invalid library path')
-            paths.append(Path(path))
+            # Only local drive paths on Windows. Never follow a UNC name from metadata.
+            path = Path(path)
+            if not path.is_absolute() or path.drive.startswith('\\'):
+                discovery = 'invalid-metadata'
+                continue
+            paths.append(path)
     except OSError as error:
         discovery = state(error)
     except (ValueError, UnicodeError):
         discovery = 'invalid-metadata'
-    libraries, seen = [], set()
+    libraries = []
+    if seen is None:
+        seen = set()
     for path in paths:
-        canonical = os.path.realpath(path)
+        canonical = os.path.normcase(os.path.realpath(path))
         if canonical in seen:
             continue
         seen.add(canonical)
@@ -124,12 +139,19 @@ def inventory(home=None, steam=None):
                     appid = fields.get('appid', '')
                     if not isinstance(appid, str) or not appid.isdigit() or Path(manifest).name != f'appmanifest_{appid}.acf':
                         raise ValueError('invalid appid')
+                    if installed_only:
+                        # Steam's FullyInstalled bit can coexist with UpdateRequired.
+                        flags = fields.get('stateflags')
+                        if not isinstance(flags, str) or not flags.isdecimal() or len(flags) > 10:
+                            raise ValueError('invalid install state')
+                        if not int(flags) & 4:
+                            continue
                     name = fields.get('name') or appid
                     if not isinstance(name, str):
                         raise ValueError('invalid name')
                     raw = fields.get('sizeondisk')
                     size = int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18 else None
-                    kind = 'tool' if TOOLS.match(name) else 'game'
+                    kind = 'tool' if appid in TOOL_APP_IDS or TOOLS.match(name) else 'game'
                     lib['apps'].append({'appid': appid, 'name': name, 'bytes': size, 'kind': kind})
                     if size is None:
                         lib['unknownSizes'] += 1

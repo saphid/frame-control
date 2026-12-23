@@ -117,17 +117,27 @@ class ServerGuards(unittest.TestCase):
         self.assertEqual(json.loads(payload), {'status': 'missing', 'bytes': 43613734})
         self.assertEqual(self.request('POST', '/api/voice', {'action': 'download'})[0], 403)
 
+    def test_tracking_requires_ui_key_and_intended_device(self):
+        body = {"action": "hands", "consent": True}
+        self.assertEqual(self.request("POST", "/api/tracking", body)[0], 403)
+        self.assertEqual(self.post("/api/tracking", body)[0], 400)
+        headers = {"X-Frame-UI": "1", "X-Frame-Device": "wrong-device"}
+        self.assertEqual(self.request("POST", "/api/tracking", body, headers)[0], 409)
+
     def test_modular_ui_assets_served_with_correct_types(self):
         for path, mime, marker in (
             ('/app.css', 'text/css', b':root {'),
             ('/connection-ui.js', 'text/javascript', b'FrameConnectionUI'),
             ('/capture-ui.js', 'text/javascript', b'FrameCaptureUI'),
+            ('/game-reports.js', 'text/javascript', b'FrameGameReports'),
             ('/store-ui.js', 'text/javascript', b'FrameStoreUI'),
             ('/input-pad.js', 'text/javascript', b'FrameInputPad'),
             ('/community-card.js', 'text/javascript', b'FrameCommunityCard'),
             ('/what-next-card.js', 'text/javascript', b'FrameWhatNextCard'),
             ('/phone-ui.js', 'text/javascript', b'FramePhoneUI'),
             ('/travel-ui.js', 'text/javascript', b'FrameTravelUI'),
+            ('/vr-compare.js', 'text/javascript', b'FrameVrCompare'),
+            ('/tracking-ui.js', 'text/javascript', b'FrameTrackingUI'),
         ):
             with self.subTest(path=path):
                 status, headers, payload = self.request('GET', path)

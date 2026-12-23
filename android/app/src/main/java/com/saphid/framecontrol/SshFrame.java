@@ -127,7 +127,9 @@ final class SshFrame implements AutoCloseable {
         }
         String key = randomKey();
         currentKey = key;
+        String appVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
         String command = "cd " + dir + " && FRAME_LOCAL=1 FRAME_UI_KEY=" + key
+                + " FRAME_CONTROL_VERSION=" + quote(appVersion == null ? "" : appVersion)
                 + " FRAME_DEVICE=Android FRAME_CLIENT=" + quote("android-" + identity.publicLine().hashCode())
                 + " exec python3 -I -u -B \"$PWD/ui/server.py\" --port 0 --exit-on-eof 2>&1";
         ChannelExec channel = (ChannelExec) session.openChannel("exec");

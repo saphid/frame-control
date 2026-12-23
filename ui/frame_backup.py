@@ -236,7 +236,8 @@ def _android_apps(unknown=None):
                     apps[package] = None
                 continue
             apps[package] = {'package': package, 'label': app.get('label') or package,
-                             'instance': app.get('instance'), 'running': bool(app.get('running'))}
+                             'instance': app.get('instance'), 'running': bool(app.get('running')),
+                             'lepton_api': app.get('lepton_api', android.LEPTON_API)}
         if unknown is not None:
             for issue in issues:
                 folder = issue['folder']
@@ -360,7 +361,8 @@ def backup(report=lambda stage, percent=None: None, kinds=DEFAULT_KINDS, headset
             if result.get('skipped_links'):
                 skipped.append(_link_omission(part_id, app['label'], result['skipped_links']))
             entries.append({'id': part_id, 'kind': 'android', 'label': app['label'] + ' (Android app data)',
-                            'package': app['package'], 'instance': result.get('instance'), 'archive': rel,
+                            'package': app['package'], 'instance': result.get('instance'),
+                            'lepton_api': result.get('lepton_api', android.LEPTON_API), 'archive': rel,
                             'sha256': result['sha256'], 'archive_bytes': dest.stat().st_size,
                             'files': count, 'bytes': result.get('bytes')})
         report('Writing the manifest', 95)
@@ -692,6 +694,9 @@ def _plan(name, path, manifest, review):
                 elif type(app['instance']) is not int or app['instance'] != part.get('instance') or app['instance'] <= 0:
                     plan['status'] = 'refused'
                     plan['reason'] = 'The installed app instance does not match this backup'
+                elif app['lepton_api'] != part.get('lepton_api', android.LEPTON_API):
+                    plan['status'] = 'refused'
+                    plan['reason'] = 'The installed app runs on another Android version than this backup. Its data cannot move'
                 elif plan['status'] == 'ok':
                     plan['replace'] = 1
                     if review is not None:

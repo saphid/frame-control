@@ -57,6 +57,28 @@ class BundleContracts(unittest.TestCase):
             with self.subTest(resource=str(resource)):
                 self.assertEqual((self.root / resource).read_bytes(), (ROOT / resource).read_bytes())
 
+    def test_tracking_uses_phone_release_version_without_desktop_package(self):
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", """
+import os, sys
+from unittest.mock import patch
+sys.path.insert(0, 'ui')
+os.environ.update(FRAME_LOCAL='1', FRAME_DEVICE='Android', FRAME_UI_KEY='fixture', FRAME_CLIENT='fixture')
+os.environ.pop('FRAME_CONTROL_VERSION', None)
+import server
+assert server.LOCAL
+with patch.object(server, 'ssh', return_value='{"vr": {}, "xr": {}}'):
+    assert server.tracking({'action': 'check'})['appVersion'] == 'version unavailable'
+    os.environ['FRAME_CONTROL_VERSION'] = '1.2.3'
+    assert server.tracking({'action': 'check'})['appVersion'] == '1.2.3'
+"""], cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ios = (ROOT / "ios/FrameControl/SSH/HeadsetServer.swift").read_text()
+        android = (ROOT / "android/app/src/main/java/com/saphid/framecontrol/SshFrame.java").read_text()
+        self.assertIn("CFBundleShortVersionString", ios)
+        self.assertIn(r"FRAME_CONTROL_VERSION=\(shellQuote(appVersion))", ios)
+        self.assertIn("getPackageInfo(context.getPackageName(), 0).versionName", android)
+        self.assertIn('FRAME_CONTROL_VERSION=" + quote(appVersion', android)
+
     def test_extracted_runtime_can_render_and_load_xr_layer(self):
         result = subprocess.run([sys.executable, "-I", "-B", "-c", """
 import sys, zipfile

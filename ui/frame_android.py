@@ -9,7 +9,7 @@ Lepton Development, which wipes its apps on exit. See docs/apks.md.
 Python stdlib only. CLI: python3 ui/frame_android.py
   install APK [SPLIT.apk ...] [--vr|--flat] [--no-xr-compat] | info APK | versions APK-or-PKG
   install-obb PKG OBB [OBB ...] | backup-data PKG ARCHIVE | restore-data PKG ARCHIVE
-  refresh-art PKG|--all | patch SRC DST [--add NAME=PATH ...] | list | launch PKG | stop PKG | remove PKG | probe PKG
+  refresh-art PKG|--all | patch SRC DST [--add NAME=PATH ...] | runtimes | list | launch PKG | stop PKG | remove PKG | probe PKG
 """
 import base64, gzip, json, os, re, shlex, shutil, struct, subprocess, sys, threading, time, zlib
 
@@ -50,6 +50,10 @@ def _valid_pkg(pkg):
 
 class FrameError(RuntimeError):
     pass
+
+
+class Refused(FrameError):
+    """Why an app can't start here, in Frame Control's own words: never a command's output."""
 
 
 class LayerMissing(FrameError):
@@ -254,12 +258,89 @@ def check_headset_space(apk_bytes=0, obb_bytes=0, label=None, target=APPS_DIR, h
             'available': available, 'target': target}
 
 
+def runtimes():
+    """Probe with the exact launcher shipped to Steam. Do not execute remote app files."""
+    with open(LAUNCHER, encoding='utf-8') as f:
+        reply = ssh('bash -s -- --runtimes', input=f.read(), timeout=20)
+    try:
+        rows = json.loads(reply)
+        if (isinstance(rows, list) and len(rows) == 2 and
+                all(isinstance(r, dict) and r.get('api') == api and r.get('appid') == appid
+                    and r.get('state') in ('ready', 'missing', 'unavailable', 'unknown')
+                    for r, (api, appid) in zip(rows, [(30, 3029110), (34, 5181730)]))):
+            return rows
+    except (ValueError, TypeError):
+        pass
+    raise FrameError('Could not check Lepton on the Frame. Reconnect and try again.')
+
+
+def require_runtime(api, *, starting=False):
+    """The headset's Lepton for this Android API. Refuses only what the headset is sure of: one whose state
+    can't be read is returned as 'unknown'. starting: an installed app is about to start, for which Lepton 11
+    needs only its program, as in lepton-app.sh."""
+    try:
+        rows = runtimes()
+    except FrameError as e:
+        if getattr(e, 'frame_link_failed', False):
+            raise
+        rows = [{'api': api, 'state': 'unknown'}]
+    tool = next((r for r in rows if r['api'] == api), None)
+    if tool and (tool['state'] in ('ready', 'unknown') or (starting and api == LEPTON_API and tool.get('startable'))):
+        return tool
+    if not tool:
+        raise Refused('Unknown Lepton runtime. Check the installation before retrying.')
+    why = 'download missing' if tool['state'] == 'missing' else 'unavailable or incomplete'
+    raise Refused(f"{tool['name']} {why}. Install or verify {tool['name']} "
+                  f"(Steam app {tool['appid']}) on the Frame, then retry.")
+
+
+def needs_newer_lepton(info):
+    minimum = info.get('min_sdk')
+    return type(minimum) is int and minimum > LEPTON_API
+
+
+def _runtime_for(info, api):
+    try:
+        return require_runtime(api)
+    except Refused as e:
+        if not needs_newer_lepton(info):
+            raise
+        raise Refused(f"{info.get('label') or info['package']} needs Android API {info['min_sdk']}. {e}") from None
+
+
+def check_runtime(info):
+    """Before a long merge or copy: whether an app for a newer Android can run on this headset.
+    install_runtime checks every app, once what's installed is known."""
+    if needs_newer_lepton(info):
+        _runtime_for(info, 34)
+
+
+def install_runtime(info, existing):
+    minimum = info.get('min_sdk')
+    api = 34 if needs_newer_lepton(info) else LEPTON_API
+    if existing:
+        api = existing.get('lepton_api', LEPTON_API)
+    else:
+        # --keep-data removes meta.json. Unmarked legacy data belongs to Lepton 11.
+        data = f"{COMPAT}/{instance_id(info['package'])}"
+        saved = ssh(f'if [ -f {data}/.frame-lepton14 ]; then echo 34; '
+                    f'elif [ -e {data} ]; then echo 30; fi').strip()
+        if saved in ('30', '34'):
+            api = int(saved)
+    if type(api) is not int or (type(minimum) is int and minimum > api):
+        raise FrameError('This APK needs a different Lepton runtime. Keep the installed version '
+                         'or choose a build compatible with its Android data.')
+    return _runtime_for(info, api)
+
+
 def newer_android_message(label, min_sdk):
-    return (f'{label} needs Android API {min_sdk}; Lepton is Android {LEPTON_ANDROID} (API {LEPTON_API}). '
-            "This version cannot run on the Frame, and this isn't a setting you can change.")
+    return (f'{label} needs Android API {min_sdk}. This check targets Lepton {LEPTON_ANDROID} (API {LEPTON_API}). '
+            'Choose an arm64-v8a build for API 30 or earlier, or check a local APK with Lepton 14 on the Frame.')
 
 
-def check_installable(info, has_splits=False):
+def check_installable(info, has_splits=False, *, connected=False):
+    """What the APK itself says. connected: the headset's runtimes are checked too, by the caller
+    (check_runtime), so an app for Lepton 14 passes here."""
     label = info.get('label') or info.get('package') or 'This APK'
     split = info.get('split')
     if split:
@@ -281,7 +362,10 @@ def check_installable(info, has_splits=False):
         )
     min_sdk = info.get('min_sdk')
     if isinstance(min_sdk, int) and not isinstance(min_sdk, bool) and min_sdk > LEPTON_API:
-        raise FrameError(newer_android_message(label, min_sdk))
+        if min_sdk > 34:
+            raise FrameError(f'{label} needs Android API {min_sdk}. Frame Control supports up to Android 14 (API 34).')
+        if not connected:
+            raise FrameError(newer_android_message(label, min_sdk))
     abis = info.get('abis') or []
     if abis and 'arm64-v8a' not in abis:
         # Sites that offer one APK per ABI (Grayjay: arm64-v8a, armeabi-v7a, x86, x86_64,
@@ -777,7 +861,8 @@ def install(apk_path, flatscreen=None, name=None, source=None, icon_png=None, xr
             added = split_entries(apk_path, list(splits))
             split_abis = sorted({n.split('/')[1] for n in added if n.startswith('lib/') and n.count('/') >= 2})
             combined_abis = sorted(set(base_info.get('abis') or []) | set(split_abis))
-            check_installable(dict(base_info, abis=combined_abis), has_splits=True)
+            check_installable(dict(base_info, abis=combined_abis), has_splits=True, connected=True)
+            check_runtime(base_info)
         except Exception as e:  # reported like any other failed install
             _after_install(base_info, None, e, start)
             raise
@@ -795,7 +880,8 @@ def install(apk_path, flatscreen=None, name=None, source=None, icon_png=None, xr
         info = apk_info(apk_path)
         if icon_png:
             info['icon_png'] = icon_png
-        check_installable(info)
+        check_installable(info, connected=True)
+        check_runtime(info)
         pkg = info['package']
         if not _valid_pkg(pkg):
             raise FrameError(f'unexpected package name {pkg!r}')
@@ -854,6 +940,7 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
     if (not existing and state.strip() == 'FRAME_APP_PRESENT') or (existing and existing['package'] != pkg):
         raise FrameError(f'Cannot confirm the existing installation at {d}. Check its metadata before retrying')
     iid = existing['instance'] if existing else instance_id(pkg)
+    api = install_runtime(info, existing)['api']
     custom = _read_custom_art(d) if existing and existing.get('custom_artwork') else {}
     try:
         images, art_warnings = frame_artwork.prepare(
@@ -910,7 +997,7 @@ def _install(apk_path, info, pkg, flatscreen, name, source, artwork=None):
                                      **({'custom_slots': set(custom)} if custom else {}))
         presentation['warnings'] = art_warnings + presentation.get('warnings', [])
         meta = {'package': pkg, 'label': name or info['label'], 'version': info['version'],
-                'version_code': info.get('version_code'),
+                'version_code': info.get('version_code'), 'lepton_api': api,
                 'instance': iid, 'shortcut': shortcut, 'game_id': game_id(shortcut),
                 'vr': info.get('vr', False), 'vr_issues': info.get('vr_issues', []),
                 'launchable': info.get('launchable', False), 'patched': info.get('patched', []),
@@ -1491,7 +1578,9 @@ def read_meta(pkg):
         return None
     try:
         return _parse_meta(ssh(f'cat {APPS_DIR}/{pkg}/meta.json 2>/dev/null || true'))
-    except FrameError:
+    except FrameError as e:
+        if getattr(e, 'frame_link_failed', False):
+            raise  # An unreachable headset cannot tell us whether the app is installed.
         return None
 
 
@@ -1518,7 +1607,7 @@ def _clean_meta(m):
     return m
 
 
-def running_instances(strict=False):
+def running_instances(strict=False, timeout=120):
     """Lepton container name -> adb port, for the instances that are running now.
 
     strict: a failed `podman ps` raises FrameError instead of reading as "nothing running",
@@ -1527,7 +1616,7 @@ def running_instances(strict=False):
     if not strict:
         out = ssh('podman ps --format "{{.Names}} {{.Labels.adb_port}}" 2>/dev/null || true')
         return dict(line.split()[:2] for line in out.splitlines() if len(line.split()) >= 2)
-    out = ssh('podman ps --format "{{.Names}} {{.Labels.adb_port}}"')
+    out = ssh('podman ps --format "{{.Names}} {{.Labels.adb_port}}"', timeout=timeout)
     found = {}
     for line in out.splitlines():
         cols = line.split()
@@ -1587,11 +1676,47 @@ def _meta_or_fail(pkg, *, private_data=False):
     return m
 
 
-def launch(pkg):
+def _launch_meta(pkg):
+    """The app's record and its folder on the Frame, once everything there that it needs to start is right."""
     m = _meta_or_fail(pkg)
+    if m['package'] != pkg:
+        raise Refused('Android package does not match its folder. Check the installation.')
     if not m['game_id']:
-        raise FrameError(f"{m['label']} has no Steam shortcut; reinstall it")
+        raise Refused(f"{m['label']} has no Steam shortcut. Reinstall it to restore the shortcut.")
+    require_runtime(m.get('lepton_api', LEPTON_API), starting=True)
+    directory = f'{APPS_DIR}/{pkg}'
+    home = ssh(f'if test -x {directory}/launch.sh && test -s {directory}/app.apk && '
+               f'test "$(cat {directory}/instance.id)" = {m["instance"]}; then echo "$HOME"; fi').strip()
+    if not home:
+        raise Refused('Missing APK, launcher or matching instance. Reinstall this APK to repair the shortcut.')
+    return m, f'{home}/{directory}'
+
+
+def _steam_entry(m):
+    """Steam's own entry for the app's shortcut, or None when Steam can't tell: it can't be asked, or lists nothing at
+    all, as before anybody has signed in. Its exe and start_dir are '' when Steam gave no details."""
+    try:
+        entries = json.loads(shortcut_tool('list'))
+    except (FrameError, ValueError) as e:
+        if getattr(e, 'frame_link_failed', False):
+            raise
+        return None
+    if not isinstance(entries, list) or not entries:
+        return None
+    matches = [s for s in entries if isinstance(s, dict) and _int(s.get('appid')) == m['shortcut']]
+    if len(matches) != 1:
+        raise Refused('Steam shortcut missing. Check the Steam account or reinstall this APK.')
+    return matches[0]
+
+
+def _start_shortcut(m):
     ssh(f"steam steam://rungameid/{int(m['game_id'])} >/dev/null 2>&1 &")
+
+
+def launch(pkg):
+    m, _ = _launch_meta(pkg)
+    _steam_entry(m)  # refuses only when Steam answers that it has no such shortcut
+    _start_shortcut(m)
     return m
 
 
@@ -1635,31 +1760,123 @@ def _remove(pkg, keep_data):
     return m
 
 
-def probe(pkg, wait=20):
-    """Launch the app's instance and report whether it stays up (for compat reports)."""
-    m = _meta_or_fail(pkg)
-    ctr = f"lepton-steamlaunch-{int(m['instance'])}"
-    launch(pkg)
-    t0 = time.time()
-    while time.time() - t0 < 90 and ctr not in running_instances():
-        time.sleep(3)
-    if ctr not in running_instances():
-        return {'package': pkg, 'version': m['version'], 'result': 'instance_failed',
-                'detail': 'Lepton instance did not start within 90 s'}
-    # Android boots inside the container; then give the app time to crash, or not.
-    time.sleep(wait)
-    sh = f'podman exec {ctr} /system/bin/sh -c'
-    alive = ssh(f"{sh} 'pidof {pkg}' 2>/dev/null || true").strip()
-    crash = ssh(f"{sh} 'logcat -d -b crash' 2>/dev/null | tail -n 60 || true")
-    reason = next((l.split('AndroidRuntime: ', 1)[1] for l in crash.splitlines()
-                   if 'AndroidRuntime: ' in l and ('Exception' in l or 'Error' in l)), '')
-    if not reason and 'Fatal signal' in crash:
-        reason = next(l[l.find('Fatal signal'):] for l in crash.splitlines() if 'Fatal signal' in l)
-    if 'ClipboardManager' in reason:
-        reason = 'no clipboard service: ' + reason
-    return {'package': pkg, 'version': m['version'], 'result': 'runs' if alive else 'crashes',
-            'detail': reason[:300], 'seconds': wait,
-            'container_up': ctr in running_instances()}
+def _android_state(ctr, pkg):
+    """(API, version code of pkg, whether it's in the foreground), blank until Android has started and
+    answers; None once the instance has stopped."""
+    # Filter on the Frame. Never import a logcat or another app's activities into a report.
+    script = ('[ "$(getprop sys.boot_completed)" = 1 ] || exit 0; getprop ro.build.version.sdk; '
+              f'dumpsys package {pkg} | grep -E "Package \\[|versionCode="; '
+              f'dumpsys activity activities | grep -F "{pkg}/" | grep -i resumedactivity; echo answered')
+    try:
+        out = ssh(f'timeout 10 podman exec {ctr} /system/bin/sh -c {shlex.quote(script)} 2>/dev/null || true', timeout=15)
+    except FrameError as e:
+        if not getattr(e, 'frame_link_failed', False):
+            raise
+        out = ''
+    if not out.rstrip().endswith('answered'):  # cut off halfway
+        out = ''
+    # A busy Android or a lost headset? The headset itself answers this one, or raises.
+    if not out.strip() and ctr not in running_instances(strict=True, timeout=15):
+        return None
+    sdk, _, dump = out.partition('\n')
+    block = re.search(r'^\s*Package \[' + re.escape(pkg) + r'\] \(.*?(?=^\s*Package \[|\Z)', dump, re.M | re.S)
+    code = re.search(r'\bversionCode=(\d+)', block[0]) if block else None
+    resumed = re.search(r'\b(?:mResumedActivity|ResumedActivity|topResumedActivity)\s*[:=].*?\s'
+                        + re.escape(pkg) + '/', dump)
+    return _int(sdk.strip()), int(code[1]) if code else None, bool(resumed)
+
+
+# What a launch check allows, in seconds: Steam to start Lepton, then Android to start (150) and to install
+# and open the app (90), as for adding game data (frame_android_import.install). With the time the app must
+# stay open, that's how long a test can hold the headset: about six minutes.
+STEAM_WAIT, OPEN_WAIT = 90, 240
+
+
+def _launcher_advice(pkg):
+    """Launchers from before the APK was staged for each start can leave Android without it."""
+    current = ssh(f'grep -l frame-apk {APPS_DIR}/{pkg}/launch.sh 2>/dev/null || true').strip()
+    return '' if current else ' This app has a launcher from an earlier Frame Control. Reinstall the APK to refresh it.'
+
+
+def probe(pkg, wait=20, progress=None, pause=None):
+    """Verify a fresh Steam launch, Android package version and resumed activity.
+    progress(stage): what is being waited for. pause(seconds) may raise to end the test."""
+    pause = pause or time.sleep
+    report = progress or (lambda stage: None)
+    report('Checking the Steam shortcut')
+    m, folder = _launch_meta(pkg)
+    entry = _steam_entry(m)
+    if entry is None:
+        raise FrameError('Could not read Steam shortcuts. Open Steam and retry.')
+    for key, path in [('exe', folder + '/launch.sh'), ('start_dir', folder)]:
+        # Blank: Steam gave no details. The instance that starts shows what the shortcut opens.
+        if entry.get(key) not in (path, f'"{path}"', '', None):
+            raise Refused('Steam shortcut points to a different app. Reinstall this APK to repair it.')
+    ctr = f"lepton-steamlaunch-{m['instance']}"
+    if ctr in running_instances(strict=True):
+        raise FrameError('This instance is already running. Stop it before testing the Steam shortcut.')
+    want = m.get('version_code')
+    if type(want) is not int:
+        want = installed_version_code(pkg)
+    if want is None:
+        raise FrameError('Cannot verify the APK version. Reinstall this APK and retry.')
+    _start_shortcut(m)
+    result = {'package': pkg, 'version': m['version'], 'result': 'instance_failed',
+              'lepton_api': m.get('lepton_api', LEPTON_API),
+              'install': 'Not confirmed', 'launch': 'Not confirmed'}
+    report('Waiting for Steam to start Lepton')
+    deadline = time.monotonic() + STEAM_WAIT
+    while ctr not in running_instances(strict=True, timeout=15):
+        if time.monotonic() >= deadline:
+            return dict(result, detail=f'Steam did not start Lepton within {STEAM_WAIT} s. Verify the runtime download '
+                         'and reinstall the APK to refresh its launcher.')
+        pause(2)
+    stage = 'Waiting for Android to start'
+    detail = (f'Android did not finish starting within {OPEN_WAIT} s. Look in the headset: if the app still opens, '
+              'stop it and test again.')
+    report(stage)
+    deadline = time.monotonic() + OPEN_WAIT
+    while True:
+        state = _android_state(ctr, pkg)
+        if not state:
+            return dict(result, detail='Lepton stopped before the app opened. The app may have crashed or been closed. '
+                                       'Open it from Steam to see what happens.')
+        sdk, code, resumed = state
+        if sdk and sdk != result['lepton_api']:
+            return dict(result, detail=f'Unexpected Android API {sdk}. Verify Lepton in Steam.')
+        before = stage
+        if code == want:
+            result['install'] = f'Android confirmed version code {want}'
+            if resumed:
+                break
+            stage = 'Waiting for the app to open'
+            detail = ('Android installed the app but no foreground activity was confirmed. '
+                      'Check the headset and retry.')
+        elif sdk:
+            stage = 'Waiting for Android to install the app'
+            detail = (f'Android started but did not confirm version code {want}. Look in the headset: a large app may '
+                      'still be installing. If it never opens, check the free storage.')
+        if stage != before:
+            report(stage)
+        if time.monotonic() >= deadline:
+            return dict(result, detail=detail + ('' if code == want else _launcher_advice(pkg)))
+        pause(2)
+    report(f'The app is open. Checking that it stays open for {wait} s')
+    pause(wait)
+    deadline = time.monotonic() + 30
+    while True:
+        state = _android_state(ctr, pkg)
+        if not state or state[0] or time.monotonic() >= deadline:
+            break
+        pause(2)
+    if state and not state[0]:
+        return dict(result, launch='Opened, then Android stopped answering',
+                    detail='Frame Control could not check that the app stayed open. Look in the headset and test again.')
+    if state != (result['lepton_api'], want, True):
+        return dict(result, launch='Opened, then left the foreground',
+                    detail='The app did not stay in the foreground. Check the headset for prompts and retry.')
+    return dict(result, result='runs', launch=f'Opened from Steam and in the foreground after {wait} s',
+                detail='', seconds=wait, container_up=True)
 
 
 def patch(src, dst, add=None):
@@ -1750,6 +1967,8 @@ def main():
             if len(args) != 2:
                 raise FrameError(cmd + ' requires PACKAGE ARCHIVE.tar.gz')
             r = (backup_data if cmd == 'backup-data' else restore_data)(*args)
+        elif cmd == 'runtimes':
+            r = runtimes()
         elif cmd == 'list':
             r = list_apps()
             if any(a['art_missing'] for a in r):
@@ -1757,7 +1976,8 @@ def main():
         elif cmd in ('launch', 'stop', 'probe'):
             if len(args) != 1:
                 raise FrameError(f'usage: {cmd} PACKAGE')
-            r = globals()[cmd](args[0])
+            options = {'progress': lambda stage: print(stage, file=sys.stderr)} if cmd == 'probe' else {}
+            r = globals()[cmd](args[0], **options)
         elif cmd == 'remove':
             pkgs = [a for a in args if a != '--keep-data']
             if len(pkgs) != 1:

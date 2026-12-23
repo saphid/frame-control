@@ -36,11 +36,15 @@
   };
   const PAD_MODIFIERS = [["ctrlKey", [29, 97]], ["altKey", [56, 100]], ["shiftKey", [42, 54]], ["metaKey", [125, 126]]];
   const PAD_MODIFIER_CODES = new Set(PAD_MODIFIERS.flatMap(([, codes]) => codes));
-  const PAD_SHORTCUTS = { copy: [29, 46], paste: [29, 47], undo: [29, 44], switch: [56, 15], terminal: [29, 56, 20], super: [125] };
+  const PAD_SHORTCUTS = {
+    copy: [29, 46], paste: [29, 47], terminalCopy: [29, 42, 46], terminalPaste: [29, 42, 47],
+    undo: [29, 44], switch: [56, 15], nextTab: [29, 15], previousTab: [29, 42, 15], terminal: [29, 56, 20], super: [125],
+  };
   const PAD_SPEED = 1.6, PAD_SCROLL_STEP = 18;
 
   const isMoveEvent = e => ("fx" in e || "dx" in e) && !("button" in e) && !("key" in e);
   const isRelease = e => ("button" in e || "key" in e) && e.down === false;
+  const padRelease = e => e.singlerelease || (e.keyCode && e.down === false);
   const isMove = e => Object.keys(e).every(k => k === "dx" || k === "dy");
 
   function ctrlKeepable(events) {
@@ -83,6 +87,7 @@
     const perf = deps.performance || (typeof performance !== "undefined" ? performance : { now: () => Date.now() });
     const $ = deps.$ || (id => (doc ? doc.getElementById(id) : null));
     const toast = deps.toast || (() => {});
+    const log = deps.log || (() => {});
     const api = deps.api || (async () => ({}));
     const setTimer = deps.setTimeout || setTimeout;
     const clearTimer = deps.clearTimeout || clearTimeout;
@@ -463,6 +468,7 @@
     }
 
     async function padStart() {
+      if (typing) return;
       const gen = shared.devGen;
       padShow({ state: "starting" });
       const status = await api("/api/input?start=1").then(s => {
@@ -473,7 +479,8 @@
     }
 
     function padSend(event) {
-      const releasing = event.singlerelease || (event.keyCode && event.down === false);
+      const releasing = padRelease(event);
+      if (typing && !releasing) return;
       const room = pad.queue.length < 200 || releasing;
       const reconnecting = ["starting", "pairing", "installing", "waiting"].includes(pad.state) && room;
       const release = releasing && pad.state !== "off";
@@ -485,10 +492,107 @@
     }
 
     function padKeep(events) {
-      pad.queue = [...events, ...pad.queue].filter(e => !isMove(e)).filter((e, i) => i < 200 || e.singlerelease || (e.keyCode && e.down === false));
+      pad.queue = [...events, ...pad.queue].filter(e => !isMove(e)).filter((e, i) => i < 200 || padRelease(e));
     }
 
+    // One shot, separate from live Control and padFlush's retry queue.
+    const printable = /^[ -~]{1,500}$/;
+    let preview = null, focusRun = 0, expiry, typing = false;
+    let unseen = false;  // how typing went, said while another page was open
+    function setTyping(active) {
+      typing = active;
+      $("padBody").inert = active;
+      $("padOn").disabled = active;
+    }
+
+    function resetFocus(message = "") {
+      focusRun++;
+      clearTimer(expiry);
+      preview = null;
+      unseen = false;
+      if (!$("focusCheck")) return;
+      $("focusCheck").disabled = false;
+      $("focusSafe").checked = false;
+      $("focusActions").hidden = true;
+      $("focusStatus").textContent = message;
+    }
+
+    function focusButtons() {
+      const safe = preview && $("focusSafe").checked;
+      $("focusTest").disabled = !safe;
+      const text = $("clipText").value;
+      $("focusType").disabled = !safe || !printable.test(text);
+      if ($("focusLimit")) $("focusLimit").hidden = !text || printable.test(text);
+    }
+
+    async function focusAction(action) {
+      const check = action === "check";
+      const body = { action };
+      if (typing || $("focusCheck").disabled) return;
+      if (!check) {
+        if (!preview || !$("focusSafe").checked) return;
+        if (preview.device !== win.connDevice) return resetFocus("Headset changed. Check focus again.");
+        if (pad.captured || pad.held || touches.size || pad.keys.size || padKeyboardBusy() || ctrl.on || ctrl.sending || ctrl.queue.length) {
+          return resetFocus("Stop capture and Live Control, wait for queued keys, then check focus again.");
+        }
+        body.preview = preview.token;
+        body.safeField = true;
+        if (action === "type") {
+          body.text = $("clipText").value;
+          if (!printable.test(body.text)) return;
+        }
+      }
+      resetFocus(check ? "Checking the headset…" : "Checking focus again and typing…");
+      $("focusCheck").disabled = true;
+      const seq = focusRun, device = win.connDevice;
+      if (!check) { setTyping(true); log("Typing text in the headset…"); }
+      try {
+        const r = await api("/api/input/focus", body, device);
+        if (seq !== focusRun) return;
+        if (check && device !== win.connDevice) return resetFocus("Headset changed. Check focus again.");
+        if (r.state === "sent") return resetFocus("Keys sent to gamescope. Check the field in the headset before continuing.");
+        if (r.state === "changed") return resetFocus("Focus changed. Nothing typed. Check focus again.");
+        if (r.state === "partial") return resetFocus("Focus changed during typing. Check for partial text before retrying.");
+        if (!check || !r.surface) throw new Error();
+        const labels = {
+          desktop: "Desktop · use Ctrl+V, or Ctrl+Shift+V in a terminal.",
+          steam: "Steam · Game Mode · type directly if paste fails.",
+          android: r.preview ? "Lepton · " + r.package + " · Android text field, no clipboard."
+            : "Lepton · no ordinary Android text field verified. Select a text field and check again.",
+          viewer: "Stream viewer · PC focus is separate. Use Keyboard check inside the Windows viewer.",
+          control: "Frame Control · select a field outside this panel first.",
+          other: "Another app · direct typing unavailable. Select Desktop, Steam or Lepton.",
+          unknown: "No unambiguous panel in focus. Point at a field in the headset and check again.",
+        };
+        const where = r.display ? " Panel " + r.window + " on " + r.display + "." : "";
+        resetFocus((labels[r.surface] || labels.unknown) + where);
+        if (r.preview) {
+          preview = { token: r.preview, device };
+          $("focusActions").hidden = false;
+          focusButtons();
+          expiry = setTimer(() => resetFocus("Preview expired. Check focus again."), 60000);
+        }
+      } catch {
+        if (seq === focusRun) resetFocus(check ? "Couldn’t check focus. Reconnect and try again."
+          : "Typing unconfirmed. Check for partial text and wait for earlier input before checking focus again.");
+      } finally {
+        if (!check) {
+          setTyping(false);
+          const said = $("focusStatus").textContent;
+          log(`Typing text in the headset ended. ${said}`);
+          unseen = !!said && !onPad();
+        }
+      }
+    }
+
+    const onPad = () => win.location?.hash === "#pad";
+
+    /** The page learned only now which headset it's on: a checked panel may be another one's. */
+    function forgetFocus() { if (!typing && !unseen) resetFocus(); }
+
     function padReset() {
+      resetFocus();
+      if ($("clipText")) $("clipText").value = "";
       clearTimer(pad.poll); pad.poll = null;
       pad.queue = []; pad.sending = false; pad.held = false; pad.captured = false;
       pad.keys.clear();
@@ -501,20 +605,30 @@
       padShow({ state: "off" });
     }
 
-    async function padFlush() {
-      if (pad.sending || !pad.queue.length || pad.state !== "ready") return;
+    async function padFlush(shortcut = null) {
+      if (pad.sending || (!shortcut && !pad.queue.length) || pad.state !== "ready") return;
       pad.sending = true;
       const gen = shared.devGen;
-      const events = pad.queue.splice(0, 200);
+      const events = shortcut || pad.queue.splice(0, 200);
       try {
         const status = await api("/api/input", { events });
         if (gen !== shared.devGen) return;
+        if (status.focusBusy) {
+          // Another client is typing. Don't replay a stale Tab or click.
+          pad.queue = [...events, ...pad.queue].filter(padRelease);
+          toast(status.message, true);
+          return;
+        }
+        if (!status.sent && shortcut) {
+          padShow({ state: "error", message: status.message || "Shortcut not sent. Reconnect and check the focused panel." });
+          return;
+        }
         if (!status.sent) padKeep(events);
         if (status.state !== "ready" || status.queued) padShow(status);
       } catch (e) {
         if (gen !== shared.devGen) return;
-        padKeep(events);
-        padShow({ state: "error", message: e.message });
+        if (!shortcut) padKeep(events);
+        padShow({ state: "error", message: shortcut ? "Shortcut unconfirmed. Check the headset before sending again." : e.message });
       } finally {
         if (gen === shared.devGen) {
           pad.sending = false;
@@ -564,6 +678,7 @@
     }
 
     function padKeyboardBusy() {
+      if (typing) return true;
       if (!pad.queued && !pad.sending && !pad.queue.length) return false;
       if ($("padHint")) $("padHint").textContent = "Wait for queued input to finish before capturing keys or sending a shortcut.";
       return true;
@@ -571,9 +686,32 @@
 
     function padShortcut(name) {
       const codes = PAD_SHORTCUTS[name] || (/^F([1-9]|1[0-2])$/.test(name) ? [EVDEV[name]] : null);
-      if (!codes || pad.state !== "ready" || padKeyboardBusy()) return;
-      codes.forEach(code => padSend({ keyCode: code, down: true }));
-      [...codes].reverse().forEach(code => padSend({ keyCode: code, down: false }));
+      if (!Array.isArray(codes) || pad.state !== "ready" || padKeyboardBusy()) return;
+      if (pad.keys.size) {
+        $("padHint").textContent = "Release held keys before sending a shortcut.";
+        return;
+      }
+      // Send the whole chord in one request. Replaying after reconnect could
+      // switch twice or act on a different panel.
+      padFlush([
+        ...codes.map(keyCode => ({ keyCode, down: true })),
+        ...[...codes].reverse().map(keyCode => ({ keyCode, down: false })),
+      ]);
+    }
+
+    async function showDashboard() {
+      const button = $("padDashboard"), gen = shared.devGen;
+      padStopCapture();
+      if (padKeyboardBusy()) return toast("Wait for queued input to finish before switching panels.", true);
+      button.disabled = true;
+      try {
+        await api("/api/panels", { action: "focus", key: "valve.steam.gamepadui.main" });
+        if (gen === shared.devGen) toast("Asked SteamVR to show the dashboard.");
+      } catch (e) {
+        if (gen === shared.devGen) toast(e.message, true);
+      } finally {
+        button.disabled = false;
+      }
     }
 
     function padLift(e) {
@@ -584,11 +722,12 @@
     }
 
     function padText(text) {
-      text.replace(/\r\n?/g, "\n").split("\n").forEach((line, i) => {
-        if (i) padSend({ specialKey: 12 });
-        const chars = Array.from(line);
-        for (let at = 0; at < chars.length; at += 500) padSend({ key: chars.slice(at, at + 500).join("") });
-      });
+      if (/[\r\n\t]/.test(text)) {
+        toast("Use the Desktop clipboard for multiple lines or tabs. No keys sent.", true);
+        return;
+      }
+      const chars = Array.from(text);
+      for (let at = 0; at < chars.length; at += 500) padSend({ key: chars.slice(at, at + 500).join("") });
     }
 
     function padCaret() {
@@ -673,7 +812,20 @@
       }
 
       // Pad bindings
+      if ($("focusCheck")) {
+        $("focusCheck").onclick = () => focusAction("check");
+        $("focusTest").onclick = () => focusAction("test");
+        $("focusType").onclick = () => focusAction("type");
+        $("focusSafe").onchange = focusButtons;
+        $("clipText").oninput = focusButtons;
+        win.addEventListener?.("hashchange", () => {
+          if (typing) return;
+          if (!unseen) resetFocus();
+          else if (onPad()) unseen = false;  // seen now: it goes at the next change
+        });
+      }
       if ($("padOn")) $("padOn").onclick = padStart;
+      if ($("padDashboard")) $("padDashboard").onclick = showDashboard;
       if ($("padSendShortcut")) $("padSendShortcut").onclick = () => padShortcut($("padShortcut").value);
       const padArea = $("padArea");
       if (padArea?.addEventListener) {
@@ -788,7 +940,7 @@
           win.frameApp?.captureKeys?.(pad.captured);
           if (!pad.captured) padStopCapture();
           $("padArea")?.classList.toggle("captured", pad.captured);
-          padShow({ state: pad.state });
+          padShow({ state: pad.state, queued: pad.queued });
         });
       }
       if (win?.addEventListener) {
@@ -800,6 +952,7 @@
     }
 
     function destroy() {
+      resetFocus();
       clearTimer(ctrl.retry); ctrl.retry = null;
       caf(ctrl.raf); ctrl.raf = 0;
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
@@ -819,7 +972,7 @@
       ctrlButton, ctrlKeyEvent, ctrlClick, ctrlRelease, ctrlFraction, ctrlMouse,
       ctrlTouchDown, ctrlAimedAt, ctrlSameTarget, centroid, ctrlTouchMove, ctrlTouchUp, ctrlTouchCancel,
       ctrlKey, ctrlTap, ctrlText,
-      padShow, padStart, isMove, padSend, padKeep, padReset, padFlush,
+      padShow, padStart, isMove, padSend, padKeep, padReset, forgetFocus, padFlush,
       padKey, padKeyState, padReleaseKeys, padStopCapture, padPhysicalKey, padKeyboardBusy, padShortcut,
       padLift, padText, padCaret, initFromPreferences,
       destroy,

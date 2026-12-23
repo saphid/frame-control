@@ -63,7 +63,7 @@ computer, exactly as they were sent.
 `install_finished` never includes a file name, path or error message. An
 error becomes one category from this fixed list, plus Android's own
 `INSTALL_FAILED_…` code (`installer_code`) when there is one:
-`android_installer`, `apk_needs_newer_android`, `apk_wrong_abi`, `flatpak_wrong_arch`,
+`android_installer`, `lepton_not_ready`, `apk_needs_newer_android`, `apk_wrong_abi`, `flatpak_wrong_arch`,
 `layer_missing`, `apk_repack_failed`, `rdp_client_missing`, `tool_missing`, `apk_unreadable`,
 `cant_run_on_frame`, `steam_shortcut`, `steam_not_running`,
 `steam_not_responding`, `steam_js_error`, `artwork_failed`, `copy_timeout`,
@@ -342,6 +342,14 @@ release's `update.json` and `SHA256SUMS`, and asks
 when the app doesn't know which version you had before.
 Those requests carry no id. To stop it, set
 `FRAME_CONTROL_NO_UPDATE_CHECK=1`. See [releasing.md](releasing.md).
+
+## Charge and sleep history
+
+The [charge history](power-and-heat.md#charge-and-sleep-history) keeps the last
+100 changes of each headset where Frame Control runs: the time, the charge, whether
+it was charging, the hottest sensor's temperature, how often the Frame has slept
+since it started, and when you asked it to sleep, restart or shut down. It's never
+sent anywhere. Clear it in its window, or remove the headset.
 
 ## Phone notifications
 

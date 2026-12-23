@@ -60,3 +60,13 @@
 .route-reading b { color:#b7c8d6; font-weight:400; }
 .route-reading meter { width:min(40%,100px); vertical-align:middle; }
 .route-reading small { display:block; margin-top:3px; color:#a4b4c3; font-size:11px; }
+.pop .hottest { grid-column:1 / -1; }
+.stat .heat-context, .cc-card .heat-context { white-space:pre-line; overflow-wrap:anywhere; line-height:1.55; }
+[data-charge-history] { margin-top:12px; }
+#chargeDialog .shelf-head h2 { margin:0; }
+#chargeLatest { color:var(--bright); font-size:16px; font-weight:600; }
+#chargeEvents { max-height:40vh; overflow:auto; padding:0; list-style:none; font-variant-numeric:tabular-nums; }
+#chargeEvents li { padding:10px 12px; border-bottom:1px solid #ffffff14; background:#151d25; line-height:1.5; overflow-wrap:anywhere; }
+#chargeEvents .gap { border-left:3px solid #e1b96e; }
+#chargeEvents .request { border-left:3px solid var(--link); }
+#chargeEvents small { display:block; color:var(--muted); font-size:12px; }

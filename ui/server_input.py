@@ -160,6 +160,84 @@ def clipboard(body):
         raise _get("desktop_failure")(e) or e from None
 
 
+# Keep both helper sources and the request off the command line. Only the
+# bundled sources are code, even if the text looks like shell or Python.
+_TEXT_COMMAND = "python3 -c " + shlex.quote("""
+import json, sys, types
+source, helper, request = json.load(sys.stdin)
+touch = sys.modules["frame_touch"] = types.ModuleType("frame_touch")
+exec(source, vars(touch))
+exec(helper)
+try:
+    print(json.dumps(run(request)))
+except Exception:
+    print('{"state":"interrupted"}')
+""")
+_focus_lock = threading.Lock()
+_focused_typing = threading.Event()
+_preview = None
+
+
+def _typing_conflict(touch, slow=()):
+    # Called under _pad_send_lock. Only pure releases may pass, so a key
+    # or button held by a different client can still be let go.
+    if _focused_typing.is_set() and (slow or any(
+            event.get("down") is not False or set(event) not in ({"key", "down"}, {"button", "down"})
+            for event in touch)):
+        return {"state": "error", "sent": False, "focusBusy": True,
+                "message": "Focused typing in progress. Input discarded."}
+    return None
+
+
+def focused_text(body):
+    """One preview authorizes one explicit send, only on this headset."""
+    global _preview
+    action = body.get("action")
+    if action not in ("check", "test", "type"):
+        raise Failure("Choose a focus check, a test or typing", 400)
+    request = {"action": action}
+    if action != "check":
+        text = "x" if action == "test" else body.get("text")
+        if not isinstance(text, str) or not re.fullmatch(r"[ -~]{1,500}", text):
+            raise Failure("Use one line of up to 500 printable US keyboard characters", 400)
+        if body.get("safeField") is not True:
+            raise Failure("Confirm a safe text field first", 400)
+        request["text"] = text
+    if not _focus_lock.acquire(blocking=False):
+        raise Failure("A focus check or typing is already in progress", 409)
+    try:
+        preview, _preview = _preview, None
+        route = _get("_kde_route")
+        if action != "check":
+            if (not preview or preview[0] is not route or preview[1] < time.monotonic()
+                    or preview[2] != body.get("preview")):
+                raise Failure("Check focus again before typing", 409)
+            # Admit atomically with pad and Live Control batches. Never hold
+            # the shared input locks over the SSH round trip.
+            with _get("_pad_send_lock"):
+                if _get("typed_in_kde")([]) or time.time() < _get("_typed_until"):
+                    raise Failure("Wait for earlier typing to finish, then check focus again", 409)
+                _focused_typing.set()
+            request["target"] = preview[3]
+        here = _get("HERE")
+        payload = [(here / name).read_text(encoding="utf-8") for name in ("frame_touch.py", "frame_text.py")]
+        try:
+            result = json.loads(_get("ssh")(_TEXT_COMMAND, stdin=json.dumps([*payload, request]), timeout=35))
+        except (Failure, OSError, ValueError):
+            # No transport detail, captured output or retry for a possible partial send.
+            raise Failure("Could not confirm input. Check the field before trying again.", 409) from None
+        if not isinstance(result, dict):
+            raise Failure("Could not confirm input. Check the field before trying again.", 409)
+        if action == "check" and result.get("target"):
+            token = secrets.token_hex(16)
+            _preview = route, time.monotonic() + 60, token, result.pop("target")
+            result["preview"] = token
+        return result
+    finally:
+        _focused_typing.clear()
+        _focus_lock.release()
+
+
 # ---- keyboard and pointer (KDE Connect on the Frame, see frame_input_agent.py) ----
 
 INPUT_FLAGS = ("singleclick", "doubleclick", "middleclick", "rightclick", "singlehold", "singlerelease",
@@ -492,7 +570,7 @@ class InputAgent:
                     continue
                 with self.lock:
                     if self.proc is proc:
-                        self.status = status
+                        self._receive_status(status)
         proc.wait()
         _get("_live_tunnels").discard(proc)
         try:
@@ -509,6 +587,13 @@ class InputAgent:
                 self.status = {"state": "error", "message": friendly or message, **({"offline": True} if friendly else {})}
         return wanted, heard
 
+    def _receive_status(self, status):
+        self.status = status
+
+    def _write_events(self, proc, events):
+        proc.stdin.write((json.dumps(events) + "\n").encode())
+        proc.stdin.flush()
+
     def send(self, events):
         """Forward events if the agent is ready; start it if it isn't running.
 
@@ -522,8 +607,7 @@ class InputAgent:
             start = not (proc and proc.poll() is None)
             if not start and ready and events:
                 try:
-                    proc.stdin.write((json.dumps(events) + "\n").encode())
-                    proc.stdin.flush()
+                    self._write_events(proc, events)
                     sent = True
                 except (BrokenPipeError, OSError, ValueError):
                     pass  # _watch reports how it ended
@@ -640,6 +724,9 @@ def remote_input(body):
     # order: either agent may synchronously capture its route during send().
     with _get("_route_lock"), _get("_pad_send_lock"):
         touch, slow = _get("pad_events")(events, _get("typed_in_kde")(events))
+        conflict = _typing_conflict(touch, slow)
+        if conflict:
+            return conflict
         with _get("_kde_lock"):
             blocked = slow and (_get("_kde_error") or len(_get("_kde_queue")) + len(slow) > _get("KDE_QUEUE_LIMIT"))
         if blocked:
@@ -909,6 +996,28 @@ class TouchAgent(InputAgent):
     def __init__(self):
         super().__init__(source=_get("HERE") / "frame_touch.py", packages=[])
 
+    def _write_events(self, proc, events):
+        # A pipe write can finish seconds before gamescope types the last key.
+        # Reserve before writing so even an immediate reply sees this batch.
+        if frame_touch.has_text(events):
+            with self.lock:
+                if self.proc is not proc or self.status.get("state") != "ready":
+                    raise BrokenPipeError
+                self.status = {**self.status, "queued": self.status.get("queued", 0) + 1}
+        super()._write_events(proc, events)
+
+    def _receive_status(self, status):
+        # Called under lock for the current process only. Focus reports can
+        # arrive between text completions and must not clear pending batches.
+        queued = self.status.get("queued", 0)
+        if status["state"] == "text-drained":
+            queued -= 1
+            status = self.status.copy()
+            status.pop("queued", None)
+        if queued > 0 and status["state"] == "ready":
+            status["queued"] = queued
+        self.status = status
+
     def close(self, proc):
         # EOF lets the helper release held keys/buttons in finally, including
         # when a start was invalidated while Popen was still returning.
@@ -939,7 +1048,15 @@ def remote_touch(body):
     if not isinstance(events, list) or len(events) > batch_limit:
         raise Failure(f"events must be a list of at most {batch_limit}", 400)
     validate = _get("touch_event")
-    return _get("_touch").send([validate(e) for e in events])
+    touch = [validate(e) for e in events]
+    with _get("_route_lock"), _get("_pad_send_lock"):
+        conflict = _typing_conflict(touch)
+        if conflict:
+            return conflict
+        status = _get("_touch").send(touch)
+        if status.get("sent"):
+            _get("_note_typed")(touch)
+        return status
 
 
 def _on_route_change():

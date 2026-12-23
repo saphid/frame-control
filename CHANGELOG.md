@@ -2,6 +2,159 @@
 
 ## Unreleased
 
+- **Charge & sleep history** opens from the battery display. It keeps the last 100
+  changes of each headset on your computer, or on the Frame if you use a phone app, and
+  shows the charge on both sides of a gap. It says whether your Frame slept or started
+  again in between, if the Frame reports that. Removing a headset deletes its history.
+  **Temperature** now names the hottest sensor and shows its limit. Tried on a real
+  Frame, but not through a real sleep or shutdown.
+  [What it can tell](docs/power-and-heat.md)
+
+- **Check tracking** in VR tools lists the controllers and trackers your Frame sees,
+  says whether SteamVR's room setup is fine, and measures how far a controller and a
+  tracker move against each other. A hand test shows how often your hands were lost. It
+  uses no camera pictures and saves nothing. The first check was tried on a real Frame
+  that nobody was wearing, with no controllers in sight. The hand test wasn't.
+
+- **Battery & audio glance** in the VR panel shows the charge, the volume and mute in a
+  small view that you can dock to a controller. Its values were read on a real Frame,
+  but nobody has used it in a game yet. [VR panel](docs/headset-app.md)
+
+- **Custom songs** on Beat Saber's page adds a song from a ZIP on your computer, one at
+  a time, and removes it again. It leaves the game's own files and songs you added
+  yourself alone. It takes simple maps that need no mods, and only for build 27062452
+  of the Steam version. Quit the game first. Adding and removing a small test song
+  worked on a real Frame with an earlier version. What happens after an interruption, or
+  once Steam has moved the game to another drive, was only simulated. Whether the game
+  plays an added song hasn't been tried.
+  [How it works](docs/mods.md#beat-saber-songs-first)
+
+- **VR mod** (UEVR) now starts only if the game and the mod's files are still the ones
+  it was installed for. **If you already use UEVR, remove it once and install it
+  again**, or it won't start. Its window says so too. The same goes after a game update,
+  or once Steam has moved the game to another drive. Your UEVR settings stay. Files from
+  an earlier version, about 47 MB, are set aside in the game's Proton folder, not
+  deleted. An install that was cut off can now be removed or repeated, and you see how
+  it ended even if you closed the window. Portal 2's page describes a mod for a PC you
+  stream from, but installs nothing. Tested with simulated games. The new version hasn't
+  been tried on a Frame.
+  [VR mods](docs/mods.md)
+
+- **Panel switcher**: save the panels you use together as a named group on your
+  computer, and bring them back one by one. It never opens apps that were closed.
+  Tested in a browser with simulated panels. On a real Frame, only the list of open
+  panels was read. [Panels](docs/panels.md)
+
+- **Steam games**: a game's page now keeps player reviews and Valve's rating apart,
+  and lets you note your own test of it, on the Frame and on a PC. Your notes are
+  sent to nobody: they stay where Frame Control runs, which is your computer, or the
+  Frame if you use a phone app. Tested with simulated answers from Steam.
+
+- **VR launcher** in **Apps → Linux apps** hides a desktop shortcut from the VR
+  program picker without removing it from the desktop, and can undo that. Tried on a
+  real Frame with a shortcut made for the test.
+
+- **Missing PC games?** in Games lists what Steam has installed on this computer, by
+  drive, and tells a disconnected drive from an empty one. The connection details say
+  more clearly when a network is off, before they suggest pairing again. Tested with
+  simulated Steam libraries. [Network checks](docs/frame-doctor.md)
+
+- **Type on the headset** can check which panel is in front, and type a line of
+  plain text there if pasting fails. It stops when another panel comes to the front.
+  Copy and paste for terminals have shortcuts of their own. Pasting several lines or
+  a tab into the keyboard field now sends nothing and points to the clipboard instead.
+  Not tried in a real app on a Frame. [Keyboard input](docs/keyboard-input.md)
+
+- **VR tools** shows which buttons open the view of your room and which one
+  recenters, as set by default in SteamVR on your Frame, and says so if it can't read
+  them. You can practise the first for 12 seconds while the page counts what SteamVR
+  reports. Frame Control itself never recenters or switches the view. It read the
+  buttons of a real Frame, but nobody has practised with them there yet.
+  [What it checks](docs/vr-utilities.md)
+
+- **Phone notifications** offers **Finish update** when an older helper is still
+  running on your Frame. It keeps your pairing and your choice of what to show.
+  Alerts that arrive while the helper restarts may be missed. Tested with simulated
+  phones, not on a Frame.
+
+- **Switching headsets** no longer disturbs what belongs to your computer. If you
+  switched while the page was loading, copying screenshots by itself could look
+  turned off, and your Meta library, the app sources and the artwork key could show
+  an error, although nothing had changed. A problem report that had been sent could
+  also say that it hadn't.
+
+- **Android apps**: Frame Control now shows which Android runtimes (Lepton) your Frame
+  has. Before it copies an app, it checks that one fits, and says which one to
+  download if not. **Test on Frame** starts a new app through Steam, waits for a slow
+  first start, and checks that the right version is running. Tried on a real Frame
+  with Lepton 11 and a small test app. Lepton 14 was only simulated.
+  [How it works](docs/apks.md)
+
+- **OBS** can start again by itself after your Frame slept or the stream broke off:
+  tick **Reconnect after sleep for this session** in the OBS setup. It tries up to
+  three times within 90 seconds, for OBS on this computer or over encrypted SRT.
+  The setup also works out the camera and microphone delays from numbers you
+  measure. Tested with real OBS and a stand-in for the headset, not after a real
+  sleep. [How to use it](docs/obs-headset-source.md)
+
+- **Screenshots** can be saved as they are, as one eye, or cropped to 16:9 for a
+  game's library card, with the size shown first. One eye was tried with the view of
+  a real Frame, the crop only with made-up pictures.
+
+- **Recording** says **Recording** only once video is really arriving. It starts as
+  soon as you press the button, so closing the dashboard no longer gets in the way,
+  and a new recording never replaces one that was interrupted. A short recording
+  worked on a real Frame. [Recording](docs/recording.md)
+
+- **Family & comfort** can warn you when your Frame loses charge although it's
+  plugged in: in the headset, once each time it happens. It needs no session timer.
+  Tested with simulated batteries, not with a real charger.
+  [What it checks](docs/family-comfort.md)
+
+- **Type on the headset** has a button for the Steam dashboard, and shortcuts for the
+  next and previous browser tab, for when a VR video in a browser hides the controls. The
+  list of open panels works again with newer SteamVR versions. Going back into VR
+  from the same browser tab can still fail. [Details](docs/webxr-chromium.md)
+
+- **Phone notifications**: if your choice of what to show can't be read, only the
+  app's name is shown. Before, it went back to the full text.
+
+- **Apps**: on an empty page, **Import existing apps** and **Open the store** no
+  longer move away while the page is loading. They appear once, in their place.
+
+- **Phone notifications**: the card clears as soon as you switch headsets. It
+  used to keep showing the old headset's phones for a while, and **Unpair** and
+  **Turn off** could then act on the new headset. Also, an alert that was still
+  waiting no longer appears after the phone has dismissed it or disconnected.
+  Tested with simulated phones, not a real Android phone.
+
+- **Media player** has a **Playback details** panel to help explain stutter. It
+  shows the video's size and rate, the decoder, frames that were dropped or
+  refused, and how long the player waited. Keep one reading to compare it with
+  another copy of the same movie, such as one on a network mount. It only
+  measures, so it doesn't fix stutter. Tested on a Linux PC with a stand-in for
+  the headset display. Not tried on a Frame.
+  [What each reading means](docs/vr-video.md#compare-movie-playback).
+
+- **Check Pixel VR Player** in the media player helps when that app closes as
+  soon as it starts. It shows which video libraries are missing, and points to
+  the publisher's update guide only when an update would help. It doesn't start
+  the player or change anything. The check was tried on a real Frame with copies
+  of the player's files, but starting and playing were not.
+
+- **Check controls** on a game's details page shows the Steam Input settings the
+  Frame is using for that game, then guides you through a test and shows how to
+  undo it. It never changes a controller profile. Tested with a simulated Steam.
+  Not tried with a real gamepad, keyboard or VR controllers.
+
+- **Compare VR views** in VR tools measures the game, the SteamVR dashboard and
+  the desktop separately, so you can see whether only the menus are slow. Each
+  sample lasts about a fifth of a second. Tested with simulated timing, not on a
+  Frame.
+
+- **Travel mode**: the card clears as soon as you switch headsets, and its button
+  then does nothing until it has read the new one.
+
 - **Your privacy choices** and your contact email no longer depend on which headset is
   in use. Before, if the headset changed in the same moment, the boxes could look
   unticked although sharing was on, or a change could be refused.
@@ -81,9 +234,26 @@
   against a simulated Steam client. The fix hasn't been tried on a headset, and
   tracking in a moving vehicle is still unverified.
 
-- **Phone notifications**: Turn on works on a Frame that has never had KDE
-  Connect. It used to fail every time with "KDE Connect isn't on the Frame yet"
-  unless you had already used Frame Control's keyboard or trackpad.
+## 0.4.80
+
+None of these has been tried on a real Frame yet.
+
+- **Phone notifications**: Turn on works from the desktop app on a Frame that has
+  never had KDE Connect. It used to fail with "KDE Connect isn't on the Frame
+  yet" unless the Frame already had it, for example because you had used Frame
+  Control's keyboard or trackpad. The phone apps weren't affected.
+
+- **Desktop & return to VR** in Tools → Backup & recovery shows the running
+  session and the next login separately, and explains how to get back to VR.
+  In supported Game Mode sessions, **Preview desktop once** opens the SteamOS
+  desktop for up to three minutes. The headset closes it even if the computer
+  disconnects. It can't undo changes you make inside the desktop.
+
+- **Import existing apps**: a failed scan now points to **Rescan** instead of
+  still saying "Scanning", and **Import selected** stays in view in more small
+  windows.
+
+## 0.4.78
 
 - **Phone notifications**: KDE Connect on the Frame no longer crashes when
   the phone drops off Wi-Fi, or clears a notification, while that
@@ -93,6 +263,10 @@
   phone never gets the Frame's pointer, clipboard or files, not even for a
   moment. If KDE Connect stops anyway, phone notifications start it again
   within seconds.
+
+## 0.4.77 and earlier
+
+Notes for recent versions are in [docs/releases](docs/releases).
 
 - **Wireless display** in Frame Control in VR can receive video and stereo
   audio directly on the headset. After approving a sender, you can enable

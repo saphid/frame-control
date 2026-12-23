@@ -68,7 +68,7 @@ REPEAT_WINDOW = 600  # the same diagnostic error is sent at most once in this ma
 EXPECTED_CATEGORIES = ('frame_unreachable', 'frame_not_set_up', 'frame_auth')
 # Expected outcomes still belong in fixed-category usage analytics, but not in error tracking.
 NON_EXCEPTION_CATEGORIES = frozenset(('apk_needs_newer_android', 'cancelled', 'desktop_closed',
-                                      'flatpak_wrong_arch', 'rdp_client_missing'))
+                                      'flatpak_wrong_arch', 'lepton_not_ready', 'rdp_client_missing'))
 # tool_missing is one of them only when the error names the local tool: a bare "[WinError 2]"
 # can just as well be a file missing from Frame Control itself, which is a bug worth seeing.
 NAMED_TOOL_MISSING = re.compile(r"No such file or directory: '(?:ssh|scp|rsync|adb)(?:\.exe)?'")
@@ -303,6 +303,8 @@ CATEGORIES = [
                                    r"the server says \d+ bytes; )|doesn't match the manifest's sha256; "
                                    r"not installing it\Z")),
     ('android_installer', re.compile(r'INSTALL_(?:FAILED|PARSE_FAILED)_[A-Z_]+')),
+    # The headset lacks a Lepton that the app could run on (frame_android.require_runtime): not the app's fault.
+    ('lepton_not_ready', re.compile(r'Install or verify Lepton \d+ \(Steam app \d+\)')),
     ('apk_needs_newer_android', re.compile(r'needs Android API')),
     ('apk_wrong_abi', re.compile(r'no arm64-v8a build')),
     ('flatpak_wrong_arch', re.compile(r'no ARM64 \(aarch64\) Linux build on Flathub')),
