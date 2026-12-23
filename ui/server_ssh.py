@@ -252,7 +252,7 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 # install's clean-up) to the other headset.
 _work_lock = threading.Lock()
 _work = [0]
-NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue",
+NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/telemetry", "/api/telemetry/event", "/api/contact", "/api/contact/prompt", "/api/queue",
                     "/api/job/cancel", "/api/setup/discover", "/api/setup/pair-devkit"}
 
 

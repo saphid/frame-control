@@ -1859,7 +1859,7 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 // then are about the old one, so they're dropped rather than shown.
 let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
-const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
+const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|telemetry|contact|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
 async function api(path, body, device, statusId) {
   if (globalThis.frameStart?.waiting && !HEADSET_FREE.test(path)) await frameStart.ready;
   if (device === undefined) device = window.connDevice;
@@ -3885,7 +3885,8 @@ $("noticeMore").onclick = async () => {
   toast("Thanks! Compatibility results and error details will be shared too. Change it any time in Privacy.");
 };
 $("noticeSettings").onclick = () => { $("privacyNotice").hidden = true; location.hash = "#privacy"; };
-const telemetryLoaded = loadTelemetry();
+// Once the page can be used: the first answer may bring a one-time notice, and the other notices wait for it.
+const telemetryLoaded = new Promise(done => frameStart.then(() => done(loadTelemetry())));
 
 // ---- contact email: two separate opt-ins (ui/frame_contact.py, docs/privacy.md) ----
 const contact = { email: "", updates: false, followup: false };

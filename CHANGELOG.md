@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Your privacy choices** and your contact email no longer depend on which headset is
+  in use. Before, if the headset changed in the same moment, the boxes could look
+  unticked although sharing was on, or a change could be refused.
+
 - **Status, running games, your Steam games, clips and other lists** never show another
   headset's answer, even if another window has just switched. Tested with
   simulated headsets.

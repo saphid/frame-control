@@ -220,7 +220,7 @@ class WholePage(Two):
         self.assertTrue(before["inert"])
         self.assertFalse(before["focus"], "a field took the keyboard")
         self.assertEqual(before["note"], "visible", "it should say Loading by now")
-        local = {"/api/host", "/api/setup/status", "/api/android/reports"}  # about this computer
+        local = {"/api/host", "/api/setup/status", "/api/android/reports", "/api/telemetry", "/api/contact"}  # about this computer
         self.assertLessEqual({p for p, _ in before["sent"]}, local)
         self.assertTrue(got["started"] and got["read"])
         self.assertEqual({d for p, d in after if p not in local}, {self.ids[name]})

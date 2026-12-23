@@ -82,6 +82,16 @@ class ReadsAcrossASwitch(HeadsetPair):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path, self.a)[0], 200)
 
+    def test_privacy_choices_and_the_contact_email_belong_to_no_headset(self):
+        self.assertEqual(self.switch(self.b)[0], 200)
+        work = []
+        for path in ("/api/telemetry", "/api/telemetry/event", "/api/contact"):
+            with self.subTest(path), mock.patch.dict(server.POST, {path: lambda body: work.append(server._work[0]) or {"got": body}}):
+                self.assertEqual(self.post(path, {"usage": False}, self.a), (200, {"got": {"usage": False}}))
+        self.assertEqual(work, [0, 0, 0])  # and a switch doesn't wait for them
+        for path in ("/api/telemetry", "/api/contact"):
+            self.assertEqual(self.get(path, self.a)[0], 200)
+
     def test_a_slow_read_never_holds_up_a_switch(self):
         reading, go_on, taken = threading.Event(), threading.Event(), []
 

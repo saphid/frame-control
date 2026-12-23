@@ -45,6 +45,33 @@ test('requests wait for the headset, then go to it once and in order', async () 
   assert.equal(p.sent.at(-1)[1], '/api/power', 'later requests go at once');
 });
 
+test('your privacy choices and contact email are asked for at once, and a switch takes no answer away', async () => {
+  const p = page(), got = [];
+  p.on('alias-frame');
+  for (const [url, body] of [['/api/telemetry'], ['/api/contact'], ['/api/telemetry', { usage: false }], ['/api/contact', { email: '' }], ['/api/status']])
+    p.c.api(url, body).then(r => got.push(r.url), e => got.push(e.message));
+  p.on('B');  // the same headset once it's saved, say
+  await tick();
+  assert.deepEqual(got, ['/api/telemetry', '/api/contact', '/api/telemetry', '/api/contact', 'Switched headsets']);
+  const early = page();
+  early.c.api('/api/telemetry');
+  await tick();
+  assert.deepEqual(early.sent.map(x => x[1]), ['/api/telemetry']);
+});
+
+test('one-time notices wait until the page can be used', async () => {
+  for (const marked of [true, false]) {
+    const p = page({ marked }), seen = [];
+    p.c.loadTelemetry = async () => { seen.push('asked'); };
+    vm.runInContext(cut('const telemetryLoaded = ', '\n') + '\ntelemetryLoaded.then(() => seen("loaded"))', Object.assign(p.c, { seen: x => seen.push(x) }));
+    await tick();
+    assert.deepEqual(seen, marked ? [] : ['asked', 'loaded']);
+    if (marked) p.on('A');
+    await tick();
+    assert.deepEqual(seen, ['asked', 'loaded']);
+  }
+});
+
 test('an answer that names no headset starts nothing', async () => {
   const p = page();
   p.c.api('/api/status');
