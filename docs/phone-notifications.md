@@ -38,6 +38,7 @@ on the phone or the Frame, and it needs no root.
 | A new or changed notification | `App: Title — text` (up to 200 characters), or `Notification from App` with **App name only** |
 | An incoming call | `Incoming call: Sam` (the contact, else the number), or `Incoming call` with **App name only** |
 | A missed call | `Missed call: Sam`, or `Missed call` |
+| A new message in a chat that already has a notification | The new message, the same way |
 | A phone asking to pair | `Phone pairing request from Pixel 8 (key 822d5c02). Approve it in Frame Control.` |
 
 - Notifications the phone marks silent are skipped, including the ones it sends
@@ -126,6 +127,30 @@ Checked there:
 headset, so legibility wasn't checked. A real Android phone, real calls and
 real network discovery are still untested. Details and the run log:
 [evidence/phone-notifications-2026-12-19.md](evidence/phone-notifications-2026-12-19.md).
+
+### New messages in the same chat (24 December 2026)
+
+A tester's real phone was paired and the test notification showed, but messages
+didn't. Messaging apps put each new message into the notification the chat
+already has, and KDE Connect 24.02 reports that change with a different signal
+(`ready`, from the notification itself) than the one Frame Control waited for.
+So only the first message in a chat could show, and none if the chat already had
+a notification when the phone connected. Frame Control now follows that signal.
+This was checked with a simulated phone and KDE Connect 24.02.1 for x86-64 in a
+container, whose notification code is the same as the Frame's 24.02.2. It wasn't
+checked on a Frame or with a real phone.
+
+If messages still don't show while the card says **Connected**, look in the
+phone's KDE Connect app, in the notification settings for the Frame:
+
+- the messaging app must be selected;
+- **Send notifications only if the screen is off** must be off. With it on,
+  the phone doesn't send alerts the headset can show while the phone is in use.
+
+The test notification only checks SteamVR. It doesn't involve the phone. You
+don't need KDE Connect on your computer: the phone talks straight to the Frame.
+A travel router works if it lets the phone and the Frame reach each other (no
+"client isolation" or guest network).
 
 ### KDE Connect crashing with a real phone (21 December 2026)
 

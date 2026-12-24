@@ -340,6 +340,31 @@ class Forwarding(unittest.TestCase):
         self.bus.notifications[(PHONE, "1")]["text"] = "See you at 7"
         self.assertEqual(self.post(member="notificationUpdated"), [(False, "Messages: Sam — See you at 7")])
 
+    def test_a_new_message_in_the_same_chat_shows(self):
+        # Android sends it as a change to the chat's notification, and KDE Connect 24.02 says so
+        # only with `ready` from the notification's own object, never notificationUpdated.
+        chat = f"/modules/kdeconnect/devices/{PHONE}/notifications/7"
+        self.bus.notifications[(PHONE, "7")] = {"appName": "Chat", "title": "Sam", "text": "Old", "silent": True}
+        display = phone.Display()
+
+        def signals(*lines_):
+            for sig in phone.parse_monitor(lines_):
+                phone.deliver(sig, self.fwd, display, self.bus.call, self.fail)
+            shown, display.latest = display.latest, None
+            return shown
+
+        def ready(path=chat, interface=phone.NOTIFICATION):
+            return signals(f"signal time=1.5 sender=:1.9 -> destination=(null destination) serial=9 path={path}; "
+                           f"interface={interface}; member=ready")
+        self.assertIsNone(ready())  # still the old one, sent again as the phone connected
+        self.bus.notifications[(PHONE, "7")].update(text="On my way", silent=False)
+        self.assertEqual(ready(), "Chat: Sam — On my way")
+        self.assertIsNone(ready())  # the same again
+        self.bus.notifications[(PHONE, "7")]["text"] = "Here"
+        self.assertIsNone(ready(interface="org.example.other"))
+        self.assertIsNone(ready(path=chat.replace(PHONE, BRIDGE)))
+        self.assertEqual(ready(), "Chat: Sam — Here")
+
     def test_calls(self):
         self.assertEqual(self.ring(), [(True, "Incoming call: Sam")])
         self.assertEqual(self.ring(), [])  # the same ring again

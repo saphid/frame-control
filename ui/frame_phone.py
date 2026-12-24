@@ -54,6 +54,7 @@ NOTIFICATIONS = "org.kde.kdeconnect.device.notifications"
 NOTIFICATION = "org.kde.kdeconnect.device.notifications.notification"
 TELEPHONY = "org.kde.kdeconnect.device.telephony"
 DEVICE_PATH = re.compile(r"/modules/kdeconnect/devices/([A-Za-z0-9_-]{1,64})(?:/.*)?")
+NOTIFICATION_PATH = re.compile(r"(/modules/kdeconnect/devices/[A-Za-z0-9_-]{1,64}/notifications)/([A-Za-z0-9_-]{1,64})")
 
 TICK = 5  # seconds between checks that it's still on and KDE Connect still runs
 BEAT = 30  # seconds between heartbeats in the state file
@@ -292,6 +293,20 @@ def parse_monitor(lines_):
             msg[3].append(int(value))
     if msg:
         yield msg[0], msg[1], msg[2], tuple(msg[3])
+
+
+def as_update(sig):
+    """A notification's own `ready` signal as the notificationUpdated it stands for; any other
+    signal unchanged.
+
+    A messaging app puts each new message into the notification its chat already has. KDE
+    Connect 24.02 declares notificationUpdated but never sends it: a changed notification only
+    says `ready`, from its own object (its Notification::update and show)."""
+    path, interface, member, _ = sig
+    m = NOTIFICATION_PATH.fullmatch(path)
+    if m and interface == NOTIFICATION and member == "ready":
+        return m[1], NOTIFICATIONS, "notificationUpdated", (m[2],)
+    return sig
 
 
 def clip(text, limit):
@@ -730,6 +745,7 @@ def pump(proc, fwd, display, call, save, icons=None):
 
 
 def deliver(sig, fwd, display, call, save):
+    sig = as_update(sig)
     path, interface, member, args = sig
     try:
         m = DEVICE_PATH.fullmatch(path)
