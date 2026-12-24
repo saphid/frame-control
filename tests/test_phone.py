@@ -345,13 +345,21 @@ class Forwarding(unittest.TestCase):
         # only with `ready` from the notification's own object, never notificationUpdated.
         chat = f"/modules/kdeconnect/devices/{PHONE}/notifications/7"
         self.bus.notifications[(PHONE, "7")] = {"appName": "Chat", "title": "Sam", "text": "Old", "silent": True}
-        display = phone.Display()
+        shown = []
+
+        def start(message):
+            shown.append(message)
+            proc = Display.Vrcmd()
+            proc.done = True
+            return proc
+        display = phone.Display(start)
 
         def signals(*lines_):
             for sig in phone.parse_monitor(lines_):
                 phone.deliver(sig, self.fwd, display, self.bus.call, self.fail)
-            shown, display.latest = display.latest, None
-            return shown
+            display.poll()  # shows it
+            display.poll()  # and its turn ends
+            return shown.pop() if shown else None
 
         def ready(path=chat, interface=phone.NOTIFICATION):
             return signals(f"signal time=1.5 sender=:1.9 -> destination=(null destination) serial=9 path={path}; "
