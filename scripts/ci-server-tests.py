@@ -114,7 +114,8 @@ def run_batch(start, folder, number, names, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                        help="processes at once (default: one per CPU, up to 8: our CI Mac does other work too)")
     parser.add_argument("--start", type=Path, default=ROOT / "tests", help=argparse.SUPPRESS)
     parser.add_argument("--worker", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()

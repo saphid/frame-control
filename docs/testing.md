@@ -95,7 +95,7 @@ does not establish the cause of earlier browser failures.
 ## Server tests in CI
 
 CI runs `python scripts/ci-server-tests.py`: the same tests as `python3 -m unittest discover -s tests`,
-in one process per CPU. It fails unless every discovered test ran exactly once. If a module becomes
+in one process per CPU, up to 8. It fails unless every discovered test ran exactly once. If a module becomes
 slow enough to hold up the run, add it to `SLOW` in that script, so its tests are spread out.
 
 ## Mac jobs in CI
