@@ -16,7 +16,8 @@ Reference-only contract:
   - Safe open uses ONLY verified trusted launcher identities (active-account Steam
     shortcut `steam://rungameid/<game_id>` or verified Devkit `gameid`). Frame
     Control NEVER executes raw discovered commands or arbitrary shell paths.
-  - Removing an imported entry deletes ONLY the local Frame Control reference.
+  - Removing an imported entry deletes ONLY the local Frame Control reference. Deleting the
+    app itself is a separate, confirmed action in frame_existing_delete.py.
 
 Python stdlib only.
 """
@@ -1343,6 +1344,7 @@ def _scan_desktop_entries():
             "name": fields.get("Name") or fn[:-8],
             "comment": fields.get("Comment") or "",
             "flatpak_id": fp_id,
+            "exec": exec_line,
             "exec_token": check["token"],
             "exe_exists": check["exists"],
             "resolved_exe": check["resolved"],
@@ -3586,26 +3588,26 @@ def remove_reference(item_id, device_id=None):
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
     probe = probe_frame()
-    resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
-
-    with _store_lock:
-        store = _load_store()
-        bucket = store["targets"].get(resolved_key)
-        if not bucket:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        before = len(bucket["items"])
-        removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
-        if not removed:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
-        bucket["updated_at"] = int(time.time())
-        if len(bucket["items"]) != before:
-            _save_store(store)
-
+    removed = forget(item_id, headset_id=probe.get("headset_id"), device_id=device_id)
     return {
         "message": f"Removed {removed['name']} from Frame Control. The app, launcher and saves remain on the Frame.",
         "removed": removed,
     }
+
+
+def forget(item_id, headset_id=None, device_id=None):
+    """Drop one saved reference from this computer and return it."""
+    resolved_key = target_key_for(headset_id=headset_id, device_id=device_id)
+    with _store_lock:
+        store = _load_store()
+        bucket = store["targets"].get(resolved_key)
+        removed = next((item for item in bucket["items"] if item["id"] == item_id), None) if bucket else None
+        if not removed:
+            raise NotFoundError("That imported reference was not found for this Frame.")
+        bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
+        bucket["updated_at"] = int(time.time())
+        _save_store(store)
+    return removed
 
 
 def launch_imported(item_id, device_id=None):

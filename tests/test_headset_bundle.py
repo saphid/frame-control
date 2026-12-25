@@ -29,7 +29,7 @@ EXTRACT_KWARGS = {'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}
 LOCAL = {
     'ui/frame_phone.py', 'ui/frame_travel.py', 'ui/frame_input_agent.py', 'ui/phone-ui.js', 'ui/travel-ui.js',
     'ui/server.py', 'ui/server_ssh.py', 'ui/frame_backup_private.py', 'ui/frame_existing.py',
-    'ui/framey_compatibility.py', 'ui/framey-compatibility.json',
+    'ui/frame_existing_delete.py', 'ui/framey_compatibility.py', 'ui/framey-compatibility.json',
     'ui/vendor/deckyfileserver-1.2.0/aarch64.gz', 'ui/vendor/deckyfileserver-1.2.0/x86_64.gz',
     'ui/vendor/deckyfileserver-1.2.0/source.tar.gz', 'ui/vendor/deckyfileserver-1.2.0/LICENSE.txt',
     'ui/vendor/deckyfileserver-1.2.0/GO-LICENSE.txt', 'ui/vendor/deckyfileserver-1.2.0/README.md',

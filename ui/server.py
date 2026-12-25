@@ -80,6 +80,7 @@ import frame_telemetry  # noqa: E402
 import frame_update_health  # noqa: E402
 import frame_titles  # noqa: E402
 import frame_existing  # noqa: E402
+import frame_existing_delete  # noqa: E402
 import frame_touch  # noqa: E402
 import frame_voice  # noqa: E402
 import frame_webinstall  # noqa: E402
@@ -1485,10 +1486,10 @@ def imported_list(query=""):
 
 
 def imported_action(body):
-    """Discover, reference-import, refresh, safely open, or forget externally sideloaded apps."""
+    """Discover, reference-import, refresh, safely open, forget, or delete externally sideloaded apps."""
     action = body.get("action")
-    if action not in ("scan", "import", "refresh", "launch", "remove"):
-        raise Failure("action must be scan, import, refresh, launch or remove", 400)
+    if action not in ("scan", "import", "refresh", "launch", "remove", "delete-preview", "delete"):
+        raise Failure("action must be scan, import, refresh, launch, remove, delete-preview or delete", 400)
     if action == "import":
         scan_token = body.get("scan_token")
         ids = body.get("ids")
@@ -1498,10 +1499,16 @@ def imported_action(body):
             raise Failure("Select at least one app to import.", 400)
         if len(ids) > 200 or not all(isinstance(i, str) and frame_existing.IMPORT_ID_RE.fullmatch(i) for i in ids):
             raise Failure("Invalid imported app selection.", 400)
-    elif action in ("launch", "remove"):
+    elif action in ("launch", "remove", "delete-preview", "delete"):
         item_id = body.get("id")
         if not isinstance(item_id, str) or not frame_existing.IMPORT_ID_RE.fullmatch(item_id):
             raise Failure("Invalid imported app ID.", 400)
+        if action == "delete":
+            token = body.get("token")
+            if not isinstance(token, str) or not frame_existing_delete.TOKEN_RE.fullmatch(token):
+                raise Failure("Look at what will be deleted first.", 400)
+            if not isinstance(body.get("delete_data", False), bool):
+                raise Failure("delete_data must be true or false", 400)
 
     ensure_master()
     dev_id = _active_device_id()
@@ -1514,6 +1521,11 @@ def imported_action(body):
             return frame_existing.list_imported(device_id=dev_id, force_probe=True)
         if action == "launch":
             return frame_existing.launch_imported(body["id"], device_id=dev_id)
+        if action == "delete-preview":
+            return frame_existing_delete.preview(body["id"], device_id=dev_id)
+        if action == "delete":
+            return frame_existing_delete.delete(body["id"], body["token"],
+                                                delete_data=body.get("delete_data", False), device_id=dev_id)
         return frame_existing.remove_reference(body["id"], device_id=dev_id)
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e

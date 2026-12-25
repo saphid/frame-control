@@ -2643,6 +2643,7 @@ class CrossPlatformAccountTargetAndPackagingTests(unittest.TestCase):
         # Desktop afterPack / installer check (app/build/check-resources.js)
         checker_text = (ROOT / "app" / "build" / "check-resources.js").read_text(encoding="utf-8")
         self.assertIn('"ui/frame_existing.py"', checker_text)
+        self.assertIn('"ui/frame_existing_delete.py"', checker_text)
         if shutil.which("node"):
             r = subprocess.run(
                 ["node", "-e", "const cr = require('./app/build/check-resources'); console.log(JSON.stringify(cr.REQUIRED));"],
@@ -4281,6 +4282,40 @@ sys.exit(p.returncode)
 
                 # Data preservation proof: synthetic headset files & saves are byte-for-byte identical!
                 self.assertEqual(before_tree, snapshot_tree(hs["home"]))
+
+                # 9. Delete from Frame: refused while Steam is closed, then a real deletion of an app without a shortcut.
+                def details(name, ready):
+                    page.click(f'[data-imp-card] [aria-label="More for {name}"]')
+                    page.wait_for("document.getElementById('installedDetail').open")
+                    page.click('#installedDetailBody [data-imp="delete-preview"]')
+                    page.wait_for(f"document.querySelector('#importedDelete')?.textContent.includes({json.dumps(ready)}) "
+                                  "&& !document.querySelector('#importedDelete button').disabled")
+
+                details("Quest Media Player", "Start Steam on the Frame")
+                self.assertIsNone(page.eval("document.querySelector('#importedDelete [data-imp=\"delete\"]')"))
+                if proof_dir:
+                    page.eval("document.querySelector('#importedDelete').scrollIntoView({block:'end'})")
+                    page.screenshot(Path(proof_dir) / "05-delete-refused.png")
+                page.click('#importedDelete [data-imp-delete-cancel]')
+                page.click('[data-close="installedDetail"]')
+
+                page.click("#importExistingBtn")
+                page.wait_for("document.querySelector('#existingImportList').innerText.includes('Local Native Tool')")
+                page.click("#existingImportSelectNone")
+                page.eval("""[...document.querySelectorAll('#existingImportList label')]
+                  .find(el => el.textContent.includes('Local Native Tool')).querySelector('input').click()""")
+                page.click("#existingImportGo")
+                page.wait_for("!!document.querySelector('[data-imp-card] [aria-label=\"More for Local Native Tool\"]')")
+                details("Local Native Tool", "~/Apps/LocalTool")
+                if proof_dir:
+                    page.eval("document.querySelector('#importedDelete').scrollIntoView({block:'end'})")
+                    page.screenshot(Path(proof_dir) / "06-delete-preview.png")
+                self.assertEqual(before_tree, snapshot_tree(hs["home"]))
+                page.click('#importedDelete [data-imp="delete"]')
+                page.wait_for("!document.getElementById('installedDetail').open "
+                              "&& !document.getElementById('andApps').textContent.includes('Local Native Tool')")
+                deleted = {"Apps/LocalTool/tool", ".local/share/applications/local-tool.desktop"}
+                self.assertEqual(snapshot_tree(hs["home"]), {k: v for k, v in before_tree.items() if k not in deleted})
             finally:
                 if page:
                     page.close()

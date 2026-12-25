@@ -1207,6 +1207,15 @@
   .existing-import-skipped summary { cursor:pointer; font-size:12.5px; color:var(--muted); }
   .existing-import-skipped .list { margin-top:8px; max-height:24vh; overflow:auto; }
   .existing-import-foot { margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,.08); align-items:center; }
+  .imported-delete { margin-top:22px; padding:4px 16px 16px; border:1px solid rgba(217,162,58,.4); border-radius:8px; }
+  .installed-detail .imported-delete h3 { margin-top:12px; }
+  .installed-detail .imported-delete .danger { border-color:#c4544d; color:#ffb3ad; }
+  .imported-delete ul { margin:8px 0 12px; padding-left:20px; }
+  .imported-delete li { margin:6px 0; }
+  .imported-delete li, .imported-delete small { overflow-wrap:anywhere; }
+  .imported-delete small { color:var(--muted); }
+  .dlg label.imported-delete-data { display:flex; align-items:flex-start; gap:10px; margin:10px 0; cursor:pointer; }
+  .dlg label.imported-delete-data input { width:16px; height:16px; margin:3px 0 0; flex:none; }
   .lib-empty-actions { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:10px; }
   .lib-card.imported .lib-name small { color:#9fb6c9; }
   .lib-card.stale .lib-name small { color:var(--warn); }

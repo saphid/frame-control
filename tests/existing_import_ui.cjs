@@ -424,3 +424,82 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_1111111111111111'), false);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_2222222222222222'), true);
 });
+
+const moon = {
+  id: 'imp_cccccccccccccccc', kind: 'shortcut', category: 'shortcut', name: 'Moon Lander',
+  source_label: 'Steam non-Steam shortcut', launcher: { method: 'steam_shortcut', appid: 3200000201 },
+  status: 'ready', status_label: 'Ready to open', status_detail: '', launch_supported: true, notes: [],
+};
+const moonPlan = {
+  id: moon.id, name: moon.name, can_delete: true, token: 'a'.repeat(64),
+  files: [{ path: '~/Games/Moon <Lander>', folder: true, size: 2147483648, count: 41, names: ['data', 'moon.sh'], more: 3 }],
+  flatpak: null, shortcut: 'Moon Lander', data: [{ path: '~/.local/share/Steam/steamapps/compatdata/3200000201', size: 1048576 }], data_always: false,
+};
+const pressing = f => (imp, id = moon.id) => f.listeners['body-click']({ target: {
+  dataset: imp === 'cancel' ? { impDeleteCancel: id } : { imp, impId: id, name: moon.name },
+  disabled: false, textContent: '',
+  closest(sel) { return sel === (imp === 'cancel' ? '[data-imp-delete-cancel]' : '[data-imp]') ? this : null; },
+} });
+
+function moonSetup(answer) {
+  const calls = [];
+  const made = setup(async (path, body) => { calls.push(body); return answer(body); });
+  made.storeUI.importedApps = [moon];
+  made.storeUI.renderLibrary();
+  made.storeUI.openInstalledImported(moon.id);
+  return { ...made, calls, press: pressing(made.f), body: () => made.f.el('installedDetailBody').innerHTML };
+}
+
+test('deleting an imported app shows what goes, then sends the token and the saves choice', async () => {
+  const { f, storeUI, calls, press, body } = moonSetup(b => b.action === 'delete-preview' ? moonPlan : { message: 'Deleted Moon Lander from the Frame.' });
+  assert.match(body(), /Delete from Frame…/);
+  await press('delete-preview');
+  assert.match(body(), /~\/Games\/Moon &lt;Lander&gt;<\/code> · 2\.0 GB · 41 files/);
+  assert.match(body(), /data, moon\.sh and 3 more/);
+  assert.match(body(), /Its Steam shortcut, Moon Lander/);
+  assert.match(body(), /id="importedDeleteData" >/);  // not ticked
+  assert.equal(storeUI.importedApps.length, 1);
+
+  await press('cancel');
+  assert.match(body(), /Delete from Frame…/);
+  assert.equal(calls.length, 1);
+
+  await press('delete-preview');
+  f.el('importedDeleteData').checked = true;
+  await press('delete');
+  assert.deepEqual(calls.at(-1), { action: 'delete', id: moon.id, token: moonPlan.token, delete_data: true });
+  assert.equal(storeUI.importedApps.length, 0);
+  assert.equal(f.el('installedDetail').open, false);
+});
+
+test('an app that cannot be deleted says why and offers no delete button', async () => {
+  const { storeUI, press, body } = moonSetup(() => ({ can_delete: false, reason: 'Moon Editor in Steam also uses <it>.' }));
+  await press('delete-preview');
+  assert.match(body(), /Moon Editor in Steam also uses &lt;it&gt;\./);
+  assert.doesNotMatch(body(), /data-imp="delete"/);
+  assert.equal(storeUI.importedApps.length, 1);
+});
+
+test('a failed deletion keeps the app and asks to look again', async () => {
+  const { f, storeUI, press, body } = moonSetup(b => { if (b.action === 'delete') throw new Error('changed'); return moonPlan; });
+  f.context.act = async (_label, work) => { try { return await work(); } catch { return undefined; } };
+  await press('delete-preview');
+  await press('delete');
+  assert.equal(storeUI.importedApps.length, 1);
+  assert.match(body(), /Delete from Frame…/);
+  assert.doesNotMatch(body(), /data-imp="delete"/);
+});
+
+test('a preview that arrives after switching headsets or apps is dropped', async () => {
+  const pending = deferred();
+  const { f, storeUI, press, body } = moonSetup(() => pending.promise);
+  const looking = press('delete-preview');
+  assert.match(body(), /Checking which files belong/);
+  f.shared.devGen++;
+  storeUI.clearOnSwitch();
+  storeUI.importedApps = [moon];
+  pending.resolve(moonPlan);
+  await looking;
+  storeUI.openInstalledImported(moon.id);
+  assert.doesNotMatch(body(), /data-imp="delete"/);
+});
