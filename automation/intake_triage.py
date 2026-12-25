@@ -566,7 +566,8 @@ class Triage:
 
     def guard(self, case, text):
         privates = [t for d in self.store.family(case['id']) if d['privacy'] == 'private' for t in (d['text'], d['title'])]
-        return cases.pii_problems(text, self.identities, privates)
+        # Our own id for the case is a hash. About 1 in 110 is all digits and reads as a phone number.
+        return cases.pii_problems(text.replace(case['id'], 'case-id'), self.identities, privates)
 
     def execute(self, plan, dry_run=False):
         creates = [p for p in plan if p['kind'] == 'create' and not p['case']['approved']]

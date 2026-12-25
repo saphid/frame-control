@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,6 +273,19 @@ class Adapters(Base):
         self.assertEqual((obs[0]['app_version'], obs[0]['platform']), ('0.5.0', 'Windows'))
         self.assertNotIn('1234567890123456789', json.dumps(obs), 'the Discord account id never leaves the bot')
         self.assertEqual(names, ['zephyrcat'])
+
+    def test_an_all_digit_case_id_is_not_a_phone_number(self):
+        store = bot.Store(self.dir / 'bot')
+        store.add_report('idea', 'Battery alerts', 'alert me when the battery is low', 8, 8)
+        store.db.close()
+        gh = FakeGitHub()
+        with mock.patch.object(cases, 'case_id', return_value='c-0152041253'):
+            self.run_triage(gh, ScriptedJudge({'battery': {'kind': 'idea', 'title': 'Low battery reminder'}}))
+        self.assertEqual(self.by_title('Battery')['id'], 'c-0152041253')
+        self.assertEqual(self.by_title('Battery')['status'], 'published')
+        triage = tri.Triage.__new__(tri.Triage)
+        triage.identities, triage.store = [], mock.Mock(family=lambda _id: [])
+        self.assertEqual(triage.guard({'id': 'c-0152041253'}, 'c-0152041253 call 0412 345 678'), ['phone number'])
 
     def test_discord_bot_reports_create_guarded_issues_without_authorizing_work(self):
         store = bot.Store(self.dir / 'bot')
