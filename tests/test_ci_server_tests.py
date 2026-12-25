@@ -57,6 +57,12 @@ class ParallelRunner(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(message, out)
 
+    def test_two_tests_with_one_id_fail(self):
+        code, out = self.run_on(test_twins="def make(body): return type('Twin', (unittest.TestCase,), {'test_x': body})\n"
+                                           "One = make(lambda self: self.fail('hidden'))\nTwo = make(lambda self: None)\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Tests share an id", out)
+
     def test_nothing_found_fails(self):
         self.assertEqual(self.run_on()[0], 1)
 

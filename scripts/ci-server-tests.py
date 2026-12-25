@@ -131,6 +131,10 @@ def main():
         print("\n".join(errors) or "No tests found", file=sys.stderr)
         return 1
     ids = [test.id() for test in tests]
+    twice = [name for name, count in collections.Counter(ids).items() if count > 1]
+    if twice:  # one would hide the other
+        print(f"Tests share an id: {twice}", file=sys.stderr)
+        return 1
     work = batches(ids)
     print(f"{len(ids)} tests in {len(work)} batches, {args.jobs} at a time", flush=True)
     ran, skipped, failed = collections.Counter(), 0, []
