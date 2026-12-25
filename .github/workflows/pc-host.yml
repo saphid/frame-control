@@ -10,9 +10,10 @@ on:
     paths: ["desktop/**", "ui/**", "tests/**", "scripts/macview-bench.py", "scripts/ci-ubuntu-packages.py", ".github/workflows/pc-host.yml"]
   workflow_dispatch:
 
-# A newer push to the same pull request supersedes a run still in progress.
+# A newer push to the same pull request supersedes a run still in progress. Every other
+# run gets its own group: GitHub keeps only one waiting run per group and drops the rest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
