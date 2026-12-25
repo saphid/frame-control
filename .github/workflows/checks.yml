@@ -190,7 +190,7 @@ jobs:
         # Fake Frame uses public base images and runs outside framey-runtime-inputs.
         run: |
           config=$(mktemp -d "$RUNNER_TEMP/fakeframe-docker.XXXXXXXX")
-          DOCKER_CONFIG="$config" scripts/e2e.sh
+          DOCKER_CONFIG="$config" scripts/e2e.sh --split
       - name: Retain catalog verification and installer outcomes
         if: always()
         uses: actions/upload-artifact@v4

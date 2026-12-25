@@ -145,6 +145,7 @@ container and takes everything down, exiting with the tests' status:
 
 ```sh
 scripts/e2e.sh                                   # everything, about 2 minutes plus the first build
+scripts/e2e.sh --split                           # everything, on two fake Frames at once, as CI runs it
 scripts/e2e.sh test_titles                       # one module
 scripts/e2e.sh test_faults.Faults.test_disk_full # one test
 FAKEFRAME_KEEP=1 scripts/e2e.sh                  # leave it running afterwards
