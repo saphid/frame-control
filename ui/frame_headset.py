@@ -11,6 +11,8 @@ from pathlib import Path
 import secrets
 import tarfile
 
+from frame_panels import MissingPrerequisite
+
 
 ROOT = Path(__file__).resolve().parent.parent
 # Match the desktop resource boundary even when running from a source checkout.
@@ -284,12 +286,24 @@ def status(ssh):
     return _parse_reply(ssh('python3 -', stdin=PROBE, timeout=15), 'headset status response')
 
 
+def require_browser(ssh):
+    """Refuse, before anything on the Frame is changed, if the panel's service would find no browser there."""
+    runtime = Path(__file__).with_name('frame_headset_runtime.py').read_text(encoding='utf-8')
+    if not _parse_reply(ssh('python3 - --check-browser', stdin=runtime, timeout=20), 'headset browser check')['browser']:
+        raise MissingPrerequisite('The panel needs Chromium on the Frame. Install it from Apps → Linux apps → Chromium, '
+                                  'then try again. Nothing on the Frame was changed.', 'chromium')
+
+
 def change(ssh, action):
     if not isinstance(action, str) or action not in ('install', 'update', 'open', 'close', 'remove'):
         raise ValueError('Invalid headset panel action')
     current = status(ssh)
     if action in ('install', 'update', 'open') and (current.get('arch') != 'aarch64' or current.get('variant') != 'vr'):
         raise ValueError('This feature needs a Steam Frame running Frame OS')
+    # Show only brings a panel that's already open to the front: that one has its browser.
+    already_open = action == 'open' and current.get('running') and current.get('overlayRegistered')
+    if action in ('install', 'update', 'open') and not already_open:
+        require_browser(ssh)
     data = bundle() if action in ('install', 'update') else None
     digest = hashlib.sha256(data or b'').hexdigest()
     token = secrets.token_hex(12)
