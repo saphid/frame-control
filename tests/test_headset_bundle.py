@@ -262,14 +262,14 @@ assert not os.path.exists(shim_dir), shim_dir
 
         def ssh(command, **kwargs):
             calls.append(command)
-            return json.dumps({'arch': 'aarch64', 'variant': 'vr'})
+            return json.dumps({'arch': 'aarch64', 'variant': 'vr', 'browser': ['/usr/bin/chromium']})
 
         stub_panel(self.work)
         (self.work / WRAPPER).unlink()
         with patch.object(frame_headset, 'ROOT', self.work):
             with self.assertRaisesRegex(ValueError, WRAPPER):
                 frame_headset.change(ssh, 'install')
-        self.assertEqual(calls, ['python3 -'])
+        self.assertEqual(calls, ['python3 -', 'python3 - --check-browser'])  # both only read
 
     def test_oversized_member_is_rejected_even_if_compressible(self):
         (self.work / 'ui').mkdir()

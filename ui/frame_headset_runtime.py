@@ -43,6 +43,14 @@ def browser_command():
     raise RuntimeError_('Chromium is needed on the Frame to show the headset panel')
 
 
+def check_browser():
+    """What serve() would open, or None. frame_headset.py pipes this file over SSH to ask before it changes anything."""
+    try:
+        return browser_command()
+    except RuntimeError_:
+        return None
+
+
 def command(*args):
     try:
         result = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
@@ -162,6 +170,9 @@ def serve():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--check-browser']:
+        print(json.dumps({'browser': check_browser()}))
+        sys.exit()
     try:
         serve()
     except (OSError, RuntimeError_, subprocess.SubprocessError) as exc:

@@ -6,6 +6,11 @@ the headset, independent of Decky's Quick Access Menu. The panel starts only
 after you opt in; its server binds to `127.0.0.1` and it uses a normal user
 service. Installation leaves the root filesystem and Steam client unchanged.
 
+**The panel needs Chromium on the Frame.** Install it first from **Apps → Linux
+apps → Chromium**; Frame Control never installs it for you. Without it, **Install
+& open**, **Update** and **Show in SteamVR** say so before anything on the Frame
+is changed. Chromium XR in `~/chromium-xr` or a system Chromium works too.
+
 [Android phone screen](phone-screen.md) mirrors an Android 11+ phone over
 trusted Wi-Fi with optional touch control. Pairing uses Wireless debugging
 and grants broad access to the phone. Prepare the tools before travelling.
