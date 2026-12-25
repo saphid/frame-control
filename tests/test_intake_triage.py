@@ -284,8 +284,18 @@ class Adapters(Base):
         self.assertEqual(self.by_title('Battery')['id'], 'c-0152041253')
         self.assertEqual(self.by_title('Battery')['status'], 'published')
         triage = tri.Triage.__new__(tri.Triage)
-        triage.identities, triage.store = [], mock.Mock(family=lambda _id: [])
-        self.assertEqual(triage.guard({'id': 'c-0152041253'}, 'c-0152041253 call 0412 345 678'), ['phone number'])
+        triage.identities = ['Zephyr C']
+        copied = 'private words here about case c-0152041253 please'
+        triage.store = mock.Mock(family=lambda _id: [{'privacy': 'private', 'text': copied, 'title': ''}])
+        for text, problem in (('Case `c-0152041253`.', None),
+                              ('Case `c-0152041253`. call 0412 345 678', 'phone number'),
+                              ('c-01520412530412345678', 'phone number'),
+                              ('0412345678c-0152041253', 'phone number'),
+                              ('zephyr c-0152041253', 'known name or handle'),
+                              (copied, 'verbatim private text')):
+            with self.subTest(text=text):
+                found = triage.guard({'id': 'c-0152041253'}, text)
+                self.assertEqual(found, []) if problem is None else self.assertIn(problem, found)
 
     def test_discord_bot_reports_create_guarded_issues_without_authorizing_work(self):
         store = bot.Store(self.dir / 'bot')
