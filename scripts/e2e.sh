@@ -40,16 +40,17 @@ if [[ ${FAKEFRAME_BUILT:-0} != 1 ]]; then
 fi
 
 if [[ ${1:-} == --split ]]; then
-  # test_framey takes as long as every other module together. The rest is listed from
-  # the folder, so a new module can't be left out. Only the half with the catalog
-  # audit (test_framey_catalog) writes its result. The
-  # subshells matter: without them $! is sed, and a failed half would pass.
+  # The test_framey modules take as long as all the others together. Both halves are
+  # listed from the folder, so a new module can't be left out. Only the half with the
+  # catalog audit (test_framey_catalog) writes its result.
+  # The subshells matter: without them $! is sed, and a failed half would pass.
   rest=(tests/e2e/test_*.py(:t:r))
-  rest=(${rest:#test_framey})
+  framey_tests=(${(M)rest:#test_framey*})
+  rest=(${rest:#test_framey*})
   export FAKEFRAME_BUILT=1
-  (FRAMEY_AUDIT_OUTPUT= FAKEFRAME_PROJECT=fakeframe-e2e-framey "$root/scripts/e2e.sh" test_framey 2>&1 | sed 's/^/[framey] /') &
+  (FAKEFRAME_PROJECT=fakeframe-e2e-framey "$root/scripts/e2e.sh" $framey_tests 2>&1 | sed -u 's/^/[framey] /') &
   framey=$!
-  (FAKEFRAME_PROJECT=fakeframe-e2e-rest "$root/scripts/e2e.sh" $rest 2>&1 | sed 's/^/[rest] /') &
+  (FRAMEY_AUDIT_OUTPUT= FAKEFRAME_PROJECT=fakeframe-e2e-rest "$root/scripts/e2e.sh" $rest 2>&1 | sed -u 's/^/[rest] /') &
   others=$!
   wait $framey; framey_rc=$?
   wait $others; others_rc=$?
