@@ -39,6 +39,7 @@ class OpenRdp(unittest.TestCase):
         port.start()
         self.addCleanup(port.stop)
         self.spawned = []
+        self.real_spawn = frame_host._spawn
         spawn = mock.patch.object(frame_host, "_spawn", self.spawned.append)
         spawn.start()
         self.addCleanup(spawn.stop)
@@ -123,8 +124,8 @@ class OpenRdp(unittest.TestCase):
                 self.assertEqual(self.spawned, [expected])
                 self.assertIn("steamos", message)
 
-    def post_rdp(self):
-        body = json.dumps({"what": "rdp"}).encode()
+    def post_open(self, what="rdp"):
+        body = json.dumps({"what": what}).encode()
         handler = server.Handler.__new__(server.Handler)
         handler.path = "/api/open"
         handler.local_request = lambda: True
@@ -136,9 +137,67 @@ class OpenRdp(unittest.TestCase):
             handler.do_POST()
         return handler.send_json, diagnostic
 
+    def test_missing_launchers_name_the_program_and_offer_a_next_step(self):
+        # Use the real launch helpers. Windows can give no filename with WinError 2.
+        for system, what, tool in (
+                ("windows", "rdp", "mstsc.exe"), ("windows", "terminal", "cmd.exe"),
+                ("windows", "shot", "explorer.exe"), ("windows", "steamlink", "SteamLink.exe"),
+                ("mac", "sftp", "osascript"), ("mac", "shots", "open"),
+                ("linux", "videos", "xdg-open"), ("linux", "terminal", "xterm"),
+                ("linux", "rdp", "remmina"), ("linux", "steamlink", "steamlink")):
+            def find(name):
+                return "/usr/bin/" + name if name in ("ssh", "sftp", "bash", tool) else None
+
+            with self.subTest(system=system, what=what), platform(system), \
+                    mock.patch.object(frame_host, "_spawn", self.real_spawn), \
+                    mock.patch.object(frame_host, "which", side_effect=find), \
+                    mock.patch.object(frame_host, "check_rdp"), \
+                    mock.patch.dict(frame_host.os.environ, {"ProgramFiles": str(self.cache)}), \
+                    mock.patch.object(frame_host.os.path, "isfile", return_value=True), \
+                    mock.patch.object(server, "shot_local_path", return_value=self.cache / "saved.jpg"), \
+                    mock.patch.object(server, "SHOTS_DIR", self.cache), \
+                    mock.patch.object(server.frame_clips, "VIDEOS_DIR", self.cache), \
+                    mock.patch.object(frame_host.subprocess, "Popen", side_effect=FileNotFoundError()), \
+                    mock.patch.object(frame_host.subprocess, "run", side_effect=FileNotFoundError()):
+                (self.cache / "saved.jpg").touch()
+                reply, diagnostic = self.post_open(what)
+                body, status = reply.call_args.args
+                self.assertEqual(status, 400, body)
+                self.assertIn(tool, body["error"])
+                self.assertRegex(body["error"], "(?i)install|restore|repair|check")
+                diagnostic.assert_not_called()
+
+    def test_missing_terminal_command_and_local_files(self):
+        with platform("windows"), mock.patch.object(frame_host, "which", return_value=None), \
+                mock.patch.object(frame_host.subprocess, "Popen") as launch, \
+                mock.patch.object(server, "shot_local_path", return_value=self.cache / "missing.jpg"), \
+                mock.patch.object(frame_host, "check_rdp"), \
+                mock.patch.object(frame_host, "rdp_file", side_effect=FileNotFoundError()):
+            for what, status, hint in (("terminal", 400, "ssh"), ("sftp", 400, "sftp"),
+                                       ("shot", 404, "Save it again"), ("rdp", 400, "connection file")):
+                with self.subTest(what):
+                    reply, diagnostic = self.post_open(what)
+                    body, code = reply.call_args.args
+                    self.assertEqual(code, status, body)
+                    self.assertIn(hint, body["error"])
+                    diagnostic.assert_not_called()
+            launch.assert_not_called()
+
+    def test_missing_folder_or_browser_on_windows(self):
+        with platform("windows"), mock.patch.object(server, "SHOTS_DIR", self.cache), \
+                mock.patch.object(frame_host.os, "startfile", create=True, side_effect=FileNotFoundError()), \
+                mock.patch.object(frame_host.os.path, "isfile", return_value=False):
+            for what, hint in (("shots", "File Explorer"), ("steamlink", "browser")):
+                with self.subTest(what):
+                    reply, diagnostic = self.post_open(what)
+                    body, status = reply.call_args.args
+                    self.assertEqual(status, 400, body)
+                    self.assertIn(hint, body["error"])
+                    diagnostic.assert_not_called()
+
     def test_missing_linux_client_is_actionable_without_diagnostic_or_spawn(self):
         with platform("linux"), mock.patch.object(frame_host, "which", return_value=None):
-            reply, diagnostic = self.post_rdp()
+            reply, diagnostic = self.post_open()
         reply.assert_called_once_with({"error": "No RDP client found: install Remmina or FreeRDP"}, 400)
         diagnostic.assert_not_called()
         self.assertEqual(self.spawned, [])
@@ -148,7 +207,7 @@ class OpenRdp(unittest.TestCase):
             with self.subTest(error=type(error).__name__), platform("linux"), \
                     mock.patch.object(frame_host, "which", return_value="/usr/bin/remmina"), \
                     mock.patch.object(frame_host, "_spawn", side_effect=error) as spawn:
-                reply, diagnostic = self.post_rdp()
+                reply, diagnostic = self.post_open()
             self.assertEqual(reply.call_args.args[1], 500)
             self.assertIn("client launch failed", reply.call_args.args[0]["error"])
             diagnostic.assert_called_once()

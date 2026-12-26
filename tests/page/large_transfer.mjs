@@ -101,27 +101,144 @@ const { copyToDownloads, sendMedia } = new Function(
 
 const large = { name: "usb-file.bin", size: 27 * 1024 ** 3 };
 assert.deepEqual(await copyToDownloads(large, "/media/usb/usb-file.bin", "frame-a"), { message: "sent" });
-assert.deepEqual(calls.pop(), ["api", "/api/transfer", { action: "copy-local", path: "/media/usb/usb-file.bin", replace: false }, "frame-a"]);
+assert.deepEqual(calls.pop(), ["api", "/api/transfer", { action: "copy-local", path: "/media/usb/usb-file.bin", replace: false, selection: undefined }, "frame-a"]);
 assert.equal($("transferProgressRow").hidden, true, "transfer progress row hides after completion");
 assert.equal($("prog").style.display, "none", "transfer progress bar hides after completion");
 
 assert.deepEqual(await copyToDownloads({ name: "small.bin", size: 100 }, "", "frame-a"), { message: "uploaded" });
 assert.deepEqual(calls.pop(), ["upload", { name: "small.bin", size: 100 }, "push", "frame-a"]);
 
-const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast",
+const skippedLog = [];
+let prepared = { selections: ["selected", null] };
+const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast", "api", "log",
   src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick')) + "\nreturn sendFiles;"
-)($, { connDevice: "frame-a", frameApp: { pathForFile: file => file.path } }, copyToDownloads, () => {}, toast);
-const batch = [{ name: "note.txt", size: 8, path: "/drive/note.txt" }, { name: "other.txt", size: 8 }];
+)($, { connDevice: "frame-a", frameApp: { pathForFile: file => file.path } }, copyToDownloads, () => {}, toast,
+  async url => url === "/api/job/transfers" ? { jobs: [] } : prepared,
+  (message, kind) => skippedLog.push([message, kind]));
+const batch = [{ name: "note.txt", size: 8, lastModified: 1234, path: "/drive/note.txt" }, { name: "other.txt", size: 8 }];
 $("fileConflict").value = "replace";
 const firstSend = sendFiles(batch);
 assert.equal($("fileConflict").value, "keep");
 await Promise.all([firstSend, sendFiles(batch)]);
 assert.deepEqual(calls.splice(-4), [
-  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: true }, "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: true, selection: "selected" }, "frame-a"],
   ["upload", batch[1], "push-replace", "frame-a"],
-  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: false }, "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: false, selection: "selected" }, "frame-a"],
   ["upload", batch[1], "push", "frame-a"],
 ]);
+
+// An unsupported sidecar cannot discard its neighbours or shift their selections.
+const mixed = ["video.bin", "._video.bin", "readme.txt"].map(name =>
+  ({ name, path: `/drive/${name}`, size: 8, lastModified: 1234 }));
+prepared = { selections: ["video", { error: "Choose a regular file with a visible name" }, "readme"] };
+$("fileInput").value = "video.bin";
+$("fileConflict").value = "replace";
+await sendFiles(mixed);
+assert.deepEqual(calls.splice(0), [
+  ["api", "/api/transfer", { action: "copy-local", path: mixed[0].path, replace: true, selection: "video" }, "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: mixed[2].path, replace: true, selection: "readme" }, "frame-a"],
+]);
+assert.equal($("fileInput").value, "");
+assert.match(toasts.at(-1).msg, /\._video\.bin.*visible name/);
+assert.deepEqual(skippedLog, [[toasts.at(-1).msg, "e"]]);
+prepared = { selections: [null] };
+await sendFiles([mixed[0]]);
+assert.equal(calls.length, 0, "a missing selection must never become an unchecked copy");
+prepared = { selections: ["video", "readme"] };
+await sendFiles(mixed);
+assert.equal(calls.length, 0, "a short response cannot shift selections onto neighbouring files");
+$("fileInput").value = "video.bin";
+prepared = Promise.reject(new Error("Preparation failed"));
+await sendFiles(mixed);
+assert.equal($("fileInput").value, "");
+assert.equal(calls.length, 0);
+assert.equal(toasts.at(-1).msg, "Preparation failed");
+
+const dropCode = src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick'));
+const desktop = { connDevice: "sample-a", frameApp: { pathForFile: file => file.path } };
+// Prepare every chunk at drop time. Resolve requests backwards to check index mapping.
+for (const prefix of ["x".repeat(224), '照'.repeat(72) + '"\\']) {
+  const photos = Array.from({ length: 4096 }, (_, i) => {
+    const name = `${prefix}${String(i).padStart(4, "0")}.jpg`;
+    return { name, path: `/drive/${name}`, size: 5, lastModified: 1700000000000 + i };
+  });
+  photos[1984].path = ""; // browser upload placeholder
+  const pending = [], copied = [], sizes = [];
+  const prepare = async (url, body, dev) => {
+    if (url === "/api/job/transfers") return { jobs: [] };
+    sizes.push(Buffer.byteLength(JSON.stringify(body)));
+    return new Promise(resolve => pending.push(() => resolve({ selections: body.files.map(file =>
+      file && `selected:${file.path}`) })));
+  };
+  const drop = new Function("$", "window", "api", "copyToDownloads", "refresh", "toast", "log",
+    dropCode + "\nreturn sendFiles;"
+  )($, desktop, prepare, (file, path, dev, replace, selection) => copied.push([path, dev, replace, selection]),
+    () => {}, toast, () => {});
+  $("fileConflict").value = "replace";
+  const done = drop(photos);
+  assert.ok(sizes.length > 1 && sizes.every(size => size <= 1024 ** 2), `prepare request bytes: ${sizes}`);
+  assert.equal(copied.length, 0);
+  pending.reverse().forEach(resolve => resolve());
+  await done;
+  assert.equal(copied.length, photos.length);
+  photos.forEach(({ path }, i) => assert.deepEqual(copied[i],
+    [path, desktop.connDevice, true, path ? `selected:${path}` : null]));
+}
+
+const inspected = [], choices = [], sent = [];
+const titleApi = async (url, body, dev) => {
+  if (url === "/api/job/transfers") return { jobs: [] };
+  if (body?.action === "prepare") return { selections: body.files.map(file => `selected:${file.path}`) };
+  if (body?.action === "inspect") {
+    inspected.push([body.path, body.selection, dev]);
+    return { token: "game", plan: { source: body.path } };
+  }
+  return { titles: [] };
+};
+const titleDrop = new Function("$", "window", "api", "confirmTitle", "copyToDownloads", "refresh", "log", "toast",
+  dropCode + src.slice(src.indexOf("let sideloadQueue ="), src.indexOf("function confirmTitle(")) + "\nreturn sendFiles;"
+)($, desktop, titleApi, async (plan, canPush) => { choices.push([plan.source, canPush]); return canPush ? "push" : null; },
+  (file, path, dev, replace, selection) => sent.push([path, selection]), () => {}, () => {}, toast);
+const game = { name: ".NET Demo.zip", path: "/drive/.NET Demo.zip", size: 1024, lastModified: 1234 };
+await titleDrop([game]);
+await titleDrop([game, mixed[2]]);
+assert.deepEqual(inspected, Array(2).fill([game.path, `selected:${game.path}`, desktop.connDevice]));
+assert.deepEqual(choices, Array(2).fill([game.path, false]), "hidden game ZIPs are only eligible for title inspection");
+assert.deepEqual(sent, [[mixed[2].path, `selected:${mixed[2].path}`]]);
+await titleDrop([{ ...game, name: "Demo.zip", path: "/drive/Demo.zip" }]);
+assert.deepEqual(sent.at(-1), ["/drive/Demo.zip", "selected:/drive/Demo.zip"], "copy instead keeps the selection");
+
+// Start a new renderer while a copy is waiting. It must follow the existing job,
+// and capture both dropped files before waiting for that job to finish.
+const fresh = makeElements(), events = [];
+let finish;
+const waiting = new Promise(resolve => { finish = resolve; });
+const recoverApi = async (url, body) => {
+  events.push([url, body]);
+  if (url === "/api/job/transfers") return {jobs:[{job:"existing", label:"Copy old.bin", cancellable:true}]};
+  if (body.action === "prepare") return {selections:["first", "second"]};
+  if (url === "/api/job/cancel") finish();
+};
+const recoverJob = async (label, key, start, progress, error, started) => {
+  started(await start());
+  progress({stage:"The headset is out of reach."});
+  await waiting;
+};
+const recoveredSend = new Function("$", "window", "api", "runJob", "copyToDownloads", "refresh", "toast",
+  grab("runTransferJob") + "\n" + src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick')) + "\nreturn sendFiles;"
+)(fresh, {connDevice:"sample-a", frameApp:{pathForFile:f => f.path}}, recoverApi, recoverJob,
+  (...args) => events.push(["copy", args[4]]), () => {}, toast);
+const queued = recoveredSend([batch[0], {name:"new.bin", size:8, lastModified:5678, path:"/drive/new.bin"}]);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(fresh("transferProgressRow").hidden, false, "reload must recover a waiting copy");
+assert.match(fresh("transferProgressText").textContent, /out of reach/);
+assert.deepEqual(events[1][1].files, [
+  {path:batch[0].path, size:8, modified:1234}, {path:"/drive/new.bin", size:8, modified:5678},
+]);
+assert.equal(events.length, 2, "nothing starts while the old copy waits");
+await fresh("transferCancel").onclick();
+await queued;
+assert.deepEqual(events.slice(2), [["/api/job/cancel", {job:"existing"}], ["copy", "first"], ["copy", "second"]]);
 
 // Desktop media direct-path copy bypasses /api/upload and returns media id
 const vrFilm = { name: "film_SBS.mp4", size: 20 * 1024 ** 3 };

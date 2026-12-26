@@ -1388,10 +1388,15 @@ def open_thing(body):
         if what == "shot":
             saved = shot_local_path(body.get("id"))
             if not saved.exists():
-                raise Failure("That screenshot isn't saved on this computer yet", 404)
+                raise Failure("That screenshot isn't on this computer. Save it again, then try Open.", 404)
             frame_host.reveal_path(saved)
             return {"message": f"Showed {saved.name} in {frame_host.FILE_MANAGER}"}
-    except (frame_host.Unreachable, frame_host.MissingRdpClient) as e:
+    except FileNotFoundError:
+        if what not in ("shots", "videos", "shot"):
+            raise
+        folder = frame_clips.VIDEOS_DIR if what == "videos" else SHOTS_DIR
+        raise Failure(f"Can't find the capture folder. Check that {folder} is available, then try again.", 404) from None
+    except (frame_host.Unreachable, frame_host.MissingTool) as e:
         raise Failure(str(e), 400)  # a prerequisite to fix, not an unexpected failure
     except frame_host.HostError as e:
         raise Failure(str(e), 500)
@@ -1880,6 +1885,8 @@ def titles(body):
         path = str(body.get("path") or "")
         if "\x00" in path or not os.path.isabs(path) or not os.path.exists(path):
             raise Failure("inspect needs the absolute path of a .zip, folder or program", 400)
+        if "selection" in body:
+            _validate_local_file(body, allow_title=True)
         return stage_title(path, name=body.get("name") or None)
     if action in ("install", "discard"):
         token = str(body.get("token") or "")
@@ -3398,6 +3405,8 @@ class Handler(BaseHTTPRequestHandler):
                     if path == "/api/input":
                         result = pad_status(result)
                 self.send_json(result)
+            elif path == "/api/job/transfers":
+                self.send_json(server_ssh.active_transfers())
             elif path == "/api/job":
                 self.send_json(job_status(url.query))
             elif path == "/api/queue":
