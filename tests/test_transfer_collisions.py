@@ -85,28 +85,31 @@ class TransferCollisions(unittest.TestCase):
         self.check_sends()
 
     @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
-    def test_desktop_rsync_reads_the_open_file_if_the_name_is_replaced_at_launch(self):
+    def test_desktop_rsync_pins_the_open_file_but_does_not_publish_after_replacement(self):
         if not server._rsync_supports_progress2(shutil.which('rsync')):
             self.skipTest('rsync lacks progress2')
         source, replacement = self.sources
-        chosen = source.read_bytes()
+        chosen = source.stat()
         launch = server.subprocess.Popen
 
         def swap(argv, **kwargs):
             if argv[0] == 'rsync':
                 replacement.replace(source)
+                self.assertTrue(os.path.samestat(Path(argv[-2]).stat(), chosen))
             return launch(argv, **kwargs)
 
         with patch.object(server.subprocess, 'Popen', side_effect=swap):
             job = server.transfer_local({'action': 'copy-local', 'path': str(source), 'replace': True})['job']
             done = _wait_job(job)
-        self.assertIsNone(done['error'], done)
-        self.assertNotEqual(source.read_bytes(), chosen)
-        self.assertEqual(self.original.read_bytes(), chosen)
+        self.assertIn('changed', done['error'])
+        self.assertFalse(os.path.samestat(source.stat(), chosen))
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(list(self.downloads.iterdir()), [self.original])
 
-    def check_in_place_edit(self, rsync, restore_time=False):
+    def check_in_place_edit(self, rsync, restore_time=False, move=False):
         source = self.sources[0]
-        source.write_bytes(b'original')
+        size = 2 * server._PUSH_STREAM_CHUNK
+        source.write_bytes(b'A' * size)
         self.original.write_bytes(b'previous')
         launch, ssh = server.subprocess.Popen, server.ssh
         probes, transfers = [], []
@@ -120,18 +123,35 @@ class TransferCollisions(unittest.TestCase):
                 return 'yes' if rsync else ''
             return ssh(cmd, **kwargs)
 
+        def rewrite():
+            before = source.stat()
+            if restore_time:
+                time.sleep(0.02)  # let the filesystem clock advance before the write
+            source.write_bytes(b'B' * size)
+            if restore_time:
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            else:
+                os.utime(source, (100, 100))
+            if move:
+                source.rename(source.with_name('moved.bin'))
+
         def edit(argv, **kwargs):
-            if argv[0] == 'rsync' or 'cat > "$part"' in argv[-1]:
+            if argv[0] == 'rsync':
                 transfers.append(argv[0])
-                before = source.stat()
-                if restore_time:
-                    time.sleep(0.02)  # let the filesystem clock advance before the write
-                source.write_bytes(b'modified')
-                if restore_time:
-                    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
-                else:
-                    os.utime(source, (100, 100))
-            return launch(argv, **kwargs)
+                rewrite()  # after pinning the descriptor, before rsync reads it
+            proc = launch(argv, **kwargs)
+            if 'cat > "$part"' in argv[-1]:
+                transfers.append(argv[0])
+                write = proc.stdin.write
+
+                def first_chunk(data):
+                    sent = write(data)
+                    proc.stdin.write = write
+                    rewrite()  # the next chunk comes from the changed file
+                    return sent
+
+                proc.stdin.write = first_chunk
+            return proc
 
         with patch.object(server.shutil, 'which', return_value='rsync'), \
                 patch.object(server, '_rsync_supports_progress2', return_value=True), \
@@ -156,6 +176,15 @@ class TransferCollisions(unittest.TestCase):
         if not server._rsync_supports_progress2(shutil.which('rsync')):
             self.skipTest('rsync lacks progress2')
         self.check_in_place_edit(True)
+
+    def test_resumed_stream_discards_edit_with_restored_time_and_move(self):
+        self.check_in_place_edit(False, restore_time=True, move=True)
+
+    @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
+    def test_resumed_rsync_discards_edit_with_restored_time_and_move(self):
+        if not server._rsync_supports_progress2(shutil.which('rsync')):
+            self.skipTest('rsync lacks progress2')
+        self.check_in_place_edit(True, restore_time=True, move=True)
 
     def test_edit_during_reconnect_before_save_discards_the_part(self):
         source = self.sources[0]

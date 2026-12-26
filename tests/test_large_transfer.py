@@ -154,24 +154,40 @@ class FakeRsyncProc:
             self._gate.set()
 
 
+_WINDOWS_CONNECT_ERRORS = (
+    "ssh: connect to host 192.0.2.1 port 22: Unknown error",
+    "banner exchange: Connection to UNKNOWN port -1: Connection refused",
+)
+
+
 class LargeTransfer(unittest.TestCase):
     def test_copy_waits_through_connect_timeouts_then_sends_once(self):
+        self.check_copy_recovery("ssh: connect to host 192.0.2.1 port 22: Connection timed out",
+                                 [0, 5, 15, 40, 70, 100, 101])
+
+    def test_windows_connection_errors_wait_quietly_and_resume_on_reconnect(self):
+        for reason in _WINDOWS_CONNECT_ERRORS:
+            with self.subTest(reason):
+                self.check_copy_recovery(reason, [0, 1])
+
+    def check_copy_recovery(self, reason, expected_attempts):
         waits, attempts = [], []
         link = mock.Mock(gen=3)
+        link.routed_device = {"addresses": [{"host": "192.0.2.1"}]}
         link.snapshot.return_value = {"phase": "failed"}
 
         def wait(seconds):
             waits.append(seconds)
             if len(waits) == 16:
                 link.snapshot.return_value = {"phase": "failed", "retry_at": 123, "error": {"stage": "find"}}
-            if len(waits) in (40, 101):
+            if len(waits) in (40, expected_attempts[-1]):
                 link.snapshot.return_value = {"phase": "connected", "status_id": str(len(waits))}
 
         def launch(argv, **kw):
             attempts.append(len(waits))
-            if len(attempts) <= 6:
+            if len(attempts) < len(expected_attempts):
                 return FakeStreamProc(argv, returncode=255, fail_on_write=True, stderr=kw["stderr"],
-                                      stderr_text="ssh: connect to host 192.0.2.1 port 22: Connection timed out\n")
+                                      stderr_text=reason + "\r\n")
             return FakeStreamProc(argv)
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
@@ -187,7 +203,7 @@ class LargeTransfer(unittest.TestCase):
             result = _wait_job(job)
         self.assertIsNone(result["error"])
         self.assertEqual(result["message"], "Sent to ~/Downloads/sample.bin")
-        self.assertEqual(attempts, [0, 5, 15, 40, 70, 100, 101])
+        self.assertEqual(attempts, expected_attempts)
         publish.assert_called_once()
         diagnostic.assert_not_called()
 
@@ -367,16 +383,25 @@ class LargeTransfer(unittest.TestCase):
                 push.assert_called_once()
 
     def test_copy_reports_real_errors_and_never_replays_publication(self):
-        publication = {"ssh: connect to host 192.0.2.1 port 22: Connection timed out": "isn't answering",
-                       "ssh: Could not resolve hostname sample-a.local: No such host is known.": "Can't find"}
-        for reason in ("No space left on device", "Permission denied", *publication):
+        cases = [
+            ("remote", "No space left on device", "No space left on device"),
+            ("remote", "Permission denied", "Permission denied"),
+            ("auth", "user@sample-a: Permission denied (publickey).", "didn't accept"),
+            ("auth", "Host key verification failed.", "identity has changed"),
+            ("saving", "ssh: connect to host 192.0.2.1 port 22: Connection timed out", "isn't answering"),
+            ("saving", "ssh: Could not resolve hostname sample-a.local: No such host is known.", "Can't find"),
+        ]
+        for reason in _WINDOWS_CONNECT_ERRORS:
+            cases.extend([("remote", reason, reason), ("saving", reason, reason)])
+        for stage, reason, expected in cases:
             def fail(path, *, report, cancel):
-                if reason in publication:
+                if stage == "saving":
                     cancel.begin_publication()
-                    raise server.frame_host.link_failure(server.Failure(reason))
-                raise server.Failure(reason)
+                if stage == "remote":
+                    raise server.Failure(reason)
+                raise server.frame_host.link_failure(server.Failure(reason))
 
-            with self.subTest(reason), tempfile.TemporaryDirectory() as tmp, \
+            with self.subTest(stage=stage, reason=reason), tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
                     mock.patch.object(server, "LINK", None), \
                     mock.patch.object(server, "push_file", side_effect=fail) as push, \
@@ -385,7 +410,7 @@ class LargeTransfer(unittest.TestCase):
                 source.write_bytes(b"payload")
                 job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
                 result = _wait_job(job)
-                self.assertIn(publication.get(reason, reason), result["error"])
+                self.assertIn(expected, result["error"])
                 push.assert_called_once()
                 diagnostic.assert_called_once()
 

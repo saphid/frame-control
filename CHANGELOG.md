@@ -4,10 +4,10 @@
 
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. You can
-  cancel after reloading the app. If a file changes while waiting or copying,
-  the app asks you to choose it again and keeps the previous copy. **Open**
-  tells you which program or file is missing and what to do next. Tested with
-  simulated connections and missing programs.
+  cancel after reloading the app. If a file changes or moves while waiting or
+  copying, the app keeps the previous copy and asks you to choose the file
+  again. **Open** tells you which program or file is missing and what to do
+  next. Tested with simulated connections and missing programs.
 
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app

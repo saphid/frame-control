@@ -1403,17 +1403,14 @@ class _CopySource:
     original: os.stat_result
 
     def check(self):
-        current = os.fstat(self.fd)
-        if _selection(current) == _selection(self.original):
-            return
-        # A rename can change ctime without touching the open file. If the
-        # name still points to it, ctime can reveal a write that restored mtime.
-        if current.st_size == self.original.st_size and current.st_mtime_ns == self.original.st_mtime_ns:
-            try:
-                if not os.path.samestat(self.path.stat(), current):
-                    return
-            except FileNotFoundError:
+        # A move can change ctime, but it can also hide a write that restored
+        # mtime. Require both the open file and the chosen name to still match.
+        try:
+            selected = _selection(self.original)
+            if _selection(os.fstat(self.fd)) == selected and _selection(self.path.stat()) == selected:
                 return
+        except OSError:
+            pass
         raise Failure("The file changed while copying. Choose it again.", 409)
 
 
@@ -1518,6 +1515,14 @@ def _prepare_download(file):
     return _selection(info)
 
 
+# Only failures before a remote command could start. Friendly messages also
+# cover authentication failures and dropped sessions, which must not replay.
+_COPY_CONNECT_FAILURE = re.compile(
+    r"^(?:ssh: connect to host \S+ port [0-9]+: (?:Operation timed out|Connection timed out|Host is down|"
+    r"No route to host|Network is unreachable|Connection refused|Unknown error)|"
+    r"banner exchange: Connection to UNKNOWN port -1: Connection refused)\r?$", re.M)
+
+
 def _configured_copy_route(link):
     # Link pins the route throughout a job. Its retry timer disappears during
     # probes and can also be set for the implicit alias on a fresh install.
@@ -1599,8 +1604,7 @@ def transfer_local(body):
                 if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
                     if not _configured_copy_route(link):
                         raise Failure("Run Set Up Connection to add a headset, then choose the file again.", 400) from None
-                elif not (re.search(r"^ssh: connect to host .+ port [0-9]+: ", str(error), re.M)
-                          and unreachable(str(error))):
+                elif not _COPY_CONNECT_FAILURE.search(str(error)):
                     raise
                 report("The headset is out of reach. Copying will resume when it reconnects.")
                 _wait_for_copy_retry(link, generation, error, attempt, cancel)
