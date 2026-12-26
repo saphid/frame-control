@@ -771,15 +771,43 @@
     const sourceState = { vr: null, installable: false, source: "", category: "", phone: false, apps: [], sources: [], request: 0, detail: null, detailRequest: 0, jobs: new Map(), retry: null };
     let storeSearchTimer = null;
 
+    function tokenFields() {
+      const fields = new Map();
+      if ($("sourcesDialog")?.open) {
+        for (const form of $("sourcesList").querySelectorAll("[data-token]")) {
+          const source = sourceState.sources.find(s => s.id === form.dataset.token);
+          if (!source?.token) continue;
+          const key = JSON.stringify([source.id, source.kind, source.url, source.account, source.token.from]);
+          fields.set(key, form.elements.token);
+        }
+      }
+      return fields;
+    }
+
+    function resetSourceTokens() {
+      $("sourcesList")?.querySelectorAll("[data-token]").forEach(form => form.reset());
+    }
+
     async function loadSources() {
       try {
-        const { sources } = await api("/api/sources"); sourceState.sources = sources;
+        const { sources } = await api("/api/sources");
+        const previous = tokenFields(), focused = doc?.activeElement;
+        sourceState.sources = sources;
         if ($("sourceFilter")) {
           $("sourceFilter").innerHTML = `<option value="">All sources</option>` + sources.filter(s => s.enabled && !s.page_only).map(s => `<option value="${esc(s.id)}">${esc(storeName(s.name))}</option>`).join("");
           $("sourceFilter").value = sourceState.source;
         }
         if ($("sourcesList")) {
           $("sourcesList").innerHTML = sources.map(s => `<div class="source-setting">${sourceMark(s.name, esc)}<div class="grow"><strong>${esc(storeName(s.name))}</strong><p>${esc(sourceDescription(s))}</p><small>${esc(({ official: "Official store", community: "Community", user: "Added by you" })[s.trust] || "Community")}${s.login ? " · Uses a login" : ""}</small>${sourceToken(s, esc)}${s.builtin === false ? `<button class="small" data-remove="${esc(s.id)}" aria-label="Remove ${esc(s.name)}">Remove</button>` : ""}</div>${s.page_only ? `<a class="source-web" href="${esc(sourcePage(s.url))}" target="_blank" rel="noopener" title="Its apps can't be searched from here">Website ↗</a>` : `<input class="source-toggle" role="switch" type="checkbox" aria-label="Enable ${esc(storeName(s.name))}" data-enable="${esc(s.id)}" ${s.enabled ? "checked" : ""}>`}</div>`).join("") || `<p class="store-notice">Your sources will appear here when they are available.</p>`;
+          for (const [key, input] of tokenFields()) {
+            const old = previous.get(key);
+            if (!old) continue;
+            input.value = old.value;
+            if (old === focused) {
+              input.focus({ preventScroll: true });
+              input.setSelectionRange(old.selectionStart, old.selectionEnd, old.selectionDirection);
+            }
+          }
         }
       } catch (e) { if ($("sourceError")) $("sourceError").textContent = e.message; }
     }
@@ -1601,6 +1629,8 @@
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       $("installedDetail")?.close();
       $("existingImportDlg")?.close();
+      resetSourceTokens();
+      $("addSource")?.reset?.();
       renderImportedShortcuts();
     }
 
@@ -1787,11 +1817,13 @@
         };
       }
       if ($("sourcesOpen")) $("sourcesOpen").onclick = () => { loadSources(); $("sourcesDialog")?.showModal(); };
+      $("sourcesDialog")?.addEventListener("close", resetSourceTokens);
       if ($("sourcesList")) {
         $("sourcesList").onchange = e => { if (e.target.matches("[data-enable]")) changeSource({ action: "enable", source: e.target.dataset.enable, enabled: e.target.checked }); };
         $("sourcesList").onclick = e => {
           const b = e.target.closest("[data-remove]"); if (b) changeSource({ action: "remove", source: b.dataset.remove });
-          const c = e.target.closest("[data-clear-token]"); if (c) changeSource({ action: "clear-token", source: c.dataset.clearToken });
+          const c = e.target.closest("[data-clear-token]");
+          if (c) { c.form.reset(); changeSource({ action: "clear-token", source: c.dataset.clearToken }); }
         };
         $("sourcesList").onsubmit = e => {
           const f = e.target.closest("[data-token]"); if (!f) return;
