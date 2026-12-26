@@ -45,6 +45,33 @@ function connectionFixture(extraHooks = {}) {
   return Object.assign(f, { ui, storeUI, inputPad, desk, disp });
 }
 
+test('switching headsets clears the media source and comparison before the next refresh', async t => {
+  const f = connectionFixture({resetMedia: () => f.context.resetMedia()});
+  t.after(() => f.ui.destroy());
+  const picker = f.el('mediaFile');
+  picker.replaceChildren = function() { this.children = []; this.value = ''; };
+  picker.add = function(option) { this.children.push(option); this.value = option.value; };
+  f.context.Option = function(text, value) { Object.assign(this, {text, value}); };
+  f.run(pick(html, 'let mediaRefreshSeq =', 'let apkLookup ='));
+  const movie = storage => ({
+    files: [{id:'movie', name:'movie.mp4', storage}],
+    player: {file:'movie.mp4', state:'ended', diagnostics:{sample:'same', storage}},
+  });
+  f.context.api = async () => movie('network');
+  await f.context.refreshMedia();
+  f.el('mediaPin').onclick();
+  assert.match(picker.children[0].text, /Network mount/);
+  f.ui.onConnection({phase:'connecting',device:{id:'b',name:'B'},devices_rev:1,now:0});
+  assert.equal(picker.value, '');
+  assert.deepEqual(picker.children.map(o => o.text), ['Refresh to load your media']);
+  assert.doesNotMatch(f.el('mediaState').textContent, /movie/);
+  assert.equal(f.el('mediaDiagnostics').hidden, true);
+  f.context.api = async () => movie('local');
+  await f.context.refreshMedia();
+  assert.equal(picker.children[0].text, 'movie.mp4 · Local');
+  assert.equal(f.el('mediaPin').textContent, 'Keep for comparison');
+});
+
 test('helper starts and status reads name the headset shown when requested',async()=>{
   const f=connectionFixture(),c=f.context,requests=[];
   c.fetch=async(path,opts)=>{requests.push({path,opts});return {ok:true,json:async()=>({state:'ready'})};};
