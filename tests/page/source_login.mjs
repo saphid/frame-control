@@ -2,6 +2,7 @@
 // the real module ui/store-ui.js. A login typed into the address must leave the
 // address field (into the login fields) before anything is sent, and stay out of it.
 import { createRequire } from "module";
+import assert from "node:assert/strict";
 const require = createRequire(import.meta.url);
 const StoreUI = require("../../ui/store-ui.js");
 const fail = msg => { console.log("FAIL " + msg); process.exit(1); };
@@ -61,6 +62,113 @@ for (const url of ["https://repo.example/repo", "not a url", "https://repo.examp
 const html = sourceToken({ id: "github", name: "GitHub releases", token: { set: true, from: "saved", rejected: true } });
 if (!html.includes("rejected") || !html.includes('data-clear-token="github"')) fail("token row: " + html);
 if (sourceToken({ id: "fdroid", name: "F-Droid" }) !== "") fail("token field on a source without one");
+
+{
+  const doc = { activeElement: null, querySelectorAll: () => [] };
+  let forms = [], markup, close;
+  const list = {
+    set innerHTML(html) {
+      markup = html;
+      doc.activeElement = null;
+      forms = Array.from(html.matchAll(/<form class="source-token" data-token="([^"]+)"/g), ([, id]) => ({
+        dataset: { token: id },
+        elements: { token: {
+          value: "", focus() { doc.activeElement = this; },
+          setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+        } },
+        reset() { this.elements.token.value = ""; },
+        closest() { return this; },
+      }));
+    },
+    querySelectorAll: selector => selector === "[data-token]" ? forms : [],
+  };
+  const dialog = { open: true, addEventListener(event, fn) { if (event === "close") close = fn; } };
+  const repo = { value: "https://repo.example/", reset() { this.value = ""; } };
+  const github = { id: "github", name: "GitHub releases", kind: "github", url: "https://github.com", token: { set: true, from: "saved" } };
+  const other = { ...github, id: "other", name: "Other", url: "https://other.example" };
+  let sources = [github, other], answer;
+  const posts = [];
+  const ui = StoreUI.mount({
+    document: doc, $: id => ({ sourcesList: list, sourcesDialog: dialog, addSource: repo })[id],
+    api: async (path, body) => {
+      if (body) { posts.push(body); return { message: "Updated" }; }
+      if (path.startsWith("/api/search?")) return { apps: [], sources: [] };
+      return answer || { sources };
+    },
+  });
+  const field = id => forms.find(form => form.dataset.token === id).elements.token;
+  await ui.loadSources();
+  let finish;
+  answer = new Promise(resolve => { finish = resolve; });
+  const reload = ui.loadSources();
+  field("github").value = "placeholder-draft";
+  field("github").focus();
+  field("github").setSelectionRange(2, 6);
+  sources = [other, { ...github, token: { ...github.token, rejected: true } }];
+  finish({ sources });
+  await reload;
+  answer = null;
+  assert.equal(field("github").value, "placeholder-draft");
+  assert.equal(field("other").value, "");
+  assert.equal(doc.activeElement, field("github"));
+  assert.deepEqual([doc.activeElement.selectionStart, doc.activeElement.selectionEnd], [2, 6]);
+  assert.match(markup, /rejected/);
+  assert.doesNotMatch(markup, /placeholder-draft/);
+  await ui.searchSources();
+  assert.equal(field("github").value, "placeholder-draft");
+  assert.equal(repo.value, "https://repo.example/");
+  assert.deepEqual(posts, []);
+  assert.doesNotMatch(JSON.stringify(ui.sourceState), /placeholder-draft/);
+  for (const source of [{ ...github, account: "second" }, { ...github, account: "second", url: "https://changed.example" }]) {
+    sources = [source];
+    await ui.loadSources();
+    assert.equal(field("github").value, "");
+    field("github").value = "placeholder-draft";
+  }
+  sources = [];
+  await ui.loadSources();
+  sources = [github];
+  await ui.loadSources();
+  assert.equal(field("github").value, "");
+  const edits = [];
+  for (const action of ["clear", "save"]) {
+    answer = new Promise(resolve => { finish = resolve; });
+    field("github").value = `${action}-placeholder`;
+    if (action === "clear") {
+      list.onclick({ target: { closest: selector => selector === "[data-clear-token]" && { form: forms[0], dataset: { clearToken: "github" } } } });
+    } else {
+      list.onsubmit({ target: forms[0], preventDefault() {} });
+    }
+    assert.equal(field("github").value, "");
+    await new Promise(resolve => setImmediate(resolve));
+    field("github").value = `after-${action}`;
+    field("github").focus();
+    field("github").setSelectionRange(3, 3);
+    sources = action === "clear" ? [{ ...github, token: { set: false, from: null } }] : [github];
+    finish({ sources });
+    await new Promise(resolve => setImmediate(resolve));
+    answer = null;
+    assert.equal(ui.sourceState.sources[0].token.set, action === "save");
+    edits.push([field("github").value, doc.activeElement === field("github"), field("github").selectionStart]);
+  }
+  assert.deepEqual(posts, [
+    { action: "clear-token", source: "github" },
+    { action: "set-token", source: "github", token: "save-placeholder" },
+  ]);
+  assert.deepEqual(edits, [["after-clear", true, 3], ["after-save", true, 3]]);
+  sources = [{ ...github, token: { set: true, from: "env" } }];
+  await ui.loadSources();
+  assert.equal(field("github").value, "");
+  field("github").value = "another-placeholder";
+  ui.clearOnSwitch();
+  assert.equal(field("github").value, "");
+  assert.equal(repo.value, "");
+  field("github").value = "close-placeholder";
+  dialog.open = false;
+  close();
+  assert.equal(field("github").value, "");
+}
+
 const slow = "https://a:" + "%FF".repeat(4000) + "@repo.example/r", t0 = Date.now();
 f = form(slow); moveLogin(f);
 if (Date.now() - t0 > 200 || f.elements.password.value !== "%FF".repeat(4000)) fail("decoding malformed escapes is slow or wrong");
