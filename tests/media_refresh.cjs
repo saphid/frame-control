@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const html = fs.readFileSync(process.argv[2], 'utf8');
 
-function page() {
+function page(confirm = () => assert.fail('Unexpected confirmation')) {
   const elements = new Map(), requests = [], notifications = [], logs = [];
   const get = id => {
     if (!elements.has(id)) {
@@ -19,7 +19,7 @@ function page() {
     return elements.get(id);
   };
   const context = {
-    $:get, UI_KEY:'fixture-key', window:{connDevice:'frame-a'},
+    $:get, UI_KEY:'fixture-key', window:{connDevice:'frame-a', connName:'Living room'}, confirm,
     Option:function(text, value) { this.text = text; this.value = value; },
     fetch:(path, options) => new Promise((resolve, reject) => requests.push({path, options, resolve, reject})),
     upload:async () => ({message:'Media sent.', id:'abc/film.mp4'}),
@@ -32,7 +32,7 @@ function page() {
   vm.createContext(context);
   vm.runInContext(api + '\n' + act + '\n' + media, context);
   return {
-    get, requests, notifications, logs,
+    get, requests, notifications, logs, window:context.window,
     refresh:selectId => context.refreshMedia(selectId),
     answer:(index, data, ok=true) => requests[index].resolve({ok, status:ok ? 200 : 500, json:async()=>data}),
     switchHeadset() { context.window.connDevice = 'frame-b'; vm.runInContext('devGen++', context); },
@@ -71,6 +71,44 @@ const cases = {
     assert.equal(p.get('mediaState').textContent, 'Current display');
     assert.deepEqual(Array.from(p.get('mediaFile').children,o=>o.text), ['Refresh to load your media']);
     assert.deepEqual(p.notifications, [{message:'Refresh media failed: Current list failed', error:true}]);
+  },
+  async player_install() {
+    assert.match(html.match(/<section [^>]*id="media"[\s\S]*?<\/section>/)[0], /id="mediaInstallDeoVR"/);
+    const questions = [];
+    const p = page(question => { questions.push(question); return questions.length > 1; });
+    const button = p.get('mediaInstallDeoVR');
+    await button.onclick();
+    assert.match(questions[0], /DeoVR Classic.*Living room/);
+    assert.equal(p.requests.length, 0);
+    const done = button.onclick();
+    assert.equal(button.disabled, true);
+    assert.equal(p.requests.length, 1);
+    const {path, options} = p.requests[0];
+    assert.equal(path, '/api/steam');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers['X-Frame-Device'], 'frame-a');
+    assert.equal(options.headers['X-Frame-UI'], 'fixture-key');
+    assert.deepEqual(JSON.parse(options.body), {action:'install', appid:837380});
+    const message = 'Accept the free license in the headset';
+    p.answer(0, {state:'headset', message}); await done;
+    assert.deepEqual(p.notifications, [{message, error:false}]);
+    assert.equal(button.disabled, false);
+    assert.equal(p.requests.length, 1);
+    assert.equal(p.get('mediaState').textContent, 'Current display');
+  },
+  async player_target() {
+    const p = page();
+    p.get('devSel').value = 'frame-b';
+    await p.get('mediaInstallDeoVR').onclick();
+    p.get('devSel').value = '';
+    for (const device of [null, 'none']) {
+      p.window.connDevice = device;
+      await p.get('mediaInstallDeoVR').onclick();
+    }
+    assert.equal(p.requests.length, 0);
+    const switched = page(() => { switched.switchHeadset(); return true; });
+    await switched.get('mediaInstallDeoVR').onclick();
+    assert.equal(switched.requests.length, 0);
   },
   async stop_refresh() {
     const p=page(), old=p.refresh(), stop=p.get('mediaStop').onclick();
