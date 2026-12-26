@@ -19,7 +19,7 @@ import frame_android  # noqa: E402
 import frame_existing  # noqa: E402
 import frame_existing_delete  # noqa: E402
 import server  # noqa: E402
-from test_frame_existing import build_shortcuts_vdf, make_synthetic_headset, snapshot_tree  # noqa: E402
+from test_frame_existing import build_shortcuts_vdf, make_synthetic_headset, make_test_apk, snapshot_tree  # noqa: E402
 
 ACCOUNT = "111111"
 GAME, PLAYER = 3200000201, 3200000101
@@ -247,6 +247,147 @@ class DeleteImportedAppTests(unittest.TestCase):
     def test_mounted_root_is_not_a_game(self):
         self.mount_at(self.game)
         self.assert_refused('Moon Lander', 'mount')
+
+    def check_blocked(self, item_id, reason):
+        plan = self.act('delete-preview', id=item_id)
+        self.assertFalse(plan['can_delete'], plan.get('files'))
+        self.assertRegex(plan['reason'], reason)
+        self.assertNotIn('token', plan)
+        self.assertFalse(self.shortcuts_removed)
+
+    def test_guard_unicode_mount(self):
+        folder = self.game.rename(self.home / 'Games/Moon\u00a0Lander')
+        self.rows[0] = self.shortcut(GAME, 'Moon Lander', folder / 'moon.sh')
+        self.mount_at(folder)
+        self.check_blocked(self.add('Moon Lander'), 'mount')
+
+    def test_guard_other_android_package(self):
+        prefix = '.local/share/Steam/steamapps/compatdata/2800002222/internal/data'
+        apk = self.write(f'{prefix}/app/org.other.reader-1/base.apk', '')
+        apk.write_bytes(make_test_apk('org.other.reader'))
+        work = self.write(f'{prefix}/data/org.other.reader/files/work', 'personal')
+        item_id = self.add('Quest Media Player')
+        plan = self.act('delete-preview', id=item_id)
+        self.assertEqual(plan['data'], [])
+        self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertTrue(apk.exists())
+        self.assertEqual(work.read_text(), 'personal')
+
+    def test_guard_unreadable_android_package(self):
+        apk = self.write('.local/share/Steam/steamapps/compatdata/2800002222/internal/data/app/Unknown/base.apk', 'bad')
+        plan = self.act('delete-preview', id=self.add('Quest Media Player'))
+        self.assertEqual(plan['data'], [])
+        self.assertTrue(apk.exists())
+
+    def test_guard_linked_prefix(self):
+        root = self.home / '.local/share/Steam/steamapps/compatdata'
+        save = self.write(root / str(GAME) / 'pfx/save', 'shared')
+        item_id = self.add('Moon Lander')
+        other = root / '3200000999'
+        other.symlink_to(save.parents[1])
+        with self.subTest('whole prefix'):
+            self.assertEqual(self.act('delete-preview', id=item_id)['data'], [])
+        other.unlink()
+        other.mkdir()
+        (other / 'pfx').symlink_to(save.parent)
+        with self.subTest('nested prefix'):
+            self.assertEqual(self.act('delete-preview', id=item_id)['data'], [])
+
+    def test_guard_new_prefix_link_at_dispatch(self):
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/pfx/save', 'shared')
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        self.assertEqual(len(plan['data']), 1)
+        alias = save.parents[2] / '3200000999'
+        self.before_delete = lambda: alias.symlink_to(save.parents[1])
+        with self.assertRaisesRegex(server.Failure, 'changed'):
+            self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertEqual((alias / 'pfx/save').read_text(), 'shared')
+        self.assertTrue(self.game.exists())
+        self.assertFalse(self.shortcuts_removed)
+
+    def test_guard_replaced_desktop(self):
+        item_id = self.add('Local Native Tool')
+        other = self.write('Apps/Other/other', '#!/bin/sh\n')
+        self.write('.local/share/applications/local-tool.desktop',
+                   f'[Desktop Entry]\nType=Application\nName=Other\nExec={other}\n')
+        self.check_blocked(item_id, 'import again')
+
+    def test_guard_legacy_desktop(self):
+        item_id = self.add('Local Native Tool')
+        store = frame_existing._load_store()
+        bucket, = store['targets'].values()
+        bucket['items'][0].pop('desktop_identity')
+        frame_existing._save_store(store)
+        self.check_blocked(item_id, 'import again')
+
+    def test_guard_missing_apk(self):
+        report = self.act('scan')
+        item_id = next(row['id'] for row in report['candidates'] if row.get('package') == 'org.unlinked.reader')
+        self.act('import', scan_token=report['scan_token'], ids=[item_id])
+        folder = self.home / 'Applications/Android/org.unlinked.reader'
+        folder.rename(self.home / 'saved-app')
+        self.write(folder / 'notes', 'personal')
+        self.check_blocked(item_id, 'package')
+
+    def test_guard_nested_portable_app(self):
+        tool = self.write('Apps/Tools/tools.sh', '#!/bin/sh\n')
+        self.rows.append(self.shortcut(3200000600, 'Tools', tool))
+        self.write('Apps/Tools/Other/Reader.AppImage', 'another app')
+        self.write('Apps/Tools/Other/bookmarks', 'personal')
+        self.check_blocked(self.add('Tools'), 'another app')
+
+    def test_guard_launcher_arguments(self):
+        item_id = self.add('Moon Lander')
+        self.rows.append(self.shortcut(3200000501, 'Editor', '/usr/bin/editor',
+                                       options='"Moon Lander/data/levels.bin"', start_dir=self.game.parent))
+        with self.subTest('relative'):
+            self.check_blocked(item_id, 'Editor in Steam also uses')
+        self.rows.pop()
+        alias = self.home / 'Games/Levels'
+        alias.symlink_to(self.game / 'data')
+        config = self.home / '.local/share/Steam/userdata/222222/config'
+        config.mkdir(parents=True)
+        (config / 'shortcuts.vdf').write_bytes(build_shortcuts_vdf([
+            self.shortcut(3200000502, 'Viewer', '/usr/bin/viewer', options=f'"{alias}/levels.bin"')]))
+        with self.subTest('other account alias'):
+            self.check_blocked(item_id, 'Viewer in Steam also uses')
+
+    def test_guard_nested_desktop(self):
+        self.write('.local/share/applications/wine/Programs/Reader.desktop',
+                   f'[Desktop Entry]\nType=Application\nName=Reader\nExec={self.home}/Apps/LocalTool/tool document\n')
+        self.check_blocked(self.add('Local Native Tool'), 'Reader also uses')
+
+    def test_guard_incomplete_desktop_tree(self):
+        item_id = self.add('Moon Lander')
+        (self.home / '.local/share/applications/linked').symlink_to(self.game)
+        self.check_blocked(item_id, 'desktop entries')
+
+    def test_guard_desktop_file_dependency(self):
+        entry = self.home / '.local/share/applications/local-tool.desktop'
+        self.rows.append(self.shortcut(3200000503, 'Opener', '/usr/bin/gio', options=f'launch "{entry}"'))
+        self.check_blocked(self.add('Local Native Tool'), 'Opener in Steam also uses')
+
+    def test_guard_quoted_flatpak(self):
+        (self.home / '.local/share/applications/firefox-dup.desktop').unlink()
+        self.rows.append({**self.rows[3], 'appid': 3200000700, 'name': 'Films',
+                          'launch_options': 'run "org.mozilla.firefox" https://films.example'})
+        self.check_blocked(self.add('Firefox'), 'Films in Steam also uses')
+
+    def test_guard_open_mapping(self):
+        item_id = self.add('Moon Lander')
+        program = '''import mmap, os, sys
+with open(os.environ['LEVEL'], 'r+b') as stream:
+    mapping = mmap.mmap(stream.fileno(), 0)
+os.closerange(3, 1024)
+print('ready', flush=True)
+sys.stdin.read()
+'''
+        with subprocess.Popen([sys.executable, '-c', program], cwd=self.home, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, 'LEVEL': str(self.game / 'data/levels.bin')}) as child:
+            self.assertEqual(child.stdout.readline().strip(), 'ready')
+            self.check_blocked(item_id, 'in use')
 
     def test_bind_mount_added_before_dispatch_survives(self):
         item_id = self.add('Moon Lander')

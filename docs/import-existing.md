@@ -48,7 +48,9 @@ deletes nothing until you confirm:
   Frame Control checks the account and launcher again in Steam before removing
   the shortcut. It doesn't clear Steam artwork or edit collections.
 - Only the listed external saves and app data, and only if you tick the box.
-  Shared or unverified data folders stay put. **Saves inside the app folder
+  Shared or unverified data folders stay put. This includes Steam prefixes
+  another profile links into and Lepton environments containing installed
+  Android packages. **Saves inside the app folder
   go with it.** Copy anything you want to keep out of that folder first.
 
 You can't undo it. Frame Control won't delete an app, and says why, when:
@@ -60,6 +62,9 @@ You can't undo it. Frame Control won't delete an app, and says why, when:
   `SideQuestApps`, named for the app or its desktop entry.
 - Another shortcut, desktop entry or app installed with Frame Control uses the
   same files.
+- A desktop launcher has changed or was imported before Frame Control recorded
+  its identity. Check the launcher, remove the reference and import it again.
+  For Android folders without a shortcut, the APK must still match the import.
 - The shortcut opens something through another program, such as a game started by
   Heroic or RetroArch, or a website in a browser. Deleting would remove that program.
 - It's a system Flatpak, an Android app inside a shared Lepton environment,

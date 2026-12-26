@@ -282,6 +282,9 @@ def _normalize_saved_item(raw):
     desktop_file = raw.get("desktop_file")
     if not (isinstance(desktop_file, str) and desktop_file.endswith(".desktop") and "/" not in desktop_file and not _has_control_chars(desktop_file)):
         desktop_file = None
+    desktop_identity = raw.get('desktop_identity')
+    if not isinstance(desktop_identity, str) or not re.fullmatch('[0-9a-f]{64}', desktop_identity):
+        desktop_identity = None
     android_folder = raw.get("android_folder")
     if not (isinstance(android_folder, str) and android_folder and "/" not in android_folder and android_folder not in (".", "..") and not _has_control_chars(android_folder)):
         android_folder = None
@@ -307,6 +310,7 @@ def _normalize_saved_item(raw):
         "devkit_id": devkit_id,
         "compat_id": compat_id,
         "desktop_file": desktop_file,
+        "desktop_identity": desktop_identity,
         "android_folder": android_folder,
         "version": _clean_text(raw.get("version"), 64),
         "vr": vr,
@@ -401,6 +405,7 @@ MAX_VDF_DEPTH = 16
 MAX_VDF_ENTRIES = 2000
 MAX_SCRIPT_BYTES = 16384
 MAX_DESKTOP_FILES = 200
+MAX_DESKTOP_ENTRIES = 2000
 MAX_DESKTOP_BYTES = 65536
 inventory_errors = []
 desktop_dependencies = []
@@ -1314,14 +1319,69 @@ def _resolve_exec_check(raw_exe, start_dir=""):
     }
 
 
+def _argument_paths(command, start_dir):
+    if not command:
+        return []
+    if len(command) > MAX_DESKTOP_BYTES or '\x00' in command or '\x00' in start_dir:
+        inventory_errors.append('launcher arguments')
+        return []
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        inventory_errors.append('launcher arguments')
+        return []
+    if len(words) > 256:
+        inventory_errors.append('launcher arguments')
+        return []
+    base = os.path.join(HOME, os.path.expanduser(start_dir))
+    paths = set()
+    for word in words:
+        value = word.partition('=')[2] if re.match(r'^[\w-]+=', word) else word
+        if value.startswith('file:///'):
+            value = urllib.request.url2pathname(value[7:])
+            if '\x00' in value:
+                inventory_errors.append('launcher arguments')
+                continue
+        if not value or '://' in value or value.startswith('-'):
+            continue
+        value = value.replace('${HOME}', HOME).replace('$HOME', HOME)
+        path = os.path.join(base, os.path.expanduser(value))
+        paths.update((os.path.normpath(path), os.path.realpath(path)))
+    return sorted(paths)
+
+
+def _desktop_files():
+    pending, files = [DESKTOP_DIR], []
+    remaining = MAX_DESKTOP_ENTRIES
+    while pending:
+        folder = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                remaining -= 1
+                if remaining < 0:
+                    raise OSError('too many desktop entries')
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.name.endswith('.desktop'):
+                    files.append(os.path.relpath(entry.path, DESKTOP_DIR))
+                elif entry.is_symlink() and entry.is_dir():
+                    raise OSError('linked desktop subfolder')
+    return sorted(files, key=lambda name: ('/' in name, name))
+
+
 def _scan_desktop_entries():
     out = []
     try:
-        if os.path.islink(DESKTOP_DIR):
-            raise OSError('linked desktop folder')
-        files = sorted(f for f in os.listdir(DESKTOP_DIR) if f.endswith(".desktop"))
+        os.lstat(DESKTOP_DIR)
     except FileNotFoundError:
         return out
+    except OSError:
+        inventory_errors.append('desktop entries')
+        return out
+    try:
+        if os.path.realpath(DESKTOP_DIR) != DESKTOP_DIR:
+            raise OSError('linked desktop folder')
+        files = _desktop_files()
     except OSError:
         inventory_errors.append('desktop entries')
         return out
@@ -1338,7 +1398,7 @@ def _scan_desktop_entries():
             out.append({"file": fn, "name": fn[:-8], "escapes_home": True, "is_symlink": is_link})
             continue
         raw = _read_text(full, MAX_DESKTOP_BYTES + 1)
-        if raw is None or len(raw) > MAX_DESKTOP_BYTES:
+        if raw is None or len(raw) > MAX_DESKTOP_BYTES or '\x00' in raw:
             inventory_errors.append('desktop entry ' + fn)
             continue
         in_section = False
@@ -1357,10 +1417,11 @@ def _scan_desktop_entries():
             continue
         for line in raw.splitlines():
             key, sep, value = line.strip().partition('=')
-            if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak'):
+            if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak', 'Icon'):
                 desktop_dependencies.append({'file': fn, 'name': fields.get('Name') or fn,
-                                             'exec': value, 'resolved_exe': _resolve_exec_check(value)['resolved']})
-        if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
+                                             'exec': value, 'resolved_exe': _resolve_exec_check(value)['resolved'],
+                                             'paths': _argument_paths(value, fields.get('Path', ''))})
+        if '/' in fn or fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
             continue
         exec_line = fields.get("Exec", "")
         if "steam://" in exec_line:
@@ -1374,6 +1435,7 @@ def _scan_desktop_entries():
                 fp_id = m.group(1)
         out.append({
             "file": fn,
+            "identity": hashlib.sha256(json.dumps([raw, check['resolved']]).encode()).hexdigest(),
             "name": fields.get("Name") or fn[:-8],
             "comment": fields.get("Comment") or "",
             "flatpak_id": fp_id,
@@ -1399,6 +1461,10 @@ def _inspect_shortcuts(cef, vdf_by_account):
         key = f"{_normalize_shortcut_exe(exe)}\x00{sdir}"
         if key not in inspected:
             inspected[key] = _resolve_exec_check(exe, sdir)
+        arguments = row.get('launch_options') or ''
+        if _normalize_shortcut_exe(exe) != inspected[key]['token']:
+            arguments = exe + ' ' + arguments
+        row['argument_paths'] = _argument_paths(arguments, sdir)
     return inspected
 
 
@@ -1857,7 +1923,7 @@ def _candidate_identity_matches(scanned_cand, live_cand):
         return False
     for key in (
         "kind", "category", "package", "flatpak_id", "devkit_id",
-        "compat_id", "desktop_file", "android_folder", "steam_account", "location",
+        "compat_id", "desktop_file", "desktop_identity", "android_folder", "steam_account", "location",
     ):
         if scanned_cand.get(key) != live_cand.get(key):
             return False
@@ -1925,6 +1991,7 @@ def _collect_live_shortcuts(probe, active_account, account_state):
                 "exe": exe,
                 "start_dir": start_dir,
                 "launch_options": launch_options,
+                "argument_paths": row.get('argument_paths', []),
                 "devkit_gameid": devkit_gameid,
                 "vr": bool(row.get("vr")),
                 "steam_account": account_id,
@@ -2789,6 +2856,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             "devkit_id": None,
             "compat_id": None,
             "desktop_file": fn,
+            "desktop_identity": de.get('identity'),
             "android_folder": None,
             "version": "",
             "vr": False,

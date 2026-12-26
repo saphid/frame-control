@@ -130,13 +130,15 @@ class _Frame:
             if sc is own:
                 continue
             options = sc['exe'] + ' ' + sc['launch_options']
-            if (uses(self.exe(sc)) or uses(self.start_dir(sc))
+            if (uses(self.exe(sc)) or uses(self.start_dir(sc)) or any(uses(arg) for arg in sc['argument_paths'])
                     or path in options or self.show(path) in options):
                 raise ConflictError(f"{sc['name']} in Steam also uses {self.show(path)}, "
                                     "so Frame Control won't delete it.")
         for entry in self.rows('desktop_dependencies'):
-            if entry['file'] != desktop_file and (uses(entry['resolved_exe']) or path in entry['exec']
-                                                  or self.show(path) in entry['exec']):
+            if entry['file'] == desktop_file:
+                continue
+            if (uses(entry['resolved_exe']) or any(uses(arg) for arg in entry['paths'])
+                    or path in entry['exec'] or self.show(path) in entry['exec']):
                 raise ConflictError(f"{entry.get('name')} also uses {self.show(path)}, "
                                     "so Frame Control won't delete it.")
         installed = self.rows("managed_android") + [d for d in self.rows("devkit") if d.get("frame_control")]
@@ -173,7 +175,7 @@ def _program_target(frame, check, own=None, desktop=None):
                 and parts[:2] != ['Applications', 'Android']
                 and (len(parts) == 2 or (start_dir == root and parts[2:] in (['bin'], ['bin', 'x64'], ['bin', 'x86'])))):
             frame.refuse_if_shared(root, own, desktop_file)
-            return {'path': root, 'type': 'dir'}
+            return {'path': root, 'type': 'dir', 'program': exe}
     raise ConflictError(f"Its files are in {frame.show(folder)}, which can hold other things too. "
                         "Frame Control can't verify this app's folder. Delete it on the Frame instead.")
 
@@ -181,6 +183,7 @@ def _program_target(frame, check, own=None, desktop=None):
 def _data_paths(frame, own, instance, folder):
     """Where Steam and Lepton keep this app's saves, unless another app shares the same ID."""
     taken = {sc["appid"] for sc in frame.shortcuts if sc is not own}
+    taken.update(int(app['compat_id']) for app in frame.rows('lepton_compat'))
     taken.update(game.get('shortcut') for game in frame.rows('devkit'))
     for app in frame.rows("managed_android"):
         taken |= {app.get("instance"), app.get("shortcut")}
@@ -242,8 +245,8 @@ def _find(item, frame):
         if [row.get('installation') for row in frame.rows('flatpaks') if row.get('id') == app] != ['user']:
             raise ConflictError("It's a system app, which Frame Control doesn't delete.")
         for sc in frame.shortcuts:
-            if sc is not own and app == frame_existing._extract_flatpak_id_from_shortcut(
-                    sc["exe"], sc["launch_options"], check=frame.check(sc)):
+            if sc is not own and (app in sc['exe'] or app in sc['launch_options']
+                                  or app in _split(sc['exe']) + _split(sc['launch_options'])):
                 raise ConflictError(f"{sc['name']} in Steam also uses this app, so Frame Control won't delete it.")
         for entry in frame.rows('desktop_dependencies'):
             if app in entry['exec']:
@@ -258,6 +261,9 @@ def _find(item, frame):
         folder = next((u for u in frame.rows("unmanaged_android") if u.get("folder") == item.get("android_folder")), None)
         if not folder or folder.get("is_symlink"):
             raise ConflictError(f"Frame Control can't confirm {name} on this Frame.")
+        if (folder.get('apk_count') != 1 or not item.get('package') or folder.get('has_invalid_meta')
+                or (folder.get('apk') or {}).get('package') != item['package']):
+            raise ConflictError("Can't verify the imported Android package. Check its APK on the Frame.")
         frame.refuse_if_shared(folder["path"], None)
         found["files"] = [{"path": folder["path"], "type": "dir"}]
         instance = folder.get("instance")
@@ -265,20 +271,24 @@ def _find(item, frame):
         entry = next((d for d in frame.rows("desktop_entries") if d.get("file") == item.get("desktop_file")), None)
         if not entry or entry.get("is_symlink"):
             raise ConflictError(f"Frame Control can't confirm {name} on this Frame.")
+        if not item.get('desktop_identity') or item['desktop_identity'] != entry.get('identity'):
+            raise ConflictError('Cannot verify the original desktop launcher. Remove the reference and import again.')
         words = _split(entry.get("exec") or "")
         if words[:1] != [entry.get("exec_token")] or _names_something(
                 [w for w in words[1:] if w not in ('%U', '%u', '%F', '%f')]):
             raise ConflictError("Its desktop entry opens something through another program, "
                                 "so deleting that program would remove more than this app.")
         check = {'token': entry['exec_token'], 'resolved': entry['resolved_exe']}
-        found["files"] = [_program_target(frame, check, desktop=entry),
-                          {"path": f"{frame.home}/.local/share/applications/{entry['file']}", "type": "file"}]
+        desktop_path = f"{frame.home}/.local/share/applications/{entry['file']}"
+        frame.refuse_if_shared(desktop_path, None, entry['file'])
+        found["files"] = [_program_target(frame, check, desktop=entry), {"path": desktop_path, "type": "file"}]
     elif own:
         found["files"] = [_program_target(frame, frame.check(own), own)]
         instance = (frame.check(own).get("script_hint") or {}).get("instance")
     else:
         raise ConflictError(f"Frame Control can't confirm which files belong to {name}.")
     if instance or kind in ('android_unlinked', 'android_shortcut'):
+        found['files'][0]['package'] = item.get('package')
         if not frame.probe.get('containers_checked'):
             raise ConflictError("Can't check running Android apps. Check Lepton on the Frame first.")
         running = frame.probe['running_containers']
@@ -294,10 +304,14 @@ def _find(item, frame):
 REMOTE = r'''
 import fcntl, stat
 
+ANDROID_DATA = ('internal/data', 'data', 'var/lib/waydroid/data', 'android/data')
+ANDROID_PACKAGE_DIRS = {base + suffix for base in ANDROID_DATA for suffix in ('/app', '/data')}
+PROFILE_SCAN_LIMIT = 50000
+
 
 def mounts():
     with open("/proc/self/mountinfo", encoding='utf-8', errors='surrogateescape') as table:
-        paths = [re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), line.split()[4]) for line in table]
+        paths = [re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), line.split(' ')[4]) for line in table]
     if '/' not in paths:
         raise OSError('Cannot check mounts')
     return [path for path in paths if path.startswith(HOME + '/')]
@@ -307,13 +321,44 @@ def identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def look(want, mounted, manifest):
+def shared_data(paths, mounted):
+    """Find reverse links from other Steam prefixes or Flatpak profiles, without following them."""
+    shared = set()
+    for root in {os.path.dirname(path) for path in paths}:
+        targets = [path for path in paths if os.path.dirname(path) == root]
+        pending = [root]
+        remaining = PROFILE_SCAN_LIMIT
+        try:
+            if os.path.realpath(root) != root or any(point.startswith(root + '/') for point in mounted):
+                raise OSError('linked or mounted data')
+            while pending:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        remaining -= 1
+                        if remaining < 0:
+                            raise OSError('cannot verify every profile')
+                        if targets == [entry.path]:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_symlink():
+                            dest = os.path.realpath(entry.path)
+                            for target in targets:
+                                if not entry.path.startswith(target + '/') and _path_within(dest, target):
+                                    shared.add(target)
+        except OSError:
+            shared.update(targets)
+    return shared
+
+
+def look(want, mounted, manifest, *, data=False):
     path = want['path']
     try:
         root = os.lstat(path)
     except FileNotFoundError:
         return None
-    out = dict(path=path, type=want['type'], size=0, count=0, names=[])
+    out = dict(path=path, type=want['type'], program=want.get('program'), package=want.get('package'),
+               size=0, count=0, names=[])
     right_type = stat.S_ISDIR(root.st_mode) if want['type'] == 'dir' else stat.S_ISREG(root.st_mode)
     if not right_type or not path.startswith(HOME + '/') or os.path.realpath(path) != path:
         return dict(out, problem='it is a link or not the expected type')
@@ -322,10 +367,25 @@ def look(want, mounted, manifest):
     if not os.access(os.path.dirname(path), os.W_OK | os.X_OK):
         return dict(out, problem="Frame Control isn't allowed to change it")
 
+    prefix = data and os.path.dirname(path) == COMPATDATA
+
     def visit(current, info):
         if info.st_dev != root.st_dev:
             raise OSError('another drive is connected inside it')
-        manifest[os.path.relpath(current, path)] = identity(info)
+        relative = os.path.relpath(current, path)
+        if prefix:
+            linked = stat.S_ISLNK(info.st_mode) and any(_path_within(base, relative) for base in ANDROID_DATA)
+            if linked or relative.lower().endswith('.apk') or relative in ANDROID_PACKAGE_DIRS:
+                raise OSError('cannot verify exclusive ownership of Android data')
+        if not data and current != path and current != out['program']:
+            name = os.path.basename(current).lower()
+            if (name.endswith(('.appimage', '.desktop', '.flatpak', '.flatpakref', '.exe', '.app', '.appdir'))
+                    or name in ('apprun', 'meta.json') or ('/' in relative and name in ('launch.sh', 'run-lepton.sh'))):
+                raise OSError('it may contain another app')
+            if name.endswith('.apk') and ('/' in relative or not out['package']
+                                         or (_apk_meta(current) or {}).get('package') != out['package']):
+                raise OSError('it may contain another app')
+        manifest[relative] = identity(info)
         if stat.S_ISDIR(info.st_mode):
             if not os.access(current, os.R_OK | os.W_OK | os.X_OK):
                 raise OSError("Frame Control isn't allowed to change everything in it")
@@ -348,6 +408,9 @@ def look(want, mounted, manifest):
 
 
 def users(paths):
+    if not paths:
+        return None
+    home = os.fsencode(HOME + '/')
     for pid in filter(str.isdigit, os.listdir('/proc')):
         if int(pid) == os.getpid():
             continue
@@ -366,6 +429,13 @@ def users(paths):
         try:
             with open(base + '/cmdline', 'rb') as cmd:
                 used.extend(cmd.read(65536).decode('utf-8', 'replace').split('\0'))
+        except OSError:
+            pass
+        try:
+            with open(base + '/maps', 'rb') as mappings:
+                for line in mappings:
+                    if home in line:
+                        used.append(os.fsdecode(line[line.index(b'/'):-1]).replace(r'\012', '\n'))
         except OSError:
             pass
         if any(value == path or value.startswith(path + '/') for value in used for path in paths):
@@ -420,8 +490,13 @@ def execute():
         return {'error': 'Apps or shortcuts on the Frame have changed.'}
     mounted = mounts()
     manifests = [{} for target in targets]
-    seen = [look(target, mounted, manifest) for target, manifest in zip(targets, manifests)]
     count = len(JOB['files'])
+    seen = [look(target, mounted, manifest, data=index >= count)
+            for index, (target, manifest) in enumerate(zip(targets, manifests))]
+    shared = shared_data([item['path'] for item in seen[count:] if item and not item.get('problem')], mounted)
+    for item in seen[count:]:
+        if item and item['path'] in shared:
+            item['problem'] = 'another app may use this data'
     app = JOB['flatpak']
     if JOB['delete']:
         if any(not now or now.get('problem') or now['inventory'] != want['inventory']
