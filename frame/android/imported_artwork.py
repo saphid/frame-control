@@ -120,6 +120,8 @@ class Artwork:
         target = job["target"] or ""
         self.target = os.path.join(HOME, target[2:]) if target.startswith("~/") else target
         self.identity = self.root / "launcher"
+        self.pending_move = self.root / "retiring"
+        self.retired_move = self.root / "retired"
         self.signature = job["signature"].encode()
         if present(self.identity) and read(self.identity, 64) != self.signature:
             sys.exit("The Steam shortcut changed. Refresh this app's status first.")
@@ -473,6 +475,42 @@ class Artwork:
             sys.exit("A shortcut icon uses this file. Choose another icon in Steam and try again.")
         return files
 
+    def recover_move(self):
+        pending = present(self.pending_move)
+        record = self.pending_move if pending else self.retired_move
+        if not present(record):
+            return
+        # Only accept a staging directory beside this shortcut's own image.
+        # Never take an absolute path from a saved move.
+        move = json.loads(read(record, 512))
+        name, directory = move['image'], move['directory']
+        if not re.fullmatch(r'\.frame-art-[0-9a-f]{32}', directory):
+            sys.exit("Can't verify the saved artwork. Check it on the Frame.")
+        if re.fullmatch(r'[0-9a-f]{64}\.png', name):
+            path = self.root / name
+        elif name in {f'{self.appid}{suffix}.{ext}' for suffix in steam.GRID_FILES.values()
+                      for ext in ('png', 'jpg', 'jpeg')}:
+            path = self.grid / name
+        else:
+            sys.exit("Can't verify the saved artwork. Check it on the Frame.")
+        staged = safe(path.parent / directory / name)
+        if pending and present(staged):
+            if not staged.is_file():
+                sys.exit("Can't recover the saved artwork. Check it on the Frame.")
+            # Link without replacing a newer Steam image. A previous worker
+            # may also have stopped between this link and the unlink below.
+            try:
+                os.link(staged, safe(path), follow_symlinks=False)
+            except FileExistsError:
+                if not path.is_file():
+                    raise
+        elif pending and not present(safe(path)):
+            sys.exit("Can't find the image being restored. Check the artwork on the Frame and try again.")
+        staged.unlink(missing_ok=True)
+        if present(staged.parent):
+            staged.parent.rmdir()
+        record.unlink()
+
     def retire_local(self, path, paths, verify):
         # Keep Steam watching the launcher and icons through the final disk
         # scans. Move the file aside reversibly before asking Steam to confirm.
@@ -485,10 +523,16 @@ class Artwork:
             files = verify(icons)
             if files is None:
                 return  # Keep an unverified managed icon.
-            self.check_target()
-            if path not in images or images != revisions():
-                sys.exit("The artwork changed in Steam. Check it and try again.")
-            staged = Path(tempfile.mkdtemp(prefix='.frame-art-', dir=path.parent)) / path.name
+
+            def verify_move():
+                self.check_target()
+                if path not in images or images != revisions():
+                    sys.exit("The artwork changed in Steam. Check it and try again.")
+
+            directory = '.frame-art-' + os.urandom(16).hex()
+            write(self.pending_move, json.dumps({'image': path.name, 'directory': directory}).encode(), verify=verify_move)
+            staged = path.parent / directory / path.name
+            staged.parent.mkdir(mode=0o700)
             path.rename(staged)
             # Renaming changes ctime. The other fields must still match.
             if revision(staged.lstat())[:-1] != images[path][:-1]:
@@ -499,20 +543,16 @@ class Artwork:
         try:
             self.checked(before_call=prepare)
         except BaseException:
-            if staged is not None and present(staged):
-                # Never replace a newer Steam image at the same path.
-                try:
-                    os.link(staged, path, follow_symlinks=False)
-                except FileExistsError:
-                    pass
-                staged.unlink()
+            self.recover_move()
             raise
         else:
             if staged is not None:
+                # A stop during cleanup must be distinguishable from a
+                # missing staging directory before Steam's confirmation.
+                self.pending_move.rename(self.retired_move)
                 staged.unlink()
-        finally:
-            if staged is not None:
                 staged.parent.rmdir()
+                self.retired_move.unlink()
 
     def verify_grid(self, slot, live):
         self.check_target()
@@ -829,6 +869,9 @@ class Artwork:
 
     def run(self, job):
         action, slot = job["action"], job["slot"]
+        # Under the same lock as retire_local, before a missing image can be
+        # mistaken for a later Steam edit and its backup discarded.
+        self.recover_move()
         image = render(slot, job["image"]) if action == "set" else None
         self.checked()
         if action == "image":

@@ -2,6 +2,7 @@
 import sandbox  # noqa: F401
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1159,6 +1160,124 @@ class ImportedArtwork(unittest.TestCase):
 
     def test_new_image_at_local_commit_survives_rollback(self):
         self.check_delayed_launcher('remove', 'overlap_scan_commit_new_icon')
+
+    def test_interrupted_staging_recovers_before_reset(self):
+        self.check_staging_retry(remove=False, stop=True)
+
+    def test_interrupted_staging_recovers_before_remove(self):
+        self.check_staging_retry(remove=True, stop=True)
+
+    def test_disk_full_staging_recovers_before_reset(self):
+        self.check_staging_retry(remove=False, stop=False)
+
+    def test_disk_full_staging_recovers_before_remove(self):
+        self.check_staging_retry(remove=True, stop=False)
+
+    def test_interrupted_staging_keeps_newer_steam_image(self):
+        self.check_staging_retry(remove=True, stop=True, newer=True)
+
+    def test_missing_staging_keeps_backup_until_recovery(self):
+        self.check_staging_retry(remove=True, stop=False, missing=True)
+
+    def test_confirmed_staging_finishes_cleanup_after_interruption(self):
+        self.upload('logo')
+        self.refresh_probe()
+        logo = self.grid / f'{APP}_logo.png'
+        logo.with_suffix('.jpg').write_bytes(JPG)
+        rmdir = Path.rmdir
+
+        def stop(path):
+            if path.name.startswith('.frame-art-'):
+                raise KeyboardInterrupt
+            rmdir(path)
+
+        with patch.object(Path, 'rmdir', stop), self.assertRaises(KeyboardInterrupt):
+            self.reset('logo')
+        self.assertFalse(logo.exists())
+        self.remove(headset=self.hid)
+        self.assertFalse(list(self.grid.glob('.frame-art-*')))
+        self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
+        self.assertFalse(self.art.exists())
+
+    def check_staging_retry(self, *, remove, stop, newer=False, missing=False):
+        self.upload('logo')
+        self.refresh_probe()
+        logo = self.grid / f'{APP}_logo.png'
+        jpeg = logo.with_suffix('.jpg')
+        jpeg.write_bytes(JPG)
+        saved = snapshot_tree(self.art)
+
+        def change():
+            if remove:
+                self.remove(headset=self.hid)
+            else:
+                self.reset('logo')
+
+        def stopped_worker(cmd, input, timeout):
+            # Run the real Frame script in a disposable process. Exit after
+            # the move, before Steam replies, bypassing all Python cleanup.
+            script = input.replace('"/etc/machine-id"', repr(str(self.hs['etc'] / 'machine-id')))
+            guard = f'''
+def dispatch(js, timeout=None, before_call=None):
+    if before_call:
+        before_call()
+        if not Path({str(logo)!r}).exists():
+            os._exit(42)
+    if 'return liveIcons;' in js:
+        return [[{APP}, '']]
+steam.evaluate = dispatch
+'''
+            script = script.replace('print(json.dumps(imported_artwork(', guard + 'print(json.dumps(imported_artwork(')
+            worker = subprocess.run([sys.executable, '-'], input=script, text=True, capture_output=True, timeout=10)
+            self.assertEqual(worker.returncode, 42, worker.stderr)
+            raise frame_android.FrameError('Worker stopped')
+
+        def reject(js, timeout=None):
+            if not logo.exists():
+                raise SystemExit('A shortcut icon changed in Steam.')
+            return evaluate(js, timeout)
+
+        evaluate = self.evaluate
+        full = OSError(errno.ENOSPC, 'Disk full')
+        if stop:
+            with patch.object(frame_android, 'ssh', side_effect=stopped_worker), self.assertRaises(server.Failure):
+                change()
+        else:
+            with patch.object(self, 'evaluate', reject), patch('os.link', side_effect=full), self.assertRaises(server.Failure):
+                change()
+        self.assertFalse(logo.exists())
+        self.save_other_shortcut_icon(logo)
+        if newer:
+            logo.write_bytes(OTHER_PNG)
+        else:
+            if missing:
+                folder, = self.grid.glob('.frame-art-*')
+                moved = folder.rename(self.grid / 'unavailable')
+                with self.assertRaises(server.Failure):
+                    change()
+                moved.rename(folder)
+            with patch('os.link', side_effect=full), self.assertRaises(server.Failure):
+                change()
+            self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+            self.assertTrue((self.art / 'logo.original').exists())
+            if remove:
+                # An interrupted rollback may have already linked the image.
+                if not stop:
+                    staged, = self.grid.glob('.frame-art-*/' + logo.name)
+                    os.link(staged, logo)
+                server.custom_artwork_status(self.query)
+            with self.assertRaisesRegex(server.Failure, 'icon'):
+                change()
+            self.assertEqual(logo.read_bytes(), PNG)
+            self.assertEqual(snapshot_tree(self.art), saved)
+            self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+            self.save_other_shortcut_icon(self.old_icon)
+        change()
+        self.assertEqual(logo.read_bytes() if logo.exists() else None, OTHER_PNG if newer else None)
+        self.assertEqual(jpeg.read_bytes(), JPG)
+        self.assertFalse(list(self.grid.glob('.frame-art-*')))
+        self.assertFalse(self.art.exists())
+        self.assertEqual(bool(frame_existing.saved_items_for(headset_id=self.hid)), not remove)
 
     def check_delayed_launcher(self, action, change='image'):
         from test_frame_existing import make_test_apk
