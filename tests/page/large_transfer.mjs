@@ -108,10 +108,13 @@ assert.equal($("prog").style.display, "none", "transfer progress bar hides after
 assert.deepEqual(await copyToDownloads({ name: "small.bin", size: 100 }, "", "frame-a"), { message: "uploaded" });
 assert.deepEqual(calls.pop(), ["upload", { name: "small.bin", size: 100 }, "push", "frame-a"]);
 
-const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast", "api",
+const skippedLog = [];
+let prepared = { selections: ["selected", null] };
+const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast", "api", "log",
   src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick')) + "\nreturn sendFiles;"
 )($, { connDevice: "frame-a", frameApp: { pathForFile: file => file.path } }, copyToDownloads, () => {}, toast,
-  async url => url === "/api/job/transfers" ? { jobs: [] } : { selections: ["selected", null] });
+  async url => url === "/api/job/transfers" ? { jobs: [] } : prepared,
+  (message, kind) => skippedLog.push([message, kind]));
 const batch = [{ name: "note.txt", size: 8, lastModified: 1234, path: "/drive/note.txt" }, { name: "other.txt", size: 8 }];
 $("fileConflict").value = "replace";
 const firstSend = sendFiles(batch);
@@ -123,6 +126,30 @@ assert.deepEqual(calls.splice(-4), [
   ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: false, selection: "selected" }, "frame-a"],
   ["upload", batch[1], "push", "frame-a"],
 ]);
+
+// An unsupported sidecar cannot discard its neighbours or shift their selections.
+const mixed = ["video.bin", "._video.bin", "readme.txt"].map(name =>
+  ({ name, path: `/drive/${name}`, size: 8, lastModified: 1234 }));
+prepared = { selections: ["video", { error: "Choose a regular file with a visible name" }, "readme"] };
+$("fileInput").value = "video.bin";
+$("fileConflict").value = "replace";
+await sendFiles(mixed);
+assert.deepEqual(calls.splice(0), [
+  ["api", "/api/transfer", { action: "copy-local", path: mixed[0].path, replace: true, selection: "video" }, "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: mixed[2].path, replace: true, selection: "readme" }, "frame-a"],
+]);
+assert.equal($("fileInput").value, "");
+assert.match(toasts.at(-1).msg, /\._video\.bin.*visible name/);
+assert.deepEqual(skippedLog, [[toasts.at(-1).msg, "e"]]);
+prepared = { selections: [null] };
+await sendFiles([mixed[0]]);
+assert.equal(calls.length, 0, "a missing selection must never become an unchecked copy");
+$("fileInput").value = "video.bin";
+prepared = Promise.reject(new Error("Preparation failed"));
+await sendFiles(mixed);
+assert.equal($("fileInput").value, "");
+assert.equal(calls.length, 0);
+assert.equal(toasts.at(-1).msg, "Preparation failed");
 
 // Start a new renderer while a copy is waiting. It must follow the existing job,
 // and capture both dropped files before waiting for that job to finish.

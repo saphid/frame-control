@@ -422,26 +422,26 @@ class BundleTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'needs node')
     def test_actual_send_handler_routes_bundle_to_importer_and_pc_zip_to_titles(self):
         page = (Path(__file__).resolve().parents[1] / 'ui/index.html').read_text(encoding='utf-8')
-        function = page[page.index('async function sendFilesOne('):page.index('$("androidBackupChoose").onclick')]
+        function = page[page.index('const TITLE_EXT ='):page.index('$("androidBackupChoose").onclick')]
         script = r"""
 const calls = [];
 global.window = {connDevice:'fixture'};
 global.$ = () => ({});
 global.refresh = () => {};
 global.toast = msg => {throw new Error(msg)};
-global.TITLE_EXT = /\.(zip|exe)$/i;
+""" + function + r"""
 global.importAndroidFiles = async files => calls.push(['android', files.map(f => f.name)]);
 global.sideload = async file => calls.push(['title', file.name]);
 global.act = () => {throw new Error('unexpected copy')};
 (async () => {
   for (const name of ['game.xapk', 'game.apks', 'game.apkm', 'pc.zip']) {
-    await sendFilesOne([{name, size:123}], new Set(), 'fixture');
+    await sendFiles([{name, size:123}]);
   }
-  await sendFilesOne([{name:'base.apk',size:123},{name:'split.apk',size:123}], new Set(), 'fixture');
+  await sendFiles([{name:'base.apk',size:123},{name:'split.apk',size:123}]);
   process.stdout.write(JSON.stringify(calls));
 })().catch(e => {console.error(e); process.exitCode = 1});
 """
-        result = subprocess.run(['node', '-e', function + script], capture_output=True, text=True, check=True)
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), [
             ['android', ['game.xapk']], ['android', ['game.apks']],
             ['android', ['game.apkm']], ['title', 'pc.zip'],

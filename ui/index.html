@@ -2467,6 +2467,7 @@ async function recoverTransfers() {
 }
 let fileSendQueue = recoverTransfers().catch(e => toast(e.message, true));
 function sendFiles(files, dirs = new Set()) {
+  $("fileInput").value = "";
   const dev = window.connDevice;
   const replace = $("fileConflict").value === "replace";
   $("fileConflict").value = "keep";
@@ -2483,7 +2484,6 @@ function sendFiles(files, dirs = new Set()) {
   const run = fileSendQueue.then(async () => {
     const { selections, error } = await prepared;
     if (error) throw error;
-    if (downloads.some((file, i) => file && !selections?.[i])) throw new Error("Choose the files again.");
     await sendFilesOne(files, dirs, dev, replace, paths, selections);
   });
   fileSendQueue = run.catch(e => toast(e.message, true));
@@ -2508,12 +2508,16 @@ async function sendFilesOne(files, dirs, dev, replace, paths, selections) {
       continue;
     }
     if (!f.size) { toast(`${f.name}: empty files aren't supported`, true); continue; }
-    if (TITLE_EXT.test(f.name)) { await sideload(f, path, false, replace, selections[i]); continue; }
-    const apk = f.name.toLowerCase().endsWith(".apk");
-    if (apk) await importAndroidFiles([f], dev);
-    else await copyToDownloads(f, path, dev, replace, selections[i]);
+    if (f.name.toLowerCase().endsWith(".apk")) { await importAndroidFiles([f], dev); continue; }
+    const selection = selections?.[i];
+    if (path && (typeof selection !== "string" || !selection)) {
+      const message = `Skipped ${f.name}. ${selection?.error || "Choose the file again."}`;
+      log(message, "e"); toast(message, true);
+      continue;
+    }
+    if (TITLE_EXT.test(f.name)) await sideload(f, path, false, replace, selection);
+    else await copyToDownloads(f, path, dev, replace, selection);
   }
-  $("fileInput").value = "";
   refresh();
 }
 

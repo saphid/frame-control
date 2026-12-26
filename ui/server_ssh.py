@@ -1508,10 +1508,10 @@ def _prepare_download(file):
         return None
     if not isinstance(file, dict) or not isinstance(file.get("modified"), int):
         raise Failure("Choose the files again.", 400)
-    path, info = _local_file_info(file)
+    _, info = _local_file_info(file)
     # The desktop File API gives modification times rounded to milliseconds.
     if info.st_size != file.get("size") or abs(info.st_mtime_ns // 1_000_000 - file["modified"]) > 1:
-        raise Failure(f"{path.name} changed. Choose it again.", 409)
+        raise Failure("The file changed. Choose it again.", 409)
     return _selection(info)
 
 
@@ -1520,7 +1520,9 @@ def _prepare_download(file):
 _COPY_CONNECT_FAILURE = re.compile(
     r"^(?:ssh: connect to host \S+ port [0-9]+: (?:Operation timed out|Connection timed out|Host is down|"
     r"No route to host|Network is unreachable|Connection refused|Unknown error)|"
-    r"banner exchange: Connection to UNKNOWN port -1: Connection refused)\r?$", re.M)
+    r"banner exchange: Connection to UNKNOWN port -1: Connection refused|"
+    r"Connection timed out during banner exchange|"
+    r"kex_exchange_identification: read: Connection reset by peer)\r?$", re.M)
 
 
 def _configured_copy_route(link):
@@ -1566,7 +1568,14 @@ def transfer_local(body):
         files = body.get("files")
         if not isinstance(files, list):
             raise Failure("Choose files on this computer", 400)
-        return {"selections": [_prepare_download(file) for file in files]}
+        # Keep the original indices, including placeholders for other importers.
+        selections = []
+        for file in files:
+            try:
+                selections.append(_prepare_download(file))
+            except Failure as error:
+                selections.append({"error": str(error)})
+        return {"selections": selections}
     if body.get("action") != "copy-local":
         raise Failure("Choose a file on this computer", 400)
     replace = body.get("replace", False)
@@ -1599,7 +1608,8 @@ def transfer_local(body):
             except Failure as error:
                 # Only a failed connection, before the remote rename. After that point
                 # a missing reply could mean the file was already saved.
-                if cancel._publishing or not getattr(error, "frame_link_failed", False):
+                # Remote output also means the command ran, even if stderr looks like SSH.
+                if cancel._publishing or getattr(error, "stdout", "") or not getattr(error, "frame_link_failed", False):
                     raise
                 if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
                     if not _configured_copy_route(link):
