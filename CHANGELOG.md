@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Phone notifications** now show new messages in a chat that already has a
+  notification on the phone. Before, only the first message in a chat could show,
+  and none if the chat's notification was there when the phone connected. If phone
+  notifications are already on, restart the headset after updating, then open
+  **Tools → Phone notifications** in the updated app. Tested with a simulated
+  phone and KDE Connect 24.02 on a PC, not yet with a real phone or on a Frame.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your
