@@ -209,10 +209,103 @@ class LargeTransfer(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(state["done"])
             self.assertIn("out of reach", state["stage"])
+            recovered = server.server_ssh.active_transfers()["jobs"]
+            self.assertIn({"job": job, "label": state["label"], "cancellable": True}, recovered)
             server.cancel_job({"job": job})
             self.assertTrue(_wait_job(job)["cancelled"])
+            self.assertNotIn(job, [j["job"] for j in server.server_ssh.active_transfers()["jobs"]])
             push.assert_called_once()
             diagnostic.assert_not_called()
+
+    def test_changed_source_during_remote_probe_never_reaches_either_transport(self):
+        for remote, stage in (("", "probe"), ("yes", "probe"), ("yes", "mkdir")):
+            with self.subTest(rsync=remote, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.bin"
+                source.write_bytes(b"original")
+                other = source.with_name("other.bin")
+                other.write_bytes(b"replaced")
+                probes = []
+
+                def ssh(cmd, **kw):
+                    if "command -v rsync" in cmd:
+                        probes.append(cmd)
+                        if len(probes) == 1:
+                            raise server.frame_host.link_failure(server.Failure(
+                                "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+                        if stage == "probe":
+                            other.replace(source)
+                        return remote
+                    if stage == "mkdir" and cmd.startswith("mkdir"):
+                        source.write_bytes(b"modified")
+                        os.utime(source, (100, 100))
+                    return "source.bin\n"
+
+                def launch(argv, **kw):
+                    if argv[0] == "rsync":
+                        return FakeRsyncProc(argv, [], stderr=kw["stderr"])
+                    return FakeStreamProc(argv)
+
+                with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                        mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                        mock.patch.object(server.frame_host, "WINDOWS", False), \
+                        mock.patch.object(server.shutil, "which", return_value="/usr/bin/rsync"), \
+                        mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                        mock.patch.object(server._CancelHandle, "wait"), \
+                        mock.patch.object(server, "ssh", side_effect=ssh) as commands, \
+                        mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send:
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    result = _wait_job(job)
+                    self.assertEqual(len(probes), 2)
+                    send.assert_not_called()
+                    self.assertIn("changed", result["error"])
+                    self.assertFalse(any("size mismatch" in c.args[0] for c in commands.call_args_list))
+
+    def test_queued_file_replacement_requires_reselection(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "push_file") as send:
+            paths = [Path(tmp) / name for name in ("first.bin", "second.bin")]
+            for path in paths:
+                path.write_bytes(b"original")
+            files = [{"path": str(p), "size": 8, "modified": p.stat().st_mtime_ns // 1_000_000} for p in paths]
+            for change in ({"size": 7}, {"modified": 0}):
+                with self.assertRaisesRegex(server.Failure, "changed"):
+                    server.transfer_local({"action": "prepare", "files": [dict(files[1], **change)]})
+            batch = server.transfer_local({"action": "prepare", "files": files})
+            paths[0].replace(paths[1])  # same length and potentially the same timestamps
+            with self.assertRaisesRegex(server.Failure, "changed"):
+                server.transfer_local({"action": "copy-local", "path": str(paths[1]),
+                                       "selection": batch["selections"][1]})
+            send.assert_not_called()
+
+    def test_only_scheduled_name_resolution_failures_wait(self):
+        for scheduled in (True, False):
+            failure = server.openssh_failure("ssh", subprocess.CompletedProcess(
+                ["ssh"], 255, "", "ssh: Could not resolve hostname sample-a.local: No such host is known."))
+            link = mock.Mock(gen=3)
+            link.snapshot.return_value = {"phase": "failed", "retry_at": 123 if scheduled else None,
+                                          "error": {"stage": "find"}}
+
+            def reconnect(seconds):
+                link.snapshot.return_value = {"phase": "connected", "status_id": "new"}
+
+            with self.subTest(scheduled=scheduled), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", link), \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect), \
+                    mock.patch.object(server, "push_file", side_effect=[failure, "sent"]) as send, \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+                if scheduled:
+                    self.assertEqual(result["message"], "sent")
+                    self.assertEqual(send.call_count, 2)
+                    diagnostic.assert_not_called()
+                else:
+                    self.assertIn("Can't find", result["error"])
+                    send.assert_called_once()
+                    diagnostic.assert_called_once()
 
     def test_copy_rechecks_file_and_headset_before_retry(self):
         for change in ("file", "headset"):
@@ -297,6 +390,14 @@ class LargeTransfer(unittest.TestCase):
                     self.assertEqual(request("POST", "/api/transfer", body, device="frame-b")[0], 409)
                     push.assert_not_called()
 
+                    selected_file = {"path": str(source), "size": source.stat().st_size,
+                                     "modified": source.stat().st_mtime_ns // 1_000_000}
+                    prepare = json.dumps({"action": "prepare", "files": [selected_file, None]})
+                    status, batch = request("POST", "/api/transfer", prepare, device="frame-a")
+                    self.assertEqual(status, 200, batch)
+                    selection, skipped = batch["selections"]
+                    self.assertIsNone(skipped)
+                    body = json.dumps({"action": "copy-local", "path": str(source), "selection": selection})
                     status, started = request("POST", "/api/transfer", body, device="frame-a")
                     self.assertEqual(status, 200, started)
                     self.assertIn("job", started)
@@ -313,7 +414,21 @@ class LargeTransfer(unittest.TestCase):
                     self.assertIsNone(snap["error"])
                     self.assertEqual(snap["message"], "Sent to ~/Downloads/usb-file.bin")
                     push.assert_called_once()
-                    self.assertEqual(push.call_args.args, (server.server_ssh.Download(source),))
+                    self.assertEqual(push.call_args.args, (server.server_ssh.Download(source, selected=selection),))
+
+                    push.side_effect = server.frame_host.link_failure(server.Failure(
+                        "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+                    link.snapshot.return_value = {"phase": "failed"}
+                    status, waiting = request("POST", "/api/transfer", body, device="frame-a")
+                    self.assertEqual(status, 200, waiting)
+                    status, active = request("GET", "/api/job/transfers")
+                    self.assertEqual(status, 200, active)
+                    self.assertEqual(active["jobs"], [{"job": waiting["job"], "label": "Copy usb-file.bin to ~/Downloads",
+                                                      "cancellable": True}])
+                    cancel = json.dumps({"job": active["jobs"][0]["job"]})
+                    self.assertEqual(request("POST", "/api/job/cancel", cancel)[0], 200)
+                    self.assertTrue(_wait_job(waiting["job"])["cancelled"])
+                    self.assertEqual(request("GET", "/api/job/transfers"), (200, {"jobs": []}))
             finally:
                 httpd.shutdown()
                 worker.join(timeout=5)
@@ -321,7 +436,7 @@ class LargeTransfer(unittest.TestCase):
     def test_27_gib_local_file_reaches_direct_copy_job(self):
         source = Path(os.path.abspath("large-file.bin"))
         size = 27 * 1024 ** 3
-        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=size)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=size, st_dev=1, st_ino=2, st_mtime_ns=3, st_ctime_ns=4)
         with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
              mock.patch.object(Path, "stat", return_value=info), \
              mock.patch.object(server, "ensure_master"), \
@@ -332,7 +447,7 @@ class LargeTransfer(unittest.TestCase):
             done = _wait_job(started["job"])
         self.assertEqual(done["message"], "Sent large-file.bin to ~/Downloads/")
         push.assert_called_once()
-        self.assertEqual(push.call_args.args, (server.server_ssh.Download(source),))
+        self.assertEqual(push.call_args.args, (server.server_ssh.Download(source, selected=f"1:2:{size}:3:4"),))
 
     def test_direct_copy_validates_desktop_file_before_ssh(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -774,6 +889,7 @@ class LargeTransfer(unittest.TestCase):
             self.assertTrue(procs[0].terminated)
             self.assertTrue(any(cmd.startswith("rm -f -- ") and ".part" in cmd for cmd in ssh_cmds), ssh_cmds)
 
+    @unittest.skipUnless(Path("/dev/fd").exists(), "desktop rsync requires /dev/fd")
     def test_cancel_job_kills_rsync_and_cleans_remote_part(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "huge.bin"

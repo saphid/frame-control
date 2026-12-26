@@ -3403,6 +3403,8 @@ class Handler(BaseHTTPRequestHandler):
                     if path == "/api/input":
                         result = pad_status(result)
                 self.send_json(result)
+            elif path == "/api/job/transfers":
+                self.send_json(server_ssh.active_transfers())
             elif path == "/api/job":
                 self.send_json(job_status(url.query))
             elif path == "/api/queue":

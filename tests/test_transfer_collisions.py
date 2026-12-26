@@ -83,6 +83,26 @@ class TransferCollisions(unittest.TestCase):
             self.skipTest('rsync lacks progress2')
         self.check_sends()
 
+    @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
+    def test_desktop_rsync_reads_the_open_file_if_the_name_is_replaced_at_launch(self):
+        if not server._rsync_supports_progress2(shutil.which('rsync')):
+            self.skipTest('rsync lacks progress2')
+        source, replacement = self.sources
+        chosen = source.read_bytes()
+        launch = server.subprocess.Popen
+
+        def swap(argv, **kwargs):
+            if argv[0] == 'rsync':
+                replacement.replace(source)
+            return launch(argv, **kwargs)
+
+        with patch.object(server.subprocess, 'Popen', side_effect=swap):
+            job = server.transfer_local({'action': 'copy-local', 'path': str(source), 'replace': True})['job']
+            done = _wait_job(job)
+        self.assertIsNone(done['error'], done)
+        self.assertNotEqual(source.read_bytes(), chosen)
+        self.assertEqual(self.original.read_bytes(), chosen)
+
     def test_cancel_while_reconnecting_before_publication(self):
         for replace in (False, True):
             with self.subTest(replace=replace):

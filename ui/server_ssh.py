@@ -21,6 +21,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 from urllib.parse import parse_qs
 
 # Ensure sibling modules under ui/ are importable even under `python3 -I`.
@@ -539,7 +540,7 @@ def _run_job(job, label, work, progress, cancel=None):
             jobs[job].update(fields, done=True, cancelling=False, time=_get("time").time())
 
 
-def start_job(label, work, progress=False, *, cancellable=False, request_id=None, request=None):
+def start_job(label, work, progress=False, *, cancellable=False, request_id=None, request=None, transfer=False):
     """Run work() in the background. It returns a dict with a "message"."""
     jobs_lock = _get("_jobs_lock")
     jobs = _get("_jobs")
@@ -552,7 +553,7 @@ def start_job(label, work, progress=False, *, cancellable=False, request_id=None
                 if existing.get('_request') != request:
                     raise Failure('This plugin request ID was already used for a different change', 409)
                 return {"message": f"{label}…", "job": request_id}
-        extra = {}
+        extra = {"_transfer": True} if transfer else {}
         if request_id is not None:
             extra['_request'] = request
         if cancellable:
@@ -700,6 +701,13 @@ def queue_action(body):
                 _restage_locked()
                 return {"message": f"Removed {jobs[job]['label']} from the install queue"}
     raise Failure("that install isn't waiting in the queue (it may have started or finished)", 409)
+
+
+def active_transfers():
+    """A reloaded desktop page can follow and cancel copies without starting them again."""
+    with _get("_jobs_lock"):
+        return {"jobs": [{"job": key, "label": job["label"], "cancellable": job["cancellable"]}
+                         for key, job in _get("_jobs").items() if job.get("_transfer") and not job["done"]]}
 
 
 def job_status(query):
@@ -1124,7 +1132,7 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
     return f"Sent to ~/Downloads/{actual}" if dest_dir == "Downloads" else f"Sent {actual} to ~/{dest_dir}/"
 
 
-def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace):
+def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, source_fd=None):
     sub = _get("subprocess")
     tm = _get("time")
     tunnels = _get("_live_tunnels")
@@ -1132,13 +1140,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     # Pure ASCII temp name avoids both NAME_MAX overflow on long filenames and
     # rsync --secluded-args vs remote-shell quoting differences.
     remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
-    dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
     remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
-    if cancel:
-        cancel.check()
-    _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30)
-    if cancel:
-        cancel.check()
     argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2",
             "-e", shlex.join(_get("SSH")), str(path), f"{_get('FRAME')}:{remote_part}"]
     deadline = tm.monotonic() + timeout
@@ -1146,7 +1148,8 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     proc = None
     stop_hook = None
     try:
-        proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors)
+        inherit = {"pass_fds": (source_fd,)} if source_fd is not None else {}
+        proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors, **inherit)
         tunnels.add(proc)
         if cancel:
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1226,7 +1229,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
 
 
-def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace):
+def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, selected=None):
     sub = _get("subprocess")
     tm = _get("time")
     th = _get("threading")
@@ -1255,10 +1258,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         )
         argv = [*_get("SSH"), alias, remote_cmd]
         deadline = tm.monotonic() + timeout
-        try:
-            src = open(path, "rb")
-        except OSError:
-            raise Failure(f"{name} is no longer available on this computer", 400) from None
+        src = _open_source(path, selected)
         errors = _get("tempfile").TemporaryFile()
         proc = None
         stop_hook = None
@@ -1379,11 +1379,32 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
 class Download:
     source: Path
     replace: bool = False
+    selected: Optional[str] = None
+
+
+def _selection(info):
+    # Keep file IDs and nanosecond times exact across the JSON round trip.
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _open_source(path, selected):
+    try:
+        src = open(path, "rb")
+    except OSError:
+        raise Failure(f"{path.name} is no longer available on this computer", 400) from None
+    try:
+        if selected is not None and _selection(os.fstat(src.fileno())) != selected:
+            raise Failure("The file changed while waiting. Choose it again.", 409)
+        return src
+    except BaseException:
+        src.close()
+        raise
 
 
 def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     """Keep both user downloads unless explicitly replacing. Internal destinations own their paths."""
     dest_dir = dest.rstrip("/")
+    selected = path.selected if isinstance(path, Download) else None
     if isinstance(path, Download):
         path, replace = path.source, path.replace
     else:
@@ -1402,8 +1423,29 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     use_rsync = (bool(rsync_exe)
                  and _get("_rsync_supports_progress2")(rsync_exe)
                  and _get("ssh")("command -v rsync >/dev/null && echo yes || true").strip() == "yes")
-    send = _get("_push_file_rsync" if use_rsync else "_push_file_ssh_stream")
-    return send(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace)
+    args = (name, dest_dir, total_bytes, timeout, emit, cancel, replace)
+    if use_rsync:
+        # Finish remote setup before checking the local file for changes.
+        dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
+        if cancel:
+            cancel.check()
+        _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30)
+        if cancel:
+            cancel.check()
+        if selected is None:
+            return _get("_push_file_rsync")(path, *args)
+        # rsync -L follows the inherited descriptor, never a later occupant of
+        # the selected path. Where /dev/fd can't do that, stream over SSH.
+        with _open_source(path, selected) as src:
+            fd = src.fileno()
+            pinned = Path(f"/dev/fd/{fd}")
+            try:
+                available = os.path.samestat(pinned.stat(), os.fstat(fd))
+            except OSError:
+                available = False
+            if available:
+                return _get("_push_file_rsync")(pinned, *args, source_fd=fd)
+    return _get("_push_file_ssh_stream")(path, *args, selected=selected)
 
 
 def _local_file_info(body):
@@ -1429,6 +1471,18 @@ def _local_file_info(body):
 
 def _validate_local_file(body):
     return _local_file_info(body)[0]
+
+
+def _prepare_download(file):
+    if file is None:  # handled by another importer in the same drop
+        return None
+    if not isinstance(file, dict) or not isinstance(file.get("modified"), int):
+        raise Failure("Choose the files again.", 400)
+    path, info = _local_file_info(file)
+    # The desktop File API gives modification times rounded to milliseconds.
+    if info.st_size != file.get("size") or abs(info.st_mtime_ns // 1_000_000 - file["modified"]) > 1:
+        raise Failure(f"{path.name} changed. Choose it again.", 409)
+    return _selection(info)
 
 
 def _wait_for_copy_retry(link, generation, error, attempt, cancel):
@@ -1458,13 +1512,21 @@ def transfer_local(body):
     """Copy a desktop-selected file without a second, size-limited HTTP upload to /tmp."""
     if _get("os").environ.get("FRAME_CONTROL_APP") != "1":
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
+    if body.get("action") == "prepare":
+        files = body.get("files")
+        if not isinstance(files, list):
+            raise Failure("Choose files on this computer", 400)
+        return {"selections": [_prepare_download(file) for file in files]}
     if body.get("action") != "copy-local":
         raise Failure("Choose a file on this computer", 400)
     replace = body.get("replace", False)
     if not isinstance(replace, bool):
         raise Failure("Replace must be true or false", 400)
     source, original = _local_file_info(body)
-    path = Download(source, replace)
+    selected = _selection(original)
+    if body.get("selection", selected) != selected:
+        raise Failure("The file changed while waiting. Choose it again.", 409)
+    path = Download(source, replace, selected)
     link = _get("LINK")
     generation = link.gen if link else None
 
@@ -1480,20 +1542,24 @@ def transfer_local(body):
                     current = source.stat()
                 except OSError:
                     raise Failure("The file is no longer available. Choose it again.", 400) from None
-                if (not os.path.samestat(original, current) or original.st_size != current.st_size
-                        or original.st_mtime_ns != current.st_mtime_ns):
+                if _selection(current) != selected:
                     raise Failure("The file changed while waiting. Choose it again.", 409)
             try:
                 return {"message": _get("push_file")(path, report=report, cancel=cancel)}
             except Failure as error:
                 # Only a failed connection, before the remote rename. After that point
                 # a missing reply could mean the file was already saved.
-                if (cancel._publishing or not getattr(error, "frame_link_failed", False)
-                        or not re.search(r"^ssh: connect to host .+ port [0-9]+: ", str(error), re.M)
-                        or not unreachable(str(error))):
+                if cancel._publishing or not getattr(error, "frame_link_failed", False):
+                    raise
+                if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
+                    state = link.snapshot() if link else {}
+                    if not state.get("retry_at") or (state.get("error") or {}).get("stage") != "find":
+                        raise
+                elif not (re.search(r"^ssh: connect to host .+ port [0-9]+: ", str(error), re.M)
+                          and unreachable(str(error))):
                     raise
                 report("The headset is out of reach. Copying will resume when it reconnects.")
                 _wait_for_copy_retry(link, generation, error, attempt, cancel)
                 attempt += 1
 
-    return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True)
+    return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True, transfer=True)

@@ -101,27 +101,60 @@ const { copyToDownloads, sendMedia } = new Function(
 
 const large = { name: "usb-file.bin", size: 27 * 1024 ** 3 };
 assert.deepEqual(await copyToDownloads(large, "/media/usb/usb-file.bin", "frame-a"), { message: "sent" });
-assert.deepEqual(calls.pop(), ["api", "/api/transfer", { action: "copy-local", path: "/media/usb/usb-file.bin", replace: false }, "frame-a"]);
+assert.deepEqual(calls.pop(), ["api", "/api/transfer", { action: "copy-local", path: "/media/usb/usb-file.bin", replace: false, selection: undefined }, "frame-a"]);
 assert.equal($("transferProgressRow").hidden, true, "transfer progress row hides after completion");
 assert.equal($("prog").style.display, "none", "transfer progress bar hides after completion");
 
 assert.deepEqual(await copyToDownloads({ name: "small.bin", size: 100 }, "", "frame-a"), { message: "uploaded" });
 assert.deepEqual(calls.pop(), ["upload", { name: "small.bin", size: 100 }, "push", "frame-a"]);
 
-const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast",
+const sendFiles = new Function("$", "window", "copyToDownloads", "refresh", "toast", "api",
   src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick')) + "\nreturn sendFiles;"
-)($, { connDevice: "frame-a", frameApp: { pathForFile: file => file.path } }, copyToDownloads, () => {}, toast);
-const batch = [{ name: "note.txt", size: 8, path: "/drive/note.txt" }, { name: "other.txt", size: 8 }];
+)($, { connDevice: "frame-a", frameApp: { pathForFile: file => file.path } }, copyToDownloads, () => {}, toast,
+  async url => url === "/api/job/transfers" ? { jobs: [] } : { selections: ["selected", null] });
+const batch = [{ name: "note.txt", size: 8, lastModified: 1234, path: "/drive/note.txt" }, { name: "other.txt", size: 8 }];
 $("fileConflict").value = "replace";
 const firstSend = sendFiles(batch);
 assert.equal($("fileConflict").value, "keep");
 await Promise.all([firstSend, sendFiles(batch)]);
 assert.deepEqual(calls.splice(-4), [
-  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: true }, "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: true, selection: "selected" }, "frame-a"],
   ["upload", batch[1], "push-replace", "frame-a"],
-  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: false }, "frame-a"],
+  ["api", "/api/transfer", { action: "copy-local", path: batch[0].path, replace: false, selection: "selected" }, "frame-a"],
   ["upload", batch[1], "push", "frame-a"],
 ]);
+
+// Start a new renderer while a copy is waiting. It must follow the existing job,
+// and capture both dropped files before waiting for that job to finish.
+const fresh = makeElements(), events = [];
+let finish;
+const waiting = new Promise(resolve => { finish = resolve; });
+const recoverApi = async (url, body) => {
+  events.push([url, body]);
+  if (url === "/api/job/transfers") return {jobs:[{job:"existing", label:"Copy old.bin", cancellable:true}]};
+  if (body.action === "prepare") return {selections:["first", "second"]};
+  if (url === "/api/job/cancel") finish();
+};
+const recoverJob = async (label, key, start, progress, error, started) => {
+  started(await start());
+  progress({stage:"The headset is out of reach."});
+  await waiting;
+};
+const recoveredSend = new Function("$", "window", "api", "runJob", "copyToDownloads", "refresh", "toast",
+  grab("runTransferJob") + "\n" + src.slice(src.indexOf("const TITLE_EXT ="), src.indexOf('$("androidBackupChoose").onclick')) + "\nreturn sendFiles;"
+)(fresh, {connDevice:"sample-a", frameApp:{pathForFile:f => f.path}}, recoverApi, recoverJob,
+  (...args) => events.push(["copy", args[4]]), () => {}, toast);
+const queued = recoveredSend([batch[0], {name:"new.bin", size:8, lastModified:5678, path:"/drive/new.bin"}]);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(fresh("transferProgressRow").hidden, false, "reload must recover a waiting copy");
+assert.match(fresh("transferProgressText").textContent, /out of reach/);
+assert.deepEqual(events[1][1].files, [
+  {path:batch[0].path, size:8, modified:1234}, {path:"/drive/new.bin", size:8, modified:5678},
+]);
+assert.equal(events.length, 2, "nothing starts while the old copy waits");
+await fresh("transferCancel").onclick();
+await queued;
+assert.deepEqual(events.slice(2), [["/api/job/cancel", {job:"existing"}], ["copy", "first"], ["copy", "second"]]);
 
 // Desktop media direct-path copy bypasses /api/upload and returns media id
 const vrFilm = { name: "film_SBS.mp4", size: 20 * 1024 ** 3 };
