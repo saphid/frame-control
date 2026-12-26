@@ -1011,6 +1011,7 @@
     let latestTitleIds = new Set();
     const androidPending = new Set();
     const importedPending = new Set();
+    let importedDelete = null;  // {id, plan}: what deleting this app would remove; plan is null while the Frame is read
     const libState = { filter: "all", q: "" };
     const existingScan = { seq: 0, token: null, report: null, selected: new Set(), busy: false, importing: false, error: "" };
 
@@ -1059,7 +1060,7 @@
       subBits.push(item.status_label || (canOpen ? "Ready to open" : "Reference only"));
       if (item.vr === true) subBits.push("VR");
       const primary = canOpen
-        ? `<button class="play" data-imp="launch" data-imp-id="${id}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>`
+        ? `<button class="play" data-imp="launch" data-imp-id="${id}" data-import-ref="${esc(item.import_ref || '')}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>`
         : `<button class="small imp-details" data-imp-details="${id}">Details</button>`;
       return `<article class="lib-card imported${item.running ? " running" : ""}${stale ? " stale" : ""}" data-imp-card="${id}">
         ${storeIcon(o, esc)}<button class="lib-name" data-imp-details="${id}"><strong>${esc(name)}</strong><small>${esc(subBits.join(" · "))}</small></button>
@@ -1083,10 +1084,31 @@
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
 
+    function importedDeletePanel(item, pending) {
+      const { plan } = importedDelete, off = pending ? "disabled" : "", id = esc(item.id);
+      const cancel = `<button type="button" data-imp-delete-cancel="${id}" ${off}>${plan && !plan.can_delete ? "Back" : "Cancel"}</button>`;
+      const box = body => `<section class="imported-delete" id="importedDelete" role="status"><h3>Delete from the Frame</h3>${body}</section>`;
+      if (!plan) return box(`<p>Checking which files belong to this app…</p>`);
+      if (!plan.can_delete) return box(`<p>${plan.recovery ? "" : "Can't delete this app from here. "}${esc(plan.reason)}</p><div class="detail-actions">${cancel}</div>`);
+      const gone = plan.files.map(f => `<li><code>${esc(f.path)}</code> · ${questSize(f.size)}${f.folder
+        ? ` · ${f.count} file${f.count === 1 ? "" : "s"}<br><small>Everything in this folder: ${f.names.map(esc).join(", ")}${f.more ? ` and ${f.more} more` : ""}</small>` : ""}</li>`);
+      if (plan.flatpak) gone.push(`<li>The app <code>${esc(plan.flatpak)}</code></li>`);
+      if (plan.shortcut) gone.push(`<li>Its Steam shortcut, ${esc(plan.shortcut)}</li>`);
+      const data = plan.data.length
+        ? `<label class="imported-delete-data"><input type="checkbox" id="importedDeleteData" ${off}><span>Also delete saves and app data (${questSize(plan.data.reduce((sum, d) => sum + d.size, 0))})<br><small>${plan.data.map(d => esc(d.path)).join("<br>")}</small></span></label>`
+        : "";
+      const saves = plan.files.some(f => f.folder) ? "Any saves inside the folder go too." : "";
+      return box(`<p>This deletes:</p><ul>${gone.join("")}</ul>${data}
+        <p class="hint">${saves} You can't undo this.</p>
+        <div class="detail-actions"><button type="button" class="danger" data-imp="delete" data-imp-id="${id}" data-import-ref="${esc(plan.import_ref)}" data-name="${esc(item.name || item.id)}" ${off}>${pending ? "Deleting…" : "Delete from Frame"}</button>${cancel}</div>`);
+    }
+
     function openInstalledImported(id) {
       const item = importedApps.find(x => x.id === id);
       if (!item) return;
       installedImportedId = id;
+      if (importedDelete?.id === id && importedDelete.import_ref !== item.import_ref) importedDelete = null;
+      const ref = esc(item.import_ref || '');
       installedPackage = null;
       const name = item.name || item.id;
       const pending = importedPending.has(id);
@@ -1108,18 +1130,19 @@
       if (item.version) facts.push(["Version", item.version]);
       if (item.steam_account) facts.push(["Steam account", `#${item.steam_account}`]);
       if (item.location) facts.push(["Location on Frame", item.location]);
-      const notes = [item.status_detail, ...(item.notes || [])].filter(Boolean);
+      // The notes say importing leaves everything alone, which is no longer the subject once deleting.
+      const notes = importedDelete?.id === id ? [] : [item.status_detail, ...(item.notes || [])].filter(Boolean);
       if ($("installedDetailBody")) {
-        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference · original files unchanged</span><h2 id="installedTitle">${esc(name)}</h2>
+        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported app</span><h2 id="installedTitle">${esc(name)}</h2>
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
           <div class="row">
-            ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
+            ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-import-ref="${ref}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-          <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
-          <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
+          ${importedDelete?.id === id ? importedDeletePanel(item, pending) : `<h3>Remove or delete</h3><div class="detail-actions"><button type="button" data-imp="remove" data-imp-id="${esc(id)}" data-import-ref="${ref}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button><button type="button" class="danger" data-imp="delete-preview" data-imp-id="${esc(id)}" data-import-ref="${ref}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Delete from Frame…</button></div>
+          <p class="hint"><strong>Remove reference</strong> only takes the app off this list. The app, its original launcher and its saves stay on the Frame. <strong>Delete from Frame</strong> deletes the app itself, and first shows you what will go.</p>`}`;
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
@@ -1148,7 +1171,7 @@
           <div class="grow"><div class="t">${esc(name)}</div>
             <div class="s">${esc([item.source_label, importedAccountLabel(item), item.status_label].filter(Boolean).join(" · "))}</div></div>
           <span class="tag">Imported</span>
-          ${canOpen ? `<button class="play small" data-imp="launch" data-imp-id="${id}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
+          ${canOpen ? `<button class="play small" data-imp="launch" data-imp-id="${id}" data-import-ref="${esc(item.import_ref || '')}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
           <button type="button" class="small" data-imp-details="${id}">Details</button>
         </div>`;
       }).join("");
@@ -1357,10 +1380,11 @@
       }
     }
 
-    async function refreshImportedApps(openId = null) {
+    async function refreshImportedApps(openId = null, quiet = false) {
       const gen = shared.devGen;
-      const res = await act("Refresh imported apps", () => api("/api/imported", { action: "refresh" }));
-      if (!res || gen !== shared.devGen) return;
+      const refresh = () => api("/api/imported", { action: "refresh" });
+      const res = quiet ? await refresh().catch(() => null) : await act("Refresh imported apps", refresh);
+      if (!Array.isArray(res?.items) || gen !== shared.devGen) return;
       importedSeq++;
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
@@ -1599,6 +1623,7 @@
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
+      importedDelete = null;
       $("installedDetail")?.close();
       $("existingImportDlg")?.close();
       renderImportedShortcuts();
@@ -1876,7 +1901,14 @@
           }
           const impDet = e.target.closest?.("[data-imp-details]");
           if (impDet) {
+            importedDelete = null;
             openInstalledImported(impDet.dataset.impDetails);
+            return;
+          }
+          const impCancel = e.target.closest?.("[data-imp-delete-cancel]");
+          if (impCancel) {
+            importedDelete = null;
+            openInstalledImported(impCancel.dataset.impDeleteCancel);
             return;
           }
           const impBtn = e.target.closest?.("[data-imp]");
@@ -1884,21 +1916,54 @@
             const id = impBtn.dataset.impId, action = impBtn.dataset.imp, name = impBtn.dataset.name || id;
             if (importedPending.has(id)) return;
             const actionGeneration = shared.devGen;
+            const import_ref = impBtn.dataset.importRef;
+            const sameImport = item => item.id === id && item.import_ref === import_ref;
             if (action === "remove") {
               if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference in Frame Control is removed. The app, its original launcher, and its saves stay on the Frame.`)) return;
             }
+            // Read before the panel is drawn again with its box disabled.
+            const deletion = action === "delete" && { action, id, import_ref, token: importedDelete?.plan?.token, delete_data: !!$("importedDeleteData")?.checked };
             importedPending.add(id);
             impBtn.disabled = true;
             const originalLabel = impBtn.textContent;
+            if (action === "delete") impBtn.textContent = "Deleting…";
             if (action === "launch") { impBtn.textContent = "Wait…"; impBtn.ariaBusy = "true"; }
             try {
               if (action === "refresh") {
                 await refreshImportedApps(id);
-              } else if (action === "remove") {
-                const res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn);
-                if (res && actionGeneration === shared.devGen) {
+              } else if (action === "delete-preview") {
+                const request = { id, import_ref, plan: null };
+                importedDelete = request;
+                openInstalledImported(id);
+                const plan = await api("/api/imported", { action, id, import_ref }).catch(e => ({ can_delete: false, reason: e.message }));
+                if (actionGeneration === shared.devGen && importedDelete === request) {
+                  request.plan = plan.can_delete && (!sameImport(plan) || plan.name !== name)
+                    ? { can_delete: false, reason: "This imported app changed. Refresh the list and open its details again." } : plan;
+                }
+              } else if (action === "remove" || action === "delete") {
+                let res;
+                if (deletion) {
+                  try {
+                    res = await api("/api/imported", deletion);
+                    if (!res?.removed || !sameImport(res.removed)) throw new Error("Missing deletion result");
+                  } catch (error) {
+                    if (actionGeneration !== shared.devGen) return;
+                    const reason = error.status && !/^HTTP \d+$/.test(error.message) ? error.message
+                      : "Couldn't confirm deletion. Files may already be gone. Refresh status and check the files and Steam shortcut on the Frame before trying again.";
+                    log(reason, "e"); toast(reason, true);
+                    if (importedDelete && sameImport(importedDelete)) importedDelete.plan = { can_delete: false, recovery: true, reason };
+                    await refreshImportedApps(null, true);
+                    return;
+                  }
+                  if (actionGeneration !== shared.devGen) return;
+                  log(res.message, "ok"); toast(res.message);
+                } else {
+                  res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id, import_ref }), impBtn);
+                }
+                if (actionGeneration === shared.devGen && importedDelete && sameImport(importedDelete)) importedDelete = null;
+                if (res && actionGeneration === shared.devGen && importedApps.some(sameImport)) {
                   importedSeq++;
-                  importedApps = importedApps.filter(x => x.id !== id);
+                  importedApps = importedApps.filter(item => !sameImport(item));
                   if (installedImportedId === id) { installedImportedId = null; $("installedDetail")?.close(); }
                   if (androidLoaded) renderLibrary();
                   else renderImportedShortcuts();
@@ -1906,7 +1971,7 @@
                   renderFirstDay();
                 }
               } else if (action === "launch") {
-                await act(`Open ${name}`, () => api("/api/imported", { action: "launch", id }), null);
+                await act(`Open ${name}`, () => api("/api/imported", { action: "launch", id, import_ref }), null);
                 if (actionGeneration === shared.devGen) {
                   if (androidLoaded) await loadAndroid();
                   else await loadImported();

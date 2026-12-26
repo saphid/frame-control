@@ -3,6 +3,8 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -15,6 +17,35 @@ SPEC.loader.exec_module(shortcuts)
 
 
 class SteamShortcutsHardeningTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'runs the Steam operation in Node')
+    def test_imported_cleanup_checks_account_and_shortcut_before_any_change(self):
+        expected = dict(steam_account='111111', appid=3200000201, name='Moon', exe='/Games/Moon/game',
+                        start_dir='/Games/Moon', launch_options='')
+        with patch.object(shortcuts, 'evaluate', side_effect=lambda script: script):
+            operation = shortcuts.remove_imported(expected)
+        script = '''
+          const changes = [];
+          const SteamClient = {Apps: {
+            ClearCustomArtworkForApp: () => changes.push('artwork'),
+            RemoveShortcut: id => { changes.push(id); appStore.allApps = []; }
+          }};
+          const App = {m_strSteamID: '222222'};
+          const appStore = {allApps: [{appid:3200000201, app_type:1073741824, display_name:'Moon'}]};
+          const details = {strShortcutExe:'/Games/Moon/game', strShortcutStartDir:'/Games/Moon', strLaunchOptions:''};
+          const appDetailsStore = {GetAppDetails: () => details};
+          const SteamUIStore = {RunningApps: []};
+          const run = () => OPERATION;
+          const results = [run()];
+          App.m_strSteamID = '111111';
+          details.strShortcutExe = '/Games/Other/game';
+          results.push(run());
+          details.strShortcutExe = '/Games/Moon/game';
+          results.push(run());
+          Promise.all(results).then(rows => console.log(JSON.stringify([changes, rows.map(row => row.removed)])));
+        '''.replace('OPERATION', operation)
+        result = subprocess.check_output(['node', '-e', script], text=True, timeout=10)
+        self.assertEqual(json.loads(result), [[expected['appid']], [False, False, True]])
+
     def test_ws_handshake_eof_raises_and_closes_socket_instead_of_looping(self):
         fake_sock = Mock()
         fake_sock.recv.side_effect = [b'HTTP/1.1 101 Switching', b'']

@@ -34,7 +34,65 @@ Lepton containers stay untouched.
    under **Games → Installed → Sideloaded** in **Imported shortcuts & external
    apps**.
 5. Open an imported app's details view (**Details** or **⋯**) to check its live
-   status, run **Refresh status**, or choose **Remove reference…**.
+   status, run **Refresh status**, choose **Remove reference…**, or choose
+   **Delete from Frame…**.
+
+## Delete an imported app
+
+**Delete from Frame…** deletes the app itself. It first shows what will go, and
+deletes nothing until you confirm:
+
+- The app's folder, with its size and what is in it. An AppImage goes as a single
+  file, and a Flatpak is uninstalled.
+- Its Steam shortcut, if any. Stay signed in to the original Steam account.
+  Frame Control checks the account and launcher again in Steam before removing
+  the shortcut. It doesn't clear Steam artwork or edit collections.
+- Only the listed external saves and app data, and only if you tick the box.
+  Frame Control leaves out profiles it can't verify, including shared or
+  relocated Steam profiles. It won't offer Proton saves for an Android app,
+  or Lepton data unless the bundled launcher uses the same instance ID as
+  when you imported the app. A linked Android folder, a custom launcher or
+  other packages in the same environment can also keep saves off the list.
+  **Saves inside the app folder go with it.** Copy anything you want to keep
+  out of that folder first.
+
+You can't undo it. Frame Control won't delete an app, and says why, when:
+
+- Its files are outside the home folder, reached through a link, on a mount,
+  or in a folder that might contain other apps. A Steam **Start In** folder
+  alone doesn't establish which files belong to the app. For ordinary programs,
+  look for a dedicated app folder under `Games`, `Apps`, `Applications` or
+  `SideQuestApps`, named for the app or its desktop entry. A second executable,
+  script, Python directory app or ZIP package can block deletion, even if
+  it's part of the same app.
+- Another shortcut, desktop or login launcher, or Devkit game uses the same
+  files. This includes folders shared through a bind mount or linked from
+  another game's save profile, even if you leave the saves box unchecked.
+- The Steam shortcut or desktop launcher changed, or the import predates
+  these checks. Check the launcher, remove the reference and import it again.
+  For Android apps, a single APK must still match the imported package.
+- The shortcut opens something through another program, such as a game started by
+  Heroic or RetroArch, or a website in a browser. Deleting would remove that program.
+- It's a system Flatpak, an Android app inside a shared Lepton environment,
+  or a Devkit game. Steam's Devkit removal tool can affect other games.
+- Frame Control couldn't check all launchers or running programs, or the files
+  are in use. Close the app and any programs using its files, then try again.
+  A script Frame Control can't interpret, a linked Devkit library, a profile
+  pointing outside the home folder, or too many files to check can also
+  prevent verification. **Remove
+  reference…** still works without deleting any files.
+- It's running, belongs to a different Steam account, or its status isn't
+  **Ready to open** or **Reference only**.
+- The launcher list or the files changed after you looked. Review the new list
+  before confirming again. If you remove and reimport an app, refresh the list
+  and reopen its details. An old confirmation won't delete the new import.
+
+**If the connection drops or deletion stops partway through**, some files may
+already be gone. Frame Control refreshes the app's status and keeps the reference
+if it can't confirm removal. Reconnect and choose **Refresh status** if necessary.
+Check the listed folders on the Frame and the shortcut in its original Steam account.
+If the app is gone, remove any leftover shortcut for that app in Steam and choose
+**Remove reference…**. If files remain, check them before trying again.
 
 ## What is discovered
 
@@ -95,6 +153,8 @@ Lepton containers stay untouched.
   - If you intentionally changed the launcher target, open the entry's details
     (**Details** or **⋯**), choose **Remove reference…**, and then run
     **Import existing…** again to track the updated shortcut.
+- **Deleting is separate**: only **Delete from Frame…** changes the Frame, and only
+  after showing you what will go. See [Delete an imported app](#delete-an-imported-app).
 - **Reference-only removal**: **Remove reference…** deletes only the entry from
   Frame Control's local `imported-apps.json`. The app, its original launcher,
   Steam shortcut, and saves remain untouched on the Frame.
@@ -103,8 +163,7 @@ Lepton containers stay untouched.
 
 - Does not migrate external installs into Frame Control's managed
   `~/Applications/Android/<package>/meta.json` format, does not manage custom
-  Steam artwork or display overrides for imported references, and does not
-  uninstall external apps.
+  Steam artwork or display overrides for imported references.
 - Apps installed inside **Lepton Development** (`compatdata/3056000`) are still
   wiped by Lepton when Lepton Development exits unless `LEPTON_NO_CLEANUP=1` is
   set in its Steam launch options (see [apks.md](apks.md)).
@@ -113,5 +172,6 @@ Lepton containers stay untouched.
   compatdata, Devkit, Flatpak, `.desktop`, multi-account/multi-headset
   switching, stale/missing/duplicate/ambiguous/corrupt cases, and SHA-256 tree
   preservation checks), and the real `ui/server.py` driven in headless Chrome
-  (`tests/test_frame_existing.py`, `tests/test_existing_import_ui.py`). Not yet
-  exercised against a physical Steam Frame headset.
+  (`tests/test_frame_existing.py`, `tests/test_frame_existing_delete.py`,
+  `tests/test_existing_import_ui.py`). Not yet exercised against a physical Steam
+  Frame headset.

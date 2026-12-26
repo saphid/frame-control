@@ -8,6 +8,7 @@ Python stdlib only; the Mac runs it with `ssh frame python3 - <args> < this`.
   steam_shortcuts.py configure APPID NAME EXE START_DIR ICON VR ARTWORK_JSON
   steam_shortcuts.py stop APPID
   steam_shortcuts.py remove APPID
+  steam_shortcuts.py remove-imported EXPECTED_JSON
 """
 import base64, glob, json, os, re, socket, struct, sys, urllib.request
 
@@ -343,6 +344,32 @@ def remove(appid):
     }})()''')
 
 
+def remove_imported(expected):
+    """Remove only a matching live shortcut, without altering artwork or collections."""
+    return evaluate(f'''(async () => {{
+      const expected = {json.dumps(expected)}, id = expected.appid;
+      const account = () => (typeof App !== 'undefined' && App?.m_strSteamID)
+        || (typeof g_steamID === 'string' && g_steamID)
+        || (typeof loginStore !== 'undefined' && loginStore?.accountID);
+      const sameAccount = () => [expected.steam_account, '{76561197960265728 + int(expected['steam_account'])}'].includes(String(account()));
+      const skipped = {{removed:false}};
+      if (!sameAccount() || !Array.isArray(SteamUIStore.RunningApps) || SteamUIStore.RunningApps.some(app => app.appid === id))
+        return skipped;
+      const matches = appStore.allApps.filter(app => app.appid === id);
+      if (matches.length !== 1 || matches[0].app_type !== 1073741824 || matches[0].devkit_gameid
+          || matches[0].display_name !== expected.name) return skipped;
+      const details = appDetailsStore.GetAppDetails(id);
+      if (!details || details.strShortcutExe !== expected.exe || details.strShortcutStartDir !== expected.start_dir
+          || details.strLaunchOptions !== expected.launch_options) return skipped;
+      if (await SteamClient.Apps.RemoveShortcut(id) === false) return skipped;
+      for (let attempt = 0; attempt < 20 && sameAccount(); attempt++) {{
+        if (!appStore.allApps.some(app => app.appid === id)) return {{removed:true}};
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }}
+      return skipped;
+    }})()''')
+
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == 'add':
@@ -381,6 +408,23 @@ def main():
         print('stopping')
     elif cmd == 'remove':
         print(json.dumps(remove(int(args[0]))))
+    elif cmd == 'remove-imported':
+        import fcntl, hashlib
+        expected = json.loads(args[0])
+        with open('/etc/machine-id', encoding='utf-8') as machine:
+            mid = machine.read(256).strip()
+        headset = hashlib.sha256(('frame-control-headset:' + mid).encode()).hexdigest()[:16]
+        home = os.path.realpath(os.path.expanduser('~'))
+        lock = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            backup = os.path.join(home, '.local/share/frame-control/imported-artwork', expected['id'])
+            if not mid or headset != expected['headset_id'] or os.path.lexists(backup):
+                print(json.dumps({'removed': False}))
+            else:
+                print(json.dumps(remove_imported(expected)))
+        finally:
+            os.close(lock)
     else:
         sys.exit(__doc__)
 

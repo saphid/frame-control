@@ -16,7 +16,8 @@ Reference-only contract:
   - Safe open uses ONLY verified trusted launcher identities (active-account Steam
     shortcut `steam://rungameid/<game_id>` or verified Devkit `gameid`). Frame
     Control NEVER executes raw discovered commands or arbitrary shell paths.
-  - Removing an imported entry deletes ONLY the local Frame Control reference.
+  - Removing an imported entry deletes ONLY the local Frame Control reference. Deleting the
+    app itself is a separate, confirmed action in frame_existing_delete.py.
 
 Python stdlib only.
 """
@@ -281,6 +282,9 @@ def _normalize_saved_item(raw):
     desktop_file = raw.get("desktop_file")
     if not (isinstance(desktop_file, str) and desktop_file.endswith(".desktop") and "/" not in desktop_file and not _has_control_chars(desktop_file)):
         desktop_file = None
+    desktop_identity = raw.get('desktop_identity')
+    if not isinstance(desktop_identity, str) or not re.fullmatch('[0-9a-f]{64}', desktop_identity):
+        desktop_identity = None
     android_folder = raw.get("android_folder")
     if not (isinstance(android_folder, str) and android_folder and "/" not in android_folder and android_folder not in (".", "..") and not _has_control_chars(android_folder)):
         android_folder = None
@@ -290,6 +294,12 @@ def _normalize_saved_item(raw):
         location = ""
     launcher = _normalize_launcher(raw.get("launcher"))
     steam_account = _valid_steam_account(raw.get("steam_account")) or launcher.get("steam_account")
+    import_ref = raw.get('import_ref')
+    if not isinstance(import_ref, str) or not re.fullmatch('[0-9a-f]{32}', import_ref):
+        import_ref = 'legacy'
+    shortcut_identity = raw.get('shortcut_identity')
+    if not isinstance(shortcut_identity, str) or not re.fullmatch('[0-9a-f]{64}', shortcut_identity):
+        shortcut_identity = None
     notes = [
         _clean_text(n, 240)
         for n in (raw.get("notes") if isinstance(raw.get("notes"), list) else [])
@@ -297,6 +307,8 @@ def _normalize_saved_item(raw):
     ][:6]
     return {
         "id": item_id,
+        "import_ref": import_ref,
+        "shortcut_identity": shortcut_identity,
         "kind": kind,
         "category": category,
         "name": name,
@@ -306,6 +318,7 @@ def _normalize_saved_item(raw):
         "devkit_id": devkit_id,
         "compat_id": compat_id,
         "desktop_file": desktop_file,
+        "desktop_identity": desktop_identity,
         "android_folder": android_folder,
         "version": _clean_text(raw.get("version"), 64),
         "vr": vr,
@@ -379,7 +392,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
 )
 
 REMOTE_PROBE_BODY = r'''
-import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
+import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, stat, struct, subprocess, urllib.parse, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
 HOME = os.path.realpath(RAW_HOME)
@@ -390,6 +403,7 @@ COMPATDATA = os.path.join(STEAM, "steamapps", "compatdata")
 ANDROID_DIR = os.path.join(HOME, "Applications", "Android")
 DEVKIT_DIR = os.path.join(HOME, "devkit-game")
 DESKTOP_DIR = os.path.join(HOME, ".local", "share", "applications")
+SYSTEM_PROGRAM_ROOTS = ('/usr/bin/', '/usr/sbin/', '/usr/lib/', '/usr/libexec/', '/bin/', '/sbin/')
 
 PKG_RE = re.compile(r"^[A-Za-z][\w]*(\.[A-Za-z_][\w]*)+$", re.ASCII)
 ACCT_RE = re.compile(r"^[1-9][0-9]{0,11}$")
@@ -400,7 +414,14 @@ MAX_VDF_DEPTH = 16
 MAX_VDF_ENTRIES = 2000
 MAX_SCRIPT_BYTES = 16384
 MAX_DESKTOP_FILES = 200
+MAX_DESKTOP_ENTRIES = 2000
 MAX_DESKTOP_BYTES = 65536
+inventory_errors = []
+desktop_dependencies = []
+indirect_flatpaks = set()
+profile_roots = set()
+profile_claims = set()
+opaque_launchers = set()
 
 
 def _read_text(path, limit=65536):
@@ -465,15 +486,6 @@ def _headset_id():
     return hashlib.sha256(("frame-control-headset:" + mid).encode("utf-8")).hexdigest()[:16]
 
 
-def _run_ro(cmd, timeout=3):
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout)
-        return r.stdout if r.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
 def _parse_vdf(data):
     """Bounded pure-stdlib parser for Valve binary shortcuts.vdf."""
     if len(data) > MAX_VDF_BYTES:
@@ -525,7 +537,7 @@ def _parse_vdf(data):
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
             out[key] = val
-        return out
+        raise ValueError('truncated shortcuts.vdf')
 
     return read_map(0)
 
@@ -566,27 +578,37 @@ def _read_vdf_accounts():
     accounts = []
     by_account = {}
     errors = {}
-    if not os.path.isdir(USERDATA) or os.path.islink(USERDATA):
-        return accounts, by_account, errors
     try:
+        if os.path.islink(USERDATA):
+            raise OSError('linked Steam userdata folder')
         entries = sorted(os.listdir(USERDATA))
-    except OSError:
+    except FileNotFoundError:
+        return accounts, by_account, errors
+    except OSError as exc:
+        errors['userdata'] = str(exc)
         return accounts, by_account, errors
     for acct in entries:
         if not ACCT_RE.fullmatch(acct):
             continue
         acct_dir = os.path.join(USERDATA, acct)
         if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+            errors[acct] = 'cannot verify the account folder'
             continue
         accounts.append(acct)
         vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
-        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
-            continue
-        if not _inside_home(vdf_path):
-            errors[acct] = "shortcuts.vdf resolves outside home directory"
+        if os.path.realpath(vdf_path) != vdf_path:
+            errors[acct] = 'linked shortcuts.vdf path'
             continue
         try:
             st = os.stat(vdf_path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors[acct] = str(exc)
+            continue
+        try:
+            if not os.path.isfile(vdf_path):
+                raise ValueError('not a shortcuts.vdf file')
             if st.st_size > MAX_VDF_BYTES:
                 errors[acct] = "shortcuts.vdf exceeds 8 MiB safety limit"
                 continue
@@ -599,11 +621,13 @@ def _read_vdf_accounts():
                     shortcuts_map = v
                     break
             items = []
-            if isinstance(shortcuts_map, dict):
-                for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
-                    norm = _normalize_vdf_shortcut(entry)
-                    if norm is not None:
-                        items.append(norm)
+            if not isinstance(shortcuts_map, dict):
+                raise ValueError('missing shortcuts table')
+            for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
+                norm = _normalize_vdf_shortcut(entry)
+                if norm is None:
+                    raise ValueError('invalid shortcut entry')
+                items.append(norm)
             by_account[acct] = items
         except (OSError, ValueError) as exc:
             errors[acct] = str(exc)
@@ -702,7 +726,9 @@ def _cef_probe():
                   source: "cef"
                 };
               }));
-              return { steam_id: rawSid, running_appids: running, shortcuts };
+              return { steam_id: rawSid, running_appids: running, shortcuts,
+                       incomplete: !Array.isArray(globalThis.appStore?.allApps) ||
+                         !Array.isArray(globalThis.SteamUIStore?.RunningApps) || shortcuts.some(sc => !sc.exe) };
             })()"""
             send_frame(0x1, json.dumps({
                 "id": 1, "method": "Runtime.evaluate",
@@ -750,6 +776,7 @@ def _cef_probe():
                         return {
                             "running": True,
                             "active_account": acct,
+                            "incomplete": val.get('incomplete', True),
                             "running_appids": val.get("running_appids") or [],
                             "shortcuts": val.get("shortcuts") or [],
                         }
@@ -796,22 +823,50 @@ def _apk_meta(apk_path):
         return None
 
 
+def _launcher_instance(folder):
+    path = os.path.join(folder, 'instance.id')
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    text = _read_text(path, 64) or ''
+    if re.fullmatch(r'[1-9][0-9]{0,9}\n?', text) and int(text) < 1 << 32:
+        return int(text)
+    return None
+
+
+def _verified_instance(folder, launcher, instance, raw=None):
+    apk = os.path.join(folder, 'app.apk')
+    if not instance or not os.path.isfile(apk) or os.path.islink(apk):
+        return None
+    try:
+        if os.path.islink(launcher) or not os.path.isfile(launcher):
+            return None
+        if raw is None:
+            with open(launcher, 'rb') as source:
+                raw = source.read(MAX_SCRIPT_BYTES + 1)
+        if hashlib.sha256(raw).hexdigest() == LEPTON_LAUNCHER:
+            return instance
+    except OSError:
+        pass
+    return None
+
+
 def _scan_android_dirs():
     managed = []
     unmanaged = []
-    if not os.path.isdir(ANDROID_DIR) or os.path.islink(ANDROID_DIR):
-        return managed, unmanaged
     try:
+        if os.path.realpath(ANDROID_DIR) != ANDROID_DIR:
+            raise OSError('linked Android directory')
         names = sorted(os.listdir(ANDROID_DIR))
+    except FileNotFoundError:
+        return managed, unmanaged
     except OSError:
+        inventory_errors.append('Android folders')
         return managed, unmanaged
     for name in names:
-        if name.startswith("."):
-            continue
         full = os.path.join(ANDROID_DIR, name)
         is_link = os.path.islink(full)
         escapes = not _inside_home(full)
-        if not os.path.isdir(full):
+        if not is_link and not os.path.isdir(full):
             continue
         meta_path = os.path.join(full, "meta.json")
         meta = None
@@ -827,6 +882,12 @@ def _scan_android_dirs():
                         meta = raw
             except ValueError:
                 meta = None
+        inst = _launcher_instance(full) if not escapes and not is_link else None
+        launcher = os.path.join(full, 'launch.sh')
+        verified = _verified_instance(full, launcher, inst)
+        if name.startswith('.'):
+            profile_claims.add(verified)
+            continue
         if meta is not None:
             sc = meta.get("shortcut")
             managed.append({
@@ -834,14 +895,13 @@ def _scan_android_dirs():
                 "package": meta["package"],
                 "label": str(meta.get("label") or meta["package"]),
                 "instance": int(meta["instance"]),
+                "launcher_instance": verified,
                 "shortcut": int(sc) if isinstance(sc, int) and sc > 0 else None,
                 "path": full,
             })
             continue
         apk_candidates = _list_apk_entries(full) if (not is_link and not escapes) else []
         apk_info = _apk_meta(apk_candidates[0]) if len(apk_candidates) == 1 else None
-        inst_text = (_read_text(os.path.join(full, "instance.id"), 64) or "").strip() if not escapes else ""
-        inst = int(inst_text) if inst_text.isascii() and inst_text.isdigit() and int(inst_text) > 0 else None
         unmanaged.append({
             "folder": name,
             "path": full,
@@ -851,6 +911,10 @@ def _scan_android_dirs():
             "apk_count": len(apk_candidates),
             "apk": apk_info,
             "instance": inst,
+            "verified_instance": verified,
+            "unknown_instance": is_link or escapes or (not verified and (
+                not os.access(full, os.R_OK | os.X_OK) or os.path.lexists(launcher)
+                or os.path.lexists(os.path.join(full, 'instance.id')))),
             "has_launch_sh": (not escapes) and os.path.isfile(os.path.join(full, "launch.sh")),
             "has_flatscreen_marker": (not escapes) and os.path.exists(os.path.join(full, "lepton-show-flatscreen")),
             "has_invalid_meta": (not escapes) and os.path.exists(meta_path),
@@ -1033,6 +1097,7 @@ def _check_devkit_target(game_dir, raw_target):
         "token": token,
         "exists": exists,
         "resolved": resolved,
+        "invocation": candidate,
         "display_resolved": _display_path(resolved) if resolved else _display_path(candidate),
         "is_symlink": is_link,
         "escapes_home": escapes,
@@ -1041,11 +1106,14 @@ def _check_devkit_target(game_dir, raw_target):
 
 def _scan_devkit():
     out = []
-    if not os.path.isdir(DEVKIT_DIR) or os.path.islink(DEVKIT_DIR):
-        return out
     try:
+        if os.path.islink(DEVKIT_DIR):
+            raise OSError('linked Devkit folder')
         entries = sorted(os.listdir(DEVKIT_DIR))
+    except FileNotFoundError:
+        return out
     except OSError:
+        inventory_errors.append('Devkit folders')
         return out
     for d in entries:
         if d.startswith("."):
@@ -1072,6 +1140,10 @@ def _scan_devkit():
                             argv = val if isinstance(val, list) else None
                     except ValueError:
                         pass
+        if (argv is None and valid_id and not reserved and os.path.lexists(os.path.join(DEVKIT_DIR, d + '-argv.json'))
+                or argv is not None and not all(isinstance(arg, str) for arg in argv)):
+            inventory_errors.append('Devkit arguments')
+            argv = None
         target_str = ""
         if isinstance(meta, dict) and isinstance(meta.get("target"), str):
             target_str = meta["target"]
@@ -1095,17 +1167,24 @@ def _scan_devkit():
             "target_exists": bool(target_check["exists"]) if target_check else False,
             "target_escapes_home": bool(target_check["escapes_home"]) if target_check else False,
             "target_resolved": target_check["resolved"] if target_check else "",
+            "argument_paths": _argument_paths(argv or [], full, indirect=True) + _script_paths((target_check or {}).get('invocation'), full),
             "target_display": target_check["display_resolved"] if target_check else "",
         })
     return out
 
 
 def _scan_flatpaks():
+    try:
+        listing = subprocess.check_output(['flatpak', 'list', '--app', '--columns=application,name,version,installation'],
+                                          stderr=subprocess.DEVNULL, text=True, timeout=4)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
     out = []
-    for line in _run_ro(["flatpak", "list", "--app", "--columns=application,name,version,installation"], timeout=4).splitlines():
+    for line in listing.splitlines():
         parts = line.split("\t")
-        if len(parts) == 4:
-            out.append({"id": parts[0], "name": parts[1], "version": parts[2], "installation": parts[3]})
+        if len(parts) != 4:
+            return None
+        out.append({"id": parts[0], "name": parts[1], "version": parts[2], "installation": parts[3]})
     return out
 
 
@@ -1171,25 +1250,28 @@ def _inspect_apk_dir(folder):
     apks = _list_apk_entries(folder)
     apk_count = len(apks)
     apk_info = _apk_meta(apks[0]) if apk_count == 1 else None
-    inst_text = (_read_text(os.path.join(folder, "instance.id"), 64) or "").strip()
-    inst = int(inst_text) if inst_text.isascii() and inst_text.isdigit() and int(inst_text) > 0 else None
+    inst = _launcher_instance(folder)
     flat_marker = os.path.exists(os.path.join(folder, "lepton-show-flatscreen"))
     return apk_info, apk_count, inst, flat_marker, apks
 
 
 def _resolve_exec_check(raw_exe, start_dir=""):
+    if '\x00' in start_dir:
+        inventory_errors.append('launcher working folder')
+        start_dir = ''
+    expanded_start_dir = os.path.join(HOME, os.path.expanduser(start_dir)) if start_dir else ""
+    resolved_start_dir = os.path.realpath(expanded_start_dir) if expanded_start_dir else ""
     token = _parse_exec_token(raw_exe, start_dir)
     if not token:
         return {
             "token": "",
             "exists": False,
             "resolved": "",
-            "resolved_start_dir": "",
+            "resolved_start_dir": resolved_start_dir,
             "escapes_home": False,
             "script_hint": None,
         }
     expanded = os.path.expanduser(token)
-    expanded_start_dir = os.path.expanduser(start_dir) if start_dir else ""
     if "/" not in expanded:
         found = shutil.which(expanded)
         found_file = bool(found and os.path.isfile(found))
@@ -1203,7 +1285,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
             "token": expanded,
             "exists": found_file,
             "resolved": real_found,
-            "resolved_start_dir": "",
+            "invocation": found,
+            "resolved_start_dir": resolved_start_dir,
             "display_resolved": _display_path(real_found) if real_found else "",
             "escapes_home": False,
             "script_hint": None,
@@ -1211,12 +1294,6 @@ def _resolve_exec_check(raw_exe, start_dir=""):
     candidate = expanded if os.path.isabs(expanded) else os.path.join(expanded_start_dir or HOME, expanded)
     exists = os.path.isfile(candidate)
     resolved = ""
-    resolved_start_dir = ""
-    if expanded_start_dir and os.path.isdir(expanded_start_dir):
-        try:
-            resolved_start_dir = os.path.realpath(expanded_start_dir)
-        except OSError:
-            resolved_start_dir = ""
     is_link = os.path.islink(candidate)
     escapes = False
     if exists or os.path.exists(candidate):
@@ -1244,6 +1321,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                     if re.search(r"(?:lepton|lepton-steamlaunch|\.apk\b|applications/android/|steam_compat_install_path)", text, re.I):
                         parent = os.path.dirname(resolved or candidate)
                         apk_info, apk_count, inst, flat_marker, apks = _inspect_apk_dir(parent)
+                        verified = _verified_instance(parent, candidate, inst, head)
                         if expanded_start_dir and os.path.isdir(expanded_start_dir) and _inside_home(expanded_start_dir):
                             try:
                                 real_parent = os.path.realpath(parent)
@@ -1252,6 +1330,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                                 real_parent, real_start = parent, expanded_start_dir
                             if real_start != real_parent:
                                 apk_info2, apk_count2, inst2, flat2, apks2 = _inspect_apk_dir(real_start)
+                                if os.path.lexists(os.path.join(real_start, 'instance.id')) and inst2 != inst:
+                                    verified = None
                                 combined = []
                                 seen_apks = set()
                                 for p in apks + apks2:
@@ -1276,6 +1356,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                             "display_parent": _display_path(parent),
                             "has_flatscreen_marker": flat_marker,
                             "instance": inst,
+                            "verified_instance": verified,
+                            "unknown_instance": not verified,
                             "apk_count": apk_count,
                             "apk": apk_info,
                         }
@@ -1285,6 +1367,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
         "token": token,
         "exists": exists,
         "resolved": resolved,
+        "invocation": candidate,
         "resolved_start_dir": resolved_start_dir,
         "display_resolved": _display_path(resolved) if resolved else _display_path(candidate),
         "is_symlink": is_link,
@@ -1293,24 +1376,226 @@ def _resolve_exec_check(raw_exe, start_dir=""):
     }
 
 
-def _scan_desktop_entries():
+def _path_dependencies(path):
+    """Include each link used en route, before interpreting any following '..'."""
+    if len(path) > 4096 or '\x00' in path:
+        raise ValueError('Invalid launcher path')
+    pending = path.split('/')[::-1]
+    current = '/'
+    links = set()
+    for _ in range(256):
+        if not pending:
+            return links | {current}
+        part = pending.pop()
+        if not part or part == '.':
+            continue
+        if part == '..':
+            links.add(current)
+            current = os.path.dirname(current)
+            continue
+        current = os.path.join(current, part)
+        try:
+            linked = stat.S_ISLNK(os.lstat(current).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not linked:
+            continue
+        links.add(current)
+        dest = os.readlink(current)
+        current = '/' if dest.startswith('/') else os.path.dirname(current)
+        pending.extend(dest.split('/')[::-1])
+    raise OSError('Too many path components')
+
+
+def _argument_path(value, base):
+    value = value.replace('${HOME}', HOME).replace('$HOME', HOME).replace('${PWD}', base).replace('$PWD', base)
+    return os.path.join(base, os.path.expanduser(value))
+
+
+def _interpreter_paths(words, start_dir, base, depth):
+    wrapped = False
+    wrappers = ('env', 'exec', '%command%', 'nice', 'nohup', 'setsid', 'time', 'ionice', 'command')
+    while words and (os.path.basename(words[0]) in wrappers or re.match(r'^\w+=', words[0])):
+        wrapped = True
+        words = words[1:]
+        if words and words[0].startswith('-'):
+            raise ValueError
+    if not words:
+        return []
+    program = os.path.basename(words[0])
+    if len(words) > 1 and re.fullmatch(r'python[.0-9]*|perl|ruby|node', program):
+        raise ValueError
+    if len(words) == 1 or program not in ('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'fish'):
+        if wrapped or depth:
+            command = words[0]
+            if '/' in command:
+                if not start_dir and not os.path.isabs(command):
+                    raise ValueError
+                executable = _argument_path(command, base)
+            else:
+                executable = shutil.which(command)
+            if executable:
+                return sorted(_path_dependencies(executable)) + _script_paths(executable, start_dir, depth=depth + 1)
+            if command == 'lepton':
+                profile_claims.add(None)
+            elif wrapped:
+                raise ValueError
+        return []
+    args = words[1:]
+    if args[0] == '--':
+        args = args[1:]
+    if not args or args[0].startswith('-') or (not start_dir and not os.path.isabs(args[0])):
+        raise ValueError
+    operand = _argument_path(args[0], base)
+    script = os.path.realpath(operand, strict=True)
+    if os.path.normpath(operand) != script or not _path_within(script, HOME) or not os.path.isfile(script):
+        raise ValueError
+    return _script_paths(script, start_dir, shell_input=True, depth=depth + 1)
+
+
+def _argument_paths(command, start_dir, program='', *, indirect=False, depth=0):
+    try:
+        if len(command) > MAX_DESKTOP_BYTES or '\x00' in start_dir:
+            raise ValueError
+        words = shlex.split(command) if isinstance(command, str) else command
+        if len(words) > 256:
+            raise ValueError
+        base = os.path.join(HOME, os.path.expanduser(start_dir))
+        paths = _path_dependencies(base) if start_dir else set()
+        paths.update(_interpreter_paths(([program] if program else []) + words, start_dir, base, depth))
+        for word in words:
+            if '\x00' in word:
+                raise ValueError
+            if indirect:
+                indirect_flatpaks.update(re.findall(r'(?<![\w-])[\w-]+(?:\.[\w-]+){2,}', word, re.ASCII))
+            profile = re.search(r'(?:STEAM_COMPAT_DATA_PATH|WINEPREFIX)=(.*)', word, re.S)
+            if profile:
+                root = profile.group(1)
+                if not root or (not start_dir and not root.startswith(('/', '~/', '$HOME/', '${HOME}/'))):
+                    raise ValueError
+                root = _argument_path(root, base)
+                if '$' in root or not _path_within(root, HOME) or os.path.realpath(root) != root:
+                    raise ValueError
+                profile_roots.add(root)
+            value = word.partition('=')[2] if re.match(r'^[\w-]+=', word) else word
+            if value.startswith('file:///'):
+                value = urllib.request.url2pathname(value[7:])
+            if not value or '://' in value:
+                continue
+            if value.startswith('-'):
+                flags = re.match(r'^-[a-zA-Z]*', value).end()
+                if flags > 33:
+                    raise ValueError
+                for offset in range(2, min(flags + 1, len(value))):
+                    paths.update(_path_dependencies(_argument_path(value[offset:], base)))
+            else:
+                paths.update(_path_dependencies(_argument_path(value, base)))
+        return sorted(paths)
+    except (OSError, ValueError):
+        inventory_errors.append('launcher arguments')
+        return []
+
+
+def _script_paths(launcher, start_dir, *, shell_input=False, steam=False, depth=0):
+    if not launcher:
+        return []
+    try:
+        if not depth and not os.path.isfile(launcher):
+            return []
+        program = os.path.realpath(launcher, strict=True)
+        if not os.path.isfile(program):
+            raise ValueError
+        if not _path_within(program, HOME):
+            if not program.startswith(SYSTEM_PROGRAM_ROOTS):
+                inventory_errors.append('external launcher scripts')
+            return []
+        if depth > 2:
+            raise ValueError
+        with open(program, 'rb') as source:
+            raw = source.read(MAX_SCRIPT_BYTES + 1)
+        if not shell_input and not re.match(rb'^#![^\n]*\b(?:ba|da|a|k|z)?sh\b', raw):
+            if raw.startswith(b'#!'):
+                opaque_launchers.add(program)
+                return []
+            if not program.endswith('.sh'):
+                return []
+        if len(raw) > MAX_SCRIPT_BYTES:
+            raise ValueError
+        if hashlib.sha256(raw).hexdigest() == LEPTON_LAUNCHER:
+            folder = os.path.dirname(launcher)
+            if not steam:
+                profile_claims.add(_verified_instance(folder, launcher, _launcher_instance(folder), raw))
+            return _argument_paths(['app.apk', 'instance.id', 'shortcut.id', 'launch.lock'], folder)
+        if re.search(rb'lepton|\.apk\b|STEAM_COMPAT_INSTALL_PATH', raw, re.I):
+            profile_claims.add(None)
+        paths = set()
+        lines = raw.decode().splitlines()
+        if len(lines) > 256:
+            raise ValueError
+        for line in lines:
+            words = shlex.split(line, comments=True)
+            if not words:
+                continue
+            if words[0] in ('cd', 'eval', 'source', '.') or any(
+                    re.search(r'[;&|<>`*?]|\$(?!(?:HOME|PWD)\b|\{(?:HOME|PWD)\})', word) for word in words):
+                raise ValueError
+            paths.update(_argument_paths(words, start_dir, indirect=True, depth=depth + 1))
+        return sorted(path for path in paths if os.path.lexists(path))
+    except (OSError, ValueError):
+        inventory_errors.append('launcher scripts')
+        return []
+
+
+def _desktop_files(root):
+    pending, files = [root], []
+    remaining = MAX_DESKTOP_ENTRIES
+    while pending:
+        folder = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                remaining -= 1
+                if remaining < 0:
+                    raise OSError('too many desktop entries')
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.name.endswith('.desktop'):
+                    files.append(os.path.relpath(entry.path, root))
+                elif entry.is_symlink() and entry.is_dir():
+                    raise OSError('linked desktop subfolder')
+    return sorted(files, key=lambda name: ('/' in name, name))
+
+
+def _scan_desktop_entries(root=DESKTOP_DIR):
     out = []
-    if not os.path.isdir(DESKTOP_DIR) or os.path.islink(DESKTOP_DIR):
+    try:
+        os.lstat(root)
+    except FileNotFoundError:
+        return out
+    except OSError:
+        inventory_errors.append('desktop entries')
         return out
     try:
-        files = sorted(f for f in os.listdir(DESKTOP_DIR) if f.endswith(".desktop"))
+        if os.path.realpath(root) != root:
+            raise OSError('linked desktop folder')
+        files = _desktop_files(root)
     except OSError:
+        inventory_errors.append('desktop entries')
         return out
+    if len(files) > MAX_DESKTOP_FILES:
+        inventory_errors.append('desktop entries (too many files)')
     for fn in files[:MAX_DESKTOP_FILES]:
-        full = os.path.join(DESKTOP_DIR, fn)
+        full = os.path.join(root, fn)
         is_link = os.path.islink(full)
         if not os.path.isfile(full):
+            inventory_errors.append('desktop entry ' + fn)
             continue
         if not _inside_home(full):
+            inventory_errors.append('desktop entry ' + fn)
             out.append({"file": fn, "name": fn[:-8], "escapes_home": True, "is_symlink": is_link})
             continue
-        raw = _read_text(full, MAX_DESKTOP_BYTES)
-        if not raw:
+        raw = _read_text(full, MAX_DESKTOP_BYTES + 1)
+        if raw is None or len(raw) > MAX_DESKTOP_BYTES or '\x00' in raw:
+            inventory_errors.append('desktop entry ' + fn)
             continue
         in_section = False
         fields = {}
@@ -1324,7 +1609,32 @@ def _scan_desktop_entries():
             if in_section and "=" in s:
                 k, v = s.split("=", 1)
                 fields.setdefault(k.strip(), v.strip())
+        if fields.get('Type') == 'Link':
+            url = fields.get('URL', '')
+            if url.lower().startswith('file:'):
+                try:
+                    parts = urllib.parse.urlsplit(url)
+                    path = urllib.request.url2pathname(parts.path)
+                    if parts.netloc.lower() not in ('', 'localhost') or not os.path.isabs(path) or '\ufffd' in path:
+                        raise ValueError
+                    desktop_dependencies.append({'file': fn if root == DESKTOP_DIR else full,
+                                                 'name': fields.get('Name') or fn, 'exec': url,
+                                                 'resolved_exe': '', 'paths': sorted(_path_dependencies(path))})
+                except (OSError, ValueError):
+                    inventory_errors.append('desktop entry ' + fn)
         if fields.get("Type") != "Application":
+            continue
+        for line in raw.splitlines():
+            key, sep, value = line.strip().partition('=')
+            if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak', 'Icon'):
+                working = fields.get('Path', '')
+                check = _resolve_exec_check(value, working)
+                paths = _argument_paths(value, working, indirect=True)
+                if key.strip() in ('Exec', 'TryExec'):
+                    paths.extend(_script_paths(check.get('invocation'), working))
+                desktop_dependencies.append({'file': fn if root == DESKTOP_DIR else full, 'name': fields.get('Name') or fn,
+                                             'exec': value, 'resolved_exe': check['resolved'], 'paths': paths})
+        if root != DESKTOP_DIR or '/' in fn:
             continue
         if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
             continue
@@ -1340,9 +1650,11 @@ def _scan_desktop_entries():
                 fp_id = m.group(1)
         out.append({
             "file": fn,
+            "identity": hashlib.sha256(json.dumps([raw, check['resolved']]).encode()).hexdigest(),
             "name": fields.get("Name") or fn[:-8],
             "comment": fields.get("Comment") or "",
             "flatpak_id": fp_id,
+            "exec": exec_line,
             "exec_token": check["token"],
             "exe_exists": check["exists"],
             "resolved_exe": check["resolved"],
@@ -1360,14 +1672,30 @@ def _inspect_shortcuts(cef, vdf_by_account):
         all_rows.extend(rows)
     for row in all_rows:
         exe = row.get("exe") or ""
-        sdir = _normalize_shortcut_start_dir(row.get("start_dir"))
-        key = f"{_normalize_shortcut_exe(exe)}\x00{sdir}"
+        sdir = _unquote_steam_field(row.get('start_dir'))
+        key = _shortcut_check_key(exe, sdir)
         if key not in inspected:
             inspected[key] = _resolve_exec_check(exe, sdir)
+        arguments = row.get('launch_options') or ''
+        program = inspected[key]['token']
+        if _normalize_shortcut_exe(exe) != program:
+            arguments = exe + ' ' + arguments
+            program = ''
+        check = inspected[key]
+        paths = _argument_paths(arguments, sdir, program)
+        if '/' in check['token']:
+            paths.extend(_argument_paths([check['token']], sdir))
+        row['argument_paths'] = paths + _script_paths(check.get('invocation'), sdir, steam=bool(check['script_hint']))
     return inspected
 
 
-def main():
+def collect_inventory():
+    inventory_errors.clear()
+    desktop_dependencies.clear()
+    indirect_flatpaks.clear()
+    profile_roots.clear()
+    profile_claims.clear()
+    opaque_launchers.clear()
     cef = _cef_probe()
     accounts, vdf_by_account, vdf_errors = _read_vdf_accounts()
     managed_android, unmanaged_android = _scan_android_dirs()
@@ -1375,9 +1703,15 @@ def main():
     devkit = _scan_devkit()
     flatpaks = _scan_flatpaks()
     desktop_entries = _scan_desktop_entries()
-    running_containers = _run_ro(["podman", "ps", "--format", "{{.Names}}"], timeout=3).split()
+    _scan_desktop_entries(os.path.join(HOME, 'Desktop'))
+    _scan_desktop_entries(os.path.join(HOME, '.config', 'autostart'))
+    try:
+        running_containers = subprocess.check_output(["podman", "ps", "--format", "{{.Names}}"],
+                                                     text=True, stderr=subprocess.DEVNULL, timeout=3).split()
+    except (OSError, subprocess.SubprocessError):
+        running_containers = None
     shortcut_checks = _inspect_shortcuts(cef, vdf_by_account)
-    print(json.dumps({
+    inventory = {
         "headset_id": _headset_id(),
         "home": HOME,
         "home_aliases": list(HOME_ALIASES),
@@ -1389,19 +1723,31 @@ def main():
         "unmanaged_android": unmanaged_android,
         "lepton_compat": lepton_compat,
         "devkit": devkit,
-        "flatpaks": flatpaks,
+        "flatpaks": flatpaks or [],
+        "flatpaks_checked": flatpaks is not None,
         "desktop_entries": desktop_entries,
-        "running_containers": running_containers,
+        "desktop_dependencies": list(desktop_dependencies),
+        "indirect_flatpaks": sorted(indirect_flatpaks.intersection(app['id'] for app in flatpaks or [])),
+        "profile_roots": sorted(profile_roots),
+        "profile_claims": sorted(profile_claims, key=str),
+        "opaque_launchers": sorted(opaque_launchers),
+        "inventory_errors": list(inventory_errors),
+        "containers_checked": running_containers is not None,
+        "running_containers": running_containers or [],
         "shortcut_checks": shortcut_checks,
-    }))
-
-
-main()
+    }
+    inventory['inventory_token'] = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+    return inventory
 '''
 
 
-def _build_probe_script():
-    return frame_android._apk_parser_script() + "\n" + REMOTE_PROBE_BODY
+def _build_probe_script(*, run=True):
+    try:
+        launcher = hashlib.sha256(Path(frame_android.LAUNCHER).read_bytes()).hexdigest()
+    except OSError:
+        launcher = None
+    source = frame_android._apk_parser_script() + f"\nLEPTON_LAUNCHER = {launcher!r}\n" + REMOTE_PROBE_BODY
+    return source + ('\nprint(json.dumps(collect_inventory()))\n' if run else '')
 
 
 def probe_headset_id(timeout=10):
@@ -1809,13 +2155,18 @@ def _already_imported_match(cand, saved_items):
     return False
 
 
+def _shortcut_identity(shortcut):
+    fields = ('steam_account', 'appid', 'name', 'exe', 'start_dir', 'launch_options', 'devkit_gameid')
+    return hashlib.sha256(json.dumps([shortcut.get(key) for key in fields]).encode()).hexdigest()
+
+
 def _candidate_identity_matches(scanned_cand, live_cand):
     """True when a live candidate still represents the same app and launcher that was scanned."""
     if not isinstance(scanned_cand, dict) or not isinstance(live_cand, dict):
         return False
     for key in (
-        "kind", "category", "package", "flatpak_id", "devkit_id",
-        "compat_id", "desktop_file", "android_folder", "steam_account", "location",
+        "kind", "category", "package", "flatpak_id", "devkit_id", "shortcut_identity",
+        "compat_id", "desktop_file", "desktop_identity", "android_folder", "steam_account", "location",
     ):
         if scanned_cand.get(key) != live_cand.get(key):
             return False
@@ -1883,6 +2234,7 @@ def _collect_live_shortcuts(probe, active_account, account_state):
                 "exe": exe,
                 "start_dir": start_dir,
                 "launch_options": launch_options,
+                "argument_paths": row.get('argument_paths', []),
                 "devkit_gameid": devkit_gameid,
                 "vr": bool(row.get("vr")),
                 "steam_account": account_id,
@@ -2130,6 +2482,8 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                     "reason": "Already managed in Games → Sideloaded.",
                 })
 
+    by_appid = {sc['appid']: sc for sc in active_shortcuts}
+
     def add_candidate(cand):
         if _already_imported_match(cand, saved_items):
             skipped.append({
@@ -2142,6 +2496,9 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                 "location": cand.get("location") or "",
             })
             return
+        shortcut = by_appid.get(cand['launcher'].get('appid'))
+        if shortcut:
+            cand['shortcut_identity'] = _shortcut_identity(shortcut)
         candidates.append(cand)
 
     # 1. Process unmatched active Steam shortcuts (external Android/Lepton shortcuts + general non-Steam shortcuts)
@@ -2747,6 +3104,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             "devkit_id": None,
             "compat_id": None,
             "desktop_file": fn,
+            "desktop_identity": de.get('identity'),
             "android_folder": None,
             "version": "",
             "vr": False,
@@ -3550,7 +3908,7 @@ def import_selected(scan_token, ids, device_id=None):
             if not live_cand or not _candidate_identity_matches(cand, live_cand):
                 skipped.append({"id": item_id, "name": cand["name"], "reason": "App or launcher changed since scanning. Scan again before importing."})
                 continue
-            record = _normalize_saved_item({**live_cand, "imported_at": now})
+            record = _normalize_saved_item({**live_cand, "imported_at": now, "import_ref": secrets.token_hex(16)})
             live_method = live_cand.get("launcher", {}).get("method", "none") if isinstance(live_cand.get("launcher"), dict) else "none"
             if not record or (live_method != "none" and record["launcher"].get("method") == "none"):
                 skipped.append({"id": item_id, "name": live_cand.get("name"), "reason": "Unsupported entry."})
@@ -3581,34 +3939,41 @@ def import_selected(scan_token, ids, device_id=None):
     }
 
 
-def remove_reference(item_id, device_id=None):
+def _check_import_ref(item, import_ref):
+    if item['import_ref'] != import_ref:
+        raise ConflictError('This imported app changed. Refresh the list and open its details again.')
+
+
+def remove_reference(item_id, device_id=None, *, import_ref=None):
     """Remove ONLY the local Frame Control reference for the live headset. Never touches the Frame."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
     probe = probe_frame()
-    resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
-
-    with _store_lock:
-        store = _load_store()
-        bucket = store["targets"].get(resolved_key)
-        if not bucket:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        before = len(bucket["items"])
-        removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
-        if not removed:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
-        bucket["updated_at"] = int(time.time())
-        if len(bucket["items"]) != before:
-            _save_store(store)
-
+    removed = forget(item_id, headset_id=probe.get("headset_id"), device_id=device_id, import_ref=import_ref)
     return {
         "message": f"Removed {removed['name']} from Frame Control. The app, launcher and saves remain on the Frame.",
         "removed": removed,
     }
 
 
-def launch_imported(item_id, device_id=None):
+def forget(item_id, headset_id=None, device_id=None, *, import_ref=None):
+    """Drop one saved reference from this computer and return it."""
+    resolved_key = target_key_for(headset_id=headset_id, device_id=device_id)
+    with _store_lock:
+        store = _load_store()
+        bucket = store["targets"].get(resolved_key)
+        removed = next((item for item in bucket["items"] if item["id"] == item_id), None) if bucket else None
+        if not removed:
+            raise NotFoundError("That imported reference was not found for this Frame.")
+        if import_ref is not None:
+            _check_import_ref(removed, import_ref)
+        bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
+        bucket["updated_at"] = int(time.time())
+        _save_store(store)
+    return removed
+
+
+def launch_imported(item_id, device_id=None, *, import_ref=None):
     """Safely open an imported reference using ONLY its verified trusted launcher identity."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
@@ -3620,6 +3985,8 @@ def launch_imported(item_id, device_id=None):
     item = next((x for x in reconciled if x["id"] == item_id), None)
     if not item:
         raise NotFoundError("That imported app is not registered for this Frame.")
+    if import_ref is not None:
+        _check_import_ref(item, import_ref)
     if not item.get("launch_supported") or item.get("status") != "ready":
         raise ConflictError(item.get("status_detail") or f"Cannot safely open {item['name']} right now.")
 

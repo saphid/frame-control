@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Imported apps** can now be deleted from the Frame, not only taken off the list.
+  **Delete from Frame…** in an imported app's details first shows the folder, its size
+  and what is in it, and the Steam shortcut. Saves and app data kept outside the app's
+  folder stay unless you tick the box. If the folder is shared, mounted or unclear,
+  or the game uses Devkit, you can still remove the reference without deleting files.
+  If deletion stops partway through, the reference stays so you can check what remains.
+  Tested with a simulated Frame, not on a headset yet.
+  [How it works](docs/import-existing.md#delete-an-imported-app).
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

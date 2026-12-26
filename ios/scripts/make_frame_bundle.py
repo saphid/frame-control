@@ -74,7 +74,7 @@ def build():
         required = {
             "ui/frame_phone.py", "ui/frame_travel.py", "ui/frame_input_agent.py", "ui/phone-ui.js", "ui/travel-ui.js",
             "ui/local-bin/ssh", "ui/server.py", "ui/server_ssh.py",
-            "ui/frame_backup_private.py", "ui/frame_existing.py",
+            "ui/frame_backup_private.py", "ui/frame_existing.py", "ui/frame_existing_delete.py",
             "ui/framey_compatibility.py", "ui/framey-compatibility.json",
             "ui/vendor/deckyfileserver-1.2.0/aarch64.gz", "ui/vendor/deckyfileserver-1.2.0/x86_64.gz",
             "ui/vendor/deckyfileserver-1.2.0/source.tar.gz", "ui/vendor/deckyfileserver-1.2.0/LICENSE.txt",
