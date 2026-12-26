@@ -88,7 +88,8 @@ release_jobs = ("draft", "checksums",
                 "build (ubuntu-latest, dist:linux, app/dist/*.AppImage app/dist/*.deb)",
                 "build (macos-15-intel, dist:mac:x64, app/dist/*.dmg app/dist/*.zip)",
                 "build (macos-latest, dist, app/dist/*.dmg app/dist/*.zip)")
-decky_jobs = ("decky-runtime (ubuntu-latest)", "decky-runtime (ubuntu-24.04-arm)")
+decky_jobs = tuple(f"decky-runtime ({runner}, {part}/4)"
+                   for runner in ("ubuntu-latest", "ubuntu-24.04-arm") for part in range(1, 5))
 ownership_jobs = ("owned-watchdog (ubuntu-latest)", "owned-watchdog (ubuntu-24.04-arm)")
 signed_jobs = ("signed-package (ubuntu-latest)", "signed-package (ubuntu-24.04-arm)",
                "signed-package (ubuntu-latest, browser HTTP)",
