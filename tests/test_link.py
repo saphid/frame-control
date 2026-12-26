@@ -1513,7 +1513,8 @@ class ServerConnection(unittest.TestCase):
                                         "  User steamos\nHost *\n# <<< steam-frame (frame) <<<\n")
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "FRAME_CONTROL_SSH_DIR": str(ssh_dir),
                "FRAME_CONTROL_DATA_DIR": str(cls.dir / "data"), "FAKESSH_LOG": str(cls.dir / "calls.jsonl"),
-               "FAKESSH_DIR": str(cls.dir), "FAKESSH_HOSTS": json.dumps({"localhost": "ok", "127.0.0.1": "ok"}),
+               "FAKESSH_DIR": str(cls.dir), "FAKESSH_PINS": "1",
+               "FAKESSH_HOSTS": json.dumps({"localhost": "ok", "127.0.0.1": "ok"}),
                "PATH": f"{FAKESSH}{os.pathsep}{os.environ['PATH']}"}
         env.pop("FRAME_ALIAS", None)
         cls.log = tempfile.TemporaryFile()
@@ -1557,6 +1558,7 @@ class ServerConnection(unittest.TestCase):
         status, devices = self.request("GET", "/api/devices")
         self.assertEqual(status, 200)
         self.assertEqual([d["alias"] for d in devices["devices"]], ["frame"])
+        self.assertTrue(devices["devices"][0]["pinned"])
         self.assertEqual(devices["nextAlias"], "frame-2")
 
     def test_events_stream_the_state(self):
