@@ -154,6 +154,143 @@ test('Discord links in settings and the report dialog all take the one invite UR
   assert.deepEqual(anchors.map(a=>a.href),['https://discord.gg/eq8VMhqGYw','https://discord.gg/eq8VMhqGYw']);
 });
 
+function reportFixture(t) {
+  const f = connectionFixture({parkReport: () => f.context.parkReport()});
+  t.after(() => f.ui.destroy());
+  const {context, el} = f, form = el('repForm');
+  const fields = ['repPkg', 'repVer', 'repLabel', 'repSrc', 'repNotes', 'repRating', 'repRuntime', 'repFile'];
+  form.elements = Object.fromEntries(fields.map(id => [id, el(id)]));
+  form.reset = () => { for (const id of fields) el(id).value = id === 'repRuntime' ? 'instance' : ''; };
+  el('repPkg').checkValidity = () => !!el('repPkg').value;
+  context.document.querySelector = selector => {
+    const name = selector.match(/name="(repRating|repRuntime)"/)?.[1];
+    return name && (!selector.includes(':checked') || el(name).value) ? el(name) : null;
+  };
+  const requests = [];
+  context.fetch = async (path, opts) => {
+    requests.push(JSON.parse(opts.body));
+    return {ok:true, json:async () => ({message:'Saved'})};
+  };
+  context.toast = context.log = () => {};
+  f.run(pick(html, '// ---- compatibility reports:', '\nloadReports();'));
+  context.loadReports = () => {};
+  const switchTo = id => f.ui.onConnection({phase:'connected', device:{id, name:id}, devices_rev:1, now:0});
+  return {el, context, requests, switchTo, open:context.openReport, save:() => form.onsubmit({preventDefault(){}})};
+}
+
+const reportApp = {package:'org.example.app', version:'1', label:'App', source:'Store'};
+
+test('APK report returns only on the original headset, package and version', t => {
+  const {el, open, switchTo, requests} = reportFixture(t);
+  open(reportApp);
+  const edits = {repNotes:'  first line\nsecond line  ', repLabel:'My app', repSrc:'My build', repRating:'issues', repRuntime:'other'};
+  for (const [id, value] of Object.entries(edits)) el(id).value = value;
+  switchTo('b');
+  assert.equal(el('repDlg').open, false);
+  open(reportApp);
+  assert.equal(el('repNotes').value, '');
+  el('repNotes').value = 'Second headset';
+  switchTo('a');
+  for (const target of [{...reportApp, package:'org.example.other'}, {...reportApp, version:'2'}]) {
+    open(target);
+    assert.equal(el('repNotes').value, '');
+    assert.equal(el('repRating').value, '');
+    el('repCancel').click();
+  }
+  open(reportApp);
+  for (const [id, value] of Object.entries(edits)) assert.equal(el(id).value, value, id);
+  el('repCancel').click();
+  switchTo('b');
+  open(reportApp);
+  assert.equal(el('repNotes').value, 'Second headset');
+  switchTo('a');
+  open(reportApp);
+  assert.equal(el('repNotes').value, '');
+  assert.deepEqual(requests, []);
+});
+
+test('APK report kept after a failed save is forgotten after an explicit successful save', async t => {
+  const {el, context, open, switchTo, requests, save} = reportFixture(t);
+  open(reportApp);
+  el('repNotes').value = 'Keep until saved';
+  el('repRating').value = 'works';
+  const fetch = context.fetch;
+  context.fetch = async () => ({ok:false, status:400, json:async () => ({error:'Not saved'})});
+  await save();
+  assert.equal(el('repMsg').textContent, 'Not saved');
+  switchTo('b'); switchTo('a'); open(reportApp);
+  assert.equal(el('repNotes').value, 'Keep until saved');
+  context.fetch = fetch;
+  await save();
+  assert.equal(el('repDlg').open, false);
+  switchTo('b'); switchTo('a'); open(reportApp);
+  assert.equal(el('repNotes').value, '');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].notes, 'Keep until saved');
+});
+
+test('APK report entered by hand resumes by choice, not in a blank report or after Escape', t => {
+  const {el, open, switchTo, requests} = reportFixture(t);
+  el('repNew').click();
+  el('repPkg').value = reportApp.package;
+  el('repVer').value = 'manual';
+  el('repNotes').value = 'Typed by hand';
+  switchTo('b');
+  el('repNew').click();
+  assert.equal(el('repDraft').hidden, true);
+  assert.equal(el('repNotes').value, '');
+  switchTo('a');
+  open(reportApp);
+  assert.equal(el('repNotes').value, '');
+  el('repCancel').click();
+  el('repNew').click();
+  assert.equal(el('repNotes').value, '');
+  const resume = el('repDraft');
+  assert.equal(resume.hidden, false);
+  assert.match(resume.innerHTML, /org\.example\.app · manual/);
+  resume.value = '0'; resume.onchange();
+  assert.equal(el('repVer').value, 'manual');
+  assert.equal(el('repNotes').value, 'Typed by hand');
+  el('repDlg').close();
+  switchTo('b'); switchTo('a'); el('repNew').click();
+  assert.equal(resume.hidden, true);
+  assert.deepEqual(requests, []);
+});
+
+for (const status of [200, 409]) test(`APK report late save (${status}) affects only the interrupted draft`, async t => {
+  const {el, context, open, switchTo, save} = reportFixture(t);
+  let reply;
+  context.fetch = () => new Promise(resolve => { reply = resolve; });
+  open(reportApp);
+  el('repNotes').value = 'First headset';
+  el('repRating').value = 'works';
+  const saving = save();
+  switchTo('b'); open(reportApp);
+  el('repNotes').value = 'Second headset';
+  assert.equal(el('repSave').disabled, false);
+  reply({ok:status === 200, status, json:async () => ({})});
+  await saving;
+  assert.equal(el('repDlg').open, true);
+  assert.equal(el('repNotes').value, 'Second headset');
+  assert.equal(el('repMsg').textContent, '');
+  switchTo('a'); open(reportApp);
+  assert.equal(el('repNotes').value, status === 200 ? '' : 'First headset');
+});
+
+test('APK report ignores file details from an earlier editor after switching', async t => {
+  const {el, context, open, switchTo} = reportFixture(t);
+  let reply;
+  context.upload = () => new Promise(resolve => { reply = resolve; });
+  open(reportApp);
+  el('repFile').files = [{name:'old.apk'}];
+  const reading = el('repFile').onchange();
+  switchTo('b'); open(reportApp);
+  reply({apk:{package:'org.example.old', version:'2', label:'Old'}});
+  await reading;
+  assert.equal(el('repPkg').value, reportApp.package);
+  assert.equal(el('repFileNote').textContent, '');
+});
+
 test('clearing Steam search invalidates a pending query and loads browse instead',async()=>{
   const f=workspaceFixture();
   const pending=[];

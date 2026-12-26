@@ -41,6 +41,11 @@
   Wireless Adapter or during a SteamVR session.
   [How it works](docs/wireless-traffic.md).
 
+- **Report an APK** keeps your unfinished report on this page if another window
+  switches headsets. Switch back and open the same app and version, or choose
+  the draft under **Report an APK**. Nothing is sent until you save. Cancelling
+  the report or reloading the page discards the draft.
+
 - **Microphone & audio routing** in Control Center compares the Frame's audio
   before and after you switch apps, open the dashboard, join a call or
   reconnect. It shows which outputs, microphones and app streams changed. It
