@@ -567,3 +567,90 @@ test('desktop restart drains both privacy queues including changes made during t
   await waiting;
   assert.equal(ready, true);
 });
+
+for (const installed of [true, false]) test(`Steam details forget ${installed ? 'Play' : 'Install'} while preserving the store search and pending public details`, async () => {
+  const p = latePage(), els = p.els;
+  els.steamDetail = { open: false, showModal() { this.open = true; } };
+  els.steamDetailBody = {}; els.steamDetailActions = {}; els.steamDetailOwnership = {}; els.gmDl = {};
+  const game = { id: 7, name: 'Puzzle', frame: 3 };
+  let details;
+  const store = StoreUI.mount({ $: id => els[id], window: p.c.window, bind: false, shared: { devGen: 0 },
+    api: path => path === '/api/steam/owned' ? Promise.resolve({ country: 'AU', games: [{ ...game, installed: !installed }] })
+      : new Promise(done => { details = done; }) });
+  p.hooks.dropStoreLists = store.dropLists;
+  Object.assign(store.gm, { country: 'AU', store: [game], storeDraft: 'puzz', owned: [game], byId: new Map([[7, { ...game, installed }]]) });
+  const pending = store.openSteamDetail(7);
+  const old = installed ? /data-launch="7"/ : /data-gm="install"/;
+  assert.match(els.steamDetailBody.innerHTML, old);
+  els.steamDetailActions.innerHTML = store.gameButtons(7, game.name, false, true);
+  els.steamDetailOwnership.textContent = installed ? 'Installed on Frame' : 'In your library';
+  store.gm.dl = { appid: 8 }; els.gmDl.textContent = 'Downloading';
+  p.on('B');
+  assert.equal(els.steamDetail.open, true);
+  assert.equal(els.steamDetailOwnership.textContent, 'Ownership not checked');
+  assert.doesNotMatch(els.steamDetailActions.innerHTML, /data-launch|data-gm|data-mod/);
+  assert.equal(els.gmDl.textContent, '');
+  details({ game: { description: 'Public details' } }); await pending;
+  assert.match(els.steamDetailBody.innerHTML, /Public details/);
+  assert.doesNotMatch(els.steamDetailBody.innerHTML, /data-launch|data-gm|data-mod|Installed on Frame|In your library/);
+  assert.equal(store.gm.storeDraft, 'puzz');
+  await store.loadOwned();
+  assert.equal(els.steamDetailOwnership.textContent, installed ? 'In your library' : 'Installed on Frame');
+  assert.match(els.steamDetailActions.innerHTML, installed ? /data-gm="install"/ : /data-launch="7"/);
+  assert.doesNotMatch(els.steamDetailActions.innerHTML, old);
+});
+
+function modPage() {
+  const p = latePage(), calls = [], els = p.els;
+  for (const id of ['modTitle', 'modState', 'modMsg', 'modInstall', 'modStart', 'modRemove', 'modClose']) els[id] = {};
+  els.modDlg = { showModal() { this.open = true; }, close() { this.open = false; } };
+  p.c.$ = id => els[id]; p.c.act = (_, fn) => fn();
+  p.c.document.body.addEventListener = (_, fn) => { p.open = mod => fn({ target: { closest: () => ({ dataset: { mod, name: 'Puzzle' } }) } }); };
+  const fetch = p.c.fetch;
+  p.c.fetch = async (url, opts) => {
+    if (url !== '/api/mods') return fetch(url, opts);
+    const { action, appid } = JSON.parse(opts.body);
+    calls.push([action, appid, opts.headers['X-Frame-Device']]);
+    const result = action === 'status' ? p.status(appid) : { message: 'Done' };
+    return { ok: true, json: async () => result };
+  };
+  vm.runInContext(cut('// ---- VR mod (UEVR)', '// ---- Android display'), p.c);
+  p.hooks.dropMod = p.c.dropMod;
+  p.status = appid => ({ appid: +appid, eligible: true, prefix: true, installed: true, running: false });
+  return Object.assign(p, { calls });
+}
+for (const delayed of [false, true]) test(`a late name retires ${delayed ? 'pending' : 'visible'} VR mod actions, even for the same app`, async () => {
+  const p = modPage(), status = p.status;
+  let release;
+  if (delayed) p.status = () => new Promise(done => { release = done; });
+  const first = p.open('7'); await tick();
+  if (!delayed) {
+    assert.equal(p.els.modRemove.hidden, false);
+    await p.els.modRemove.onclick();
+    assert.equal(p.calls.length, 1, 'wait for a named headset before changing a mod');
+  }
+  p.on('B');
+  assert.equal(p.els.modDlg.open, false);
+  for (const id of ['modInstall', 'modStart', 'modRemove']) await p.els[id].onclick();
+  assert.deepEqual(p.calls, [['status', '7', undefined]]);
+  p.status = id => ({ ...status(id), installed: false });
+  await p.open('7');
+  if (delayed) release(status('7'));
+  await first;
+  assert.equal(p.els.modRemove.hidden, true);
+  assert.equal(p.els.modInstall.hidden, false);
+  await p.els.modInstall.onclick();
+  assert.deepEqual(p.calls.slice(1), [['status', '7', 'B'], ['install', '7', 'B'], ['status', '7', 'B']]);
+});
+
+test('a wrong app or failed mod refresh cannot authorize another change', async () => {
+  const p = modPage(), status = p.status;
+  p.on('B'); p.status = () => status('8'); await p.open('7');
+  assert.equal(p.els.modRemove.hidden, true);
+  await p.els.modRemove.onclick();
+  p.status = status; await p.open('7');
+  p.status = () => Promise.reject(Error('Offline'));
+  await p.els.modRemove.onclick(); await p.els.modRemove.onclick();
+  assert.equal(p.els.modRemove.hidden, true);
+  assert.deepEqual(p.calls.filter(([a]) => a !== 'status'), [['uninstall', '7', 'B']]);
+});

@@ -2834,7 +2834,14 @@ $("runningCheck").onclick = () => loadRunning().then(() => { if (!runningGames.l
 
 
 // ---- VR mod (UEVR) for one installed game; frame_mods.py does the work ----
-const mod = { appid: null, name: "" };
+let mod = null;
+function dropMod() {
+  mod = null;
+  if ($("modDlg").open) $("modDlg").close();
+}
+function currentMod(view) {
+  return view && view === mod && view.device === window.connDevice && $("modDlg").open;
+}
 function showMod(st, note) {
   const busy = note === null;
   $("modTitle").textContent = `${mod.name} in VR`;
@@ -2848,29 +2855,41 @@ function showMod(st, note) {
   const ok = st && st.eligible && st.prefix;
   $("modInstall").hidden = !ok || st.installed; $("modStart").hidden = !ok || !st.installed || st.injected;
   $("modRemove").hidden = !st || !st.installed;
-  for (const b of ["modInstall", "modStart", "modRemove"]) $(b).disabled = busy || (b === "modRemove" && st && st.running);
+  const unnamed = !mod.device && frameStart.wentOn;
+  if (st && unnamed) $("modMsg").textContent = "Wait for the headset name, then reopen VR mod.";
+  for (const b of ["modInstall", "modStart", "modRemove"]) $(b).disabled = busy || unnamed || (b === "modRemove" && st && st.running);
 }
-async function modAction(action, label) {
-  const appid = mod.appid;
-  showMod(mod.st, null);
-  const res = await act(`${label} for ${mod.name}`, () => api("/api/mods", { action, appid }));
-  if (appid !== mod.appid) return;
-  try { mod.st = await api("/api/mods", { action: "status", appid }); } catch {}
-  showMod(mod.st, res ? res.message : "Didn't work; the log has the reason");
+async function checkMod(view, note) {
+  const { appid, device } = view;
+  view.st = null;
+  showMod(null, note);
+  try {
+    const st = await api("/api/mods", { action: "status", appid }, device);
+    if (!currentMod(view)) return;
+    if (String(st.appid) !== appid) throw Error("Couldn't check this game. Close and try again.");
+    view.st = st;
+    showMod(st, note);
+  } catch (err) { if (currentMod(view)) $("modState").textContent = err.message; }
+}
+async function modAction(action, label, button) {
+  const view = mod;
+  if (!currentMod(view) || !view.st || button.hidden || button.disabled) return;
+  const { appid, device } = view;
+  showMod(view.st, null);
+  const res = await act(`${label} for ${view.name}`, () => api("/api/mods", { action, appid }, device));
+  if (currentMod(view)) await checkMod(view, res ? res.message : "Didn't work; the log has the reason");
 }
 document.body.addEventListener("click", async e => {
   const b = e.target.closest("[data-mod]"); if (!b) return;
-  mod.appid = b.dataset.mod; mod.name = b.dataset.name; mod.st = null;
-  showMod(null, "");
+  // A new opening for the same game must not accept the previous one's reply.
+  mod = { appid: b.dataset.mod, name: b.dataset.name, device: window.connDevice };
   $("modDlg").showModal();
-  const appid = mod.appid;
-  try { const st = await api("/api/mods", { action: "status", appid }); if (appid === mod.appid) { mod.st = st; showMod(st, ""); } }
-  catch (err) { if (appid === mod.appid) $("modState").textContent = err.message; }
+  await checkMod(mod, "");
 });
-$("modInstall").onclick = () => modAction("install", "Install UEVR");
-$("modStart").onclick = () => modAction("start", "Start UEVR");
-$("modRemove").onclick = () => modAction("uninstall", "Remove UEVR");
-$("modClose").onclick = () => $("modDlg").close();
+$("modInstall").onclick = () => modAction("install", "Install UEVR", $("modInstall"));
+$("modStart").onclick = () => modAction("start", "Start UEVR", $("modStart"));
+$("modRemove").onclick = () => modAction("uninstall", "Remove UEVR", $("modRemove"));
+$("modClose").onclick = dropMod;
 
 // ---- Android display (wm size / wm density / font_scale per Lepton instance) ----
 const disp = { list: [], port: null, error: null, seq: 0 };
@@ -4513,7 +4532,7 @@ connUI = FrameConnectionUI.mount({
     renderFirstDay: s => storeUI?.renderFirstDay(s),
     wiConnectionUpdated, startPage: frameStart.go,
     clearStoreOnSwitch: () => storeUI?.clearOnSwitch(),
-    dropStoreLists: () => storeUI?.dropLists(),
+    dropMod, dropStoreLists: () => storeUI?.dropLists(),
   },
 });
 

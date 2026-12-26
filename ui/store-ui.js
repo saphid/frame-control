@@ -451,9 +451,21 @@
       clearTimer(gm.poll);
       if (d) gm.poll = setTimer(loadOwned, doc && doc.hidden ? 30000 : 5000);
       renderChips(); filterGames(true); renderHome();
-      if ($("steamDetail")?.open && gm.detail && $("steamDetailActions")) {
-        $("steamDetailActions").innerHTML = gameButtons(gm.detail.id, gm.detail.name, gm.detail.free === true, true);
-      }
+      updateSteamOwnership();
+    }
+
+    function ownershipText(own) {
+      if (own) return own.installed ? "Installed on Frame" : "In your library";
+      return gm.owned ? "Not in your library" : "Ownership not checked";
+    }
+
+    // A public detail request can outlive a headset change. Keep its media and
+    // description, but always derive the controls from the current library.
+    function updateSteamOwnership() {
+      const g = gm.detail;
+      if (!$("steamDetail")?.open || !g) return;
+      if ($("steamDetailOwnership")) $("steamDetailOwnership").textContent = ownershipText(steamOwnership(g.id));
+      if ($("steamDetailActions")) $("steamDetailActions").innerHTML = gameButtons(g.id, g.name, g.free === true, true);
     }
 
     function renderChips() {
@@ -516,7 +528,7 @@
         `<button class="play small" data-launch="${id}" data-name="${esc(name)}">▶ Play</button>` +
         (detail && !nativeVROnly ? `<button class="small" data-mod="${id}" data-name="${esc(name)}" title="Flat-to-VR mod for Unreal Engine games">VR mod</button>` : "");
       if (g) return `<button class="action small" data-gm="install" data-id="${id}" data-name="${esc(name)}">Install on Frame</button>`;
-      return `<a class="steam-primary" href="${storeUrl}" target="_blank" rel="noopener" title="Opens Steam in your browser; purchases happen there">${free ? "Get on Steam" : "View on Steam"} ↗</a>${detail && !key ? open : ""}`;
+      return `<a class="steam-primary" href="${storeUrl}" target="_blank" rel="noopener" title="Opens Steam in your browser; purchases happen there">${free ? "Get on Steam" : "View on Steam"} ↗</a>${detail && gm.owned && !key ? open : ""}`;
     }
 
     function moreGames(count = 48) {
@@ -526,7 +538,7 @@
           const own = gm.byId.get(g.id), d = gm.dl && gm.dl.appid === g.id ? gm.dl : null;
           if (gm.src === "store") return `<article class="cat-card game-card">
             <button class="steam-art-link" data-steam-detail="${g.id}" aria-label="Details for ${esc(g.name)}">${steamArt(g, "", esc)}</button><div class="steam-result-info"><button class="steam-title" data-steam-detail="${g.id}" aria-label="Details for ${esc(g.name)}">${esc(g.name)}</button>
-            <div class="steam-result-meta"><span>${steamType(g)}</span>${g.release ? `<time>${esc(g.release)}</time>` : ""}${g.review_summary ? `<span class="steam-reviews" title="${esc(g.review_summary)}">${esc(g.review_summary.split("\n")[0])}</span>` : ""}<span class="${FCLASS[g.frame] ?? FCLASS[0]}" title="${g.frame ? "Valve’s Steam Frame compatibility rating" : "Frame compatibility has not been confirmed"}">${FLABEL[g.frame] ?? FLABEL[0]}</span><span>${own ? (own.installed ? "Installed on Frame" : "In your library") : (gm.owned ? "Not in your library" : "Ownership not checked")}</span></div></div>
+            <div class="steam-result-meta"><span>${steamType(g)}</span>${g.release ? `<time>${esc(g.release)}</time>` : ""}${g.review_summary ? `<span class="steam-reviews" title="${esc(g.review_summary)}">${esc(g.review_summary.split("\n")[0])}</span>` : ""}<span class="${FCLASS[g.frame] ?? FCLASS[0]}" title="${g.frame ? "Valve’s Steam Frame compatibility rating" : "Frame compatibility has not been confirmed"}">${FLABEL[g.frame] ?? FLABEL[0]}</span><span>${ownershipText(own)}</span></div></div>
             <div class="steam-price price">${steamPrice(g, esc)}</div>
             ${d ? `<div class="bar"><i style="width:${d.percent ?? 0}%"></i></div>` : ""}
             <div class="row">${gameButtons(g.id, g.name, g.free === true)}</div></article>`;
@@ -730,7 +742,7 @@
       if ($("steamDetailBody")) {
         $("steamDetailBody").innerHTML = `<h1 id="steamDetailTitle">${esc(g.name)}</h1>
           <div class="steam-detail-top"><div>${steamMediaViewer(g)}</div>
-          <div><div class="steam-result-meta"><span>${steamType(g)}</span><span class="${FCLASS[g.frame] ?? FCLASS[0]}" title="${g.frame ? "Valve’s Steam Frame compatibility rating" : "Frame compatibility has not been confirmed"}">${FLABEL[g.frame] ?? FLABEL[0]}</span><span>${own ? (own.installed ? "Installed on Frame" : "In your library") : (gm.owned ? "Not in your library" : "Ownership not checked")}</span></div>
+          <div><div class="steam-result-meta"><span>${steamType(g)}</span><span class="${FCLASS[g.frame] ?? FCLASS[0]}" title="${g.frame ? "Valve’s Steam Frame compatibility rating" : "Frame compatibility has not been confirmed"}">${FLABEL[g.frame] ?? FLABEL[0]}</span><span id="steamDetailOwnership">${ownershipText(own)}</span></div>
           <p class="price">${steamPrice(g, esc)}</p>${vr || vrRequirement ? `<p>${esc([vr, vrRequirement].filter(Boolean).join(" · "))}</p>` : ""}<p class="steam-reviews">${esc(reviewText)}</p>
           <p>${esc(storeText(g.description || "No description available from Steam. Open its Steam page for more information."))}</p>
           ${base ? `<p>DLC requires the base game${base.name ? `: ${esc(base.name)}` : ""}. Check Steam for requirements.</p>` : g.type === "dlc" ? "<p>This is additional content. Check Steam for the required base game.</p>" : ""}
@@ -1587,7 +1599,9 @@
 
     // Installed details have actions tied to this headset. Keep other drafts and store searches.
     function dropLists() {
-      gm.owned = null; gm.byId = new Map();
+      gm.owned = null; gm.byId = new Map(); gm.dl = null; clearTimer(gm.poll);
+      if ($("gmDl")) $("gmDl").textContent = "";
+      updateSteamOwnership();
       if (gm.src === "owned") gm.results = [];
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
       renderImportedShortcuts();
@@ -1607,7 +1621,7 @@
       $("appDetail")?.close();
       gm.loading = false; gm.error = ""; gm.seq++; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
       $("steamDetail")?.close();
-      gm.country = null; gm.dl = null; clearTimer(gm.poll);
+      gm.country = null;
       gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = "";
       gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 };
     }

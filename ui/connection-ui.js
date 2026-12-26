@@ -253,6 +253,7 @@
     }
 
     function dropStatus() {
+      hooks.dropMod?.();
       win.frameCustomArtwork?.close();
       shared.state = null;
       shared.stateReceivedAt = null;
