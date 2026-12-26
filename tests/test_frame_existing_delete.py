@@ -113,6 +113,7 @@ class DeleteImportedAppTests(unittest.TestCase):
             input = input.replace('"/etc/machine-id"', repr(str(self.hs["etc"] / "machine-id")))
             input = input.replace('"/proc/self/mountinfo"', repr(str(self.mounts)))
             input = input.replace("PROC = '/proc'", f'PROC = {str(self.proc)!r}')
+            input = input.replace('SYSTEM_PROGRAM_ROOTS = (', f'SYSTEM_PROGRAM_ROOTS = ({str(self.hs["bin"]) + "/"!r}, ')
             input = input.replace("cef = _cef_probe()", f"cef = {({**self.steam, 'shortcuts': self.rows})!r}")
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.hs['bin']}{os.pathsep}{os.environ['PATH']}"}
         r = subprocess.run(cmd, shell=isinstance(cmd, str), input=input, env=env, cwd="/", capture_output=True,
@@ -621,9 +622,9 @@ sys.stdin.read()
         alias.symlink_to(self.game / 'moon.py')
         self.check_running_interpreter(alias)
 
-    def check_running_interpreter(self, command, cwd=None):
+    def check_running_interpreter(self, command, cwd=None, flags=''):
         (self.game / 'moon.sh').unlink()
-        program = self.write(self.game / 'moon.py', '#!/usr/bin/python3\nimport os\nos.chdir(os.environ["HOME"])\nprint("ready", flush=True)\ninput()\n')
+        program = self.write(self.game / 'moon.py', f'#!/usr/bin/python3{flags}\nimport os\nos.chdir(os.environ["HOME"])\nprint("ready", flush=True)\ninput()\n')
         self.rows[0] = self.shortcut(GAME, 'Moon Lander', program)
         with subprocess.Popen([command], cwd=cwd or self.game, env={'HOME': str(self.home)},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
@@ -737,6 +738,46 @@ sys.stdin.read()
         (self.home / 'play.py').symlink_to(self.game / 'moon.py')
         self.check_running_interpreter('./play.py', self.home)
 
+    def test_boundary_running_alias_after_interpreter_flag(self):
+        (self.game.parent / 'play.py').symlink_to(self.game / 'moon.py')
+        self.check_running_interpreter('./play.py', self.game.parent, ' -u')
+
+    def test_boundary_wine_documents(self):
+        saved = self.write(self.game / 'data/Editor/saved.txt', 'personal')
+        profile = self.home / 'OtherLibrary/Editor'
+        documents = profile / 'drive_c/users/steamuser/Documents'
+        documents.parent.mkdir(parents=True)
+        self.rows.append(self.shortcut(3200000999, 'Editor', '/usr/bin/cat', f'WINEPREFIX="{profile}" %command%'))
+        self.check_new_dependency(lambda: documents.symlink_to(self.game / 'data'), 'profile')
+        self.assertTrue(saved.samefile(documents / 'Editor/saved.txt'))
+
+    def test_boundary_linked_lepton_invocation(self):
+        android = self.home / 'Applications/Android'
+        reader = (android / 'org.unlinked.reader').rename(self.home / 'SideQuestApps/Reader')
+        launcher = reader / 'launch.sh'
+        launcher.unlink(missing_ok=True)
+        launcher.symlink_to(android / 'org.fc.managed/launch.sh')
+        self.write(reader / 'instance.id', '2800002222')
+        self.rows.append(self.shortcut(3200000999, 'Reader', '/usr/bin/env', './launch.sh', reader))
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800002222/internal/data/media/0/Documents/reading', 'bookmarks')
+        self.check_withheld(self.add('Quest Media Player'), save)
+        self.assertEqual(save.read_text(), 'bookmarks')
+
+    def test_boundary_desktop_document(self):
+        document = self.write(self.game / 'data/Editor/writing.txt', 'personal')
+        link = f'[Desktop Entry]\nType=Link\nName=Draft\nURL={document.as_uri()}\n'
+        self.check_new_dependency(lambda: self.write('Desktop/Draft.desktop', link), 'Draft also uses')
+        self.assertEqual(document.read_text(), 'personal')
+        self.assertNotIn('Draft', [row['name'] for row in self.act('scan')['candidates']])
+
+    def test_boundary_normalized_shortcut_name(self):
+        self.rows[0]['name'] += ' '
+        item_id = self.add('Moon Lander')
+        self.check_blocked(item_id, 'shortcut')
+        self.act('remove', id=item_id)
+        self.assertTrue((self.game / 'moon.sh').is_file())
+        self.assertFalse(self.shortcuts_removed)
+
     def test_claim_redirected_documents(self):
         save = self.write(self.game / 'data/Editor/saved.txt', 'personal')
         profile = self.home / 'OtherLibrary/Editor'
@@ -849,16 +890,24 @@ if sys.argv[1] == 'uninstall':
 
     def check_viewer_wrapper(self, wrapper):
         script = self.write('Games/Viewer/view.sh', '#!/bin/sh\nexec cat "$HOME/Games/Moon Lander/data/levels.bin"\n')
-        if wrapper == 'env':
-            viewer = self.shortcut(3200000999, 'Viewer', '/usr/bin/env', './view.sh', script.parent)
+        if wrapper != 'script':
+            viewer = self.shortcut(3200000999, 'Viewer', '/usr/bin/' + wrapper, './view.sh', script.parent)
         else:
             viewer = self.shortcut(3200000999, 'Viewer', self.write(script.parent / 'play.sh', '#!/bin/sh\nexec ./view.sh\n'))
         self.check_new_dependency(lambda: self.rows.append(viewer), 'Viewer in Steam also uses|launcher')
-        command = ['/usr/bin/env', './view.sh'] if wrapper == 'env' else ['./play.sh']
+        command = ['/usr/bin/' + wrapper, './view.sh'] if wrapper != 'script' else ['./play.sh']
         self.assertEqual(subprocess.check_output(command, cwd=script.parent, env={'HOME': str(self.home)}), b'x' * 5000)
 
     def test_claim_env_wrapper(self):
         self.check_viewer_wrapper('env')
+
+    def test_boundary_nice_wrapper(self):
+        self.check_viewer_wrapper('nice')
+
+    def test_boundary_external_launcher(self):
+        viewer = self.write(self.home.parent / 'outside/view.sh', '#!/bin/sh\nexec cat "$HOME/Games/Moon Lander/data/levels.bin"\n')
+        self.check_new_dependency(lambda: self.rows.append(self.shortcut(3200000999, 'Viewer', viewer)), 'launcher')
+        self.assertEqual(subprocess.check_output([viewer], env={'HOME': str(self.home)}), b'x' * 5000)
 
     def test_claim_script_wrapper(self):
         self.check_viewer_wrapper('script')

@@ -392,7 +392,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
 )
 
 REMOTE_PROBE_BODY = r'''
-import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, stat, struct, subprocess, urllib.request, zlib
+import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, stat, struct, subprocess, urllib.parse, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
 HOME = os.path.realpath(RAW_HOME)
@@ -403,6 +403,7 @@ COMPATDATA = os.path.join(STEAM, "steamapps", "compatdata")
 ANDROID_DIR = os.path.join(HOME, "Applications", "Android")
 DEVKIT_DIR = os.path.join(HOME, "devkit-game")
 DESKTOP_DIR = os.path.join(HOME, ".local", "share", "applications")
+SYSTEM_PROGRAM_ROOTS = ('/usr/bin/', '/usr/sbin/', '/usr/lib/', '/usr/libexec/', '/bin/', '/sbin/')
 
 PKG_RE = re.compile(r"^[A-Za-z][\w]*(\.[A-Za-z_][\w]*)+$", re.ASCII)
 ACCT_RE = re.compile(r"^[1-9][0-9]{0,11}$")
@@ -1096,6 +1097,7 @@ def _check_devkit_target(game_dir, raw_target):
         "token": token,
         "exists": exists,
         "resolved": resolved,
+        "invocation": candidate,
         "display_resolved": _display_path(resolved) if resolved else _display_path(candidate),
         "is_symlink": is_link,
         "escapes_home": escapes,
@@ -1165,7 +1167,7 @@ def _scan_devkit():
             "target_exists": bool(target_check["exists"]) if target_check else False,
             "target_escapes_home": bool(target_check["escapes_home"]) if target_check else False,
             "target_resolved": target_check["resolved"] if target_check else "",
-            "argument_paths": _argument_paths(argv or [], full, indirect=True) + _script_paths((target_check or {}).get('resolved'), full),
+            "argument_paths": _argument_paths(argv or [], full, indirect=True) + _script_paths((target_check or {}).get('invocation'), full),
             "target_display": target_check["display_resolved"] if target_check else "",
         })
     return out
@@ -1283,6 +1285,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
             "token": expanded,
             "exists": found_file,
             "resolved": real_found,
+            "invocation": found,
             "resolved_start_dir": resolved_start_dir,
             "display_resolved": _display_path(real_found) if real_found else "",
             "escapes_home": False,
@@ -1364,6 +1367,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
         "token": token,
         "exists": exists,
         "resolved": resolved,
+        "invocation": candidate,
         "resolved_start_dir": resolved_start_dir,
         "display_resolved": _display_path(resolved) if resolved else _display_path(candidate),
         "is_symlink": is_link,
@@ -1410,7 +1414,8 @@ def _argument_path(value, base):
 
 def _interpreter_paths(words, start_dir, base, depth):
     wrapped = False
-    while words and (os.path.basename(words[0]) in ('env', 'exec', '%command%') or re.match(r'^\w+=', words[0])):
+    wrappers = ('env', 'exec', '%command%', 'nice', 'nohup', 'setsid', 'time', 'ionice', 'command')
+    while words and (os.path.basename(words[0]) in wrappers or re.match(r'^\w+=', words[0])):
         wrapped = True
         words = words[1:]
         if words and words[0].startswith('-'):
@@ -1430,8 +1435,11 @@ def _interpreter_paths(words, start_dir, base, depth):
             else:
                 executable = shutil.which(command)
             if executable:
-                resolved = os.path.realpath(executable, strict=True)
-                return sorted(_path_dependencies(executable)) + _script_paths(resolved, start_dir, depth=depth + 1)
+                return sorted(_path_dependencies(executable)) + _script_paths(executable, start_dir, depth=depth + 1)
+            if command == 'lepton':
+                profile_claims.add(None)
+            elif wrapped:
+                raise ValueError
         return []
     args = words[1:]
     if args[0] == '--':
@@ -1460,8 +1468,9 @@ def _argument_paths(command, start_dir, program='', *, indirect=False, depth=0):
                 raise ValueError
             if indirect:
                 indirect_flatpaks.update(re.findall(r'(?<![\w-])[\w-]+(?:\.[\w-]+){2,}', word, re.ASCII))
-            if 'STEAM_COMPAT_DATA_PATH=' in word:
-                root = word.partition('STEAM_COMPAT_DATA_PATH=')[2]
+            profile = re.search(r'(?:STEAM_COMPAT_DATA_PATH|WINEPREFIX)=(.*)', word, re.S)
+            if profile:
+                root = profile.group(1)
                 if not root or (not start_dir and not root.startswith(('/', '~/', '$HOME/', '${HOME}/'))):
                     raise ValueError
                 root = _argument_path(root, base)
@@ -1487,10 +1496,19 @@ def _argument_paths(command, start_dir, program='', *, indirect=False, depth=0):
         return []
 
 
-def _script_paths(program, start_dir, *, shell_input=False, steam=False, depth=0):
-    if not _path_within(program, HOME) or not os.path.isfile(program):
+def _script_paths(launcher, start_dir, *, shell_input=False, steam=False, depth=0):
+    if not launcher:
         return []
     try:
+        if not depth and not os.path.isfile(launcher):
+            return []
+        program = os.path.realpath(launcher, strict=True)
+        if not os.path.isfile(program):
+            raise ValueError
+        if not _path_within(program, HOME):
+            if not program.startswith(SYSTEM_PROGRAM_ROOTS):
+                inventory_errors.append('external launcher scripts')
+            return []
         if depth > 2:
             raise ValueError
         with open(program, 'rb') as source:
@@ -1504,9 +1522,9 @@ def _script_paths(program, start_dir, *, shell_input=False, steam=False, depth=0
         if len(raw) > MAX_SCRIPT_BYTES:
             raise ValueError
         if hashlib.sha256(raw).hexdigest() == LEPTON_LAUNCHER:
-            folder = os.path.dirname(program)
+            folder = os.path.dirname(launcher)
             if not steam:
-                profile_claims.add(_verified_instance(folder, program, _launcher_instance(folder), raw))
+                profile_claims.add(_verified_instance(folder, launcher, _launcher_instance(folder), raw))
             return _argument_paths(['app.apk', 'instance.id', 'shortcut.id', 'launch.lock'], folder)
         if re.search(rb'lepton|\.apk\b|STEAM_COMPAT_INSTALL_PATH', raw, re.I):
             profile_claims.add(None)
@@ -1591,18 +1609,31 @@ def _scan_desktop_entries(root=DESKTOP_DIR):
             if in_section and "=" in s:
                 k, v = s.split("=", 1)
                 fields.setdefault(k.strip(), v.strip())
+        if fields.get('Type') == 'Link':
+            url = fields.get('URL', '')
+            if url.lower().startswith('file:'):
+                try:
+                    parts = urllib.parse.urlsplit(url)
+                    path = urllib.request.url2pathname(parts.path)
+                    if parts.netloc.lower() not in ('', 'localhost') or not os.path.isabs(path) or '\ufffd' in path:
+                        raise ValueError
+                    desktop_dependencies.append({'file': fn if root == DESKTOP_DIR else full,
+                                                 'name': fields.get('Name') or fn, 'exec': url,
+                                                 'resolved_exe': '', 'paths': sorted(_path_dependencies(path))})
+                except (OSError, ValueError):
+                    inventory_errors.append('desktop entry ' + fn)
         if fields.get("Type") != "Application":
             continue
         for line in raw.splitlines():
             key, sep, value = line.strip().partition('=')
             if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak', 'Icon'):
                 working = fields.get('Path', '')
-                resolved = _resolve_exec_check(value, working)['resolved']
+                check = _resolve_exec_check(value, working)
                 paths = _argument_paths(value, working, indirect=True)
                 if key.strip() in ('Exec', 'TryExec'):
-                    paths.extend(_script_paths(resolved, working))
+                    paths.extend(_script_paths(check.get('invocation'), working))
                 desktop_dependencies.append({'file': fn if root == DESKTOP_DIR else full, 'name': fields.get('Name') or fn,
-                                             'exec': value, 'resolved_exe': resolved, 'paths': paths})
+                                             'exec': value, 'resolved_exe': check['resolved'], 'paths': paths})
         if root != DESKTOP_DIR or '/' in fn:
             continue
         if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
@@ -1654,7 +1685,7 @@ def _inspect_shortcuts(cef, vdf_by_account):
         paths = _argument_paths(arguments, sdir, program)
         if '/' in check['token']:
             paths.extend(_argument_paths([check['token']], sdir))
-        row['argument_paths'] = paths + _script_paths(check['resolved'], sdir, steam=bool(check['script_hint']))
+        row['argument_paths'] = paths + _script_paths(check.get('invocation'), sdir, steam=bool(check['script_hint']))
     return inspected
 
 

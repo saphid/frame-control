@@ -251,6 +251,9 @@ def _find(item, frame):
             raise ConflictError('The Steam shortcut changed. Remove the reference and import again.')
     if own and not frame.steam_ready:
         raise ConflictError("Start Steam on the Frame and sign in first, so its Steam shortcut can go too.")
+    if own and not any(row.get('appid') == own['appid'] and row.get('name') == own['name']
+                       for row in frame.probe['cef']['shortcuts']):
+        raise ConflictError("Can't verify this Steam shortcut. Check it on the Frame.")
     if any(not own or program != frame.exe(own) for program in frame.probe['opaque_launchers']):
         raise ConflictError("Can't check all launcher scripts. Check them on the Frame first.")
 
@@ -494,6 +497,30 @@ def look(want, mounted, manifest, *, data=False):
     return out
 
 
+def relative_script(executable, argv):
+    """A process can change directory after opening a script, so its current cwd can't prove an alias safe."""
+    program = os.path.basename(executable)
+    if not re.fullmatch(r'python[.0-9]*|perl|ruby|node|(?:ba|da|a|k|z)?sh', program):
+        return False
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == '--':
+            index += 1
+            break
+        if not arg.startswith('-') or arg == '-':
+            break
+        if program.startswith('python'):
+            if arg in ('-c', '-m'):
+                return False
+            if arg in ('-X', '-W', '--check-hash-based-pycs'):
+                index += 1
+        elif arg == ('-c' if program.endswith('sh') else '-e'):
+            return False
+        index += 1
+    return index < len(argv) and argv[index] not in ('', '-') and not os.path.isabs(argv[index])
+
+
 def users(paths):
     if not paths:
         return None
@@ -524,14 +551,13 @@ def users(paths):
                 if any(not os.path.isabs(arg) and os.path.basename(arg) in programs for arg in argv):
                     return 'a running program'
                 used.extend(argv)
-                interpreter = re.fullmatch(r'python[.0-9]*|perl|ruby|node|(?:ba|da|a|k|z)?sh', os.path.basename(executable))
+                if relative_script(executable, argv):
+                    return 'a running program'
                 for index, arg in enumerate(argv):
                     if os.path.isabs(arg):
                         used.extend(_path_dependencies(arg))
                     elif index and arg and not arg.startswith('-') and argv[index - 1] not in ('-c', '-e', '-m'):
                         operand = os.path.join(cwd, arg)
-                        if interpreter and index == 1 and not os.path.exists(operand):
-                            return 'a running program'
                         if os.path.lexists(operand) or '/' in arg:
                             used.extend(_path_dependencies(operand))
             with open(base + '/maps', 'rb') as mappings:
