@@ -565,6 +565,54 @@ class AutoSyncTest(unittest.TestCase):
         self.assertEqual(len(self.frame.saved), 1)
         self.assertIsNone(self.sync.state()["paused"])
 
+    def test_peer_check_during_transfer_keeps_disk_pause_until_resume(self):
+        for kind, transfer, item in (("shots", "save_shots", shot), ("clips", "export_clip", clip)):
+            for manual in (False, True):
+                with self.subTest(kind=kind, manual=manual):
+                    path = self.dir / f"pause-{kind}-{manual}.json"
+                    self.frame = FakeFrame()
+                    setattr(self.frame, kind, [item(1, NOW - 10 if manual else NOW + 10)])
+                    sync = self.make(path)
+                    sync.update({"screenshots": True, "clips": True})
+                    if manual:
+                        sync.copy_all()
+                    other = FakeFrame()
+                    other.device = "frame-b"
+                    peer = fa.AutoSync(other.list_shots, other.save_shots, other.list_clips, other.export_clip,
+                                       lambda: other.device, lambda: False, path=path, clock=lambda: NOW + 5)
+
+                    def full(device, items):
+                        peer.tick()  # no new captures in the other window
+                        raise OSError(errno.ENOSPC, "No space left on device")
+
+                    with mock.patch.object(sync, transfer, side_effect=full) as attempt:
+                        sync.tick()
+                        sync.tick()
+                        attempt.assert_called_once()
+                    for state in (sync.state(), self.make(path).state()):
+                        self.assertEqual(state["checked"], NOW + 5)
+                        self.assertIn("ran out of space", state["paused"])
+                        self.assertEqual(state["error"], state["paused"])
+                    sync.resume()
+                    sync.tick()
+                    self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+
+    def test_disk_pause_does_not_restore_a_switch_disabled_by_a_peer(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        self.frame.shots = [shot(1, NOW + 10)]
+        peer = self.make()
+
+        def full(device, ids):
+            peer.update({"screenshots": False})
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(self.sync, "save_shots", full):
+            self.sync.tick()
+        for state in (self.sync.state(), self.make().state()):
+            self.assertFalse(state["screenshots"])
+            self.assertTrue(state["clips"])
+            self.assertIsNone(state["paused"])
+
     def test_pauses_when_a_copy_runs_out_of_space(self):
         self.sync.update({"screenshots": True, "clips": True})
         self.frame.clips = [clip(1, NOW + 5)]
@@ -953,6 +1001,48 @@ ui.destroy();
 """
         result = subprocess.run(["node", "-e", js],
                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_visible_settings_refresh_after_disconnect_or_unreadable_file(self):
+        script = """
+const assert = require('node:assert/strict');
+const CaptureUI = require(process.argv[1]);
+const nodes = {syncStatus: {}, syncResume: {}, syncShots: {}, syncClips: {}};
+const document = {hidden: false};
+let poll, status, reads = 0;
+const ui = CaptureUI.mount({
+  document, $: id => nodes[id],
+  setInterval(fn, ms) { if (ms === 20000) poll = fn; },
+  api: async path => { assert.equal(path, '/api/autosync'); reads++; return status; },
+});
+(async () => {
+  ui.renderAutoSync({pending: true});
+  status = {pending: false, screenshots: false, clips: false};
+  await poll();
+  assert.equal(nodes.syncStatus.textContent, 'Off.');
+  document.hidden = true;
+  await poll();
+  assert.equal(reads, 1);
+  document.hidden = false;
+  status = {pending: true, paused: 'Disk full'};
+  await poll();
+  assert.match(nodes.syncStatus.textContent, /Disk full/);
+  assert.doesNotMatch(nodes.syncStatus.textContent, /Copying…/);
+  assert.equal(nodes.syncResume.hidden, false);
+  status = {problem: 'Permission denied', screenshots: false, clips: false};
+  await poll();
+  assert.match(nodes.syncStatus.textContent, /Permission denied/);
+  status = {screenshots: true, clips: true, since: 100};
+  await poll();
+  assert.equal(nodes.syncShots.checked, true);
+  assert.equal(nodes.syncClips.checked, true);
+  assert.doesNotMatch(nodes.syncStatus.textContent, /Permission denied/);
+  assert.equal(nodes.syncResume.hidden, true);
+  ui.destroy();
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        path = Path(__file__).resolve().parents[1] / "ui/capture-ui.js"
+        result = subprocess.run(["node", "-e", script, str(path)], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_resume_is_available_after_a_copy_error(self):

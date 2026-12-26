@@ -667,7 +667,7 @@
       const on = s.screenshots || s.clips, lines = [];
       if (s.paused) lines.push(s.paused);
       if (s.error && s.error !== s.paused) lines.push(`Last problem: ${s.error}`);
-      if (s.running || s.pending) lines.push("Copying…");
+      if (!s.paused && (s.running || s.pending)) lines.push("Copying…");
       if (s.copied_time) lines.push(`Last copied ${s.copied} file${s.copied === 1 ? "" : "s"} on ${syncWhen(s.copied_time)}.`);
       if (on && s.checked) lines.push(`Last checked ${syncWhen(s.checked)}.`);
       if (on && s.waiting) lines.push(`${s.waiting} clip${s.waiting === 1 ? " is" : "s are"} still being written; copied once Steam finishes.`);
@@ -1066,8 +1066,8 @@
       if (deps.startPolling !== false) {
         shotsPollInterval = setInt(() => { if (shouldPollShots()) loadShots(true); }, SHOTS_POLL_MS);
         autoSyncInterval = setInt(() => {
-          const s = autoSync.s;
-          if (!(doc && doc.hidden) && s && (s.screenshots || s.clips || s.pending || s.running)) loadAutoSync();
+          // A disconnect or unreadable settings file can temporarily look like Off.
+          if (!doc?.hidden) return loadAutoSync();
         }, 20000);
         if (shotsPollInterval && typeof shotsPollInterval.unref === "function") shotsPollInterval.unref();
         if (autoSyncInterval && typeof autoSyncInterval.unref === "function") autoSyncInterval.unref();

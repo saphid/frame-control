@@ -50,7 +50,9 @@ _WRITERS = threading.Lock()  # POSIX record locks only exclude other processes
 
 
 class DiskFull(Exception):
-    pass
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
 
 
 def free_space(folder):
@@ -184,7 +186,15 @@ class AutoSync:
         if not self.enabled():
             self._s["error"], self._s["waiting"] = None, 0
 
-    def _save(self, changes=None):
+    def _pause_applies(self, kind, staged):
+        # A manual copy survives toggle changes. An automatic transfer belongs
+        # to the same uninterrupted period of its own switch.
+        if kind == "manual":
+            return True
+        key = "screenshots" if kind == "shots" else "clips"
+        return self._s[key] and self._s["sinceByKind"][kind] == staged["sinceByKind"][kind]
+
+    def _save(self, changes=None, *, pause_for=None):
         if self._problem:
             return
         if changes is not None:
@@ -197,11 +207,17 @@ class AutoSync:
                 tmp_text = json.dumps(self._s, indent=1)
                 tmp.write_text(tmp_text, encoding="utf-8")
                 with _WRITERS, frame_devices.file_lock(self.path.with_suffix(".lock")):
+                    staged = self._s
                     if self._refresh():
-                        if self._problem or changes is None:
+                        if self._problem:
                             return
-                        # A peer saved newer history. Keep it and replay just the requested switches.
-                        self._apply_switches(changes)
+                        # Replay only the local decision on top of the peer's history and choices.
+                        if changes is not None:
+                            self._apply_switches(changes)
+                        elif pause_for is not None and self._pause_applies(pause_for, staged):
+                            self._s.update(paused=staged["paused"], error=staged["error"])
+                        else:
+                            return
                         tmp_text = json.dumps(self._s, indent=1)
                         tmp.write_text(tmp_text, encoding="utf-8")
                     os.replace(tmp, self.path)
@@ -313,9 +329,10 @@ class AutoSync:
             copied, waiting, done = self._pass(device, shots, clips, since, revision)
         except DiskFull as e:
             with self._lock:
-                if revision is None or revision == self._revision:
+                current = device == self._manual_device if want_all else revision == self._revision
+                if current:
                     self._s.update(paused=str(e), error=str(e))
-                    self._save()
+                    self._save(pause_for="manual" if want_all else e.kind)
             return INTERVAL
         except Exception as e:
             friendly = self.offline(e)
@@ -378,15 +395,16 @@ class AutoSync:
                 per[kind] = (have + new)[-KEEP:]
                 self._save()
 
-    def _room(self, folder):
+    def _room(self, kind):
+        folder = self.shots_folder if kind == "shots" else self.clips_folder
         if self.space(folder) < MIN_FREE:
-            raise DiskFull(f"Paused: this computer is nearly out of space ({folder} has under "
-                           f"{MIN_FREE // 1024**2} MB free). Free some space, then press Resume.")
+            raise DiskFull(kind, f"Paused: this computer is nearly out of space ({folder} has under "
+                                 f"{MIN_FREE // 1024**2} MB free). Free some space, then press Resume.")
 
-    def _failed(self, device, item, error):
+    def _failed(self, device, kind, item, error):
         if disk_full(error):
-            raise DiskFull("Paused: this computer ran out of space while copying. Free some space, "
-                           "then press Resume.")
+            raise DiskFull(kind, "Paused: this computer ran out of space while copying. Free some space, "
+                                 "then press Resume.")
         if self.offline(error):
             raise error
         with self._lock:
@@ -440,7 +458,7 @@ class AutoSync:
             for i in range(0, len(todo), BATCH):
                 if self._interrupted(device, revision):
                     return copied, waiting, False
-                self._room(self.shots_folder)
+                self._room("shots")
                 if self._interrupted(device, revision):
                     return copied, waiting, False
                 batch = todo[i:i + BATCH]
@@ -448,7 +466,7 @@ class AutoSync:
                     self.save_shots(device, batch)
                 except Exception as e:
                     for item in batch:
-                        self._failed(device, item, e)
+                        self._failed(device, "shots", item, e)
                     continue
                 if self.device() != device:
                     return copied, waiting, False
@@ -480,13 +498,13 @@ class AutoSync:
                     continue
                 if self._interrupted(device, revision):
                     return copied, waiting, False
-                self._room(self.clips_folder)
+                self._room("clips")
                 if self._interrupted(device, revision):
                     return copied, waiting, False
                 try:
                     self.export_clip(device, c["id"])
                 except Exception as e:
-                    self._failed(device, c["id"], e)
+                    self._failed(device, "clips", c["id"], e)
                     continue
                 if self.device() != device:
                     return copied, waiting, False
