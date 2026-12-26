@@ -6,6 +6,7 @@
 # harness itself didn't come up). See docs/testing.md.
 #
 # Usage: scripts/e2e.sh [TEST...]     e.g. scripts/e2e.sh test_titles test_faults.Faults.test_disk_full
+#        scripts/e2e.sh --split       everything, on two fake Frames at once (CI)
 # Env:   FAKEFRAME_BASE   base image (default: archlinux:base, or Valve's Holo Core aarch64 on arm64)
 #        FAKEFRAME_KEEP=1 leave the containers running afterwards
 #        FRAMEY_AUDIT_CACHE  host directory containing exact catalog ZIPs (read-only)
@@ -20,7 +21,8 @@ case $(uname -m) in
   *) print -u2 "No Arch Linux base image known for $(uname -m); set FAKEFRAME_BASE"; exit 2 ;;
 esac
 base=${FAKEFRAME_BASE:-$base}
-compose=(docker compose -p fakeframe-e2e -f tests/fakeframe/compose.yaml)
+project=${FAKEFRAME_PROJECT:-fakeframe-e2e}   # --split gives each half its own
+compose=(docker compose -p $project -f tests/fakeframe/compose.yaml)
 catalog_override=''
 if [[ -n ${FRAMEY_AUDIT_OUTPUT:-} && -z ${FRAMEY_AUDIT_CACHE:-} ]]; then
   print -u2 'FRAMEY_AUDIT_OUTPUT requires FRAMEY_AUDIT_CACHE'
@@ -28,12 +30,34 @@ if [[ -n ${FRAMEY_AUDIT_OUTPUT:-} && -z ${FRAMEY_AUDIT_CACHE:-} ]]; then
 fi
 started=$SECONDS
 
-print "==> Building fakeframe-frame (from $base) and fakeframe-host"
 # Quiet when it works; if a build fails, build again with the full log so CI shows why.
 # That second build also rides out a flaky package mirror: only its failure is fatal.
 build() { docker build -q "$@" >/dev/null || docker build --progress=plain "$@" || exit 2 }
-build --build-arg BASE="$base" -t fakeframe-frame -f tests/fakeframe/Containerfile tests/fakeframe
-build -t fakeframe-host -f tests/fakeframe/host.Containerfile tests/fakeframe
+if [[ ${FAKEFRAME_BUILT:-0} != 1 ]]; then
+  print "==> Building fakeframe-frame (from $base) and fakeframe-host"
+  build --build-arg BASE="$base" -t fakeframe-frame -f tests/fakeframe/Containerfile tests/fakeframe
+  build -t fakeframe-host -f tests/fakeframe/host.Containerfile tests/fakeframe
+fi
+
+if [[ ${1:-} == --split ]]; then
+  # The test_framey modules take as long as all the others together. Both halves are
+  # listed from the folder, so a new module can't be left out. Only the half with the
+  # catalog audit (test_framey_catalog) writes its result.
+  # The subshells matter: without them $! is sed, and a failed half would pass.
+  rest=(tests/e2e/test_*.py(:t:r))
+  framey_tests=(${(M)rest:#test_framey*})
+  rest=(${rest:#test_framey*})
+  export FAKEFRAME_BUILT=1
+  (FAKEFRAME_PROJECT=fakeframe-e2e-framey "$root/scripts/e2e.sh" $framey_tests 2>&1 | sed -u 's/^/[framey] /') &
+  framey=$!
+  (FRAMEY_AUDIT_OUTPUT= FAKEFRAME_PROJECT=fakeframe-e2e-rest "$root/scripts/e2e.sh" $rest 2>&1 | sed -u 's/^/[rest] /') &
+  others=$!
+  wait $framey; framey_rc=$?
+  wait $others; others_rc=$?
+  print "\n==> Both halves: test_framey exit $framey_rc, the rest exit $others_rc, in $(( SECONDS - started )) s"
+  (( framey_rc == 0 )) || exit $framey_rc
+  exit $others_rc
+fi
 
 logs() {
   print "\n==> Fake Frame logs"

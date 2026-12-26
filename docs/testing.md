@@ -92,6 +92,12 @@ the original timeout as its cause. The existing owned-group cleanup still runs. 
 evidence, not a retry or a change to the timeout or passing assertions; it
 does not establish the cause of earlier browser failures.
 
+## Server tests in CI
+
+CI runs `python scripts/ci-server-tests.py`: the same tests as `python3 -m unittest discover -s tests`,
+in one process per CPU, up to 8. It fails unless every discovered test ran exactly once. If a module becomes
+slow enough to hold up the run, add it to `SLOW` in that script, so its tests are spread out.
+
 ## Mac jobs in CI
 
 `ios`, `server-tests (macos-latest, 3.12)` and `build (macos-latest, …)` run on our own Mac when
@@ -145,6 +151,7 @@ container and takes everything down, exiting with the tests' status:
 
 ```sh
 scripts/e2e.sh                                   # everything, about 2 minutes plus the first build
+scripts/e2e.sh --split                           # everything, on two fake Frames at once, as CI runs it
 scripts/e2e.sh test_titles                       # one module
 scripts/e2e.sh test_faults.Faults.test_disk_full # one test
 FAKEFRAME_KEEP=1 scripts/e2e.sh                  # leave it running afterwards
