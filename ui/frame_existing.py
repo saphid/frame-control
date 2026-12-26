@@ -2186,7 +2186,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
         # never by following a changed launcher on an existing reference.
         shortcut = by_appid.get(cand["launcher"].get("appid"))
         if shortcut:
-            signature = _artwork_signature(shortcut)
+            signature = _artwork_signature(shortcut, cand)
             item_id = cand["id"]
             prior = probe.get("artwork_launchers", {}).get(item_id)
             if (prior and prior != signature) or f"{item_id}.{signature}" in probe.get("artwork_ids", ()):
@@ -3147,8 +3147,11 @@ def _artwork_launcher(shortcut):
     return [shortcut[k] for k in ("exe", "start_dir", "launch_options", "devkit_gameid")]
 
 
-def _artwork_signature(shortcut):
-    identity = [shortcut["steam_account"], shortcut["appid"], _artwork_launcher(shortcut)]
+def _artwork_signature(shortcut, item):
+    # A launcher can stay in place when the app behind it changes. Use the
+    # same verified identities as import, excluding mutable names/versions.
+    app = [item.get(key) for key in ("kind", "package", "flatpak_id", "devkit_id", "android_folder")]
+    identity = [shortcut["steam_account"], shortcut["appid"], _artwork_launcher(shortcut), app]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
@@ -3470,7 +3473,7 @@ def reconcile_items(saved_items, probe):
             shortcut = active_by_appid.get(launcher.get("appid"))
             signature = probe.get("artwork_launchers", {}).get(artwork_key)
             if (status in ("missing", "stale", "unsupported", "already_managed", "ambiguous")
-                    or not shortcut or (signature and signature != _artwork_signature(shortcut))):
+                    or not shortcut or (signature and signature != _artwork_signature(shortcut, item))):
                 item["can_forget"] = True
         reconciled.append(item)
 
@@ -3740,18 +3743,18 @@ def launch_imported(item_id, device_id=None, *, import_ref=None):
 
 # Imported apps have no managed install folder. Keep Steam's original assets
 # and Frame Control's overrides together on the Frame, scoped by import ID.
-def _run_artwork(item, headset, shortcut, action, slot=None, image=None):
+def _run_artwork(item, headset, shortcut, action, slot=None, image=None, keep_revision=None):
     launcher = item["launcher"]
     appid = _valid_shortcut_appid(launcher.get("appid"))
     account = _saved_account_of(item)
     if not appid or not account or not headset:
         raise ConflictError("Sign in to Steam and refresh this app's status first.")
-    signature = _artwork_signature(shortcut)
+    signature = _artwork_signature(shortcut, item)
     if item.get("artwork_variant", signature) != signature:
         raise ConflictError("The Steam shortcut changed. Refresh this app's status first.")
     job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
            "launcher": _artwork_launcher(shortcut), "signature": signature,
-           "action": action, "slot": slot, "image": image}
+           "action": action, "slot": slot, "image": image, "keep_revision": keep_revision}
     scripts = Path(frame_android.SHORTCUTS).parent
     script = REMOTE_STEAM + """
 import sys, types
@@ -3768,7 +3771,7 @@ steam = types.ModuleType("steam_shortcuts")
         raise FrameError("Couldn't read Steam artwork. Open artwork again.") from exc
 
 
-def _artwork(target, action, slot=None, image=None, probe=None):
+def _artwork(target, action, slot=None, image=None, probe=None, keep_revision=None):
     item_id, expected, import_ref = target
     if action != "status" and not expected:
         raise ConflictError("Open artwork again on this Frame.")
@@ -3798,7 +3801,7 @@ def _artwork(target, action, slot=None, image=None, probe=None):
     if (not shortcut or (account, appid) in duplicates or
             (item["status"] != "ready" and not (action == "remove" and item["status"] in ("missing", "stale")))):
         raise ConflictError("The Steam shortcut changed or is missing. Refresh this app's status first.")
-    result = _run_artwork(item, headset, shortcut, action, slot, image)
+    result = _run_artwork(item, headset, shortcut, action, slot, image, keep_revision)
     if action in ("image", "remove"):
         return result
     slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]
@@ -3829,9 +3832,11 @@ def set_custom_artwork(target, slot, data):
         return _artwork(target, "set", slot, [ext, base64.b64encode(raw).decode()])
 
 
-def keep_custom_artwork(target, slot):
+def keep_custom_artwork(target, slot, keep_revision):
+    if not isinstance(keep_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", keep_revision):
+        raise ConflictError("Open artwork again to confirm the current picture.")
     with frame_android._install_lock:
-        return _artwork(target, "keep", slot)
+        return _artwork(target, "keep", slot, keep_revision=keep_revision)
 
 
 def reset_custom_artwork(target, slot=None):

@@ -2051,7 +2051,7 @@ def custom_artwork_post(body):
         ensure_master()
         try:
             if action == "keep":
-                result = frame_existing.keep_custom_artwork(target, slot)
+                result = frame_existing.keep_custom_artwork(target, slot, body.get("keep_revision"))
             else:
                 result = mod.reset_custom_artwork(target, slot)
         except ValueError as e:

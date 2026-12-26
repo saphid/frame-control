@@ -266,7 +266,8 @@ test('keep current artwork needs confirmation and names just the interrupted slo
   const dom = fakeDom();
   const target = {kind: 'imported', id: 'imp_cccccccccccccccc', headset: 'a'.repeat(16), import_ref: '1'.repeat(32)};
   const status = {...sampleStatus(['grid']), ...target, headset_id: target.headset};
-  status.slots.find(s => s.slot === 'grid').can_keep = true;
+  const revision = 'c'.repeat(64);
+  Object.assign(status.slots.find(s => s.slot === 'grid'), {can_keep: true, keep_revision: revision});
   const requests = [];
   let approved = false;
   const ctrl = ui.mount({
@@ -289,7 +290,7 @@ test('keep current artwork needs confirmation and names just the interrupted slo
   assert.equal(requests.length, 0);
   approved = true;
   await click(event);
-  assert.deepEqual(requests, [{...target, action: 'keep', slot: 'grid'}]);
+  assert.deepEqual(requests, [{...target, action: 'keep', slot: 'grid', keep_revision: revision}]);
   ctrl.close();
 });
 

@@ -320,7 +320,7 @@
       const ctx = state.context;
       const slotMeta = !isAll && (state.data?.slots || DEFAULT_SLOTS).find(s => s.slot === slot);
       const label = isAll ? 'all slots' : (slotMeta ? slotMeta.label : slot);
-      if (keep && (state.kind !== 'imported' || !slotMeta?.can_keep ||
+      if (keep && (state.kind !== 'imported' || !slotMeta?.can_keep || !slotMeta.keep_revision ||
           !confirm(`Keep the current ${label} in Steam? The original will stay on the Frame, but Reset to Auto will no longer restore it. Only continue if Steam has finished saving.`))) return false;
       state.seq++; // Ignore any earlier status or preview still in flight.
       state.busy = true;
@@ -330,6 +330,7 @@
         const body = isAll
           ? {action: 'reset', kind: state.kind, id: state.id, all: true}
           : {action: keep ? 'keep' : 'reset', kind: state.kind, id: state.id, slot};
+        if (keep) body.keep_revision = slotMeta.keep_revision;
         if (state.headset) body.headset = state.headset;
         if (state.importRef) body.import_ref = state.importRef;
         const payload = await api('/api/artwork/custom', body, ctx.device);
