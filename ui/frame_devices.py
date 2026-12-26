@@ -1126,19 +1126,18 @@ class Registry:
                 # Something else (e.g. a network change) was saved before the import.
                 recovery = self._recovery()
             if recovery is not None:
-                lost, keys, state = recovery
-                # A lone candidate stays unresolved until its identity matches.
-                # Another alias may return in a later copy of the config.
-                remaining = lost.difference(
-                    d["alias"] for d in self.data["devices"]
-                    if state != "pending" or (isinstance(d.get("identity"), list) and any(f in keys for f in d["identity"]))
-                )
-                if lost:
-                    self.data["lost"] = sorted(remaining)
-                if state == "pending" and lost and not remaining:
-                    self.data.pop("unassigned", None)
-                elif state:
+                lost, _, state = recovery
+                if state:
                     self.data["unassigned"] = state
+                if state == "pending" and lost:
+                    # A later copy of the config may bring back another alias.
+                    # Keep the candidate until an import or confirmation matches it.
+                    self.data["lost"] = sorted(lost)
+                    for d in self.data["devices"]:
+                        if d["alias"] in lost and isinstance(d.get("identity"), list):
+                            self._match_saved_keys(d["identity"])
+                elif lost:
+                    self.data["lost"] = sorted(lost.difference(d["alias"] for d in self.data["devices"]))
         except (OSError, frame_host.CantReplace) as e:
             return f"Your list of headsets can't be changed: {e}"
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -1160,24 +1159,48 @@ class Registry:
         return None
 
     def left_over(self):
-        """The ids of saved keys that no headset in the list has."""
+        """Unresolved saved fingerprints by original headset id, even for a well-formed older list."""
         ids = {d["id"] for d in self.data["devices"]}
         folder = ssh_dir() / PIN_DIR
         try:
-            return [p.name for p in folder.iterdir() if p.name not in ids and not p.name.startswith(".")]
+            files = [p for p in folder.iterdir() if p.name not in ids and not p.name.startswith(".")]
         except FileNotFoundError:
             if os.path.lexists(folder):
                 raise
-            return []
+            return {}
+        matched = self.data.get("matched_keys")
+        remaining = {}
+        for path in files:
+            keys = [f for _, f in pinned_keys(path.name)] if path.is_file() else []
+            if not keys or not isinstance(matched, dict) or matched.get(path.name) != keys:
+                remaining[path.name] = keys
+        return remaining
+
+    def _match_saved_keys(self, fingerprints):
+        # Keep the original files intact. Remember the exact records that matched
+        # so a later change to the headset's key doesn't reopen an old recovery.
+        remaining = self.left_over()
+        matched = {name: keys for name, keys in remaining.items() if any(f in fingerprints for f in keys)}
+        if not matched:
+            return
+        if not isinstance(self.data.get("matched_keys"), dict):
+            self.data["matched_keys"] = {}
+        self.data["matched_keys"].update(matched)
+        if len(matched) == len(remaining):
+            self.data.pop("unassigned", None)
+            # Keep any aliases whose config blocks haven't returned yet.
+            lost = self.data.get("lost")
+            if isinstance(lost, list):
+                known = {d["alias"] for d in self.data["devices"]}
+                self.data["lost"] = [a for a in lost if isinstance(a, str) and a not in known]
 
     def _recovery(self, blocks=None):
         """Missing aliases, allowed fingerprints and whether the keys are still unassigned."""
         pending = self.data.get("lost")
         lost = {a for a in pending if isinstance(a, str)} if isinstance(pending, list) else set()
-        ids = self.left_over()
+        remaining = self.left_over()
         state = self.data.get("unassigned")
-        rebuilding = self.problem or self._dropped or not self._stamp or state or lost
-        if not ids or (not rebuilding and len(ids) == 1):
+        if not remaining:
             return lost, [], None
         # Blocks may be restored in stages. A save with no blocks mustn't forget
         # the keys, nor can one remaining alias resolve an earlier ambiguity.
@@ -1185,9 +1208,9 @@ class Registry:
             blocks = parse_blocks(read_config(self.config, to_edit=True))
         known = {d["alias"] for d in self.data["devices"]}
         lost.update(b["alias"] for b in blocks if b["alias"] not in known)
-        if state == "ambiguous" or len(ids) > 1 or len(lost) > 1:
+        if state == "ambiguous" or len(remaining) > 1 or len(lost) > 1:
             return lost, [], "ambiguous"
-        keys = [f for _, f in pinned_keys(ids[0])] if lost else []
+        keys = next(iter(remaining.values())) if lost else []
         return lost, keys, "pending"
 
     def recorded_keys(self, alias):
@@ -1470,16 +1493,12 @@ class Registry:
                 d = self._find(device_id)
             except DeviceError:
                 return
-            if d.get("identity") != fingerprints or not d.get("identity_established"):
+            if d.get("identity") != fingerprints or not d.get("identity_established") or (asked and self.data.get("unassigned")):
                 d["identity"] = fingerprints
                 d["identity_established"] = True
-                if self.data.get("unassigned") == "pending" and self.data.get("lost") == [d["alias"]]:
-                    # Confirmation can settle the match after the initial import.
+                if self.data.get("unassigned"):
                     with contextlib.suppress(OSError):  # otherwise leave recovery pending
-                        ids = self.left_over()
-                        if len(ids) == 1 and any(f in fingerprints for _, f in pinned_keys(ids[0])):
-                            self.data.pop("unassigned")
-                            self.data.pop("lost")
+                        self._match_saved_keys(fingerprints)
                 self.save()
 
     def undismiss(self, alias):

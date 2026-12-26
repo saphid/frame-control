@@ -1951,6 +1951,64 @@ with open(sys.argv[1], 'a+') as lock:
                     frame_link.checked_ssh(reg, ["ssh", *opts, "polar"], stack)
                 self.assertEqual({p: p.read_bytes() for p in fd.pin_dir().iterdir()}, saved)
 
+    def test_an_older_list_still_checks_the_missing_headset(self):
+        first, older = self.config.read_bytes(), self.reg.snapshot()
+        fs.write_managed_config("polar", "192.0.2.2", port=2222)
+        both = self.config.read_bytes()
+        self.reg.sync_from_config()
+        missing = self.reg.by_alias("polar")["id"]
+        fd.pin_key(missing, *OTHER.split())
+        saved = fd.known_hosts(missing).read_bytes()
+        fc = fs.frame_connect
+        for active in (self.id, missing):
+            with self.subTest(active=active), mock.patch.multiple(fc, FRAME_ALIAS="polar", CONFIG=self.config), \
+                    mock.patch.object(fc, "known_keys", return_value=[tuple(KEY.split())]), \
+                    self.saved_address_key("[192.0.2.2]:2222", KEY):
+                self.path.write_text(json.dumps(dict(older, active=active)), encoding="utf-8")
+                self.config.write_bytes(first)
+                fd.Registry().sync_from_config()
+                self.config.write_bytes(both)
+                reg = fd.Registry()
+                self.assertEqual(reg.recorded_keys("polar"), [fd.fingerprint(OTHER.split()[1])])
+                with self.assertRaisesRegex(ValueError, "Check its key"):
+                    fc.paired_headset("192.0.2.2:2222")
+                self.assertTrue(reg.sync_from_config())
+                reg = fd.Registry()
+                self.assertEqual(reg.active(), active)
+                self.assertEqual(reg.by_alias("frame"), older["devices"][0])
+                self.assertEqual(reg.recorded_keys("polar"), [])
+                self.assertFalse(fd.pinned(reg.by_alias("polar")["id"]))
+                self.assertEqual(fd.known_hosts(missing).read_bytes(), saved)
+
+    def test_confirming_the_last_saved_headset_allows_a_new_one(self):
+        first = self.config.read_bytes()
+        fs.write_managed_config("polar", "192.0.2.2", port=2222)
+        both = self.config.read_bytes()
+        self.reg.sync_from_config()
+        fd.pin_key(self.id, *KEY.split())
+        fd.pin_key(self.reg.by_alias("polar")["id"], *OTHER.split())
+        saved = {p: p.read_bytes() for p in fd.pin_dir().iterdir()}
+        self.path.unlink()
+        self.config.write_bytes(first)
+        self.assertTrue(fd.Registry().sync_from_config())
+        self.config.write_bytes(both)
+        self.assertTrue(fd.Registry().sync_from_config())
+        fs.write_managed_config("tundra", "192.0.2.3", port=2222)
+        for alias, key in (("frame", KEY), ("polar", OTHER)):
+            reg = fd.Registry()
+            self.assertEqual(reg.recorded_keys("tundra"), [])
+            device = reg.by_alias(alias)
+            kind, blob = key.split()
+            reg.trust_identity(device["id"], dict(type=kind, blob=blob, fingerprint=fd.fingerprint(blob),
+                                                  user=device["user"], port=device["port"], host=device["config_host"]))
+        new_key = "ssh-ed25519 Q0ND"
+        with self.saved_address_key("[192.0.2.3]:2222", new_key):
+            reg = fd.Registry()
+            self.assertIsNone(reg.recorded_keys("tundra"))
+            self.assertTrue(reg.sync_from_config())
+            self.assertEqual(fd.Registry().recorded_keys("tundra"), [fd.fingerprint(new_key.split()[1])])
+        self.assertEqual({p: p.read_bytes() for p in saved}, saved)
+
     def test_a_matching_import_accounts_for_the_saved_key(self):
         fd.pin_key(self.id, *KEY.split())
         self.path.unlink()
@@ -1962,6 +2020,22 @@ with open(sys.argv[1], 'a+') as lock:
             self.assertIsNone(reg.recorded_keys("polar"))
             self.assertTrue(reg.sync_from_config())
             self.assertFalse(fd.identity_established(reg.by_alias("polar")))
+
+    def test_a_match_applies_only_to_the_original_saved_record(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.path.unlink()
+        reg = fd.Registry()
+        with self.saved_address_key("192.0.2.1", KEY):
+            self.assertTrue(reg.sync_from_config())
+        kind, blob = OTHER.split()
+        reg.trust_identity(reg.by_alias("frame")["id"], dict(type=kind, blob=blob, fingerprint=fd.fingerprint(blob),
+                                                           user="deck", port=22, host="192.0.2.1"))
+        fs.write_managed_config("polar", "192.0.2.2")
+        self.assertIsNone(fd.Registry().recorded_keys("polar"))
+        fd.pin_key(self.id, *OTHER.split())
+        self.assertEqual(fd.Registry().recorded_keys("polar"), [fd.fingerprint(blob)])
+        fd.known_hosts(self.id).write_bytes(b"")
+        self.assertEqual(fd.Registry().recorded_keys("polar"), [])
 
     def test_saving_before_the_missing_block_returns_keeps_the_other_headset(self):
         first = self.config.read_bytes()
