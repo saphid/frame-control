@@ -62,7 +62,13 @@ Frame Control stops before changing that file. Choose a separate icon for
 that shortcut in Steam, let Steam save it and try again. Frame Control keeps
 icon files that another shortcut or a saved original still needs. If Steam
 can't confirm which icons are in use, Frame Control leaves the files in
-place. Let Steam finish saving the shortcuts and try again.
+place. Open the shortcut in Steam and try again. Frame Control needs the
+current icon path from Steam before it can replace or restore an icon.
+
+If a saved original points to a library image that Steam no longer uses as
+an icon, Frame Control copies that image before replacing or clearing it.
+Even if you forgot the shortcut on one device, another device can still
+restore its icon from this copy when the original path has changed.
 
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.

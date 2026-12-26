@@ -83,6 +83,7 @@ class Artwork:
         if "/" in self.executable and not os.path.isabs(self.executable):
             self.executable = os.path.join(self.start_dir or HOME, self.executable)
         self.package = job["package"]
+        self.android = job["android"]
         self.android_folder = job["android_folder"]
         self.verified_apk = None
         target = job["target"] or ""
@@ -95,9 +96,9 @@ class Artwork:
             sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
-          async function details(id, field) {{
+          async function details(id, ...fields) {{
             const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
-            if (cached && (!field || typeof cached[field] === 'string')) return cached;
+            if (cached && fields.every(field => typeof cached[field] === 'string')) return cached;
             if (typeof SteamClient === 'undefined' || typeof SteamClient.Apps?.RegisterForAppDetails !== 'function')
               return null;
             return new Promise(ok => {{
@@ -108,14 +109,14 @@ class Artwork:
               }});
             }});
           }}
-          const d = await details(id);
+          const d = await details(id, 'strShortcutExe', 'strShortcutStartDir', 'strLaunchOptions', ...extra);
           const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
             || (typeof g_steamID === 'string' && g_steamID)
             || (typeof loginStore !== 'undefined' && loginStore?.accountID);
           const apps = appStore.allApps.filter(a => a.appid === id && a.app_type === 1073741824);
           if (![String({self.account}), '{76561197960265728 + int(self.account)}'].includes(String(sid))
               || apps.length !== 1 || !d || !d.strShortcutExe
-              || JSON.stringify([d.strShortcutExe, d.strShortcutStartDir || '', d.strLaunchOptions || '',
+              || JSON.stringify([d.strShortcutExe, d.strShortcutStartDir, d.strLaunchOptions,
                                  apps[0].devkit_gameid || '']) !== JSON.stringify({json.dumps(self.launcher)}))
             throw Error('Check the active Steam account and shortcut on the Frame.');
         """
@@ -132,6 +133,10 @@ class Artwork:
             if self.start_dir and _inside_home(self.start_dir) and os.path.isdir(self.start_dir):
                 folders.add(Path(self.start_dir).resolve())
             apks = [path for folder in folders for path in _list_apk_entries(folder, strict=True)]
+        if not self.package:
+            if apks:
+                sys.exit("The Android app changed. Refresh this app's status first.")
+            return
         if len(apks) != 1:
             sys.exit("Can't verify the Android app. Refresh this app's status first.")
         path = apks[0]
@@ -142,32 +147,27 @@ class Artwork:
                 sys.exit("The Android app changed. Refresh this app's status first.")
             self.verified_apk = revision
 
-    def checked(self, expression="", timeout=20):
+    def checked(self, expression="", timeout=20, *, icon=False):
         # Resolve again after rendering or waiting for the lock. A bare
         # command can change target via PATH just like an absolute symlink.
         executable = self.executable if "/" in self.executable else shutil.which(self.executable)
         if not executable or (self.target and os.path.realpath(executable) != self.target):
             sys.exit("The Steam shortcut changed. Refresh this app's status first.")
-        if self.package:
+        if self.android:
             self.check_package(executable)
-        return steam.evaluate("(async () => {" + self.guard + expression + "})()", timeout=timeout)
-
-    def live_icon(self):
-        # Some clients expose the path live. icon_data on the overview is
-        # image data, not the path needed by SetShortcutIcon.
-        return self.checked("return typeof d.strShortcutIcon === 'string' ? d.strShortcutIcon : "
-                            "(await details(id, 'strShortcutIcon'))?.strShortcutIcon ?? null;")
+        # Fetch a single complete row. A cached launcher and a freshly
+        # registered icon can belong to different uses of the shortcut.
+        fields = ["strShortcutIcon"] if icon else []
+        return steam.evaluate("(async () => {const extra = " + json.dumps(fields) + ";" + self.guard + expression + "})()",
+                              timeout=timeout)
 
     def icon(self, required=True):
-        path = self.live_icon()
+        # shortcuts.vdf can lag behind an unsaved choice in the live client.
+        path = self.checked("return typeof d.strShortcutIcon === 'string' ? d.strShortcutIcon : null;", icon=True)
         if isinstance(path, str):
             return path
-        rows = [s for s in _read_vdf_accounts(include_icon=True)[1].get(self.account, []) if s["appid"] == self.appid]
-        if (len(rows) == 1 and isinstance(rows[0]["icon"], str) and "\ufffd" not in rows[0]["icon"]
-                and [rows[0][k] for k in ("exe", "start_dir", "launch_options", "devkit_gameid")] == self.launcher):
-            return rows[0]["icon"]
         if required:
-            sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
+            sys.exit("Can't verify the current icon in Steam. Open the shortcut in Steam and try again.")
         return None
 
     def files(self, slot):
@@ -195,7 +195,7 @@ class Artwork:
             if state.get("pending") and images is not None and self.icon_identity(images) == state["after"]:
                 # Once confirmed, choosing the previous icon again is a new
                 # Steam edit. Retain the old file without claiming ownership.
-                state = {"before": state["after"], "after": state["after"]}
+                state = {"before": state["after"], "after": state["after"], "icon_copy": state.get("icon_copy")}
                 write(record, json.dumps(state).encode())
             return state
         if state.get("clearing"):
@@ -226,17 +226,45 @@ class Artwork:
             sys.exit("Can't read a shortcut icon path. Check the icons in Steam and try again.")
         return Path(icon.strip().strip('"')).expanduser().resolve() if icon else None
 
-    @staticmethod
-    def preserve_archived_icon(archive, path):
+    def preserve_archived_icon(self, archive, path):
         # Keep the original path record and just the first image. Later
         # artwork at the same grid path doesn't belong to this archive.
         saved = next(archive.glob("icon-*" + path.suffix), None)
         if saved:
-            if saved.stem != "icon-" + digest(read(saved, steam.MAX_ART)):
-                sys.exit("Check the archived icon on the Frame and try again.")
+            self.copied_icon(archive, saved.name)
         elif present(path):
             image = read(path, steam.MAX_ART)
             write(archive / ("icon-" + digest(image) + path.suffix), image)
+
+    @staticmethod
+    def copied_icon(folder, name):
+        if not re.fullmatch(r"icon-[0-9a-f]{64}\.(?:png|jpg|jpeg)", name):
+            sys.exit("Check the saved shortcut icon on the Frame and try again.")
+        saved = folder / name
+        if saved.stem != "icon-" + digest(read(saved, steam.MAX_ART)):
+            sys.exit("The saved icon changed. Check it on the Frame and try again.")
+        return saved
+
+    def detach_icon(self, folder, path):
+        # Forget is local. Another client can still reset this shortcut,
+        # so retain its exact path and a recoverable copy of the grid image.
+        record = folder / "icon.json"
+        if not present(record):
+            return False
+        state = json.loads(read(record, 2 * steam.MAX_ART))
+        if state.get("icon_copy"):
+            self.copied_icon(folder, state["icon_copy"])
+            return True
+        if (state.get("pending") and state.get("restoring")) or not present(path):
+            return False
+        image = read(path, steam.MAX_ART)
+        saved = folder / ("icon-" + digest(image) + path.suffix)
+        if not present(saved):
+            write(saved, image)
+        self.copied_icon(folder, saved.name)
+        state["icon_copy"] = saved.name
+        write(record, json.dumps(state).encode())
+        return True
 
     def saved_icons(self, grid_paths):
         paths = set()
@@ -249,16 +277,17 @@ class Artwork:
                 if not present(original):
                     continue
                 path = self.icon_path(json.loads(read(original, steam.MAX_ART)))
-                # Active originals must remain restorable by path. Only
-                # archived copies can be detached from a retiring grid file.
-                if source != folder and path in grid_paths:
-                    self.preserve_archived_icon(source, path)
-                elif path:
+                if path in grid_paths:
+                    if source != folder:
+                        self.preserve_archived_icon(source, path)
+                        continue
+                    if self.detach_icon(folder, path):
+                        continue
+                if path:
                     paths.add(path)
         return paths
 
     def referenced_icons(self, grid_paths=()):
-        paths = self.saved_icons(grid_paths)
         # Steam may still be saving a shortcut. Check both the saved paths
         # across accounts and the paths the live client can already see.
         others = self.checked("""
@@ -271,11 +300,13 @@ class Artwork:
         icons = [row["icon"] for rows in accounts.values() for row in rows]
         icons.extend(icon for _, icon in others)
         # A saved VDF can lag behind the user's live icon selection.
-        primary = self.live_icon()
+        primary = self.icon(required=False)
         if primary is None:
             return None
         icons.append(primary)
-        paths.update(path for icon in icons if (path := self.icon_path(icon)))
+        paths = {path for icon in icons if (path := self.icon_path(icon))}
+        if not paths.intersection(grid_paths):
+            paths.update(self.saved_icons(grid_paths))
         return paths
 
     def protect_icons(self, paths):
@@ -396,7 +427,13 @@ class Artwork:
         protected = self.icon_identity(original)[0]
         live = self.icon_identity(before)
         known = [state.get("before"), state.get("after")]
+        copy = state.get("icon_copy")
         if restoring:
+            if copy:
+                saved = self.copied_icon(self.root, copy)
+                path = self.icon_path(original)
+                if not present(path) or read(path, steam.MAX_ART) != read(saved, steam.MAX_ART):
+                    after = str(saved)
             requested = self.icon_identity(after)
         else:
             raw = base64.b64decode(after["png"])
@@ -434,11 +471,13 @@ class Artwork:
                 if self.icon_identity(self.icon()) != live:
                     sys.exit("The icon changed in Steam. Check it and try again.")
 
-            pending = {"before": live, "after": target, "pending": True, "restoring": restoring,
+            pending = {"before": live, "after": target, "pending": True, "restoring": restoring, "icon_copy": copy,
                        "attempt": os.urandom(16).hex()}
             write(record, json.dumps(pending).encode(), verify=verify_icon)
             try:
-                self.checked("SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");")
+                self.checked(f"if (d.strShortcutIcon !== {json.dumps(before)}) "
+                             "throw Error('The icon changed in Steam. Check it and try again.');"
+                             "SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");", icon=True)
             except SystemExit:
                 write(record, json.dumps({**pending, "rejected": True}).encode())
                 raise
@@ -458,7 +497,7 @@ class Artwork:
                     if icons is not None and path not in icons and digest(read(path, steam.MAX_ART)) == entry[1]:
                         path.unlink()
         if not restoring:
-            write(record, json.dumps({"before": target, "after": target}).encode())
+            write(record, json.dumps({"before": target, "after": target, "icon_copy": copy}).encode())
 
     def change(self, slot, image=None):
         original = self.root / (slot + ".original")
@@ -516,6 +555,9 @@ class Artwork:
         saved = read(original, 5 * steam.MAX_ART)
         archive = Path(tempfile.mkdtemp(prefix="kept-", dir=self.root))
         write(archive / original.name, saved)
+        if slot == "icon" and state.get("icon_copy"):
+            copy = self.copied_icon(self.root, state["icon_copy"])
+            write(archive / copy.name, read(copy, steam.MAX_ART))
         record.unlink()
         original.unlink()
 

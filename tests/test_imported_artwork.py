@@ -85,7 +85,7 @@ class ImportedArtwork(unittest.TestCase):
         self.assertIn("String(111111)", js)
         if "a.appid !== id" in js:
             return []
-        if "strShortcutIcon" in js:
+        if "return typeof d.strShortcutIcon" in js:
             return self.icon
         if "SetShortcutIcon" in js:
             self.icon = json.JSONDecoder().raw_decode(js.split("SetShortcutIcon(id, ")[1])[0]
@@ -263,6 +263,43 @@ class ImportedArtwork(unittest.TestCase):
         self.reset('grid')
         self.assertEqual(self.cover.read_bytes(), PNG)
 
+    def test_wrapper_import_binds_package_before_launcher_exposes_replacement(self):
+        from test_frame_existing import make_test_apk
+        self.remove(headset=self.hid)
+        folder = self.hs['ext_and_dir']
+        launcher = folder / 'run-lepton.sh'
+        launcher.rename(folder / 'start.sh')
+        launcher.write_text('#!/bin/sh\nexec ./start.sh\n')
+        launcher.chmod(0o755)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
+        self.select_reference(item)
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], [])
+        (folder / 'player.apk').write_bytes(make_test_apk('org.external.different'))
+        (folder / 'start.sh').replace(launcher)
+        self.refresh_probe()
+        with self.assertRaisesRegex(server.Failure, 'changed'):
+            self.upload('grid', JPG)
+        self.assertEqual(self.cover.read_bytes(), PNG)
+        self.assertFalse(self.cover.with_suffix('.jpg').exists())
+        self.assertTrue(item.get('package'))
+
+    def test_unknown_package_needs_review_when_apk_appears(self):
+        self.upload('grid', JPG)
+        store = frame_existing._load_store()
+        item = next(iter(store['targets'].values()))['items'][0]
+        item['package'] = None
+        frame_existing._save_store(store)
+        self.refresh_probe()
+        current = frame_existing.list_imported(force_probe=True)['items'][0]
+        self.assertNotEqual(current['status'], 'ready')
+        self.assertTrue(current['can_forget'])
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        self.remove(headset=self.hid, forget_only=True)
+        self.assertTrue((self.art / 'grid.original').exists())
+
     def test_wrapper_replacement_allows_forget_without_restoring(self):
         from test_frame_existing import make_test_apk
         self.upload('grid', JPG)
@@ -311,7 +348,7 @@ class ImportedArtwork(unittest.TestCase):
     @contextlib.contextmanager
     def partial_details(self, icons):
         folder = self.hs['ext_and_dir']
-        details = {'strShortcutExe': f'"{folder}/run-lepton.sh"', 'strShortcutStartDir': f'"{folder}"'}
+        details = {'strShortcutExe': f'"{folder}/run-lepton.sh"', 'strShortcutStartDir': f'"{folder}"', 'strLaunchOptions': ''}
         evaluate = self.evaluate
 
         def live(js, timeout=None):
@@ -331,6 +368,63 @@ class ImportedArtwork(unittest.TestCase):
 
         with patch.object(self, 'evaluate', side_effect=live):
             yield
+
+    def test_unavailable_live_icon_cannot_restore_over_new_unsaved_choice(self):
+        self.save_icon(self.old_icon)
+        self.refresh_probe()
+        self.upload('icon', OTHER_PNG)
+        managed = Path(self.icon)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        personal = self.grid / 'personal.png'
+        personal.write_bytes(PNG)
+        self.icon = str(personal)
+        with self.partial_details({APP: self.icon}):
+            self.assertEqual(server.custom_artwork_image(self.query + '&slot=icon'), (PNG, 'image/png'))
+        with self.partial_details({APP: None}), patch('time.sleep'):
+            with self.assertRaisesRegex(server.Failure, 'icon'):
+                self.remove(headset=self.hid)
+        self.assertEqual(self.icon, str(personal))
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(json.loads((self.art / 'icon.original').read_bytes()), self.old_icon)
+        self.assertEqual(managed.read_bytes(), OTHER_PNG)
+        self.remove(headset=self.hid)
+        self.assertEqual(self.icon, str(personal))
+        self.assertEqual(personal.read_bytes(), PNG)
+
+    def test_live_icon_changes_between_save_and_setter(self):
+        self.upload('icon', OTHER_PNG)
+        managed = self.icon
+        self.save_icon(managed)
+        self.refresh_probe()
+        evaluate = self.evaluate
+        folder = self.hs['ext_and_dir']
+        details = dict(strShortcutExe=f'"{folder}/run-lepton.sh"', strShortcutStartDir=f'"{folder}"', strLaunchOptions='')
+
+        def edit(js, timeout=None):
+            if 'SetShortcutIcon' not in js:
+                return evaluate(js, timeout)
+            self.icon = ''  # The person cleared the icon while the journal was syncing.
+            program = """
+            const loginStore = {accountID:111111}, cached = DETAILS;
+            const appStore = {allApps:[{appid:3200000101,app_type:1073741824}]};
+            const appDetailsStore = {GetAppDetails: () => cached};
+            const SteamClient = {Apps:{RegisterForAppDetails(id,cb) {
+              cb({...cached,strShortcutIcon:''}); return {unregister(){}};
+            }, SetShortcutIcon() {console.log('called')}}};
+            EXPR.catch(e=>console.log(e.message));
+            """.replace('DETAILS', json.dumps(details)).replace('EXPR', js)
+            result = subprocess.run(['node'], input=program, text=True, capture_output=True, check=True).stdout.strip()
+            self.assertNotIn('called', result)
+            raise SystemExit(result)
+
+        with patch.object(self, 'evaluate', side_effect=edit), self.assertRaisesRegex(server.Failure, 'icon changed'):
+            self.remove(headset=self.hid)
+        self.assertEqual(self.icon, '')
+        self.assertEqual(Path(managed).read_bytes(), OTHER_PNG)
+        server.custom_artwork_post(self.keep_request('icon'))
+        self.remove(headset=self.hid)
+        self.assertEqual(self.icon, '')
 
     def test_partial_details_protect_unsaved_primary_icon(self):
         self.save_icon(self.old_icon)
@@ -355,7 +449,7 @@ class ImportedArtwork(unittest.TestCase):
         self.upload('logo')
         logo = self.grid / f'{APP}_logo.png'
         folder = self.hs['ext_and_dir']
-        details = {'strShortcutExe': f'"{folder}/run-lepton.sh"', 'strShortcutStartDir': f'"{folder}"'}
+        details = {'strShortcutExe': f'"{folder}/run-lepton.sh"', 'strShortcutStartDir': f'"{folder}"', 'strLaunchOptions': ''}
         evaluate = self.evaluate
         seen = []
 
@@ -482,6 +576,50 @@ class ImportedArtwork(unittest.TestCase):
         raw = build_shortcuts_vdf(rows)
         self.hs['acct1_vdf'].write_bytes(raw[:-3] + _vdf_str('icon', str(icon)) + raw[-3:])
         self.refresh_probe()
+
+    def test_forgotten_sibling_icon_preserves_copy_without_pinning_grid(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.save_other_shortcut_icon(logo)
+        report = frame_existing.scan()
+        sibling = next(c for c in report['candidates'] if c['launcher'].get('appid') == 3200000103)
+        item = frame_existing.import_selected(report['scan_token'], [sibling['id']])['imported'][0]
+        sibling_art = self.art.parent / item['id']
+        evaluate = self.evaluate
+
+        def other(js, timeout=None):
+            return evaluate(js.replace('const id = 3200000103;', f'const id = {APP};'), timeout)
+
+        self.icon = str(logo)
+        with patch.object(self, 'evaluate', side_effect=other):
+            server.custom_artwork_upload('imported', item['id'], 'icon', OTHER_PNG, self.hid, item['import_ref'])
+        managed = self.icon
+        self.save_other_shortcut_icon(managed)
+        both = self.hs['acct1_vdf'].read_bytes()
+        self.icon = self.old_icon
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        server.imported_action(dict(action='remove', id=item['id'], headset=self.hid,
+                                    import_ref=item['import_ref'], forget_only=True))
+        self.refresh_probe()
+        self.reset('logo')
+        self.assertFalse(logo.exists())
+        self.upload('logo', OTHER_PNG)
+        self.remove(headset=self.hid)
+        self.assertEqual(json.loads((sibling_art / 'icon.original').read_bytes()), str(logo))
+        self.assertEqual(Path(managed).read_bytes(), OTHER_PNG)
+        # A second client can still have this reference. Recover its image
+        # even after the old grid path has been reused by another game.
+        logo.write_bytes(OTHER_PNG)
+        self.hs['acct1_vdf'].write_bytes(both)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        item = frame_existing.import_selected(report['scan_token'], [sibling['id']])['imported'][0]
+        self.icon = managed
+        with patch.object(self, 'evaluate', side_effect=other):
+            server.imported_action(dict(action='remove', id=item['id'], headset=self.hid, import_ref=item['import_ref']))
+        self.assertEqual(Path(self.icon).read_bytes(), PNG)
+        self.assertEqual(logo.read_bytes(), OTHER_PNG)
 
     def test_other_shortcut_icon_blocks_logo_clear(self):
         self.upload('logo')
@@ -784,28 +922,18 @@ class ImportedArtwork(unittest.TestCase):
                                          "start_dir": f'"{folder}"'}])
         self.hs["acct1_vdf"].write_bytes(shortcut[:-3] + _vdf_str("icon", path) + shortcut[-3:])
 
-    def test_icon_path_from_shortcuts_vdf_round_trips_verbatim(self):
+    def test_saved_vdf_alone_cannot_authorize_an_icon_write(self):
         original = '"' + self.old_icon + '"'
         self.save_icon(original)
-        evaluate = self.evaluate
-
-        def use_vdf(js, timeout=None):
-            if "return typeof d.strShortcutIcon" in js:
-                return None
-            result = evaluate(js, timeout)
-            if "SetShortcutIcon" in js:
-                self.save_icon(self.icon)
-            return result
-
-        with patch.object(self, "evaluate", side_effect=use_vdf):
-            self.assertEqual(server.custom_artwork_image(self.query + "&slot=icon"), (PNG, "image/png"))
-            self.upload("icon")
-            self.upload("icon", PNG + b"second")
-            self.reset("icon")
+        self.refresh_probe()
+        with self.partial_details({APP: None}), self.assertRaisesRegex(server.Failure, 'icon'):
+            self.upload('icon')
+        self.assertFalse((self.art / 'icon.original').exists())
+        self.icon = original
+        self.upload('icon')
+        self.upload('icon', PNG + b'second')
+        self.reset('icon')
         self.assertEqual(self.icon, original)
-        # Steam never confirmed the live path. Retire the journal, but
-        # don't unlink an image that could still be selected there.
-        self.assertCountEqual([p.read_bytes() for p in self.art.iterdir()], [PNG, PNG + b"second"])
 
     def remove(self, **options):
         self.probe["artwork_ids"] = [self.id]
@@ -820,6 +948,47 @@ class ImportedArtwork(unittest.TestCase):
         self.assertFalse(self.cover.exists())
         self.remove(headset=self.hid)
         self.assertEqual(self.cover.read_bytes(), PNG)
+
+    def test_incomplete_cached_launcher_requires_verified_live_options(self):
+        self.remove(headset=self.hid)
+        exe = self.hs['heroic']
+        row = {'appid': APP, 'name': 'First game', 'exe': f'"{exe}"', 'start_dir': f'"{exe.parent}"'}
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
+        self.refresh_probe()
+        report = frame_existing.scan()
+        self.id = next(c['id'] for c in report['candidates'] if c['name'] == row['name'])
+        self.select_reference(frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0])
+        server.custom_artwork_status(self.query)
+        cached = dict(strShortcutExe=row['exe'], strShortcutStartDir=row['start_dir'])
+        evaluate = self.evaluate
+
+        def live(js, timeout=None):
+            if 'renderLibraryArtwork(' in js:
+                return evaluate(js, timeout)
+            program = """
+            const loginStore = {accountID:111111}, cached = DETAILS;
+            const appStore = {allApps:[{appid:3200000101,app_type:1073741824}]};
+            const appDetailsStore = {GetAppDetails: () => cached};
+            const SteamClient = {Apps:{RegisterForAppDetails(id,cb) {
+              cb({...cached,strShortcutIcon:'',...LIVE}); return {unregister(){}};
+            }, SetCustomArtworkForApp() {console.log('called')}}};
+            EXPR.then(value => console.log(JSON.stringify(value ?? null))).catch(e=>console.log(e.message));
+            """.replace('DETAILS', json.dumps(cached)).replace('LIVE', json.dumps(fields)).replace('EXPR', js)
+            result = subprocess.run(['node'], input=program, text=True, capture_output=True, check=True).stdout.strip()
+            if 'shortcut' in result:
+                raise SystemExit(result)
+            if 'called' in result:
+                return evaluate(js, timeout)
+            return json.loads(result)
+
+        with patch.object(self, 'evaluate', side_effect=live):
+            for fields in ({'strLaunchOptions': 'heroic://launch/legendary/SecondGame'}, {}):
+                with self.subTest(fields=fields), self.assertRaisesRegex(server.Failure, 'shortcut'):
+                    self.upload('grid', JPG)
+            self.assertEqual(self.cover.read_bytes(), PNG)
+            fields = {'strLaunchOptions': ''}
+            self.upload('grid', JPG)
+            self.assertEqual(self.cover.with_suffix('.jpg').read_bytes(), JPG)
 
     def test_guard_rechecks_launcher_in_setter(self):
         evaluate = self.evaluate
@@ -839,7 +1008,7 @@ class ImportedArtwork(unittest.TestCase):
                 }).catch(e => console.log(e.message));
                 '''
                 folder = self.hs["ext_and_dir"]
-                match = {"strShortcutExe": f'"{folder}/run-lepton.sh"', "strShortcutStartDir": f'"{folder}"'}
+                match = {"strShortcutExe": f'"{folder}/run-lepton.sh"', "strShortcutStartDir": f'"{folder}"', "strLaunchOptions": ""}
                 program = program.replace('MATCH', json.dumps(match)).replace('EXPR', js)
                 output = subprocess.run(['node'], input=program, text=True, capture_output=True, check=True).stdout
                 called, error = output.strip().splitlines()
@@ -951,7 +1120,7 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def stale(js, timeout=None):
-            if 'strShortcutIcon' not in js:
+            if 'return typeof d.strShortcutIcon' not in js or self.icon == self.old_icon:
                 return evaluate(js, timeout)
 
         with patch.object(self, 'evaluate', side_effect=stale), patch('time.sleep'):
@@ -1035,8 +1204,6 @@ class ImportedArtwork(unittest.TestCase):
         attempts = []
 
         def use_vdf(js, timeout=None):
-            if "return typeof d.strShortcutIcon" in js:
-                return None
             if "SetShortcutIcon" in js:
                 attempts.append(js)
                 if len(attempts) == reject_attempt:
@@ -1052,6 +1219,7 @@ class ImportedArtwork(unittest.TestCase):
     def test_vdf_icon_restore_can_retry_after_rejected_setter(self):
         original = '"' + self.old_icon + '"'
         self.save_icon(original)
+        self.icon = original
         with self.vdf_icon_client(reject_attempt=2) as attempts:
             self.upload("icon")
             managed = Path(self.icon)
@@ -1063,8 +1231,7 @@ class ImportedArtwork(unittest.TestCase):
             self.remove(headset=self.hid)
         self.assertEqual(len(attempts), 3)
         self.assertEqual(self.icon, original)
-        self.assertEqual(list(self.art.iterdir()), [managed])
-        self.assertEqual(managed.read_bytes(), PNG)
+        self.assertFalse(self.art.exists())
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
 
     def reject_repeat_cover(self):
@@ -1166,7 +1333,7 @@ class ImportedArtwork(unittest.TestCase):
             self.refresh_probe()
             server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertEqual(len(attempts), 3)
-        self.assertEqual([p.read_bytes() for p in self.art.iterdir()], [PNG])
+        self.assertFalse(self.art.exists())
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
 
     def edit_in_steam_after_rejected_empty_cover(self):

@@ -1285,7 +1285,12 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                     head = f.read(MAX_SCRIPT_BYTES)
                 if not head.startswith((b"\x7fELF", b"MZ", b"PK\x03\x04")):
                     text = head.decode("utf-8", errors="replace")
-                    if re.search(r"(?:lepton|lepton-steamlaunch|\.apk\b|applications/android/|steam_compat_install_path)", text, re.I):
+                    # A thin wrapper may only expose Lepton in its filename.
+                    # Inspect nearby APKs without treating the name as proof
+                    # of the script contents for legacy launcher checks.
+                    pattern = r"(?:lepton|lepton-steamlaunch|\.apk\b|applications/android/|steam_compat_install_path)"
+                    lepton = bool(re.search(pattern, text, re.I))
+                    if lepton or re.search(pattern, token, re.I):
                         parent = os.path.dirname(resolved or candidate)
                         apk_info, apk_count, inst, flat_marker, apks = _inspect_apk_dir(parent)
                         if expanded_start_dir and os.path.isdir(expanded_start_dir) and _inside_home(expanded_start_dir):
@@ -1315,7 +1320,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                                     inst = inst or inst2
                                     flat_marker = flat_marker or flat2
                         hint = {
-                            "lepton": True,
+                            "lepton": lepton,
                             "parent": parent,
                             "display_parent": _display_path(parent),
                             "has_flatscreen_marker": flat_marker,
@@ -3117,6 +3122,12 @@ def _revalidate_steam_shortcut_identity(
                     "APK in launcher folder could not be verified; launch disabled.",
                 )
             expected_pkg = item.get("package")
+            if live_pkg and not expected_pkg:
+                return (
+                    "ambiguous",
+                    "Android app unverified",
+                    "The package wasn't known at import. Remove this reference and import the app again.",
+                )
             if expected_pkg:
                 if live_pkg and live_pkg != expected_pkg:
                     return (
@@ -3798,12 +3809,13 @@ def _run_artwork(item, headset, shortcut, check, action, slot=None, image=None, 
     job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
            "launcher": _artwork_launcher(shortcut), "signature": signature,
            "target": launcher.get("target") or check.get("resolved"), "executable": check.get("token") or "",
+           "android": bool(item.get("package") or item.get("kind") == "android_shortcut"),
            "package": item.get("package"), "android_folder": item.get("android_folder"),
            "start_dir": _normalize_shortcut_start_dir(shortcut.get("start_dir")),
            "action": action, "slot": slot, "image": image, "keep_revision": keep_revision}
     scripts = Path(frame_android.SHORTCUTS).parent
     script = REMOTE_STEAM
-    if job["package"]:
+    if job["android"]:
         script += frame_android._apk_parser_script() + REMOTE_APK
     script += """
 import sys, types
