@@ -566,6 +566,9 @@ class Triage:
 
     def guard(self, case, text):
         privates = [t for d in self.store.family(case['id']) if d['privacy'] == 'private' for t in (d['text'], d['title'])]
+        # The body ends with our own id for the case, a hash. About 1 in 110 is all digits and reads
+        # as a phone number. Only that line is left out: the id anywhere else is still checked.
+        text = text.replace(f"Case `{case['id']}`", 'Case `case-id`')
         return cases.pii_problems(text, self.identities, privates)
 
     def execute(self, plan, dry_run=False):
