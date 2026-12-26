@@ -157,6 +157,12 @@ a pin file that's deleted, empty, unreadable or not parseable **fails closed**
 trusting whatever answers, and only **Check its key…** saves a key again. It
 says when the key it reads matches the recorded fingerprint.
 
+While saving an imported or confirmed key, Frame Control records the file identities
+in `devices.json.pins` beside the headset list. If access to the folder is lost,
+the app checks that record against the saved list before using the key again.
+It rolls back an incomplete save only if the files still match. The recovery
+record contains no keys. Local privacy choices remain available during recovery.
+
 **When the key changes** (SteamOS reinstalled or reset, a new headset at the
 same address, or a different device answering there), nothing is accepted by
 itself. The connection fails at *Checking the headset's identity*; the banner

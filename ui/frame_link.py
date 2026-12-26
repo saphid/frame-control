@@ -778,6 +778,8 @@ class Link:
         Windows' console, and ssh resolves the name itself."""
         device = self.active_device()
         routed = self.routed_device
+        if routed and routed.get("recovering"):
+            return routed["alias"], self.first_route(routed)
         if self.routed is not None and routed and routed["alias"] == device["alias"]:
             device = routed  # as every command has it now (a frozen route, a login change deferred)
         via = self.state.get("via") if self.state.get("phase") == "connected" else None
@@ -789,7 +791,7 @@ class Link:
         headset's currently routed address and pinned identity."""
         with self.route_lock:
             alias, opts = self.applied
-        if not alias:
+        if not alias or not self.reg.pins_ready():
             device = self.active_device()
             alias, opts = device["alias"], self.first_route(device)
         return alias, list(opts)
@@ -818,10 +820,6 @@ class Link:
         device = self.active_device()
         if not device.get("transient") or device.get("none") or "frozen" in device:
             return device
-        # A failed import may have left a managed alias without its device id.
-        # Wait for that id and its key requirements before routing any command.
-        if self.reg.recorded_keys(device["alias"]) is not None:
-            return dict(self.NONE, recovering=True)
         host, port, user, proxied = ssh_g(device["alias"])
         return dict(device, user=device.get("user") or user, port=port, frozen_host=host, proxied=proxied, frozen=[
             "-o", f"HostName={frame_devices.ssh_host(host)}", "-o", f"Port={port}",
@@ -864,8 +862,10 @@ class Link:
     # ---- the device this server talks to ----
     def active_device(self):
         """The active headset from the registry, or a stand-in for a bare ssh alias."""
+        if not self.reg.pins_ready():
+            return dict(self.NONE, recovering=True)
         if self.override:
-            return self.reg.by_alias(self.override) or self.bare(self.override)
+            return self.reg.by_alias(self.override) or self._unlisted(self.override)
         want = self.reg.active()
         if want:
             try:
@@ -880,7 +880,14 @@ class Link:
             return devices[0]
         if self.reg.emptied():
             return self.NONE  # every headset was removed: reach nothing until one is added
-        return self.bare("frame")  # never set up here, or set up before the registry existed
+        return self._unlisted("frame")  # never set up here, or set up before the registry existed
+
+    def _unlisted(self, alias):
+        # A managed alias can temporarily lack its device id during recovery. Use the same
+        # decision for the page, the connector and commands that open a separate window.
+        if self.reg.recorded_keys(alias) is not None:
+            return dict(self.NONE, recovering=True)
+        return self.bare(alias)
 
     NONE = {"id": "none", "name": "No headset", "alias": "frame-control-no-headset", "user": None, "port": None,
             "addresses": [], "transient": True, "none": True, "identity_files": []}
@@ -901,7 +908,7 @@ class Link:
 
     def host_opts(self, device, host):
         """What every ssh command adds to reach DEVICE at HOST."""
-        if device.get("none"):
+        if device.get("none") or not self.reg.pins_ready():
             return ["-o", "HostName=no-headset.invalid"]  # fails at once, with ssh's own "can't resolve"
         # Each headset its own shared connection (see frame_host.control_path).
         mux = ["-o", f"ControlPath={frame_host.control_path(self.control_tag(device))}"] if self.control else []
@@ -953,7 +960,7 @@ class Link:
         if not device or device.get("transient") or device.get("none") or not device.get("id"):
             return
         did = device["id"]
-        if frame_devices.pinned(did):
+        if self.reg.pins_ready() and frame_devices.pinned(did):
             fps = [f for _, f in frame_devices.pinned_keys(did)]
             if fps and (device.get("identity") != fps or not device.get("identity_established")):
                 try:
@@ -1066,6 +1073,9 @@ class Link:
                 after = self.active_device()
                 if (before["id"], before.get("user"), before.get("port")) != (after["id"], after.get("user"), after.get("port")):
                     self.deferred = True  # Set Up Connection changed the active headset's login
+        # Another copy can finish the import first. A no-op sync still needs to retire the waiting route.
+        if self.routed_device and self.routed_device.get("recovering") and not self.active_device().get("recovering"):
+            self.deferred = True
         if self.deferred and not self.work():
             self.invalidate()
 

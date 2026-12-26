@@ -922,6 +922,152 @@ class ListOfHeadsets(unittest.TestCase):
                 self.assertIn('StrictHostKeyChecking=yes', link.applied[1])
                 self.assertFalse(fd.pinned(reg.by_alias('frame')['id']))
 
+    def page_post(self, path, body, meant=None):
+        import server
+        handler, sent = server.Handler.__new__(server.Handler), []
+        raw = json.dumps(body).encode()
+        handler.path, handler.rfile, handler.headers = path, io.BytesIO(raw), {'Content-Length': str(len(raw))}
+        if meant:
+            handler.headers['X-Frame-Device'] = meant
+        handler.local_request = lambda: True
+        handler.send_json = lambda obj, status=200: sent.append((status, obj))
+        with mock.patch.multiple(server, LINK=self.link, LOCAL=False, terminal=mock.DEFAULT) as calls:
+            handler.do_POST()
+            calls['terminal'].assert_not_called()
+        return sent[0][0]
+
+    def recovering_link(self):
+        fd.pin_key(self.id, *KEY.split())
+        (self.dir / 'known_hosts').write_text(f'192.0.2.1 {OTHER}\n')
+        self.path.write_bytes(b'{')
+        self.reg = fd.Registry(self.path, self.config)
+        self.link = frame_link.Link(self.reg, env_alias='frame', mux_base=[], control=None, apply=lambda *_: None, explain=str)
+
+    @locked
+    def test_open_waits_for_the_saved_headset_before_the_first_attempt(self):
+        self.recovering_link()
+        self.path.with_name('devices.json.damaged-previous').write_bytes(b'{')
+        self.dir.chmod(0o500)
+        try:
+            with mock.patch.object(threading.Thread, 'start'):
+                self.link.start()
+            with self.assertRaises(OSError):
+                self.link.watch_config()
+            self.assertIsNone(self.link.snapshot()['device'])
+            self.assertIn('HostName=no-headset.invalid', self.link.applied[1])
+            for what in ('terminal', 'sftp', 'reboot'):
+                with self.subTest(what=what):
+                    self.assertEqual(self.page_post('/api/open', {'what': what}), 400)
+        finally:
+            self.dir.chmod(0o700)
+
+    @locked
+    def test_local_privacy_changes_during_recovery(self):
+        self.recovering_link()
+        folder = fd.pin_dir()
+        folder.chmod(0)
+        try:
+            self.link.watch_config()
+            self.link.invalidate()
+            shown = self.link.snapshot()['device']['id']
+            with mock.patch.multiple(tm, STATE=self.dir, SETTINGS=self.dir / 'settings.json', OUTBOX=self.dir / 'outbox.jsonl', SENT=self.dir / 'sent.jsonl'), \
+                    mock.patch.object(tm, 'post') as post:
+                tm.update_settings({'usage': True, 'noticeShown': True})
+                self.assertEqual(self.page_post('/api/telemetry', {'usage': False}, shown), 200)
+                self.assertFalse(tm.settings()['usage'])
+                self.assertEqual(self.page_post('/api/telemetry', {'usage': False}, 'previous'), 200)
+                self.assertFalse(tm.capture('app_opened'))
+                tm.flush()
+                post.assert_not_called()
+            self.assertEqual(shown, self.link.active_device()['id'])
+            self.assertEqual(self.page_post('/api/open', {'what': 'terminal'}, shown), 400)
+        finally:
+            folder.chmod(0o700)
+
+    @locked
+    def test_resume_after_another_copy_recovers_the_headset(self):
+        self.recovering_link()
+        folder = fd.pin_dir()
+        folder.chmod(0)
+        try:
+            self.link.watch_config()
+            self.link.invalidate()
+            self.link.kicks.clear()
+        finally:
+            folder.chmod(0o700)
+        with mock.patch.object(fd, '_keygen', return_value=mock.Mock(stdout=f'host {KEY}\n')):
+            other = fd.Registry(self.path, self.config)
+            self.assertTrue(other.sync_from_config())
+        self.link.import_again = 0
+        with mock.patch.object(self.link, 'work', return_value=1):
+            self.link.watch_config()
+            self.assertIn('HostName=no-headset.invalid', self.link.applied[1])
+            self.assertIn('HostName=no-headset.invalid', self.link.named_route()[1])
+        self.link.watch_config()
+        self.link.watch_config()
+        self.assertEqual(self.link.kicks, ['switch'])
+        self.assertEqual(self.link.snapshot()['device']['id'], other.by_alias('frame')['id'])
+        self.assertIn('StrictHostKeyChecking=yes', self.link.applied[1])
+
+    @locked
+    def test_reconcile_interrupted_key_saves_before_routing(self):
+        (self.dir / 'known_hosts').touch()
+        pin = fd.known_hosts(self.id)
+        for operation in ('import', 'trust', 'without links', 'edited'):
+            with self.subTest(operation=operation):
+                if operation == 'import':
+                    fs.write_managed_config('frame', '192.0.2.17', user='deck')
+                    save = self.reg.sync_from_config
+                else:
+                    fd.pin_key(self.id, *KEY.split())
+                    self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+                    save = self.trust_other_key
+                before = self.path.read_bytes()
+                original = (pin.stat().st_ino, pin.read_bytes()) if pin.exists() else None
+
+                def unavailable():
+                    self.assertIn(OTHER.encode(), pin.read_bytes())
+                    self.dir.chmod(0)
+                    raise PermissionError('Folder unavailable')
+
+                try:
+                    links = mock.patch.object(fd, '_link_pin', return_value=False) if operation == 'without links' else contextlib.nullcontext()
+                    with links, mock.patch.object(fd, '_keygen', return_value=mock.Mock(stdout=f'host {OTHER}\n')), \
+                            mock.patch.object(self.reg, '_replace', unavailable), self.assertRaises(OSError):
+                        save()
+                finally:
+                    self.dir.chmod(0o700)
+                if operation == 'edited':
+                    pin.write_bytes(b'# changed while away\n')
+                    original = pin.stat().st_ino, pin.read_bytes()
+                reg = fd.Registry(self.path, self.config)
+                link = frame_link.Link(reg, env_alias='frame', mux_base=[], control=None, apply=lambda *_: None, explain=str)
+                with mock.patch.object(threading.Thread, 'start'):
+                    link.start()
+                self.assertEqual((pin.stat().st_ino, pin.read_bytes()) if pin.exists() else None, original)
+                self.assertEqual(self.path.read_bytes(), before)
+                if operation != 'edited':
+                    self.assertEqual(list(pin.parent.iterdir()), [pin] if original else [])
+                self.assertIn('HostName=192.0.2.1', link.applied[1])
+
+    def test_a_committed_key_survives_interrupted_cleanup(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        unlink = Path.unlink
+
+        def busy(path, *args, **kwargs):
+            if path == self.reg._pin_journal:
+                raise PermissionError('Busy')
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'unlink', busy):
+            self.trust_other_key()
+        self.assertTrue(self.reg._pin_journal.exists())
+        fresh = fd.Registry(self.path, self.config)
+        self.assertFalse(self.reg._pin_journal.exists())
+        self.assertEqual(fresh.recorded_keys('frame'), [fd.fingerprint(OTHER.split()[1])])
+        self.assertIn(OTHER.encode(), fd.known_hosts(self.id).read_bytes())
+
     def test_failed_save_needs_no_open_to_restore_keys(self):
         (self.dir / 'known_hosts').touch()
         pin = fd.known_hosts(self.id)

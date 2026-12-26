@@ -701,6 +701,7 @@ def _install_new_pin(tmp, target):
                 out.write(data)
                 out.flush()
                 identity = os.fstat(out.fileno())
+            tmp.unlink()  # do not depend on later access to clean up the staging file
         except BaseException:
             if os.path.samestat(identity, target.lstat()):
                 target.unlink()
@@ -748,7 +749,7 @@ def replacing_pin(device_id, keys):
                 candidate = _pin_stamp(Path(tmp))
                 os.replace(tmp, path)
                 installed = _published_pin(path, candidate)
-            yield
+            yield path, installed, original if before is not None else None
         except BaseException:
             if (installed is not None or moved) and _pin_stamp(path) == installed:
                 if before is None:
@@ -839,11 +840,15 @@ def new_address(host, kind=None, label=""):
 class Registry:
     """devices.json, loaded once and saved on every change. Thread-safe."""
 
+    # POSIX record locks exclude other processes, but two registries here can share one file.
+    _writers = threading.RLock()
+
     def __init__(self, path=None, config=None):
         self.path = Path(path or frame_host.data_dir("devices.json"))
         self.config = Path(config) if config else None  # None: ssh_config() at call time
         self.lock = threading.RLock()
         self._depth = 0  # nested _changing() calls
+        self._pin_journal = self.path.with_name(self.path.name + ".pins")
         self._stamp = None  # devices.json as last loaded or saved
         self._asked = True  # whether the user asked for the change that's being made
         self._unsaved = False  # that change couldn't be saved
@@ -854,6 +859,7 @@ class Registry:
         self.blind = False  # it couldn't be read from the start: look() has to be called once it can be
         self.load()
         self.blind = bool(self._cant_change())
+        self.pins_ready()
 
     # -- storage --
     def _file_stamp(self):
@@ -964,6 +970,66 @@ class Registry:
             if why and self._asked:
                 raise DeviceError(why)
             self._unsaved = self._unsaved or bool(why)
+
+    def _save_pins(self, pins):
+        """Keep enough to finish a rollback if the key folder disappears during the registry write.
+        The registry and its commit id are replaced together. No key material goes in the journal."""
+        if not pins:
+            return self.save()
+        token = self.data["pin_commit"] = secrets.token_hex(16)
+        entries = [(path.name, stamp, old.name if old else None, _pin_stamp(old) if old else None)
+                   for path, stamp, old in pins]
+        tmp = self._pin_journal.with_suffix(".pins.tmp")
+        try:
+            tmp.write_text(json.dumps([token, entries]), encoding="utf-8")
+            os.replace(tmp, self._pin_journal)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.save()
+        if not self._unsaved:
+            with contextlib.suppress(OSError):
+                self._pin_journal.unlink()
+
+    def _finish_pins(self):
+        """Under the registry lock. Only undo the exact files this save installed, never a later edit."""
+        if _pin_stamp(self._pin_journal) is None:
+            return
+        try:
+            raw = self._pin_journal.read_bytes()
+        except FileNotFoundError:
+            return
+        if self.blind or self._cant_change():
+            raise OSError("Waiting for the list of headsets to check saved keys")
+        try:
+            token, entries = json.loads(raw)
+            if token != self.data.get("pin_commit"):
+                for did, stamp, old, previous in entries:
+                    if not NAME_RE.fullmatch(did) or (old and not re.fullmatch(r"\.seed-[a-z0-9_]+\.old", old)):
+                        raise ValueError
+                    path = known_hosts(did)
+                    if _pin_stamp(path) != tuple(stamp):
+                        continue
+                    if old:
+                        original = path.with_name(old)
+                        if _pin_stamp(original) != tuple(previous):
+                            raise OSError("The previous headset key changed during recovery")
+                        os.replace(original, path)
+                    else:
+                        path.unlink()
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise OSError("Couldn't read the saved key recovery record") from exc
+        self._pin_journal.unlink()
+
+    def pins_ready(self):
+        """Never use or learn a key from an interrupted save before reconciling it."""
+        with self.lock:
+            try:
+                if not self._depth and _pin_stamp(self._pin_journal) is not None:
+                    with self._changing(asked=False):
+                        pass  # reload and reconcile under the same lock as the writer
+                return True
+            except OSError:
+                return False
 
     def _replace(self):
         """-> why devices.json wasn't written, or None."""
@@ -1082,8 +1148,9 @@ class Registry:
                 finally:
                     self._depth -= 1
                 return
-            with file_lock(self.path.with_name(self.path.name + ".lock")):
+            with self._writers, file_lock(self.path.with_name(self.path.name + ".lock")):
                 self.load()
+                self._finish_pins()
                 if asked and (why := self._cant_change()):
                     raise DeviceError(why)
                 before = copy.deepcopy(self.data)
@@ -1290,9 +1357,9 @@ class Registry:
                     scan["host"] not in [a["host"] for a in d["addresses"]]:
                 raise DeviceError("The headset's address, port or user changed since its key was read. "
                                   "Check its key again")
-            with replacing_pin(device_id, [(scan["type"], scan["blob"])]):
+            with replacing_pin(device_id, [(scan["type"], scan["blob"])]) as pin:
                 self.record_identity(device_id, [scan["fingerprint"]], asked=True)
-                self.save()  # nested registry changes leave saving to the outer operation
+                self._save_pins([pin])  # nested registry changes leave saving to the outer operation
 
     def record_identity(self, device_id, fingerprints, asked=False):
         """Remember the fingerprints of the key saved for a headset, so that losing the pin
@@ -1399,7 +1466,7 @@ class Registry:
             try:
                 changed = self._import(blocks, seed, seeded)
                 if changed:
-                    self.save()
+                    self._save_pins([(path, stamp, None) for path, stamp in seeded])
             except BaseException:
                 self._unsaved = True
                 raise
