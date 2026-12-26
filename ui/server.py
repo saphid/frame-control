@@ -361,8 +361,9 @@ def _parse_remote_dict(raw, what="headset"):
     return parsed
 
 
-def _read_status(**options):
-    return _parse_remote_dict(ssh("python3 -", stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
+def _read_status(*, basic=False, **options):
+    command = "python3 - --basic" if basic else "python3 -"
+    return _parse_remote_dict(ssh(command, stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
                                   timeout=20, **options))
 
 
@@ -376,8 +377,8 @@ def _public_status(sample):
     return sample
 
 
-def status(_body):
-    return _public_status(_read_status())
+def status(query):
+    return _public_status(_read_status(basic=query.get("detail") == ["basic"]))
 
 
 def attempt_status(device_id, status_id):
@@ -3429,7 +3430,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(state_data)
             elif path == "/api/status":
                 attempt = self.headers.get("X-Frame-Attempt")
-                self.send_json(status({}) if attempt is None else attempt_status(self.headers.get("X-Frame-Device"), attempt))
+                if attempt is None:
+                    self.send_json(status(parse_qs(url.query)))
+                else:
+                    self.send_json(attempt_status(self.headers.get("X-Frame-Device"), attempt))
             elif path == "/api/audio-routes":
                 with working(self.headers.get("X-Frame-Device")):
                     probe = (HERE / "frame_audio_routes.py").read_text(encoding="utf-8")
