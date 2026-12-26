@@ -777,7 +777,7 @@
         for (const form of $("sourcesList").querySelectorAll("[data-token]")) {
           const source = sourceState.sources.find(s => s.id === form.dataset.token);
           if (!source?.token) continue;
-          const key = JSON.stringify([source.id, source.kind, source.url, source.account, source.token.from]);
+          const key = JSON.stringify([source.id, source.kind, source.url, source.account, source.token.from === "env"]);
           fields.set(key, form.elements.token);
         }
       }

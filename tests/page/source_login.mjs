@@ -91,7 +91,7 @@ if (sourceToken({ id: "fdroid", name: "F-Droid" }) !== "") fail("token field on 
   const ui = StoreUI.mount({
     document: doc, $: id => ({ sourcesList: list, sourcesDialog: dialog, addSource: repo })[id],
     api: async (path, body) => {
-      if (body) posts.push(body);
+      if (body) { posts.push(body); return { message: "Updated" }; }
       if (path.startsWith("/api/search?")) return { apps: [], sources: [] };
       return answer || { sources };
     },
@@ -130,15 +130,34 @@ if (sourceToken({ id: "fdroid", name: "F-Droid" }) !== "") fail("token field on 
   sources = [github];
   await ui.loadSources();
   assert.equal(field("github").value, "");
-  field("github").value = "save-placeholder";
-  list.onsubmit({ target: forms[0], preventDefault() {} });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(posts, [{ action: "set-token", source: "github", token: "save-placeholder" }]);
-  assert.equal(field("github").value, "");
-  field("github").value = "clear-placeholder";
-  list.onclick({ target: { closest: selector => selector === "[data-clear-token]" && { form: forms[0], dataset: { clearToken: "github" } } } });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(posts[1], { action: "clear-token", source: "github" });
+  const edits = [];
+  for (const action of ["clear", "save"]) {
+    answer = new Promise(resolve => { finish = resolve; });
+    field("github").value = `${action}-placeholder`;
+    if (action === "clear") {
+      list.onclick({ target: { closest: selector => selector === "[data-clear-token]" && { form: forms[0], dataset: { clearToken: "github" } } } });
+    } else {
+      list.onsubmit({ target: forms[0], preventDefault() {} });
+    }
+    assert.equal(field("github").value, "");
+    await new Promise(resolve => setImmediate(resolve));
+    field("github").value = `after-${action}`;
+    field("github").focus();
+    field("github").setSelectionRange(3, 3);
+    sources = action === "clear" ? [{ ...github, token: { set: false, from: null } }] : [github];
+    finish({ sources });
+    await new Promise(resolve => setImmediate(resolve));
+    answer = null;
+    assert.equal(ui.sourceState.sources[0].token.set, action === "save");
+    edits.push([field("github").value, doc.activeElement === field("github"), field("github").selectionStart]);
+  }
+  assert.deepEqual(posts, [
+    { action: "clear-token", source: "github" },
+    { action: "set-token", source: "github", token: "save-placeholder" },
+  ]);
+  assert.deepEqual(edits, [["after-clear", true, 3], ["after-save", true, 3]]);
+  sources = [{ ...github, token: { set: true, from: "env" } }];
+  await ui.loadSources();
   assert.equal(field("github").value, "");
   field("github").value = "another-placeholder";
   ui.clearOnSwitch();
