@@ -205,6 +205,46 @@ test('a switch during an automatic copying action rechecks status without replay
   }
 });
 
+test('incomplete automatic copying reads stay unconfirmed until both choices arrive', async () => {
+  const { doc, win, el } = mockDom();
+  let poll;
+  const answers = [{ screenshots: true, clips: true }, { error: 'HTTP 200' },
+    { screenshots: true, clips: 'false' }, { clips: false },
+    { screenshots: true, clips: false, error: 'No space left' }];
+  const ui = CaptureUI.mount({ document: doc, window: win, $: el,
+    setInterval(fn, ms) { if (ms === 20000) poll = fn; }, api: async () => answers.shift() });
+  await ui.loadAutoSync();
+  for (let i = 0; i < 3; i++) {
+    poll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(el('syncShots').indeterminate && el('syncClips').disabled);
+    assert.match(el('syncStatus').textContent, /confirm/);
+  }
+  poll();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el('syncShots').checked, true);
+  assert.equal(el('syncClips').checked, false);
+  assert.equal(el('syncClips').disabled, false);
+  assert.match(el('syncStatus').textContent, /No space left/);
+  ui.destroy();
+});
+
+test('interrupted automatic copying replies trigger a read without repeating a command', async () => {
+  for (const action of ['settings', 'now', 'resume']) {
+    const { doc, win, el } = mockDom();
+    const calls = [];
+    const ui = CaptureUI.mount({ document: doc, window: win, $: el, startPolling: false,
+      api: async (path, body) => {
+        calls.push(body?.action);
+        return body ? { error: 'HTTP 200' } : { screenshots: false, clips: true };
+      }, act: async (_, run) => run().catch(() => undefined) });
+    await ui.setAutoSync({ action }, 'Saving', action === 'settings' ? null : el('syncNow'));
+    assert.deepEqual(calls, [action, undefined]);
+    assert.equal(el('syncClips').checked, true);
+    ui.destroy();
+  }
+});
+
 test('repeated automatic copying switches leave an unknown state until a visible poll succeeds', async () => {
   const { doc, win, el } = mockDom();
   let poll, reads = 0;

@@ -698,11 +698,20 @@
       autoSync.copied = s.copied_time;
     }
 
+    async function requestAutoSync(body) {
+      const state = await api("/api/autosync", body);
+      // An interrupted 200 body can return just an error. A real copy error still has both choices.
+      if (typeof state?.screenshots !== "boolean" || typeof state?.clips !== "boolean") {
+        throw new Error("Couldn’t confirm automatic copying settings.");
+      }
+      return state;
+    }
+
     async function loadAutoSync(retrySwitch = true) {
       if (syncSaving) return;
       const revision = ++syncRevision;
       try {
-        const state = await api("/api/autosync");
+        const state = await requestAutoSync();
         if (revision !== syncRevision) return;
         renderAutoSync(state);
       } catch (e) {
@@ -727,7 +736,7 @@
       syncSaving = true;
       const controls = ["syncShots", "syncClips", "syncNow", "syncResume"].map(id => $(id)).filter(el => el && !el.disabled);
       for (const el of controls) el.disabled = true;
-      const send = () => api("/api/autosync", body);
+      const send = () => requestAutoSync(body);
       let state;
       try { state = button ? await act(label, send, button) : await send(); }
       catch (e) { toast(`${label} failed: ${e.message}`, true); }
