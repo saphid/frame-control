@@ -818,6 +818,10 @@ class Link:
         device = self.active_device()
         if not device.get("transient") or device.get("none") or "frozen" in device:
             return device
+        # A failed import may have left a managed alias without its device id.
+        # Wait for that id and its key requirements before routing any command.
+        if self.reg.recorded_keys(device["alias"]) is not None:
+            return dict(self.NONE, recovering=True)
         host, port, user, proxied = ssh_g(device["alias"])
         return dict(device, user=device.get("user") or user, port=port, frozen_host=host, proxied=proxied, frozen=[
             "-o", f"HostName={frame_devices.ssh_host(host)}", "-o", f"Port={port}",
@@ -1060,7 +1064,7 @@ class Link:
             if synced:
                 self.devices_changed()
                 after = self.active_device()
-                if (before.get("user"), before.get("port")) != (after.get("user"), after.get("port")):
+                if (before["id"], before.get("user"), before.get("port")) != (after["id"], after.get("user"), after.get("port")):
                     self.deferred = True  # Set Up Connection changed the active headset's login
         if self.deferred and not self.work():
             self.invalidate()
@@ -1176,6 +1180,9 @@ class Link:
         log_failure(stage, message, raw, probes, hosts)
 
     def attempt(self, device):
+        if device.get("recovering"):
+            self.fail("find", "Waiting to recover the headset's saved SSH key. Check access to the list of headsets and SSH files.")
+            return False
         if device.get("none"):
             self.fail("find", "No headset is set up. Add one on the Devices tab.")
             return False

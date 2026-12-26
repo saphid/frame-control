@@ -31,6 +31,7 @@ Python stdlib only.
 import base64
 import contextlib
 import copy
+import errno
 import hashlib
 import ipaddress
 import json
@@ -556,13 +557,12 @@ def seed_pin(device_id, hosts, port=22, sources=None, known=None, *, seeded=None
                 if len(f) >= 3 and not line.startswith("#") and not f[0].startswith("@") and (known is None or fingerprint(f[2]) in known):
                     keys.append(f"{name} {f[1]} {f[2]}")
         if keys:
-            # A key may have been saved during the lookup. Only publish a complete
+            # A key may have been saved during the lookup. Only create a new
             # file at an absent path, and remember exactly what we installed.
             target = known_hosts(device_id)
             with _prepared_pin(keys) as tmp:
-                candidate = _pin_state(Path(tmp))
                 try:
-                    os.link(tmp, target)
+                    candidate = _install_new_pin(Path(tmp), target)
                 except FileExistsError:
                     return pinned(device_id)
                 if seeded is not None:
@@ -652,15 +652,68 @@ def pin_key(device_id, key_type, blob):
     _write_pin(device_id, [_pin_line(device_id, key_type, blob)])
 
 
-def _pin_state(path):
+def _pin_stamp(path):
+    # No open during rollback, even when the save ran out of file descriptors.
+    # Include ctime *after* publication to detect in-place edits and chmod too.
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    # Renaming or linking changes ctime. An editor can replace the inode, edit in place,
-    # or change just the permissions. None of those changes belongs to our rollback.
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
-            info.st_mtime_ns, path.read_bytes())
+    return _stamp_of(info)
+
+
+def _stamp_of(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _pin_state(path):
+    stamp = _pin_stamp(path)
+    # Linking or moving the original changes its ctime.
+    return (stamp[:-1], path.read_bytes()) if stamp else None
+
+
+def _link_pin(source, target):
+    try:
+        os.link(source, target, follow_symlinks=False)
+        return True
+    except (NotImplementedError, OSError) as exc:
+        unsupported = (errno.EPERM, errno.ENOSYS, errno.EXDEV, getattr(errno, "ENOTSUP", -1),
+                       getattr(errno, "EOPNOTSUPP", -1))
+        if (isinstance(exc, OSError) and exc.errno not in unsupported
+                and getattr(exc, "winerror", None) not in (1, 50)):
+            raise
+        return False
+
+
+def _install_new_pin(tmp, target):
+    """Install only at an absent path, including on volumes without hard links."""
+    candidate = _pin_stamp(tmp)
+    if frame_host.WINDOWS:  # rename on Windows never replaces an existing name
+        os.rename(tmp, target)
+    elif _link_pin(tmp, target):
+        tmp.unlink()
+    else:
+        data = tmp.read_bytes()
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        identity = os.fstat(descriptor)
+        try:
+            with os.fdopen(descriptor, "wb") as out:
+                out.write(data)
+                out.flush()
+                identity = os.fstat(out.fileno())
+        except BaseException:
+            if os.path.samestat(identity, target.lstat()):
+                target.unlink()
+            raise
+        candidate = _stamp_of(identity)
+    return _published_pin(target, candidate)
+
+
+def _published_pin(target, candidate):
+    installed = _pin_stamp(target)
+    if not installed or installed[:-1] != candidate[:-1]:
+        raise DeviceError("The saved SSH key changed. Check its key again.")
+    return installed
 
 
 @contextlib.contextmanager
@@ -676,27 +729,44 @@ def replacing_pin(device_id, keys):
     if not lines:
         raise DeviceError("No SSH host key to save")
     with _prepared_pin(lines) as tmp:
-        candidate = _pin_state(Path(tmp))
         original = Path(tmp + ".old")
-        if before is not None:
-            # Keep the link itself, including a relative symlink. No allocation on rollback.
-            os.link(path, original, follow_symlinks=False)
+        moved = False
+        if before is not None and not _link_pin(path, original):
+            # Move the original, including a relative symlink, within its directory.
+            os.rename(path, original)
+            moved = True
+        installed = None
         try:
-            if _pin_state(path) != before or (before is not None and _pin_state(original) != before):
+            if (not moved and _pin_state(path) != before) or (before is not None and _pin_state(original) != before):
                 raise DeviceError("The saved SSH key changed. Check its key again.")
-            os.replace(tmp, path)
-            try:
-                yield
-            except BaseException:
-                if _pin_state(path) == candidate:
-                    if before is None:
-                        path.unlink()
-                    else:
+            if moved or before is None:
+                try:
+                    installed = _install_new_pin(Path(tmp), path)
+                except FileExistsError:
+                    raise DeviceError("The saved SSH key changed. Check its key again.") from None
+            else:
+                candidate = _pin_stamp(Path(tmp))
+                os.replace(tmp, path)
+                installed = _published_pin(path, candidate)
+            yield
+        except BaseException:
+            if (installed is not None or moved) and _pin_stamp(path) == installed:
+                if before is None:
+                    path.unlink()
+                else:
+                    try:
                         os.replace(original, path)
-                raise
-        finally:
-            if before is not None:
+                    except OSError:
+                        # Leave the original for recovery, never the new key in use.
+                        if installed is not None and _pin_stamp(path) == installed:
+                            path.unlink()
+                        raise
+            if not moved and before is not None:
                 original.unlink(missing_ok=True)
+            raise
+        else:
+            if before is not None:
+                original.unlink()
 
 
 def scan_file(device_id):
@@ -1340,7 +1410,7 @@ class Registry:
                         # Even on an existing headset, a key for an unsaved address
                         # doesn't belong to the old one. Leave later edits alone.
                         try:
-                            unchanged = _pin_state(path) == installed
+                            unchanged = installed is not None and _pin_stamp(path) == installed
                         except OSError:
                             continue  # can't identify this file, still check the rest
                         if unchanged:

@@ -896,6 +896,101 @@ class ListOfHeadsets(unittest.TestCase):
         self.assertTrue(edited)
         self.assertEqual({p: p.read_bytes() for p in pins.iterdir()}, edited)
 
+    @locked
+    def test_deferred_recovery_never_routes_a_managed_headset_as_a_bare_alias(self):
+        fd.pin_key(self.id, *KEY.split())
+        (self.dir / 'known_hosts').write_text(f'192.0.2.1 {OTHER}\n')
+        for folder, mode in ((fd.pin_dir(), 0), (self.dir, 0o500)):
+            with self.subTest(folder=folder):
+                self.path.write_bytes(b'{')
+                reg = fd.Registry(self.path, self.config)
+                link = frame_link.Link(reg, env_alias='frame', mux_base=[], control=None, apply=lambda *_: None, explain=str)
+                for copy in self.dir.glob('devices.json.damaged-*'):
+                    copy.unlink()
+                folder.chmod(mode)
+                try:
+                    link.watch_config()
+                    self.assertIsNone(reg.by_alias('frame'))
+                    for _ in range(2):
+                        link.invalidate()
+                        self.assertIn('HostName=no-headset.invalid', link.applied[1])
+                        link.watch_config()
+                finally:
+                    folder.chmod(0o700)
+                link.import_again = 0
+                link.watch_config()
+                self.assertIn('StrictHostKeyChecking=yes', link.applied[1])
+                self.assertFalse(fd.pinned(reg.by_alias('frame')['id']))
+
+    def test_failed_save_needs_no_open_to_restore_keys(self):
+        (self.dir / 'known_hosts').touch()
+        pin = fd.known_hosts(self.id)
+        for operation in ('import', 'trust'):
+            with self.subTest(operation=operation):
+                if operation == 'import':
+                    fs.write_managed_config('frame', '192.0.2.17', user='deck')
+                    fs.write_managed_config('polar', '192.0.2.18')
+                    save = self.reg.sync_from_config
+                else:
+                    fd.pin_key(self.id, *KEY.split())
+                    self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+                    save = self.trust_other_key
+                before = self.path.read_bytes(), {p: p.read_bytes() for p in fd.pin_dir().iterdir()}
+                failure = OSError(errno.EMFILE, 'Too many open files')
+                reads = mock.patch.object(Path, 'read_bytes', side_effect=failure)
+
+                def full():
+                    self.assertIn(OTHER.encode(), pin.read_bytes())
+                    reads.start()
+                    raise failure
+
+                try:
+                    with mock.patch.object(fd, '_keygen', return_value=mock.Mock(stdout=f'host {OTHER}\n')), \
+                            mock.patch.object(self.reg, '_replace', full), self.assertRaises(OSError):
+                        save()
+                finally:
+                    reads.stop()
+                self.assertEqual((self.path.read_bytes(), {p: p.read_bytes() for p in fd.pin_dir().iterdir()}), before)
+
+    def test_import_recovery_and_replacement_without_hard_links(self):
+        (self.dir / 'known_hosts').touch()
+        with mock.patch.object(os, 'link', side_effect=OSError(getattr(errno, "EOPNOTSUPP", errno.EPERM), "No hard links")), \
+                mock.patch.object(fd, '_keygen', return_value=mock.Mock(stdout=f'host {KEY}\n')):
+            self.path.unlink()
+            for damaged in (False, True):
+                if damaged:
+                    self.path.write_bytes(b'{')
+                self.reg = fd.Registry(self.path, self.config)
+                self.link.reg = self.reg
+                self.assertTrue(self.reg.sync_from_config())
+                self.id = self.reg.by_alias('frame')['id']
+                self.assertEqual(fd.pinned_entries(self.id)[0][1], KEY.split()[1])
+            pin = fd.known_hosts(self.id)
+            before = pin.read_bytes(), pin.lstat().st_ino
+            with mock.patch.object(self.reg, '_replace', return_value='Disk full'), self.assertRaises(fd.DeviceError):
+                self.trust_other_key()
+            self.assertEqual((pin.read_bytes(), pin.lstat().st_ino), before)
+            self.trust_other_key()
+            self.assertEqual(fd.pinned_entries(self.id)[0][1], OTHER.split()[1])
+
+    def test_a_failed_restore_keeps_the_original_and_stops_using_the_new_key(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        pin = fd.known_hosts(self.id)
+        before, replace = pin.read_bytes(), os.replace
+
+        def fail_restore(source, target):
+            if target == pin and str(source).endswith('.old'):
+                raise PermissionError('Cannot restore')
+            return replace(source, target)
+
+        with mock.patch.object(os, 'replace', fail_restore), mock.patch.object(self.reg, '_replace', return_value='Full'), \
+                self.assertRaisesRegex(PermissionError, 'Cannot restore'):
+            self.trust_other_key()
+        self.assertFalse(pin.exists())
+        self.assertEqual([p.read_bytes() for p in pin.parent.iterdir()], [before])
+        self.assertIn('StrictHostKeyChecking=yes', self.link.first_route(self.reg.get(self.id)))
+
     def test_failed_address_import_removes_only_its_own_key(self):
         before = self.path.read_bytes()
         fs.write_managed_config("frame", "192.0.2.17")
@@ -1332,7 +1427,9 @@ with open(sys.argv[1], 'a+') as lock:
             for path in (self.path, fd.known_hosts(self.id)):
                 self.link.scans[self.id] = dict(scan)
                 before = self.path.read_bytes()
-                with mock.patch.object(os, "replace", side_effect=self.fails_for(path)), self.assertRaises(OSError):
+                failure = (mock.patch.object(fd, "_install_new_pin", side_effect=OSError(errno.ENOSPC, "Disk full"))
+                           if not old and path != self.path else mock.patch.object(os, "replace", side_effect=self.fails_for(path)))
+                with failure, self.assertRaises(OSError):
                     self.act("identity-trust", fingerprint=scan["fingerprint"])
                 self.assertEqual((fd.known_hosts(self.id).read_bytes() if old else fd.known_hosts(self.id).exists(), self.path.read_bytes()), (old or False, before))
         self.link.scans[self.id] = dict(scan)
