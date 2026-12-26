@@ -127,6 +127,8 @@ class FakeBus:
             return None
         if m[2] and m[2].startswith("/notifications/"):
             n = self.notifications.get((m[1], m[2].rsplit("/", 1)[1]))
+            if member == "org.freedesktop.DBus.Properties.GetAll" and args == (phone.NOTIFICATION,):
+                return dict(n) if n else None
             value = n.get(name) if n else None
             return None if value is None else ("true" if value else "false") if isinstance(value, bool) else value
         if m[2] == "/findmyphone" and name == "ring":
@@ -496,6 +498,162 @@ class Display(unittest.TestCase):
         [message] = self.started
         self.assertEqual(len(message), 200)
         self.assertTrue(message.startswith("Chat: T — line one line two x") and message.endswith("…"))
+
+
+@unittest.skipIf(sys.platform == "win32", "the Frame monitors a pipe with selectors")
+class ChatUpdates(unittest.TestCase):
+    def setUp(self):
+        self.bus = FakeBus()
+        self.chat = self.bus.notifications[PHONE, "1"]
+        self.started, self.now = [], 0
+        self.display = phone.Display(self.start, clock=lambda: self.now)
+        self.fwd = phone.Forwarder(self.bus.call)
+        self.path = phone.device_path(PHONE) + "/notifications"
+        self.ready = f"signal time=1 path={self.path}/1; interface={phone.NOTIFICATION}; member=ready\n"
+        config = mock.patch.object(phone, "CONFIG", self.bus.folder / "phone.json")
+        config.start()
+        self.addCleanup(config.stop)
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+        self.chat["silent"] = True
+        self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationPosted\n'
+                  '   string "1"\n')
+        self.chat.update(silent=False, text="New message")
+
+    def start(self, message):
+        self.started.append(message)
+        self.proc = Display.Vrcmd()
+        return self.proc
+
+    def pump(self, signals):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream:
+            with os.fdopen(writer, "wb") as output:
+                output.write(signals.encode())
+            phone.pump(mock.Mock(stdout=stream), self.fwd, self.display, self.bus.call, lambda *args, **kwargs: None)
+
+    def during_lookup(self, change):
+        def lookup(path, member, *args):
+            result = self.bus.call(path, member, *args)
+            if path == f"{self.path}/1":
+                self.fwd.call = self.bus.call
+                change()
+            return result
+        self.fwd.call = lookup
+
+    def change_settings(self, **body):
+        with mock.patch.object(phone, "worker_running", return_value=True):
+            phone.command(body, self.bus.call)
+
+    def unpair(self):
+        self.bus.devices[PHONE]["pairStateAsInt"] = 0
+        self.pump(f"signal time=1 path={phone.device_path(PHONE)}; interface={phone.DEV}; member=pairStateChanged\n"
+                  "   int32 0\n")
+
+    def test_app_only_during_lookup_discards_old_details_but_allows_new_alerts(self):
+        self.during_lookup(lambda: self.change_settings(action="options", privacy="app"))
+        self.pump(self.ready)
+        self.assertEqual(self.started, [])
+        self.chat["text"] = "Next message"
+        self.pump(self.ready)
+        self.assertEqual(self.started, ["Notification from Messages"])
+
+    def test_disable_during_lookup_prevents_display(self):
+        self.during_lookup(lambda: self.change_settings(action="disable"))
+        self.pump(self.ready)
+        self.assertEqual(self.started, [])
+
+    def test_app_only_during_lookup_cancels_due_retry(self):
+        self.pump(self.ready)
+        self.proc.done, self.proc.out = True, "VROverlayError_KeyInUse"
+        self.display.poll()
+        self.now += phone.Display.RETRY
+        self.during_lookup(lambda: self.change_settings(action="options", privacy="app"))
+        self.pump(self.ready)
+        self.assertEqual(self.started, ["Messages: Sam — New message"])
+        self.assertFalse(self.display.busy())
+
+    def test_silent_replacement_cannot_supply_text_for_a_loud_update(self):
+        self.during_lookup(lambda: self.chat.update(silent=True, text="Silent replacement"))
+        self.pump(self.ready * 2)
+        self.assertEqual(self.started, ["Messages: Sam — New message"])
+
+    def test_worker_reads_one_typed_snapshot_and_fails_closed(self):
+        self.fwd.call = phone.worker_call
+        props = {name: {"type": "b" if name == "silent" else "s", "data": value}
+                 for name, value in self.chat.items()}
+        with mock.patch.object(phone.agent, "dbus", self.bus.call), mock.patch.object(subprocess, "run") as run:
+            run.return_value.stdout = json.dumps({"type": "a{sv}", "data": [props]}).encode()
+            self.pump(self.ready)
+            self.assertEqual(self.started, ["Messages: Sam — New message"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["busctl", "--user", "--json=short", "call", "org.kde.kdeconnect",
+                                                     self.path + "/1", "org.freedesktop.DBus.Properties", "GetAll",
+                                                     "s", phone.NOTIFICATION])
+            self.proc.done = True
+            props["text"]["data"] = "Unverified"
+            del props["silent"]
+            run.return_value.stdout = json.dumps({"type": "a{sv}", "data": [props]}).encode()
+            self.pump(self.ready)
+            run.return_value.stdout = b"invalid"
+            self.pump(self.ready)
+            self.assertEqual(self.started, ["Messages: Sam — New message"])
+
+    def test_removal_before_slot_frees_drops_only_that_chat(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.pump(self.ready)
+        del self.bus.notifications[PHONE, "1"]
+        self.proc.done = True
+        self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationRemoved\n'
+                  '   string "1"\n')
+        self.assertEqual(self.started, ["Prior alert"])
+        self.bus.notifications[PHONE, "1"] = self.chat
+        self.pump(self.ready)
+        self.assertEqual(self.started, ["Prior alert", "Messages: Sam — New message"])
+
+    def test_unpair_before_slot_frees_cancels_update(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.pump(self.ready)
+        self.proc.done = True
+        self.unpair()
+        self.assertEqual(self.started, ["Prior alert"])
+
+    def test_removal_cancels_busy_retry_but_not_a_different_chat(self):
+        self.pump(self.ready)
+        self.proc.done, self.proc.out = True, "VROverlayError_KeyInUse"
+        self.display.poll()
+        self.bus.notifications[PHONE, "2"] = dict(self.chat, text="Other chat")
+        self.pump(self.ready.replace("/1;", "/2;"))
+        self.now += phone.Display.RETRY
+        self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationRemoved\n'
+                  '   string "1"\n')
+        self.assertEqual(self.started, ["Messages: Sam — New message", "Messages: Sam — Other chat"])
+
+    def test_unpair_before_busy_result_prevents_retry(self):
+        self.pump(self.ready)
+        self.unpair()
+        self.proc.done, self.proc.out = True, "VROverlayError_KeyInUse"
+        self.display.poll()
+        self.now += phone.Display.RETRY
+        self.display.poll()
+        self.assertEqual(self.started, ["Messages: Sam — New message"])
+        self.assertFalse(self.display.busy())
+
+    def test_unpair_withdraws_a_waiting_call_but_clearing_chats_does_not(self):
+        self.pump(self.ready)
+        self.pump(f'signal time=1 path={phone.device_path(PHONE)}/telepony; interface={phone.TELEPHONY}; '
+                  'member=callReceived\n   string "callReceived"\n   string "123"\n   string "Sam"\n')
+        self.pump(f"signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=allNotificationsRemoved\n")
+        self.proc.done = True
+        self.display.poll()
+        self.assertEqual(self.started[-1], "Incoming call: Sam")
+        self.proc.done, self.proc.out = True, "VROverlayError_KeyInUse"
+        self.display.poll()
+        self.unpair()
+        self.now += phone.Display.RETRY
+        self.display.poll()
+        self.assertEqual(self.started, ["Messages: Sam — New message", "Incoming call: Sam"])
 
 
 @unittest.skipIf(sys.platform == "win32", "the worker runs on the Frame (Linux)")
