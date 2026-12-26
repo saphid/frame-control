@@ -1861,7 +1861,8 @@ async function api(path, body, device = window.connDevice, statusId) {
     err.offline = !!data.offline;
     err.frame = data.frame || null;
     err.retryable = !!data.retryable;
-    if (err.offline) setOnline(false, err.message);
+    // Status reads check that the connection is still current before showing an error.
+    if (err.offline && path !== "/api/status") setOnline(false, err.message);
     throw err;
   }
   return data;

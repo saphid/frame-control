@@ -104,6 +104,50 @@ class LinkUI(unittest.TestCase):
   assert.equal(shared.devGen, 0);
 ''')
 
+    def test_reconnect_retires_pending_status_reads_and_their_offline_errors(self):
+        # Use the page's API helper too. It can mark the whole page offline before refresh sees an error.
+        self.run_page(between(PAGE, 'let devGen = 0;', 'async function act(') + r'''
+  const window = {}, UI_KEY = 'fixture';
+  const reads = [], prompts = [], timers = [];
+  const response = (data, status = 200) => ({ok: status === 200, status, json: async () => data});
+  const fetch = async path => path === '/api/status'
+    ? new Promise(resolve => reads.push(resolve)) : response({devices: [], networks: []});
+  const page = ConnectionUI.mount({window, $, api, bind: false, startPolling: false,
+    setTimeout: (fn, delay) => timers.push(delay), clearTimeout() {},
+    checkContactPrompt: () => prompts.push(page.shared.state?.hostname)});
+  const setOnline = page.setOnline;
+  const tick = () => new Promise(setImmediate);
+  const connected = {phase: 'connected', device: {id: 'd1', name: 'Office Frame'},
+    route_generation: 0, attempt: 1, status_id: 'A', now: 1000};
+  page.onConnection(connected);
+  reads[0](response({hostname: 'A'})); await tick();
+  page.setOnline(false, 'Server unavailable');
+  page.refresh();  // A regular poll is waiting as the server restarts.
+  page.onConnection({...connected, status_id: 'B'});
+  assert.equal(reads.length, 3, 'B needs its own status read');
+  page.onConnection({...connected, phase: 'connecting', attempt: 2, status_id: null});
+  const latest = {...connected, attempt: 2, status_id: 'C'};
+  page.onConnection(latest);
+  page.onConnection({...latest});
+  assert.equal(reads.length, 4, 'exactly one read for C');
+  reads[3](response({hostname: 'C'})); await tick();
+  const scheduled = timers.length;
+  reads[1](response({hostname: 'late A'})); await tick();
+  reads[2](response({offline: true, error: 'Connection reset'}, 503)); await tick();
+  page.onConnection({...latest});
+  assert.equal(reads.length, 4);
+  assert.equal(page.shared.state.hostname, 'C');
+  assert.equal(page.shared.stateRead.valid, true);
+  assert.equal(page.shared.online, true);
+  assert.equal($('offline').hidden, true);
+  assert.deepEqual(prompts, ['A', 'C']);
+  assert.equal(timers.length, scheduled);
+  page.refresh();
+  reads[4](response({offline: true, error: 'Connection lost'}, 503)); await tick();
+  assert.equal($('offline').hidden, false, 'a current offline error still counts');
+  page.destroy();
+''')
+
     def test_older_server_without_status_ids_still_refreshes_on_phase_change(self):
         self.run_page(r'''
   const connected = { phase: 'connected', device: {id: 'd1', name: 'Office Frame'}, now: 1000 };
