@@ -1514,7 +1514,8 @@ def imported_action(body):
             return frame_existing.list_imported(device_id=dev_id, force_probe=True)
         if action == "launch":
             return frame_existing.launch_imported(body["id"], device_id=dev_id)
-        return frame_existing.remove_reference(body["id"], device_id=dev_id)
+        return frame_existing.remove_reference(body["id"], device_id=dev_id, headset=body.get("headset"),
+                                               forget_only=body.get("forget_only") is True)
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e
     except frame_existing.NotFoundError as e:

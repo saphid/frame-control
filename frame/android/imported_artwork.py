@@ -62,27 +62,49 @@ class Artwork:
         self.appid = job["appid"]
         self.root = safe(Path(ART_ROOT) / job["id"])
         self.grid = Path(USERDATA) / self.account / "config/grid"
+        self.launcher = job["launcher"]
+        self.identity = self.root / "launcher"
+        self.signature = job["signature"].encode()
+        if self.identity.exists() and read(self.identity, 64) != self.signature:
+            sys.exit("The Steam shortcut changed. Refresh this app's status first.")
+        if self.root.exists() and any(self.root.glob("*.original")) and not self.identity.exists():
+            sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
+          let d = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
+          if (!d && typeof SteamClient.Apps.RegisterForAppDetails === 'function') {{
+            d = await new Promise(ok => {{
+              let reg;
+              const timer = setTimeout(() => {{ reg?.unregister(); ok(null); }}, 1500);
+              reg = SteamClient.Apps.RegisterForAppDetails(id, x => {{
+                clearTimeout(timer); setTimeout(() => reg?.unregister()); ok(x);
+              }});
+            }});
+          }}
           const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
             || (typeof g_steamID === 'string' && g_steamID)
             || (typeof loginStore !== 'undefined' && loginStore?.accountID);
+          const apps = appStore.allApps.filter(a => a.appid === id && a.app_type === 1073741824);
           if (![String({self.account}), '{76561197960265728 + int(self.account)}'].includes(String(sid))
-              || !appStore.allApps.some(a => a.appid === id && a.app_type === 1073741824))
+              || apps.length !== 1 || !d || !d.strShortcutExe
+              || JSON.stringify([d.strShortcutExe, d.strShortcutStartDir || '', d.strLaunchOptions || '',
+                                 apps[0].devkit_gameid || '']) !== JSON.stringify({json.dumps(self.launcher)}))
             throw Error('Check the active Steam account and shortcut on the Frame.');
         """
+
+    def checked(self, expression="", timeout=20):
+        return steam.evaluate("(async () => {" + self.guard + expression + "})()", timeout=timeout)
 
     def icon(self, required=True):
         # Some clients expose the path live. icon_data on the overview is
         # image data, not the path needed by SetShortcutIcon.
-        path = steam.evaluate("(() => {" + self.guard + """
-          const d = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
-          return typeof d?.strShortcutIcon === 'string' ? d.strShortcutIcon : null;
-        })()""")
+        path = self.checked("return typeof d.strShortcutIcon === 'string' ? d.strShortcutIcon : null;")
+        self.icon_from_vdf = not isinstance(path, str)
         if isinstance(path, str):
             return path
         rows = [s for s in _read_vdf_accounts(include_icon=True)[1].get(self.account, []) if s["appid"] == self.appid]
-        if len(rows) == 1 and isinstance(rows[0]["icon"], str) and "\ufffd" not in rows[0]["icon"]:
+        if (len(rows) == 1 and isinstance(rows[0]["icon"], str) and "\ufffd" not in rows[0]["icon"]
+                and [rows[0][k] for k in ("exe", "start_dir", "launch_options", "devkit_gameid")] == self.launcher):
             return rows[0]["icon"]
         if required:
             sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
@@ -93,109 +115,154 @@ class Artwork:
         return {ext: safe(self.grid / (stem + "." + ext)) for ext in ("png", "jpg", "jpeg")}
 
     def current(self, slot):
-        if slot == "icon":
-            return self.icon()
+        self.checked()
         return {ext: base64.b64encode(read(path, steam.MAX_ART)).decode()
                 for ext, path in self.files(slot).items() if path.exists()}
 
-    def apply(self, slot, before, after):
-        if slot == "icon":
-            steam.evaluate("(() => {" + self.guard + "SteamClient.Apps.SetShortcutIcon(id, "
-                           + json.dumps(after) + ");})()")
+    @staticmethod
+    def hashes(images):
+        return {ext: digest(data.encode()) for ext, data in images.items()}
+
+    def change_grid(self, slot, record, state, before, after, restoring):
+        live = self.hashes(before)
+        owned = state.get("owned", {})
+        known = [state.get("before"), state.get("after")]
+        # The last setter may have stopped mid-write. Only a byte-for-byte
+        # prefix of that attempt can be repaired automatically.
+        for ext, data in state.get("writing", {}).items():
+            if live.get(ext) not in [step.get(ext) for step in known]:
+                if ext not in before or not base64.b64decode(data).startswith(base64.b64decode(before[ext])):
+                    sys.exit("Steam didn't finish saving the artwork. Check it in Steam before trying again.")
+                known.append({**state["before"], ext: live[ext]})
+            if not state["restoring"] and live.get(ext) == state["after"][ext]:
+                owned[ext] = live[ext]
+        files = self.files(slot)
+        if state and live not in known:
+            if not restoring:
+                sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")
+            # Steam may have added a newer format alongside an older override.
+            for ext, path in files.items():
+                if ext in live and live[ext] == owned.get(ext):
+                    self.checked()
+                    if read(path, steam.MAX_ART) == base64.b64decode(before[ext]):
+                        path.unlink()
+            return
+
+        kind = steam.ASSETS[slot]
+        # Journal each transition before touching Steam. Either side is a
+        # valid retry point, including mixed original/override formats.
+        def checkpoint(next_live, writing=None):
+            write(record, json.dumps({"owned": owned, "before": live, "after": next_live,
+                                      "writing": writing or {}, "restoring": restoring}).encode())
+
+        for ext, data in after.items():
+            if before.get(ext) == data:
+                continue
+            if self.hashes(self.current(slot)) != live:
+                sys.exit("The artwork changed in Steam. Check it and try again.")
+            next_live = {**live, ext: digest(data.encode())}
+            checkpoint(next_live, {ext: data})
+            self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
+                         f"{json.dumps(ext)}, {kind});", timeout=60)
+            if self.hashes(self.current(slot)) != next_live:
+                sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
+            live = next_live
+            if not restoring:
+                owned[ext] = live[ext]
+        if not after and before:
+            checkpoint({})
+            if self.current(slot) != before:
+                sys.exit("The artwork changed in Steam. Check it and try again.")
+            self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});")
+        elif after:
+            # Steam leaves PNG and JPEG side by side. Retire old variants
+            # only after confirming their replacement and their own bytes.
+            for ext in before.keys() - after.keys():
+                next_live = live.copy()
+                del next_live[ext]
+                checkpoint(next_live)
+                self.checked()
+                if read(files[ext], steam.MAX_ART) != base64.b64decode(before[ext]):
+                    sys.exit("The artwork changed in Steam. Check it and try again.")
+                files[ext].unlink()
+                live = next_live
+        if self.current(slot) != after:
+            sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
+        if not restoring:
+            owned = live
+            checkpoint(live)
+
+    def icon_identity(self, value):
+        # Steam sometimes quotes a path. Keep the exact original separately.
+        path = Path(value.strip().strip('"')).resolve() if value else None
+        if path and path.parent == self.root and path.is_file():
+            return [str(path), digest(read(path, steam.MAX_ART))]
+        return [str(path) if path else ""]
+
+    def change_icon(self, record, state, before, after, restoring):
+        live = self.icon_identity(before)
+        known = [state.get("before"), state.get("after")]
+        if state.get("pending") and self.icon_from_vdf and live == known[0] and live != known[1]:
+            sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
+        if state and live not in known:
+            if not restoring:
+                sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")
+            after = before
+        elif not restoring:
+            raw = base64.b64decode(after["png"])
+            path = self.root / (digest(raw) + ".png")
+            if path.exists() and read(path, steam.MAX_ART) != raw:
+                sys.exit("The icon file changed on the Frame. Choose a different image.")
+            write(path, raw)
+            after = str(path)
+        target = self.icon_identity(after)
+        if before != after:
+            write(record, json.dumps({"before": live, "after": target, "pending": True}).encode())
+            self.checked("SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");")
             for _ in range(20):
                 if self.icon() == after:
-                    return
+                    break
                 time.sleep(.15)
-            sys.exit("Steam hasn't saved the new icon. Check the shortcut and try again.")
-        kind = steam.ASSETS[slot]
-        files = self.files(slot)
-        # Set first. A rejected upload must never clear the old image.
-        if after:
-            for ext, data in after.items():
-                path = files[ext]
-                steam.evaluate("(async () => {" + self.guard +
-                               f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
-                               f"{json.dumps(ext)}, {kind});" + "})()", timeout=60)
-                if not path.exists() or read(path, steam.MAX_ART) != base64.b64decode(data, validate=True):
-                    sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
-            # Steam leaves PNG and JPEG variants side by side. Only retire
-            # variants we just saved, never a new file put there by Steam.
-            for ext in before.keys() - after.keys():
-                path = files[ext]
-                if path.exists() and read(path, steam.MAX_ART) == base64.b64decode(before[ext]):
+            else:
+                sys.exit("Steam hasn't saved the new icon. Check the shortcut and try again.")
+        if self.icon_identity(self.icon()) != target:
+            sys.exit("The icon changed in Steam. Check it and try again.")
+        for entry in known:
+            if entry and len(entry) == 2 and entry[0] != target[0]:
+                path = Path(entry[0])
+                if (path.parent == self.root and path.name == entry[1] + ".png" and path.is_file()
+                        and digest(read(path, steam.MAX_ART)) == entry[1]):
                     path.unlink()
-        else:
-            steam.evaluate("(async () => {" + self.guard +
-                           f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});" + "})()")
-            if self.current(slot):
-                sys.exit("Steam couldn't clear the artwork. Try again.")
-
-    def fingerprint(self, slot, value):
-        if slot != "icon":
-            return {ext: digest(data.encode()) for ext, data in value.items()}
-        # An icon can change in place without a new shortcut path.
-        path = Path(value)
-        if path.parent == self.root and path.is_file():
-            return [value, digest(read(path, steam.MAX_ART))]
-        return [value]
+        if not restoring:
+            write(record, json.dumps({"before": target, "after": target}).encode())
 
     def change(self, slot, image=None):
         original = self.root / (slot + ".original")
         record = self.root / (slot + ".json")
         if record.exists() and not original.exists():
             sys.exit("The original artwork is missing. Check the saved artwork on the Frame.")
-        if not image and not original.exists():
+        restoring = image is None
+        # Every Steam write has a journal. A lone backup means the first
+        # write never started or the previous reset finished its Steam work.
+        if not record.exists() and original.exists():
+            if not restoring:
+                sys.exit("Reset to Auto to finish the last change, then try again.")
+            original.unlink()
             return
-        saved = json.loads(read(record, 2048)) if record.exists() else []
-        before = self.current(slot)
-        live = self.fingerprint(slot, before)
-        if image:
-            after = image
-            if slot == "icon":
-                raw = base64.b64decode(image["png"])
-                path = self.root / (digest(raw) + ".png")
-                after = str(path)
-            if saved and live not in saved:
-                sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")
-            if not original.exists():
-                write(original, json.dumps(before).encode())
-            if slot == "icon":
-                if path.exists() and read(path, steam.MAX_ART) != raw:
-                    sys.exit("The icon file changed on the Frame. Choose a different image.")
-                write(path, raw)
-            # Record both sides of a pending replacement before calling Steam.
-            # A lost connection on either side can still be reset.
-            applied = self.fingerprint(slot, after)
-            pending = [live, applied]
-            if slot != "icon":
-                pending.append({**live, **applied})  # Steam wrote the new format, old one still present
-            write(record, json.dumps(pending).encode())
-            self.apply(slot, before, after)
-            write(record, json.dumps([applied]).encode())
+        if restoring and not original.exists():
+            return
+        state = json.loads(read(record, 2 * steam.MAX_ART)) if record.exists() else {}
+        before = self.icon() if slot == "icon" else self.current(slot)
+        if not original.exists():
+            write(original, json.dumps(before).encode())
+        after = json.loads(read(original, 5 * steam.MAX_ART)) if restoring else image
+        if slot == "icon":
+            self.change_icon(record, state, before, after, restoring)
         else:
-            if live in saved:
-                after = json.loads(read(original, 5 * steam.MAX_ART))
-                if after != before:
-                    self.apply(slot, before, after)
-            elif slot != "icon" and len(saved) == 1:
-                # A new Steam choice in another format can coexist with our
-                # copy. Retire only the exact file we wrote.
-                for ext, path in self.files(slot).items():
-                    if ext in live and live[ext] == saved[0].get(ext):
-                        if read(path, steam.MAX_ART) == base64.b64decode(before[ext]):
-                            path.unlink()
+            self.change_grid(slot, record, state, before, after, restoring)
+        if restoring:
             record.unlink(missing_ok=True)
             original.unlink()
-        if slot == "icon":
-            # Only remove files from our own recorded uploads. An in-place
-            # edit or a different path chosen in Steam belongs to the user.
-            keep = after if image or live in saved else before
-            for entry in saved:
-                if len(entry) == 2 and entry[0] != keep:
-                    path = Path(entry[0])
-                    if (path.parent == self.root and path.name == entry[1] + ".png" and path.is_file()
-                            and digest(read(path, steam.MAX_ART)) == entry[1]):
-                        path.unlink()
 
     def preview(self, slot):
         if slot == "icon":
@@ -215,20 +282,25 @@ class Artwork:
 
     def run(self, job):
         action, slot = job["action"], job["slot"]
+        image = render(slot, job["image"]) if action == "set" else None
+        self.checked()
         if action == "image":
-            if slot != "icon":
-                steam.evaluate("(() => {" + self.guard + "})()")
             pair = self.preview(slot)
             return base64.b64encode(read(pair[1], steam.MAX_ART)).decode() if pair else None
         if action == "set":
-            image = render(slot, job["image"])
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not self.identity.exists():
+                write(self.identity, self.signature)
             self.change(slot, image)
-        if action == "reset" and self.root.exists():
+        if action in ("reset", "remove") and self.root.exists():
             for key in ([slot] if slot else steam.ASSETS):
                 self.change(key)
+            if not any(self.root.glob("*.original")):
+                self.identity.unlink(missing_ok=True)
             if not any(self.root.iterdir()):
                 self.root.rmdir()
+        if action == "remove":
+            return
         result = {}
         for key in steam.ASSETS:
             pair = self.preview(key)

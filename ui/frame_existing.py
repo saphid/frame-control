@@ -1384,10 +1384,17 @@ def main():
     desktop_entries = _scan_desktop_entries()
     running_containers = _run_ro(["podman", "ps", "--format", "{{.Names}}"], timeout=3).split()
     shortcut_checks = _inspect_shortcuts(cef, vdf_by_account)
+    artwork_ids = [k for k in os.listdir(ART_ROOT) if re.fullmatch(r"imp_[0-9a-f]{16}", k)] \
+        if os.path.isdir(ART_ROOT) and os.path.realpath(ART_ROOT) == ART_ROOT else []
+    artwork_launchers = {}
+    for key in artwork_ids:
+        path = os.path.join(ART_ROOT, key, "launcher")
+        if os.path.realpath(path) == path and os.path.isfile(path):
+            artwork_launchers[key] = _read_text(path, 64)
     print(json.dumps({
         "headset_id": _headset_id(),
-        "artwork_ids": [k for k in os.listdir(ART_ROOT) if re.fullmatch(r"imp_[0-9a-f]{16}", k)]
-                       if os.path.isdir(ART_ROOT) and os.path.realpath(ART_ROOT) == ART_ROOT else [],
+        "artwork_ids": artwork_ids,
+        "artwork_launchers": artwork_launchers,
         "home": HOME,
         "home_aliases": list(HOME_ALIASES),
         "cef": cef,
@@ -3103,6 +3110,15 @@ def _revalidate_steam_shortcut_identity(
     return None
 
 
+def _artwork_launcher(shortcut):
+    return [shortcut[k] for k in ("exe", "start_dir", "launch_options", "devkit_gameid")]
+
+
+def _artwork_signature(shortcut):
+    identity = [shortcut["steam_account"], shortcut["appid"], _artwork_launcher(shortcut)]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def reconcile_items(saved_items, probe):
     """Attach live status and safe-open eligibility to persisted reference imports."""
     active_account, account_state, steam_accounts, steam_running = _determine_steam_account(probe)
@@ -3410,6 +3426,13 @@ def reconcile_items(saved_items, probe):
             launch_supported=launch_supported,
             steam_running=steam_running,
         )
+        if (item["id"] in probe.get("artwork_ids", ()) and account_state == "active"
+                and active_account == _saved_account_of(item)):
+            shortcut = active_by_appid.get(launcher.get("appid"))
+            signature = probe.get("artwork_launchers", {}).get(item["id"])
+            if (status in ("missing", "stale", "unsupported", "already_managed", "ambiguous")
+                    or not shortcut or (signature and signature != _artwork_signature(shortcut))):
+                item["can_forget"] = True
         reconciled.append(item)
 
     reconciled.sort(key=lambda x: (x["name"].lower(), x.get("status") != "ready", x.get("steam_account") or "", x["id"]))
@@ -3590,14 +3613,17 @@ def import_selected(scan_token, ids, device_id=None):
     }
 
 
-def remove_reference(item_id, device_id=None):
+def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False):
     """Restore artwork we still own before dropping the local reference."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
     with frame_android._install_lock:
         probe = probe_frame()
-        if item_id in probe.get("artwork_ids", ()):
-            _artwork((item_id, probe.get("headset_id")), "reset", probe=probe)
+        live = _valid_headset_id(probe.get("headset_id"))
+        if headset is not None and headset != live:
+            raise ConflictError("The Frame changed. Refresh the app list first.")
+        if forget_only or item_id in probe.get("artwork_ids", ()):
+            _artwork((item_id, headset), "forget" if forget_only else "remove", probe=probe)
         resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
         with _store_lock:
@@ -3656,13 +3682,14 @@ def launch_imported(item_id, device_id=None):
 
 # Imported apps have no managed install folder. Keep Steam's original assets
 # and Frame Control's overrides together on the Frame, scoped by import ID.
-def _run_artwork(item, headset, action, slot=None, image=None):
+def _run_artwork(item, headset, shortcut, action, slot=None, image=None):
     launcher = item["launcher"]
     appid = _valid_shortcut_appid(launcher.get("appid"))
     account = _saved_account_of(item)
     if not appid or not account or not headset:
         raise ConflictError("Sign in to Steam and refresh this app's status first.")
     job = {"headset": headset, "id": item["id"], "account": account, "appid": appid,
+           "launcher": _artwork_launcher(shortcut), "signature": _artwork_signature(shortcut),
            "action": action, "slot": slot, "image": image}
     scripts = Path(frame_android.SHORTCUTS).parent
     script = REMOTE_STEAM + """
@@ -3686,13 +3713,6 @@ def _artwork(target, action, slot=None, image=None, probe=None):
         raise ConflictError("Open artwork again on this Frame.")
     if slot is not None:
         frame_artwork.validate_slot(slot)
-    # Previews have a headset ID from the status response and need no full
-    # discovery. The Frame-side reader checks its own machine ID as well.
-    if action == "image":
-        item = next((i for i in saved_items_for(headset_id=expected) if i["id"] == item_id), None)
-        if not item:
-            raise NotFoundError("That imported app is no longer on this Frame.")
-        return _run_artwork(item, expected, action, slot)
     probe = probe or probe_frame()
     headset = _valid_headset_id(probe.get("headset_id"))
     if not headset or (expected and expected != headset):
@@ -3702,9 +3722,23 @@ def _artwork(target, action, slot=None, image=None, probe=None):
     if not item:
         raise NotFoundError("That imported app is no longer on this Frame.")
     account, state, _, _ = _determine_steam_account(probe)
-    if state != "active" or account != _saved_account_of(item) or item["status"] != "ready":
+    if state != "active" or account != _saved_account_of(item):
         raise ConflictError("Sign in to the shortcut's Steam account and refresh this app's status first.")
-    result = _run_artwork(item, headset, action, slot, image)
+    if action == "forget":
+        if not item.get("can_forget"):
+            raise ConflictError("Refresh the app list and use Remove reference to restore the artwork.")
+        return
+    # An absent executable prevents launching but doesn't invalidate an
+    # unchanged Steam shortcut. The Frame checks its saved identity too.
+    shortcuts, _, _, duplicates = _collect_live_shortcuts(probe, account, state)
+    appid = item["launcher"].get("appid")
+    shortcut = next((sc for sc in shortcuts if sc["appid"] == appid), None)
+    if (not shortcut or (account, appid) in duplicates or
+            (item["status"] != "ready" and not (action == "remove" and item["status"] in ("missing", "stale")))):
+        raise ConflictError("The Steam shortcut changed or is missing. Refresh this app's status first.")
+    result = _run_artwork(item, headset, shortcut, action, slot, image)
+    if action in ("image", "remove"):
+        return result
     slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]
     return {"kind": "imported", "id": item_id, "name": item["name"], "headset_id": headset,
             "slots": slots, "custom_slots": [s["slot"] for s in slots if s["source"] == "custom"],

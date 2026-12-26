@@ -1091,6 +1091,7 @@
       const name = item.name || item.id;
       const pending = importedPending.has(id);
       const canOpen = Boolean(item.launch_supported && item.status === "ready");
+      const headset = esc(importedMeta.target?.headset_id || "");
       const launcher = item.launcher || {};
       const launcherDesc = launcher.method === "steam_shortcut"
         ? `Steam shortcut #${launcher.appid}`
@@ -1114,13 +1115,14 @@
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
           <div class="row">
             ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
-            ${canOpen && launcher.appid ? `<button type="button" class="small" data-imp="artwork" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Custom artwork…</button>` : ""}
+            ${canOpen && launcher.appid ? `<button type="button" class="small" data-imp="artwork" data-headset="${headset}" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Custom artwork…</button>` : ""}
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-          <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
-          <p class="hint">Removing this reference also undoes artwork changes made here. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
+          <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-headset="${headset}" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button>
+          ${item.can_forget ? `<button type="button" class="small" data-imp="remove" data-forget-only="1" data-headset="${headset}" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Forget without restoring artwork…</button>` : ""}</div>
+          <p class="hint">${item.can_forget ? "If the shortcut is missing or changed, you can forget this entry and keep the saved artwork on the Frame." : "Removing this reference also undoes artwork changes made here. The app, its original launcher, and its saves stay untouched on the Frame."}</p>`;
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
@@ -1885,12 +1887,16 @@
             const id = impBtn.dataset.impId, action = impBtn.dataset.imp, name = impBtn.dataset.name || id;
             if (importedPending.has(id)) return;
             const actionGeneration = shared.devGen;
+            const headset = impBtn.dataset.headset || undefined;
+            const forgetOnly = impBtn.dataset.forgetOnly === "1";
             if (action === "artwork") {
-              win.frameCustomArtwork?.open({ kind: "imported", id, name, headset: importedMeta.target?.headset_id });
+              win.frameCustomArtwork?.open({ kind: "imported", id, name, headset });
               return;
             }
             if (action === "remove") {
-              if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference is removed. The app, launcher and saves stay on the Frame. Artwork returns to its original state unless you changed it in Steam.`)) return;
+              if (forgetOnly) {
+                if (!confirmFn(`Forget ${name} without restoring artwork?\n\nOnly the reference is removed. The shortcut and saved artwork stay on the Frame.`)) return;
+              } else if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference is removed. The app, launcher and saves stay on the Frame. Artwork returns to its original state unless you changed it in Steam.`)) return;
             }
             importedPending.add(id);
             impBtn.disabled = true;
@@ -1900,7 +1906,7 @@
               if (action === "refresh") {
                 await refreshImportedApps(id);
               } else if (action === "remove") {
-                const res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn);
+                const res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id, headset, forget_only: forgetOnly }), impBtn);
                 if (res && actionGeneration === shared.devGen) {
                   importedSeq++;
                   importedApps = importedApps.filter(x => x.id !== id);

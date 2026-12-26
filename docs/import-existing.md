@@ -47,7 +47,10 @@ needed. An import without a Steam shortcut has no library artwork to edit.
 slot, including a picture you chose yourself or an empty slot. **Remove
 reference…** does this for all five slots. Any newer edits or clears in
 Steam take precedence. If Steam can't restore the artwork, the reference
-stays so you can try again.
+stays so you can try again. If the original shortcut is missing or has
+changed, refresh the app's status and choose **Forget without restoring
+artwork…** to remove just the local entry. This leaves the shortcut and
+saved originals on the Frame.
 
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.

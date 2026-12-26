@@ -441,3 +441,23 @@ test('an imported Steam shortcut opens the shared artwork picker', async () => {
   }});
   assert.deepEqual(opened, {kind: 'imported', id, name, headset: undefined});
 });
+
+test('forgetting a missing shortcut keeps artwork and names the Frame from details', async () => {
+  const id = 'imp_1234567890abcdef', headset = 'aaaaaaaaaaaaaaaa';
+  let request, prompt;
+  const {f, storeUI} = setup(async (_, body) => {
+    if (body) { request = body; return {message: 'Forgotten'}; }
+    return {target: {headset_id: headset}, items: [{id, name: 'Player', status: 'missing', can_forget: true}]};
+  }, message => { prompt = message; return true; });
+  await storeUI.loadImported();
+  storeUI.openInstalledImported(id);
+  const html = f.el('installedDetailBody').innerHTML;
+  assert.match(html, /data-imp="remove" data-headset="aaaaaaaaaaaaaaaa"/);
+  assert.match(html, /data-forget-only="1" data-headset="aaaaaaaaaaaaaaaa"/);
+  await f.listeners['body-click']({target: {
+    dataset: {imp: 'remove', impId: id, name: 'Player', headset, forgetOnly: '1'},
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  assert.match(prompt, /without restoring artwork/);
+  assert.deepEqual(request, {action: 'remove', id, headset, forget_only: true});
+});
