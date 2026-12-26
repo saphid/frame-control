@@ -1838,6 +1838,54 @@ with open(sys.argv[1], 'a+') as lock:
         self.link.watch_config()
         self.assertTrue(fs.activate_pairing("t", self.link, contextlib.nullcontext())["ok"])
 
+    def saved_address_key(self, address, key):
+        source = self.dir / "known_hosts"
+        entry = f"{address} {key}\n"
+        source.write_text(entry, encoding="utf-8")
+
+        def lookup(*args):
+            if args == ("-F", address, "-f", str(source)):
+                return subprocess.CompletedProcess(args, 0, entry)
+            return subprocess.CompletedProcess(args, 1, "")
+
+        return mock.patch.object(fd, "_keygen", lookup)
+
+    def test_pairing_stops_when_recovery_fails_once(self):
+        fd.pin_key(self.id, *KEY.split())
+        original = fd.known_hosts(self.id).read_bytes()
+        self.path.write_bytes(b"{")
+        reg = fd.Registry()
+        link = frame_link.Link(reg, env_alias="frame", mux_base=[], control=None, apply=lambda *_: None, explain=str)
+        backup = frame_host.before_saving
+        failed = False
+
+        def fail_once(path, problem):
+            nonlocal failed
+            if path == self.path and problem and not failed:
+                failed = True
+                raise frame_host.CantReplace("Couldn't save a copy")
+            return backup(path, problem)
+
+        with self.saved_address_key("192.0.2.1", OTHER):
+            with mock.patch.object(frame_host, "before_saving", side_effect=fail_once):
+                link.watch_config()
+                self.assertTrue(link.active_device()["recovering"])
+                link.setup_approval = {"token": "t", "expires": frame_link.now() + 99, "active": link.active_device()["id"],
+                                       "generation": link.gen, "config_path": self.config,
+                                       "target": {"alias": "frame", "host": "192.0.2.1", "port": 22, "user": "deck"}}
+                failed = False
+                with self.assertRaisesRegex(fs.SetupError, "not in your list of headsets"):
+                    fs.activate_pairing("t", link, link.work_lock)
+                self.assertTrue(failed)
+            self.assertTrue(link.active_device()["recovering"])
+            self.assertIsNone(reg.by_alias("frame"))
+            self.assertEqual(self.path.read_bytes(), b"{")
+            retry = fd.Registry()
+            self.assertTrue(retry.sync_from_config())
+            self.assertEqual(retry.recorded_keys("frame"), [])
+            self.assertFalse(fd.pinned(retry.by_alias("frame")["id"]))
+            self.assertEqual(fd.known_hosts(self.id).read_bytes(), original)
+
     def test_recovery_keeps_each_headsets_own_record(self):
         ours = fd.fingerprint(KEY.split()[1])
         self.reg.record_identity(self.id, [ours])
@@ -1855,6 +1903,79 @@ with open(sys.argv[1], 'a+') as lock:
         reg.sync_from_config()
         self.assertFalse(fd.pinned(reg.by_alias("frame")["id"]))
         self.assertEqual(reg.recorded_keys("frame"), [])
+
+    def test_restoring_the_config_in_stages_still_requires_confirmation(self):
+        fc = fs.frame_connect
+        first = self.config.read_bytes()
+        fs.write_managed_config("polar", "192.0.2.2", port=2222)
+        both = self.config.read_bytes()
+        self.reg.sync_from_config()
+        fd.pin_key(self.id, *KEY.split())
+        fd.pin_key(self.reg.by_alias("polar")["id"], *OTHER.split())
+        saved = {p: p.read_bytes() for p in fd.pin_dir().iterdir()}
+        for damage in ("missing", "damaged"):
+            with self.subTest(damage=damage), mock.patch.multiple(fc, FRAME_ALIAS="polar", CONFIG=self.config), \
+                    mock.patch.object(fc, "known_keys", return_value=[tuple(KEY.split())]), \
+                    self.saved_address_key("[192.0.2.2]:2222", KEY):
+                if damage == "missing":
+                    self.path.unlink()
+                else:
+                    self.path.write_bytes(b"{")
+                self.config.write_bytes(first)
+                self.assertTrue(fd.Registry().sync_from_config())
+                previous = fd.Registry().by_alias("frame")
+                self.config.write_bytes(both)
+                reg = fd.Registry()
+                self.assertEqual(reg.recorded_keys("polar"), [])
+                with self.assertRaisesRegex(ValueError, "Check its key"):
+                    fc.paired_headset("192.0.2.2:2222")
+                self.assertTrue(reg.sync_from_config())
+                reg = fd.Registry()
+                self.assertEqual(reg.by_alias("frame"), previous)
+                self.assertEqual(reg.recorded_keys("polar"), [])
+                with self.assertRaisesRegex(ValueError, "Check its key"):
+                    fc.paired_headset("192.0.2.2:2222")
+                link = frame_link.Link(reg, env_alias="polar", mux_base=[], control=None, apply=lambda *_: None, explain=str)
+                opts = link.first_route(reg.by_alias("polar"))
+                self.assertIn("StrictHostKeyChecking=yes", opts)
+                with contextlib.ExitStack() as stack, self.assertRaises(frame_link.MissingPin):
+                    frame_link.checked_ssh(reg, ["ssh", *opts, "polar"], stack)
+                self.assertEqual({p: p.read_bytes() for p in fd.pin_dir().iterdir()}, saved)
+
+    def test_saving_before_the_missing_block_returns_keeps_the_other_headset(self):
+        first = self.config.read_bytes()
+        fs.write_managed_config("polar", "192.0.2.2")
+        both = self.config.read_bytes()
+        self.reg.sync_from_config()
+        kept = self.reg.by_alias("frame")
+        fd.pin_key(self.id, *KEY.split())
+        fd.pin_key(self.reg.by_alias("polar")["id"], *OTHER.split())
+        self.path.write_text(json.dumps({"devices": [kept, {"alias": "polar"}]}), encoding="utf-8")
+        self.config.write_bytes(first)
+        fd.Registry().record_network({"id": "home"})
+        self.config.write_bytes(both)
+        with self.saved_address_key("192.0.2.2", KEY):
+            reg = fd.Registry()
+            self.assertEqual(reg.recorded_keys("polar"), [fd.fingerprint(OTHER.split()[1])])
+            self.assertTrue(reg.sync_from_config())
+            self.assertEqual(reg.by_alias("frame"), kept)
+            self.assertEqual(reg.recorded_keys("polar"), [])
+
+    def test_restoring_one_of_two_aliases_doesnt_identify_the_remaining_key(self):
+        first = self.config.read_bytes()
+        fs.write_managed_config("polar", "192.0.2.2")
+        both = self.config.read_bytes()
+        fd.pin_key(self.id, *KEY.split())
+        self.path.unlink()
+        fd.Registry().record_network({"id": "home"})
+        self.config.write_bytes(first)
+        self.assertTrue(fd.Registry().sync_from_config())
+        self.config.write_bytes(both)
+        with self.saved_address_key("192.0.2.2", KEY):
+            reg = fd.Registry()
+            self.assertEqual(reg.recorded_keys("polar"), [])
+            self.assertTrue(reg.sync_from_config())
+            self.assertFalse(fd.pinned(reg.by_alias("polar")["id"]))
 
     @locked
     def test_recovery_waits_until_both_sources_can_be_read(self):

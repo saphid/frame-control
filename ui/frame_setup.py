@@ -672,7 +672,8 @@ def sync_paired_device(link, alias, host, port=22, user=DEFAULT_USER, busy=lambd
     lock = work_lock if work_lock is not None else contextlib.nullcontext()
     with lock:
         link.reg.undismiss(alias)
-        link.reg.sync_from_config(seed=True)
+        if link.reg.sync_from_config(seed=True) is None:
+            raise frame_devices.DeviceError("Couldn't import the headset. Check access to the headset list and SSH files, then try again.")
         dev = link.reg.by_alias(alias)
         if dev is None:
             dev = link.reg.add_device(

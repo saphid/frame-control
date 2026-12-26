@@ -873,6 +873,7 @@ class Registry:
         self.config = Path(config) if config else None  # None: ssh_config() at call time
         self.lock = threading.RLock()
         self._depth = 0  # nested _changing() calls
+        self._pending_recovery = None
         self._pin_journal = self.path.with_name(self.path.name + ".pins")
         self._stamp = None  # devices.json as last loaded or saved
         self._asked = True  # whether the user asked for the change that's being made
@@ -1118,11 +1119,21 @@ class Registry:
             kept = frame_host.before_saving(self.path, frame_host.DAMAGED if self._dropped else self.problem)
             if kept:
                 self.data["damaged_copy"], self.data["damaged_seen"] = kept.name, False
-                self.data["lost"] = self._lost_aliases()
-            elif not self._stamp and (lost := self._lost_aliases()):
-                self.data["lost"] = lost
             elif self._asked:
                 self.data.pop("damaged_seen", None)  # they have changed something since: the page has said it
+            recovery = self._pending_recovery
+            if recovery is None and (kept or not self._stamp):
+                # Something else (e.g. a network change) was saved before the import.
+                recovery = self._recovery()
+            if recovery is not None:
+                lost, _, state = recovery
+                remaining = lost.difference(d["alias"] for d in self.data["devices"])
+                if lost:
+                    self.data["lost"] = sorted(remaining)
+                if state == "pending" and lost and not remaining:
+                    self.data.pop("unassigned", None)  # imported the only possible match
+                elif state:
+                    self.data["unassigned"] = state
         except (OSError, frame_host.CantReplace) as e:
             return f"Your list of headsets can't be changed: {e}"
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -1154,12 +1165,25 @@ class Registry:
                 raise
             return []
 
-    def _recovery_keys(self, lost):
-        """Only a single unmatched file and alias can be paired without asking."""
+    def _recovery(self, blocks=None):
+        """Missing aliases, allowed fingerprints and whether the keys are still unassigned."""
+        pending = self.data.get("lost")
+        lost = {a for a in pending if isinstance(a, str)} if isinstance(pending, list) else set()
         ids = self.left_over()
-        if len(ids) != 1 or len(set(lost)) != 1:
-            return []
-        return [f for _, f in pinned_keys(ids[0])]
+        state = self.data.get("unassigned")
+        rebuilding = self.problem or self._dropped or not self._stamp or state or lost
+        if not ids or (not rebuilding and len(ids) == 1):
+            return lost, [], None
+        # Blocks may be restored in stages. A save with no blocks mustn't forget
+        # the keys, nor can one remaining alias resolve an earlier ambiguity.
+        if blocks is None:
+            blocks = parse_blocks(read_config(self.config, to_edit=True))
+        known = {d["alias"] for d in self.data["devices"]}
+        lost.update(b["alias"] for b in blocks if b["alias"] not in known)
+        if state == "ambiguous" or len(ids) > 1 or len(lost) > 1:
+            return lost, [], "ambiguous"
+        keys = [f for _, f in pinned_keys(ids[0])] if lost else []
+        return lost, keys, "pending"
 
     def recorded_keys(self, alias):
         """None for a new headset, [] if the user needs to check its key."""
@@ -1171,32 +1195,18 @@ class Registry:
                 listed = device.get("identity")
                 return listed if isinstance(listed, list) else []
             try:
-                lost = self._lost()
-                return self._recovery_keys(lost) if alias in lost else None
+                lost, keys, _ = self._recovery()
+                return keys if alias in lost else None
             except OSError:
                 return []  # wait for the files before treating it as a first connection
-
-    def _lost_aliases(self):
-        """Headsets that may have been in a damaged list: they're in ~/.ssh/config, and there's a saved key under an id that
-        isn't in the list. Which of them it's for, nobody knows."""
-        if not self.left_over():
-            return []
-        known = {d["alias"] for d in self.data["devices"]}
-        return [b["alias"] for b in parse_blocks(read_config(self.config, to_edit=True)) if b["alias"] not in known]
-
-    def _lost(self):
-        """The same, also after a new list was saved, and if somebody has moved the file away."""
-        if self.problem or self._dropped or not self._stamp:
-            return self._lost_aliases()
-        lost = self.data.get("lost")
-        return lost if isinstance(lost, list) else []
 
     def may_have_had(self, alias):
         """Whether a headset that isn't in the list may have been in it before the file was damaged or went away. One that
         ~/.ssh/config doesn't have is only known about while the file is still damaged."""
         with self.lock:
             try:
-                if alias in self._lost():
+                lost, _, _ = self._recovery()
+                if alias in lost:
                     return True
                 set_up = any(b["alias"] == alias for b in parse_blocks(read_config(self.config)))
                 return bool(self.problem or self._dropped) and set_up or bool(self.problem) and bool(self.left_over())
@@ -1552,6 +1562,7 @@ class Registry:
                 self._unsaved = True
                 raise
             finally:
+                self._pending_recovery = None
                 unsaved = self._unsaved
                 if unsaved:
                     for path, installed in seeded:
@@ -1569,8 +1580,11 @@ class Registry:
         """sync_from_config()'s change. seeded records only files created by this import."""
         changed = False
         try:
-            lost = self._lost()
-            recovered = self._recovery_keys(lost) if lost else []
+            known = {d["alias"] for d in self.data["devices"]}
+            lost, recovered = set(), []
+            if any(b["alias"] not in known for b in blocks):
+                self._pending_recovery = self._recovery(blocks)
+                lost, recovered, _ = self._pending_recovery
         except OSError:
             self._unsaved = True
             return False
@@ -1599,9 +1613,7 @@ class Registry:
                 changed, own = True, None
                 if b["alias"] in lost:
                     d["identity_established"] = True  # so it isn't trusted like a new one: Check its key
-                    # Another computer may have had its address before.
                     own = recovered
-                    lost.remove(b["alias"])
                 if seed and host and seed_pin(d["id"], [host], b["port"], known=own, seeded=seeded, journal=self._note_pin):
                     d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or d.get("identity")
                     d["identity_established"] = True
