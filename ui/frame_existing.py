@@ -16,10 +16,11 @@ Reference-only contract:
   - Safe open uses ONLY verified trusted launcher identities (active-account Steam
     shortcut `steam://rungameid/<game_id>` or verified Devkit `gameid`). Frame
     Control NEVER executes raw discovered commands or arbitrary shell paths.
-  - Removing an imported entry deletes ONLY the local Frame Control reference.
+  - Removing a reference also undoes artwork changes made here.
 
 Python stdlib only.
 """
+import base64
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ import time
 from pathlib import Path
 
 import frame_android
+import frame_artwork
 import frame_host
 import frame_titles
 from frame_android import FrameError
@@ -290,6 +292,17 @@ def _normalize_saved_item(raw):
         location = ""
     launcher = _normalize_launcher(raw.get("launcher"))
     steam_account = _valid_steam_account(raw.get("steam_account")) or launcher.get("steam_account")
+    # Earlier stores have no per-import ID. Their first reimport always
+    # replaces this stable legacy value, even within the same second.
+    import_ref = raw.get("import_ref")
+    if not isinstance(import_ref, str) or not re.fullmatch(r"[0-9a-f]{32}", import_ref):
+        import_ref = "legacy"
+    signature = raw.get("artwork_signature")
+    if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature):
+        signature = None
+    variant = raw.get("artwork_variant")
+    if not isinstance(variant, str) or not re.fullmatch(r"[0-9a-f]{64}", variant):
+        variant = None
     notes = [
         _clean_text(n, 240)
         for n in (raw.get("notes") if isinstance(raw.get("notes"), list) else [])
@@ -297,6 +310,7 @@ def _normalize_saved_item(raw):
     ][:6]
     return {
         "id": item_id,
+        "import_ref": import_ref,
         "kind": kind,
         "category": category,
         "name": name,
@@ -310,6 +324,8 @@ def _normalize_saved_item(raw):
         "version": _clean_text(raw.get("version"), 64),
         "vr": vr,
         "launcher": launcher,
+        **({"artwork_signature": signature} if signature else {}),
+        **({"artwork_variant": variant} if variant else {}),
         "steam_account": steam_account,
         "location": location,
         "notes": notes,
@@ -378,14 +394,15 @@ REMOTE_HEADSET_ID_SCRIPT = (
     'print(json.dumps({"headset_id": hid}))\n'
 )
 
-REMOTE_PROBE_BODY = r'''
-import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
+REMOTE_STEAM = r'''
+import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, stat, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
 HOME = os.path.realpath(RAW_HOME)
 HOME_ALIASES = tuple(dict.fromkeys(p for p in (HOME, RAW_HOME) if p))
 STEAM = os.path.join(HOME, ".local", "share", "Steam")
 USERDATA = os.path.join(STEAM, "userdata")
+ART_ROOT = os.path.join(HOME, ".local", "share", "frame-control", "imported-artwork")
 COMPATDATA = os.path.join(STEAM, "steamapps", "compatdata")
 ANDROID_DIR = os.path.join(HOME, "Applications", "Android")
 DEVKIT_DIR = os.path.join(HOME, "devkit-game")
@@ -474,7 +491,7 @@ def _run_ro(cmd, timeout=3):
         return ""
 
 
-def _parse_vdf(data):
+def _parse_vdf(data, *, strict=False):
     """Bounded pure-stdlib parser for Valve binary shortcuts.vdf."""
     if len(data) > MAX_VDF_BYTES:
         raise ValueError("shortcuts.vdf exceeds size limit")
@@ -503,6 +520,10 @@ def _parse_vdf(data):
             if count > MAX_VDF_ENTRIES:
                 raise ValueError("shortcuts.vdf has too many entries")
             key = read_cstr()
+            if strict:
+                key = key.lower()
+                if key in out:
+                    raise ValueError("duplicate key in shortcuts.vdf")
             if t == 0x00:
                 val = read_map(depth + 1)
             elif t == 0x01:
@@ -525,9 +546,14 @@ def _parse_vdf(data):
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
             out[key] = val
+        if strict:
+            raise ValueError("incomplete map in shortcuts.vdf")
         return out
 
-    return read_map(0)
+    result = read_map(0)
+    if strict and pos[0] != n:
+        raise ValueError("unexpected data after shortcuts.vdf")
+    return result
 
 
 def _normalize_vdf_shortcut(entry):
@@ -610,6 +636,9 @@ def _read_vdf_accounts():
     return accounts, by_account, errors
 
 
+'''
+
+REMOTE_PROBE_BODY = REMOTE_STEAM + r'''
 def _cef_probe():
     """Read active Steam account, non-Steam shortcuts, and running appids via CEF (read-only)."""
     try:
@@ -763,13 +792,37 @@ def _cef_probe():
         return {"running": False}
 
 
-def _list_apk_entries(folder):
+'''
+
+REMOTE_APK = r'''
+def _android_app_root(resolved):
+    if resolved.startswith(ANDROID_DIR + os.sep):
+        folder, sep, _ = resolved[len(ANDROID_DIR) + 1:].partition(os.sep)
+        if sep:
+            return os.path.join(ANDROID_DIR, folder)
+
+
+def _launcher_folders(resolved, start_dir):
+    # A shortcut can keep its APK beside the launcher, in Start In, or
+    # at the top of the Android app folder. Count each directory once.
+    folders = [os.path.dirname(resolved)]
+    if start_dir and os.path.isdir(start_dir) and _inside_home(start_dir):
+        folders.append(os.path.realpath(start_dir))
+    root = _android_app_root(resolved)
+    if root:
+        folders.append(root)
+    return tuple(dict.fromkeys(folders))
+
+
+def _list_apk_entries(folder, *, strict=False):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
         return []
     try:
         names = sorted(os.listdir(folder))
     except OSError:
+        if strict:
+            raise
         return []
     out = []
     for fn in names:
@@ -796,6 +849,9 @@ def _apk_meta(apk_path):
         return None
 
 
+'''
+
+REMOTE_PROBE_BODY += REMOTE_APK + f"_LEPTON_HINT_RE = re.compile({_LEPTON_HINT_RE.pattern!r}, re.I)\n" + r'''
 def _scan_android_dirs():
     managed = []
     unmanaged = []
@@ -1167,14 +1223,36 @@ def _shortcut_check_key(exe, start_dir=""):
 
 def _inspect_apk_dir(folder):
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
-        return None, 0, None, False, []
+        return None, 0, None, False
     apks = _list_apk_entries(folder)
     apk_count = len(apks)
     apk_info = _apk_meta(apks[0]) if apk_count == 1 else None
     inst_text = (_read_text(os.path.join(folder, "instance.id"), 64) or "").strip()
     inst = int(inst_text) if inst_text.isascii() and inst_text.isdigit() and int(inst_text) > 0 else None
     flat_marker = os.path.exists(os.path.join(folder, "lepton-show-flatscreen"))
-    return apk_info, apk_count, inst, flat_marker, apks
+    return apk_info, apk_count, inst, flat_marker
+
+
+def _launcher_apks(resolved, start_dir, *, lepton=False):
+    # Only script contents can prove a legacy launcher is still Lepton.
+    parent = os.path.dirname(resolved)
+    apk, count, instance, flat = None, 0, None, False
+    for folder in _launcher_folders(resolved, start_dir):
+        other, extra, other_instance, other_flat = _inspect_apk_dir(folder)
+        if extra or not count:
+            instance = instance or other_instance
+            flat = flat or other_flat
+        count += extra
+        apk = (apk or other) if count == 1 else None
+    return {
+        "lepton": lepton,
+        "parent": parent,
+        "display_parent": _display_path(parent),
+        "has_flatscreen_marker": flat,
+        "instance": instance,
+        "apk_count": count,
+        "apk": apk,
+    }
 
 
 def _resolve_exec_check(raw_exe, start_dir=""):
@@ -1241,44 +1319,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                     head = f.read(MAX_SCRIPT_BYTES)
                 if not head.startswith((b"\x7fELF", b"MZ", b"PK\x03\x04")):
                     text = head.decode("utf-8", errors="replace")
-                    if re.search(r"(?:lepton|lepton-steamlaunch|\.apk\b|applications/android/|steam_compat_install_path)", text, re.I):
-                        parent = os.path.dirname(resolved or candidate)
-                        apk_info, apk_count, inst, flat_marker, apks = _inspect_apk_dir(parent)
-                        if expanded_start_dir and os.path.isdir(expanded_start_dir) and _inside_home(expanded_start_dir):
-                            try:
-                                real_parent = os.path.realpath(parent)
-                                real_start = os.path.realpath(expanded_start_dir)
-                            except OSError:
-                                real_parent, real_start = parent, expanded_start_dir
-                            if real_start != real_parent:
-                                apk_info2, apk_count2, inst2, flat2, apks2 = _inspect_apk_dir(real_start)
-                                combined = []
-                                seen_apks = set()
-                                for p in apks + apks2:
-                                    try:
-                                        key = os.path.realpath(p) if not os.path.islink(p) else p
-                                    except OSError:
-                                        key = p
-                                    if key not in seen_apks:
-                                        seen_apks.add(key)
-                                        combined.append(p)
-                                apk_count = len(combined)
-                                if apk_count == 1:
-                                    apk_info = apk_info if len(apks) == 1 else apk_info2
-                                else:
-                                    apk_info = None
-                                if apk_count2 > 0 or len(apks) == 0:
-                                    inst = inst or inst2
-                                    flat_marker = flat_marker or flat2
-                        hint = {
-                            "lepton": True,
-                            "parent": parent,
-                            "display_parent": _display_path(parent),
-                            "has_flatscreen_marker": flat_marker,
-                            "instance": inst,
-                            "apk_count": apk_count,
-                            "apk": apk_info,
-                        }
+                    if _LEPTON_HINT_RE.search(text):
+                        hint = _launcher_apks(resolved, expanded_start_dir, lepton=True)
         except OSError:
             pass
     return {
@@ -1355,15 +1397,35 @@ def _scan_desktop_entries():
 
 def _inspect_shortcuts(cef, vdf_by_account):
     inspected = {}
-    all_rows = list(cef.get("shortcuts") or [])
-    for rows in vdf_by_account.values():
-        all_rows.extend(rows)
+    # Inspect the launcher that _collect_live_shortcuts will actually use.
+    # CEF and the active account's VDF can each supply different fields.
+    account = cef.get("active_account")
+    if not account and len(vdf_by_account) == 1:
+        account = next(iter(vdf_by_account))
+    saved = {row["appid"]: row for row in vdf_by_account.get(account, [])}
+    all_rows = [row for rows in vdf_by_account.values() for row in rows]
+    for row in cef.get("shortcuts") or []:
+        other = saved.get(row.get("appid"))
+        if other:
+            live_exe = _normalize_shortcut_exe(row.get("exe"))
+            saved_exe = _normalize_shortcut_exe(other.get("exe"))
+            if not live_exe or not saved_exe or live_exe == saved_exe:
+                row = {key: row.get(key) or other.get(key) for key in ("exe", "start_dir", "launch_options")}
+        all_rows.append(row)
     for row in all_rows:
         exe = row.get("exe") or ""
         sdir = _normalize_shortcut_start_dir(row.get("start_dir"))
-        key = f"{_normalize_shortcut_exe(exe)}\x00{sdir}"
+        key = _shortcut_check_key(exe, sdir)
         if key not in inspected:
             inspected[key] = _resolve_exec_check(exe, sdir)
+        check = inspected[key]
+        if not check["resolved"] or check["escapes_home"] or check["script_hint"]:
+            continue
+        if _android_app_root(check["resolved"]) or _LEPTON_HINT_RE.search(exe):
+            check["script_hint"] = _launcher_apks(check["resolved"], os.path.expanduser(sdir))
+        elif _LEPTON_HINT_RE.search(row.get("launch_options") or "") and "options_hint" not in check:
+            # A plain shortcut may share this executable and start directory.
+            check["options_hint"] = _launcher_apks(check["resolved"], os.path.expanduser(sdir))
     return inspected
 
 
@@ -1377,8 +1439,28 @@ def main():
     desktop_entries = _scan_desktop_entries()
     running_containers = _run_ro(["podman", "ps", "--format", "{{.Names}}"], timeout=3).split()
     shortcut_checks = _inspect_shortcuts(cef, vdf_by_account)
+    # A linked or unreadable backup directory isn't evidence that there
+    # are no overrides. Still allow discovery so the user can refresh.
+    artwork_ids = []
+    artwork_unavailable = os.path.realpath(ART_ROOT) != ART_ROOT
+    if not artwork_unavailable:
+        try:
+            artwork_ids = [k for k in os.listdir(ART_ROOT)
+                           if re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", k)]
+        except FileNotFoundError:
+            pass
+        except OSError:
+            artwork_unavailable = True
+    artwork_launchers = {}
+    for key in artwork_ids:
+        path = os.path.join(ART_ROOT, key, "launcher")
+        if os.path.realpath(path) == path and os.path.isfile(path):
+            artwork_launchers[key] = _read_text(path, 64)
     print(json.dumps({
         "headset_id": _headset_id(),
+        "artwork_ids": artwork_ids,
+        "artwork_unavailable": artwork_unavailable,
+        "artwork_launchers": artwork_launchers,
         "home": HOME,
         "home_aliases": list(HOME_ALIASES),
         "cef": cef,
@@ -1602,7 +1684,10 @@ def _shortcut_check_lookup(shortcut_checks, sc):
     raw_start_dir = _normalize_shortcut_start_dir(sc.get("start_dir"))
     norm_key = _shortcut_check_key(exe, sc.get("start_dir"))
     if norm_key in shortcut_checks and isinstance(shortcut_checks[norm_key], dict):
-        return shortcut_checks[norm_key]
+        check = shortcut_checks[norm_key]
+        if check.get("options_hint") and _LEPTON_HINT_RE.search(sc.get("launch_options") or ""):
+            return {**check, "script_hint": check["options_hint"]}
+        return check
     raw_key = f"{exe}\x00{raw_start_dir}"
     if raw_key in shortcut_checks and isinstance(shortcut_checks[raw_key], dict):
         return shortcut_checks[raw_key]
@@ -1685,7 +1770,7 @@ def _shortcut_matches_devkit(sc, check, d, *, home=None, home_aliases=()):
     return _shortcut_in_dir(sc, check, d.get("path"), home=home, home_aliases=home_aliases)
 
 
-def _validate_unmanaged_android_folder(u, managed_android_pkgs, *, expected_package=None):
+def _validate_unmanaged_android_folder(u, managed_android_pkgs, *, launcher_hint=None, expected_package=None):
     """Validate an unmanaged ~/Applications/Android/<folder> entry.
 
     Returns (state, status_label, detail, pkg, apk) where state is
@@ -1700,14 +1785,19 @@ def _validate_unmanaged_android_folder(u, managed_android_pkgs, *, expected_pack
             None,
             None,
         )
-    apk = u.get("apk") if isinstance(u.get("apk"), dict) else None
+    # The shortcut probe includes the app root in its total. Reject
+    # conflicting reads if the root changed since directory discovery.
+    evidence = launcher_hint if isinstance(launcher_hint, dict) else u
+    apk = evidence.get("apk") if isinstance(evidence.get("apk"), dict) else None
+    apk_count = evidence.get("apk_count", 0)
+    if u.get("apk_count") and (apk_count < u["apk_count"] or (apk_count == 1 and apk != u.get("apk"))):
+        return ("ambiguous", "App identity changed", "The APK changed during the scan. Refresh and try again.", None, None)
     apk_pkg = (
         apk.get("package")
         if apk and isinstance(apk.get("package"), str) and frame_android.PKG_RE.fullmatch(apk["package"])
         else None
     )
     folder_is_pkg = bool(frame_android.PKG_RE.fullmatch(folder))
-    apk_count = u.get("apk_count", 0)
     if apk_count > 1:
         return (
             "ambiguous",
@@ -1816,6 +1906,7 @@ def _candidate_identity_matches(scanned_cand, live_cand):
     for key in (
         "kind", "category", "package", "flatpak_id", "devkit_id",
         "compat_id", "desktop_file", "android_folder", "steam_account", "location",
+        "artwork_signature", "artwork_variant",
     ):
         if scanned_cand.get(key) != live_cand.get(key):
             return False
@@ -2130,6 +2221,8 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                     "reason": "Already managed in Games → Sideloaded.",
                 })
 
+    by_appid = {sc["appid"]: sc for sc in active_shortcuts}
+
     def add_candidate(cand):
         if _already_imported_match(cand, saved_items):
             skipped.append({
@@ -2142,6 +2235,19 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                 "location": cand.get("location") or "",
             })
             return
+        # Forget leaves the old files (including any live icon path) in
+        # place. Select a separate folder only at verified import time,
+        # never by following a changed launcher on an existing reference.
+        shortcut = by_appid.get(cand["launcher"].get("appid"))
+        if shortcut:
+            # Bind even the first picker upload to the scanned game. Two
+            # games may use the same executable with different arguments.
+            signature = _artwork_signature(shortcut, cand)
+            cand["artwork_signature"] = signature
+            item_id = cand["id"]
+            prior = probe.get("artwork_launchers", {}).get(item_id)
+            if (prior and prior != signature) or f"{item_id}.{signature}" in probe.get("artwork_ids", ()):
+                cand["artwork_variant"] = signature
         candidates.append(cand)
 
     # 1. Process unmatched active Steam shortcuts (external Android/Lepton shortcuts + general non-Steam shortcuts)
@@ -2235,7 +2341,9 @@ def analyze_probe(probe, saved_items=(), device_id=None):
         folder = u.get("folder") or ""
         if not folder or _has_control_chars(folder):
             continue
-        state, _, reason, pkg, apk = _validate_unmanaged_android_folder(u, managed_android_pkgs)
+        linked = matched_unmanaged_folders.get(folder, [])
+        hint = linked[0][1].get("script_hint") if len(linked) == 1 else None
+        state, _, reason, pkg, apk = _validate_unmanaged_android_folder(u, managed_android_pkgs, launcher_hint=hint)
         if state != "ok":
             skipped.append({
                 "name": (apk or {}).get("label") or folder,
@@ -2246,7 +2354,6 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                 "location": u.get("display_path") or "",
             })
             continue
-        linked = matched_unmanaged_folders.get(folder, [])
         if len(linked) > 1:
             skipped.append({
                 "name": (apk or {}).get("label") or folder,
@@ -2271,17 +2378,6 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                     "category": "android",
                     "status": "stale",
                     "reason": "Steam shortcut points to a launcher file that no longer exists.",
-                    "location": u.get("display_path") or "",
-                })
-                continue
-            script_hint = check.get("script_hint") if isinstance(check.get("script_hint"), dict) else None
-            if script_hint and script_hint.get("apk_count", 0) > 1:
-                skipped.append({
-                    "name": sc["name"] or (apk or {}).get("label") or folder,
-                    "source_label": "Android / Lepton shortcut",
-                    "category": "android",
-                    "status": "ambiguous",
-                    "reason": f"Launcher folder contains {script_hint['apk_count']} APK files; package identity is ambiguous.",
                     "location": u.get("display_path") or "",
                 })
                 continue
@@ -2970,17 +3066,17 @@ def _revalidate_steam_shortcut_identity(
                         "Shortcut changed",
                         _SHORTCUT_TARGET_UNVERIFIED_DETAIL,
                     )
-            if script_hint and script_hint.get("apk_count", 0) > 1:
-                return (
-                    "ambiguous",
-                    "Ambiguous Android app",
-                    f"Launcher folder contains {script_hint['apk_count']} APK files; package identity is ambiguous.",
-                )
-            state, label, detail, _, _ = _validate_unmanaged_android_folder(
-                u, managed_pkgs, expected_package=item.get("package"),
+            state, label, detail, live_package, _ = _validate_unmanaged_android_folder(
+                u, managed_pkgs, launcher_hint=script_hint, expected_package=item.get("package"),
             )
             if state != "ok":
                 return (state, label, detail)
+            if live_package != item.get("package"):
+                return (
+                    "ambiguous",
+                    "App identity changed",
+                    "The Android package changed. Check the app folder or import this app again.",
+                )
             if len(active_unmanaged_shortcuts.get(folder, [])) > 1:
                 return (
                     "ambiguous",
@@ -3010,6 +3106,12 @@ def _revalidate_steam_shortcut_identity(
                 "Shortcut changed",
                 _SHORTCUT_TARGET_CHANGED_DETAIL,
             )
+        if item.get("package") and not script_hint:
+            return (
+                "ambiguous",
+                "Android app unverified",
+                "Can't verify the saved Android package. Check the launcher and refresh the app list.",
+            )
         if script_hint:
             apk_count = script_hint.get("apk_count", 0)
             if apk_count > 1:
@@ -3031,6 +3133,12 @@ def _revalidate_steam_shortcut_identity(
                     "APK in launcher folder could not be verified; launch disabled.",
                 )
             expected_pkg = item.get("package")
+            if live_pkg and not expected_pkg:
+                return (
+                    "ambiguous",
+                    "Android app unverified",
+                    "The package wasn't known at import. Remove this reference and import the app again.",
+                )
             if expected_pkg:
                 if live_pkg and live_pkg != expected_pkg:
                     return (
@@ -3092,6 +3200,24 @@ def _revalidate_steam_shortcut_identity(
         return None
 
     return None
+
+
+def _artwork_launcher(shortcut):
+    return [shortcut[k] for k in ("exe", "start_dir", "launch_options", "devkit_gameid")]
+
+
+def _artwork_signature(shortcut, item):
+    # A launcher can stay in place when the app behind it changes. Use the
+    # same verified identities as import, excluding mutable names/versions.
+    app = [item.get(key) for key in ("kind", "package", "flatpak_id", "devkit_id", "android_folder")]
+    target = _normalize_launcher_target(item["launcher"].get("target"))
+    identity = [shortcut["steam_account"], shortcut["appid"], _artwork_launcher(shortcut), target, app]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _artwork_key(item):
+    variant = item.get("artwork_variant")
+    return f"{item['id']}.{variant}" if variant else item["id"]
 
 
 def reconcile_items(saved_items, probe):
@@ -3401,6 +3527,17 @@ def reconcile_items(saved_items, probe):
             launch_supported=launch_supported,
             steam_running=steam_running,
         )
+        artwork_key = _artwork_key(item)
+        if (artwork_key in probe.get("artwork_ids", ()) and account_state == "active"
+                and active_account == _saved_account_of(item)):
+            shortcut = active_by_appid.get(launcher.get("appid"))
+            signature = probe.get("artwork_launchers", {}).get(artwork_key)
+            # Reset can leave just a kept archive, without a launcher marker.
+            current = _artwork_signature(shortcut, item) if shortcut else None
+            bindings = (signature, item.get("artwork_signature"), item.get("artwork_variant"))
+            if (status in ("missing", "stale", "unsupported", "already_managed", "ambiguous")
+                    or not shortcut or any(old and old != current for old in bindings)):
+                item["can_forget"] = True
         reconciled.append(item)
 
     reconciled.sort(key=lambda x: (x["name"].lower(), x.get("status") != "ready", x.get("steam_account") or "", x["id"]))
@@ -3550,7 +3687,7 @@ def import_selected(scan_token, ids, device_id=None):
             if not live_cand or not _candidate_identity_matches(cand, live_cand):
                 skipped.append({"id": item_id, "name": cand["name"], "reason": "App or launcher changed since scanning. Scan again before importing."})
                 continue
-            record = _normalize_saved_item({**live_cand, "imported_at": now})
+            record = _normalize_saved_item({**live_cand, "imported_at": now, "import_ref": secrets.token_hex(16)})
             live_method = live_cand.get("launcher", {}).get("method", "none") if isinstance(live_cand.get("launcher"), dict) else "none"
             if not record or (live_method != "none" and record["launcher"].get("method") == "none"):
                 skipped.append({"id": item_id, "name": live_cand.get("name"), "reason": "Unsupported entry."})
@@ -3581,26 +3718,49 @@ def import_selected(scan_token, ids, device_id=None):
     }
 
 
-def remove_reference(item_id, device_id=None):
-    """Remove ONLY the local Frame Control reference for the live headset. Never touches the Frame."""
+def _check_import_ref(item, import_ref):
+    if item["import_ref"] != import_ref:
+        raise ConflictError("This imported app changed. Refresh the list and open its details again.")
+
+
+def remove_reference(item_id, device_id=None, *, headset=None, import_ref=None, forget_only=False):
+    """Restore artwork we still own before dropping the local reference."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
-    probe = probe_frame()
-    resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
+    with frame_android._install_lock:
+        probe = probe_frame()
+        live = _valid_headset_id(probe.get("headset_id"))
+        if headset is not None and headset != live:
+            raise ConflictError("The Frame changed. Refresh the app list first.")
+        if probe.get("artwork_unavailable"):
+            raise ConflictError("Can't check the saved artwork. Restore the imported-artwork folder on the Frame "
+                                "without links, check its permissions and try again.")
+        saved = saved_items_for(headset_id=live, device_id=device_id)
+        item = next((item for item in saved if item["id"] == item_id), None)
+        if not item:
+            raise NotFoundError("That imported reference was not found for this Frame.")
+        # Older clients remove plain references by ID alone. A details
+        # action or an artwork operation must name the exact import.
+        if headset is not None or import_ref is not None or item.get("artwork_variant"):
+            _check_import_ref(item, import_ref)
+        if forget_only or _artwork_key(item) in probe.get("artwork_ids", ()):
+            _artwork((item_id, headset, import_ref), "forget" if forget_only else "remove", probe=probe)
+        resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
-    with _store_lock:
-        store = _load_store()
-        bucket = store["targets"].get(resolved_key)
-        if not bucket:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        before = len(bucket["items"])
-        removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
-        if not removed:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
-        bucket["updated_at"] = int(time.time())
-        if len(bucket["items"]) != before:
-            _save_store(store)
+        with _store_lock:
+            store = _load_store()
+            bucket = store["targets"].get(resolved_key)
+            if not bucket:
+                raise NotFoundError("That imported reference was not found for this Frame.")
+            before = len(bucket["items"])
+            removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
+            if not removed:
+                raise NotFoundError("That imported reference was not found for this Frame.")
+            _check_import_ref(removed, item["import_ref"])
+            bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
+            bucket["updated_at"] = int(time.time())
+            if len(bucket["items"]) != before:
+                _save_store(store)
 
     return {
         "message": f"Removed {removed['name']} from Frame Control. The app, launcher and saves remain on the Frame.",
@@ -3608,7 +3768,7 @@ def remove_reference(item_id, device_id=None):
     }
 
 
-def launch_imported(item_id, device_id=None):
+def launch_imported(item_id, device_id=None, *, import_ref=None):
     """Safely open an imported reference using ONLY its verified trusted launcher identity."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
@@ -3620,6 +3780,8 @@ def launch_imported(item_id, device_id=None):
     item = next((x for x in reconciled if x["id"] == item_id), None)
     if not item:
         raise NotFoundError("That imported app is not registered for this Frame.")
+    if import_ref is not None or item.get("artwork_variant"):
+        _check_import_ref(item, import_ref)
     if not item.get("launch_supported") or item.get("status") != "ready":
         raise ConflictError(item.get("status_detail") or f"Cannot safely open {item['name']} right now.")
 
@@ -3640,3 +3802,139 @@ def launch_imported(item_id, device_id=None):
         return {"message": f"Opening {item['name']} via Steam Devkit", "item": item}
 
     raise FrameError(f"{item['name']} was imported as a reference only and cannot be opened directly.")
+
+
+# Imported apps have no managed install folder. Keep Steam's original assets
+# and Frame Control's overrides together on the Frame, scoped by import ID.
+def _run_artwork(item, headset, shortcut, check, action, slot=None, image=None, keep_revision=None):
+    launcher = item["launcher"]
+    appid = _valid_shortcut_appid(launcher.get("appid"))
+    account = _saved_account_of(item)
+    if not appid or not account or not headset:
+        raise ConflictError("Sign in to Steam and refresh this app's status first.")
+    # Repair an interrupted move under the saved identity, even when the
+    # current launcher is different. This operation cannot apply artwork.
+    repair = action == "recover"
+    signature = (item.get("artwork_signature") or item.get("artwork_variant") or ""
+                 if repair else _artwork_signature(shortcut, item))
+    if any(old and old != signature for old in (item.get("artwork_signature"), item.get("artwork_variant"))):
+        raise ConflictError("The Steam shortcut changed. Remove this reference and import the app again.")
+    if not item.get("artwork_signature") and action == "set":
+        raise ConflictError("Open artwork again to check this shortcut first.")
+    job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
+           "launcher": None if repair else _artwork_launcher(shortcut), "signature": signature,
+           "target": launcher.get("target") or check.get("resolved"), "executable": check.get("token") or "",
+           "android": bool(item.get("package") or item.get("kind") == "android_shortcut"),
+           "package": item.get("package"), "android_folder": item.get("android_folder"),
+           "start_dir": _normalize_shortcut_start_dir(shortcut.get("start_dir")),
+           "action": action, "slot": slot, "image": image, "keep_revision": keep_revision}
+    scripts = Path(frame_android.SHORTCUTS).parent
+    script = REMOTE_STEAM
+    if job["android"]:
+        script += frame_android._apk_parser_script() + REMOTE_APK
+    script += """
+import sys, types
+steam = types.ModuleType("steam_shortcuts")
+"""
+    script += f"exec({Path(frame_android.SHORTCUTS).read_text(encoding='utf-8')!r}, steam.__dict__)\n"
+    if image:
+        script += f"RENDERER = {(scripts / 'library_artwork.js').read_text(encoding='utf-8')!r}\n"
+    script += (scripts / "imported_artwork.py").read_text(encoding="utf-8")
+    script += f"\nprint(json.dumps(imported_artwork({job!r})))\n"
+    try:
+        return json.loads(frame_android.ssh("python3 -", input=script, timeout=180))
+    except ValueError as exc:
+        raise FrameError("Couldn't read Steam artwork. Open artwork again.") from exc
+
+
+def _bind_legacy_artwork(item, headset, signature):
+    # Pin older imports after their first verified picker view. Another
+    # request may have removed or rebound this reference during the probe.
+    with _store_lock:
+        store = _load_store()
+        bucket = store["targets"].get(target_key_for(headset_id=headset), {})
+        saved = next((i for i in bucket.get("items", []) if i["id"] == item["id"]), None)
+        if (not saved or saved["import_ref"] != item["import_ref"]
+                or saved.get("artwork_signature", signature) != signature):
+            raise ConflictError("This imported app changed. Refresh the list and open its details again.")
+        saved["artwork_signature"] = signature
+        _save_store(store)
+
+
+def _artwork(target, action, slot=None, image=None, probe=None, keep_revision=None):
+    item_id, expected, import_ref = target
+    if action != "status" and not expected:
+        raise ConflictError("Open artwork again on this Frame.")
+    if slot is not None:
+        frame_artwork.validate_slot(slot)
+    probe = probe or probe_frame()
+    headset = _valid_headset_id(probe.get("headset_id"))
+    if not headset or (expected and expected != headset):
+        raise ConflictError("The Frame changed. Open artwork again.")
+    saved = saved_items_for(headset_id=headset)
+    item = next((i for i in reconcile_items(saved, probe) if i["id"] == item_id), None)
+    if not item:
+        raise NotFoundError("That imported app is no longer on this Frame.")
+    _check_import_ref(item, import_ref)
+    account, state, _, _ = _determine_steam_account(probe)
+    if state != "active" or account != _saved_account_of(item):
+        raise ConflictError("Sign in to the shortcut's Steam account and refresh this app's status first.")
+    if item.get("can_forget") and action in ("status", "reset", "remove", "forget"):
+        _run_artwork(item, headset, {}, {}, "recover")
+    if action == "forget":
+        if not item.get("can_forget"):
+            raise ConflictError("Refresh the app list and use Remove reference to restore the artwork.")
+        return
+    # An absent executable prevents launching but doesn't invalidate an
+    # unchanged Steam shortcut. The Frame checks its saved identity too.
+    shortcuts, _, _, duplicates = _collect_live_shortcuts(probe, account, state)
+    appid = item["launcher"].get("appid")
+    shortcut = next((sc for sc in shortcuts if sc["appid"] == appid), None)
+    check = _shortcut_check_lookup(probe.get("shortcut_checks"), shortcut) if shortcut else {}
+    missing_launcher = (action == "remove" and item["status"] in ("missing", "stale")
+                        and check.get("exists") is False and not check.get("resolved"))
+    if not shortcut or (account, appid) in duplicates or (item["status"] != "ready" and not missing_launcher):
+        raise ConflictError("The Steam shortcut changed or is missing. Refresh this app's status first.")
+    result = _run_artwork(item, headset, shortcut, check, action, slot, image, keep_revision)
+    if action == "status" and not item.get("artwork_signature"):
+        _bind_legacy_artwork(item, headset, _artwork_signature(shortcut, item))
+    if action in ("image", "remove"):
+        return result
+    slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]
+    return {"kind": "imported", "id": item_id, "name": item["name"], "headset_id": headset,
+            "import_ref": import_ref,
+            "slots": slots, "custom_slots": [s["slot"] for s in slots if s["source"] == "custom"],
+            "limits": {"max_bytes": frame_artwork.MAX_IMAGE, "formats": ["png", "jpg", "gif"]}}
+
+
+def artwork_status(target):
+    return _artwork(target, "status")
+
+
+def artwork_image(target, slot):
+    encoded = _artwork(target, "image", slot)
+    if encoded:
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            ext = frame_artwork.image_type(data)
+            return data, "image/jpeg" if ext == "jpg" else "image/" + ext
+        except ValueError:
+            return None
+
+
+def set_custom_artwork(target, slot, data):
+    ext, _, _, raw = frame_artwork.validate_custom_image(data)
+    with frame_android._install_lock:
+        return _artwork(target, "set", slot, [ext, base64.b64encode(raw).decode()])
+
+
+def keep_custom_artwork(target, slot, keep_revision):
+    if not isinstance(keep_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", keep_revision):
+        raise ConflictError("Open artwork again to confirm the current picture.")
+    with frame_android._install_lock:
+        return _artwork(target, "keep", slot, keep_revision=keep_revision)
+
+
+def reset_custom_artwork(target, slot=None):
+    with frame_android._install_lock:
+        return _artwork(target, "reset", slot)

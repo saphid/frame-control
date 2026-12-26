@@ -109,21 +109,49 @@ class WS:
                 return msg.decode('utf-8')
 
 
-def evaluate(js, timeout=20):
+def evaluate(js, timeout=20, *, before_call=None):
+    """Optionally prepare a JS function, verify local files, then invoke it on the same connection."""
     ws = WS(target_ws(), timeout)
-    try:
-        ws.send(json.dumps({'id': 1, 'method': 'Runtime.evaluate', 'params': {
-            'expression': js, 'awaitPromise': True, 'returnByValue': True}}))
+
+    def request(seq, method, **params):
+        ws.send(json.dumps({'id': seq, 'method': method, 'params': {**params, 'awaitPromise': True}}))
         while True:
             r = json.loads(ws.recv())
-            if isinstance(r, dict) and r.get('id') == 1:
+            if isinstance(r, dict) and r.get('id') == seq:
                 break
+        if 'error' in r:
+            raise OSError('Steam did not confirm the request.')
+        res = r['result']
+        if 'exceptionDetails' in res:
+            sys.exit('JS error: ' + json.dumps(res['exceptionDetails'])[:500])
+        return res['result']
+
+    try:
+        result = request(1, 'Runtime.evaluate', expression=js, returnByValue=before_call is None)
+        if before_call is not None:
+            if result.get('type') != 'function' or not result.get('objectId'):
+                sys.exit('Steam could not prepare the artwork change.')
+            # Keep the live registrations on the prepared function while the
+            # Frame checks those exact paths and commits its journal.
+            handle = result['objectId']
+            try:
+                snapshot = request(2, 'Runtime.callFunctionOn', objectId=handle,
+                                   functionDeclaration='function() { return this.icons; }', returnByValue=True)
+                if 'value' not in snapshot:
+                    sys.exit('Steam did not confirm the shortcut icons.')
+                before_call(snapshot['value'])
+                result = request(3, 'Runtime.callFunctionOn', objectId=handle,
+                                 functionDeclaration='function() { return this(); }', returnByValue=True)
+            except BaseException:
+                try:
+                    request(4, 'Runtime.callFunctionOn', objectId=handle,
+                            functionDeclaration='function() { this.cancel(); }', returnByValue=True)
+                except (OSError, EOFError, ValueError, SystemExit):
+                    pass  # A lost connection also has a JS expiry timer.
+                raise
+        return result.get('value')
     finally:
         ws.close()
-    res = r.get('result', {})
-    if 'exceptionDetails' in res:
-        sys.exit('JS error: ' + json.dumps(res['exceptionDetails'])[:500])
-    return res.get('result', {}).get('value')
 
 
 # Steam's ELibraryAssetType (Capsule, Hero, Logo, Header, Icon).

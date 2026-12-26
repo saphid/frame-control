@@ -213,6 +213,7 @@ test('imported details modal hides Open for wrong_account/stale items and respec
   storeUI.openInstalledImported('imp_aaaaaaaaaaaaaaaa');
   assert.equal(f.el('installedDetail').open, true);
   assert.match(f.el('installedDetailBody').innerHTML, /Different Steam account/);
+  assert.doesNotMatch(f.el('installedDetailBody').innerHTML, /data-imp="artwork"/);
   assert.doesNotMatch(f.el('installedDetailBody').innerHTML, /data-imp="launch"/);
   assert.match(f.el('installedDetailBody').innerHTML, /Remove reference/);
 
@@ -423,4 +424,40 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
   assert.deepEqual(removedIds, ['imp_1111111111111111']);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_1111111111111111'), false);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_2222222222222222'), true);
+});
+
+test('an imported Steam shortcut opens the shared artwork picker', async () => {
+  const {f, storeUI} = setup();
+  const id = 'imp_cccccccccccccccc', name = 'Moon Lander', import_ref = '1'.repeat(32);
+  storeUI.importedApps = [{id, name, import_ref, status: 'ready', launch_supported: true,
+    launcher: {method: 'steam_shortcut', appid: 3200000201}}];
+  storeUI.openInstalledImported(id);
+  let opened;
+  f.context.window.frameCustomArtwork = {open: options => { opened = options; }};
+  assert.match(f.el('installedDetailBody').innerHTML, /data-imp="artwork".*data-import-ref="1{32}".*Custom artwork…/);
+  await f.listeners['body-click']({target: {
+    dataset: {imp: 'artwork', impId: id, name, importRef: import_ref},
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  assert.deepEqual(opened, {kind: 'imported', id, name, import_ref, headset: undefined});
+});
+
+test('forgetting a missing shortcut keeps artwork and names the Frame from details', async () => {
+  const id = 'imp_1234567890abcdef', headset = 'aaaaaaaaaaaaaaaa', import_ref = '2'.repeat(32);
+  let request, prompt;
+  const {f, storeUI} = setup(async (_, body) => {
+    if (body) { request = body; return {message: 'Forgotten'}; }
+    return {target: {headset_id: headset}, items: [{id, import_ref, name: 'Player', status: 'missing', can_forget: true}]};
+  }, message => { prompt = message; return true; });
+  await storeUI.loadImported();
+  storeUI.openInstalledImported(id);
+  const html = f.el('installedDetailBody').innerHTML;
+  assert.match(html, /data-imp="remove" data-headset="aaaaaaaaaaaaaaaa"/);
+  assert.match(html, /data-forget-only="1" data-headset="aaaaaaaaaaaaaaaa"/);
+  await f.listeners['body-click']({target: {
+    dataset: {imp: 'remove', impId: id, name: 'Player', headset, importRef: import_ref, forgetOnly: '1'},
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  assert.match(prompt, /without restoring artwork/);
+  assert.deepEqual(request, {action: 'remove', id, headset, import_ref, forget_only: true});
 });
