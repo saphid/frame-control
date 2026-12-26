@@ -162,10 +162,19 @@ class Artwork:
                 sys.exit("The artwork changed in Steam. Check it and try again.")
             next_live = {**live, ext: digest(data.encode())}
             checkpoint(next_live, {ext: data})
-            self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
-                         f"{json.dumps(ext)}, {kind});", timeout=60)
-            if self.hashes(self.current(slot)) != next_live:
-                sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
+            try:
+                self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
+                             f"{json.dumps(ext)}, {kind});", timeout=60)
+                if self.hashes(self.current(slot)) != next_live:
+                    sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
+            except (SystemExit, OSError, EOFError, ValueError):
+                # If the old file survived the failed setter intact, a later
+                # edit or clear is independent. Keep both hashes for retries,
+                # but reserve partial-write recovery for unverified results.
+                path = files[ext]
+                if ext in before and path.is_file() and read(path, steam.MAX_ART) == base64.b64decode(before[ext]):
+                    checkpoint(next_live)
+                raise
             live = next_live
             if not restoring:
                 owned[ext] = live[ext]
@@ -203,7 +212,10 @@ class Artwork:
         live = self.icon_identity(before)
         known = [state.get("before"), state.get("after")]
         if state.get("pending") and self.icon_from_vdf and live == known[0] and live != known[1]:
-            sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
+            # A stale VDF can't confirm an upload. Retrying the same restore
+            # is safe because cleanup still waits for the original path.
+            if not restoring or self.icon_identity(after) != known[1]:
+                sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
         if state and live not in known:
             if not restoring:
                 sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")

@@ -404,3 +404,93 @@ class ImportedArtwork(unittest.TestCase):
         self.cover.write_bytes(PNG + b'newer')
         self.remove(headset=self.hid)
         self.assertEqual(self.cover.read_bytes(), PNG + b'newer')
+
+    def test_vdf_icon_restore_can_retry_after_rejected_setter(self):
+        original = '"' + self.old_icon + '"'
+        self.save_icon(original)
+        evaluate = self.evaluate
+        attempts = []
+
+        def use_vdf(js, timeout=None):
+            if "strShortcutIcon" in js:
+                return None
+            if "SetShortcutIcon" in js:
+                attempts.append(js)
+                if len(attempts) == 2:
+                    raise SystemExit("Steam unavailable")
+            result = evaluate(js, timeout)
+            if "SetShortcutIcon" in js:
+                self.save_icon(self.icon)
+            return result
+
+        with patch.object(self, "evaluate", side_effect=use_vdf):
+            self.upload("icon")
+            managed = Path(self.icon)
+            with self.assertRaisesRegex(server.Failure, "Steam unavailable"):
+                self.remove(headset=self.hid)
+            self.assertEqual(managed.read_bytes(), PNG)
+            self.assertEqual(json.loads((self.art / "icon.original").read_bytes()), original)
+            self.refresh_probe()
+            self.remove(headset=self.hid)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(self.icon, original)
+        self.assertFalse(self.art.exists())
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def reject_repeat_cover(self):
+        self.upload("grid", JPG)
+        evaluate = self.evaluate
+
+        def reject(js, timeout=None):
+            if "SetCustomArtworkForApp" in js:
+                raise SystemExit("Steam unavailable")
+            return evaluate(js, timeout)
+
+        with patch.object(self, "evaluate", side_effect=reject), self.assertRaisesRegex(server.Failure, "Steam unavailable"):
+            self.upload("grid", JPG + b"second")
+        self.assertTrue((self.art / "grid.original").exists())
+        return self.cover.with_suffix(".jpg")
+
+    def test_steam_clear_after_rejected_repeat_survives_remove(self):
+        jpeg = self.reject_repeat_cover()
+        jpeg.unlink()
+        self.refresh_probe()
+        self.remove(headset=self.hid)
+        self.assertFalse(jpeg.exists())
+        self.assertFalse(self.cover.exists())
+        self.assertFalse(self.art.exists())
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def test_steam_replacement_after_rejected_repeat_survives_reset(self):
+        jpeg = self.reject_repeat_cover()
+        jpeg.write_bytes(JPG + b"chosen in Steam")
+        self.refresh_probe()
+        self.assertEqual(self.reset("grid")["custom_slots"], [])
+        self.assertEqual(jpeg.read_bytes(), JPG + b"chosen in Steam")
+        self.assertFalse(self.cover.exists())
+        self.assertFalse(self.art.exists())
+
+    def test_unchanged_cover_after_rejected_repeat_restores_first_original(self):
+        jpeg = self.reject_repeat_cover()
+        self.reset("grid")
+        self.assertEqual(self.cover.read_bytes(), PNG)
+        self.assertFalse(jpeg.exists())
+        self.assertFalse(self.art.exists())
+
+    def test_cover_lost_during_failed_write_keeps_original_for_recovery(self):
+        self.upload("grid", JPG)
+        evaluate = self.evaluate
+
+        def lose_cover(js, timeout=None):
+            if "SetCustomArtworkForApp" in js:
+                self.cover.with_suffix(".jpg").unlink()
+                raise SystemExit("Interrupted")
+            return evaluate(js, timeout)
+
+        with patch.object(self, "evaluate", side_effect=lose_cover), self.assertRaisesRegex(server.Failure, "Interrupted"):
+            self.upload("grid", JPG + b"second")
+        with self.assertRaisesRegex(server.Failure, "didn't finish saving"):
+            self.remove(headset=self.hid)
+        original = json.loads((self.art / "grid.original").read_bytes())
+        self.assertEqual(base64.b64decode(original["png"]), PNG)
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
