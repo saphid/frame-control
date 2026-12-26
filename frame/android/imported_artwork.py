@@ -62,6 +62,11 @@ def revision(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def folder_id(path):
+    st = safe(path).lstat()
+    return [st.st_dev, st.st_ino]
+
+
 def shortcut_files():
     # Unlike discovery, cleanup needs every account, including files that
     # appear during the scan. Never follow a shortcut file or account link.
@@ -334,19 +339,22 @@ class Artwork:
     def icon_backup(state):
         return {k: state[k] for k in ("icon_copy", "icon_missing") if state.get(k)}
 
-    def preserve_archived_icon(self, archive, path):
+    def preserve_archived_icon(self, archive, path, *, create=True):
         # Keep the original path record and just the first image. Later
         # artwork at the same grid path doesn't belong to this archive.
         if present(archive / "icon.missing"):
-            return
+            return True
         saved = next(archive.glob("icon-*" + path.suffix), None)
         if saved:
             self.copied_icon(archive, saved.name)
+        elif not create:
+            return False
         elif present(path):
             image = read(path, steam.MAX_ART)
             write(archive / ("icon-" + digest(image) + path.suffix), image)
         else:
             write(archive / "icon.missing", b"")
+        return True
 
     @staticmethod
     def copied_icon(folder, name):
@@ -357,11 +365,13 @@ class Artwork:
             sys.exit("The saved icon changed. Check it on the Frame and try again.")
         return saved
 
-    def detach_icon(self, folder, path):
+    def detach_icon(self, folder, path, *, create):
         # Forget is local. Another client can still reset this shortcut,
         # so retain its exact path and a recoverable copy of the grid image.
         record = folder / "icon.json"
         if not present(record):
+            if not create:
+                return False
             # A lone original has no outstanding setter. Archive it just
             # like Keep, without inventing an override for a later import.
             archive = Path(tempfile.mkdtemp(prefix="kept-", dir=folder))
@@ -375,7 +385,7 @@ class Artwork:
             return not queued or state["after"][0] == str(saved)
         if state.get("icon_missing"):
             return not queued or state["after"] == [""]
-        if queued:
+        if queued or not create:
             return False
         if not present(path):
             # A later image at this path is unrelated to the saved icon.
@@ -391,7 +401,7 @@ class Artwork:
         write(record, json.dumps(state).encode())
         return True
 
-    def saved_icons(self, grid_paths=()):
+    def saved_icons(self, grid_paths=(), *, create=False):
         paths = set()
         for folder in self.root.parent.iterdir():
             if not re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", folder.name):
@@ -403,10 +413,8 @@ class Artwork:
                     continue
                 path = self.icon_path(json.loads(read(original, steam.MAX_ART)))
                 if path in grid_paths:
-                    if source != folder:
-                        self.preserve_archived_icon(source, path)
-                        continue
-                    if self.detach_icon(folder, path):
+                    detached = self.detach_icon if source == folder else self.preserve_archived_icon
+                    if detached(source, path, create=create):
                         continue
                 if path:
                     paths.add(path)
@@ -461,7 +469,7 @@ class Artwork:
             paths, files = self.steam_icons(live)
             if paths is None or paths.intersection(grid_paths):
                 return paths, files
-            saved = self.saved_icons(grid_paths)
+            saved = self.saved_icons(grid_paths, create=True)
         # An icon can be selected while its backup and journal sync. Read
         # VDF and live paths last. Prepared setters keep watching their
         # supplied live rows through dispatch.
@@ -482,6 +490,16 @@ class Artwork:
     def image_revisions(paths):
         return {p.name: list(revision(p.lstat())) for p in paths if present(safe(p))}
 
+    def keep_grid_edits(self, slot, before, current):
+        # Even a newly written copy of the same image belongs to Steam.
+        # Only unchanged overrides remain ours to remove on Reset.
+        files = self.files(slot)
+        record = self.root / (slot + '.json')
+        owned = json.loads(read(record, 2 * steam.MAX_ART)).get('owned', {})
+        owned = {ext: value for ext, value in owned.items() if files[ext].name in current
+                 and current[files[ext].name] == before.get(files[ext].name)}
+        write(record, json.dumps({'owned': owned}).encode())
+
     def recover_grid_move(self, path, slot, images):
         files = self.files(slot)
         others = [p for p in files.values() if p != path]
@@ -497,20 +515,17 @@ class Artwork:
 
         def inspect(live=None):
             nonlocal restore
-            icons, shortcuts = self.referenced_icons(live=live)
+            # A verified copy no longer needs its original path. Only inspect
+            # backups here: the staged path would look like a missing icon.
+            saved = self.saved_icons({path})
+            icons, shortcuts = self.steam_icons(live)
             if icons is None:
                 sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
-            restore = path in icons
+            restore = path in icons or path in saved
             if restore and current != before:
                 sys.exit("A shortcut icon needs the previous artwork. Choose another icon in Steam and try again.")
             if current != before:
-                # Even a newly written copy of the same JPEG belongs to Steam.
-                # Only unchanged overrides remain ours to remove on Reset.
-                record = self.root / (slot + '.json')
-                owned = json.loads(read(record, 2 * steam.MAX_ART)).get('owned', {})
-                owned = {ext: value for ext, value in owned.items() if files[ext].name in current
-                         and current[files[ext].name] == before.get(files[ext].name)}
-                write(record, json.dumps({'owned': owned}).encode())
+                self.keep_grid_edits(slot, before, current)
             verify_shortcuts(shortcuts)
 
         self.checked(before_call=inspect)
@@ -541,19 +556,37 @@ class Artwork:
                 sys.exit("Can't verify the saved artwork. Check it on the Frame.")
             path = self.grid / name
         staged = safe(path.parent / directory / name)
+        if present(staged.parent) and 'folder' in move and folder_id(staged.parent) != move['folder']:
+            sys.exit("Can't verify the saved artwork. Check it on the Frame.")
         if pending and present(staged):
-            if not staged.is_file() or list(revision(staged.lstat()))[:-1] != move['images'][name][:-1]:
+            st = staged.lstat()
+            changed = list(revision(st))[:-1] != move['images'][name][:-1]
+            if not stat.S_ISREG(st.st_mode) or (changed and (not slot or 'folder' not in move)):
                 sys.exit("Can't recover the saved artwork. Check it on the Frame.")
+            if changed:
+                # A Steam save won the race with rename. This image is never
+                # ours to retire, even if rollback itself needs a retry.
+                if st.st_nlink != 1 and not (present(safe(path)) and staged.samefile(path)):
+                    sys.exit("Can't recover the saved artwork. Check it on the Frame.")
+                others = [p for p in self.files(slot).values() if p != path]
+                self.keep_grid_edits(slot, move['images'], self.image_revisions(others))
             # Link without replacing a newer Steam image. A previous worker
             # may also have stopped between this link and the unlink below.
-            if slot and not present(safe(path)) and not self.recover_grid_move(path, slot, move['images']):
-                record = record.rename(self.retired_move)
-            else:
+            restore = not slot or present(safe(path)) or self.recover_grid_move(path, slot, move['images'])
+            if restore:
                 try:
                     os.link(staged, safe(path), follow_symlinks=False)
                 except FileExistsError:
                     if not path.is_file():
                         raise
+                    restore = staged.samefile(path)
+            if not restore:
+                if changed:
+                    # A second edit or a changed launcher wins the visible
+                    # path. Keep the displaced save with the other backups.
+                    archive = Path(tempfile.mkdtemp(prefix='kept-', dir=self.root))
+                    write(archive / name, read(staged, steam.MAX_ART))
+                record = record.rename(self.retired_move)
         elif pending and not present(safe(path)):
             sys.exit("Can't find the image being restored. Check the artwork on the Frame and try again.")
         staged.unlink(missing_ok=True)
@@ -571,17 +604,34 @@ class Artwork:
             if files is None:
                 return  # Keep an unverified managed icon.
 
-            def verify_move():
-                self.check_target()
-                if path.name not in images or images != self.image_revisions(paths):
-                    sys.exit("The artwork changed in Steam. Check it and try again.")
-
             directory = '.frame-art-' + os.urandom(16).hex()
-            move = {'image': path.name, 'directory': directory, 'images': images, 'signature': self.signature.decode()}
-            write(self.pending_move, json.dumps(move).encode(), verify=verify_move)
             staged = path.parent / directory / path.name
             staged.parent.mkdir(mode=0o700)
-            path.rename(staged)
+            folder = folder_id(staged.parent)
+            move = {'image': path.name, 'directory': directory, 'folder': folder, 'images': images,
+                    'signature': self.signature.decode()}
+
+            def verify_move():
+                self.check_target()
+                if (path.name not in images or images != self.image_revisions(paths)
+                        or folder_id(staged.parent) != folder or present(staged)):
+                    sys.exit("The artwork changed in Steam. Check it and try again.")
+
+            try:
+                write(self.pending_move, json.dumps(move).encode(), verify=verify_move)
+            except BaseException:
+                if present(staged.parent) and folder_id(staged.parent) == folder:
+                    staged.parent.rmdir()
+                raise
+            try:
+                path.rename(staged)
+            except FileNotFoundError:
+                # Only this worker knows the rename never took place. On a
+                # later visit missing staging may mean an unavailable backup.
+                if not present(staged) and folder_id(staged.parent) == folder:
+                    self.pending_move.rename(self.retired_move)
+                    sys.exit("The artwork changed in Steam. Check it and try again.")
+                raise
             # Renaming changes ctime. The other fields must still match.
             if list(revision(staged.lstat()))[:-1] != images[path.name][:-1]:
                 sys.exit("The artwork changed in Steam. Check it and try again.")

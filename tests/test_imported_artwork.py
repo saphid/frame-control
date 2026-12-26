@@ -1300,6 +1300,150 @@ steam.evaluate = dispatch
         self.assertFalse(jpeg.exists())
         self.assertFalse(self.art.exists())
 
+    def test_detached_icon_allows_steam_clear_after_interrupted_reset(self):
+        self.check_detached_recovery(remove=False)
+
+    def test_detached_icon_allows_steam_clear_after_interrupted_remove(self):
+        self.check_detached_recovery(remove=True)
+
+    def test_detached_icon_does_not_restore_old_logo_on_forget(self):
+        self.check_detached_recovery(remove=True, forget=True)
+
+    def check_detached_recovery(self, *, remove, forget=False):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.icon = str(logo)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        self.upload('icon', OTHER_PNG)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        jpeg = logo.with_suffix('.jpg')
+        jpeg.write_bytes(JPG)
+        change = (lambda: self.remove(headset=self.hid)) if remove else (lambda: self.reset('logo'))
+        self.interrupt_move(logo, change, stop=True)
+        saved = self.art / json.loads((self.art / 'icon.json').read_bytes())['icon_copy']
+        self.assertEqual(saved.read_bytes(), PNG)
+        if forget:
+            row, = self.probe['vdf_shortcuts']['111111']
+            self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([dict(row, launch_options='--changed')]))
+            self.refresh_probe()
+            self.remove(headset=self.hid, forget_only=True)
+            self.refresh_probe()
+            report = frame_existing.scan()
+            self.select_reference(frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0])
+            self.refresh_probe()
+            self.assertEqual(server.custom_artwork_image(self.query + '&slot=logo'), (JPG, 'image/jpeg'))
+        else:
+            jpeg.unlink()
+            self.refresh_probe()
+            if remove:
+                # Another shortcut still needs this path until its live
+                # selection changes, even before Steam saves it to disk.
+                icons = {APP: self.icon, 3200000103: str(logo)}
+                with self.partial_details(icons), self.assertRaisesRegex(server.Failure, 'icon'):
+                    server.custom_artwork_status(self.query)
+                self.assertTrue((self.art / 'retiring').exists())
+            server.custom_artwork_status(self.query)
+            change()
+            if not remove:
+                self.reset('icon')
+            self.assertEqual(self.icon, str(saved))
+            self.assertFalse(jpeg.exists())
+        self.assertEqual(saved.read_bytes(), PNG)
+        self.assertFalse(logo.exists())
+        self.assertFalse((self.art / 'retiring').exists())
+        self.assertFalse(list(self.grid.glob('.frame-art-*')))
+
+    def test_steam_replace_at_rename_survives_reset(self):
+        self.check_rename_edit('replace', remove=False)
+
+    def test_steam_replace_at_rename_survives_remove(self):
+        self.check_rename_edit('replace', remove=True)
+
+    def test_steam_write_at_rename_survives_reset(self):
+        self.check_rename_edit('write', remove=False)
+
+    def test_steam_write_at_rename_survives_remove(self):
+        self.check_rename_edit('write', remove=True)
+
+    def test_steam_clear_at_rename_survives_reset(self):
+        self.check_rename_edit('clear', remove=False)
+
+    def test_steam_clear_at_rename_survives_remove(self):
+        self.check_rename_edit('clear', remove=True)
+
+    def test_steam_replace_at_rename_recovers_after_disk_full(self):
+        self.check_rename_edit('full', remove=False)
+
+    def test_steam_replace_at_rename_keeps_later_same_path_choice(self):
+        self.check_rename_edit('newer', remove=True)
+
+    def check_rename_edit(self, edit, *, remove):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        jpeg = logo.with_suffix('.jpg')
+        jpeg.write_bytes(JPG)
+        self.refresh_probe()
+        change = (lambda: self.remove(headset=self.hid)) if remove else (lambda: self.reset('logo'))
+        rename = Path.rename
+
+        def save(path, target):
+            if path == logo and target.parent.name.startswith('.frame-art-'):
+                if edit == 'clear':
+                    logo.unlink()
+                    jpeg.unlink()
+                elif edit == 'write':
+                    logo.write_bytes(OTHER_PNG)
+                else:
+                    incoming = self.grid / 'new.png'
+                    incoming.write_bytes(OTHER_PNG)
+                    incoming.replace(logo)
+                    if edit == 'newer':
+                        result = rename(path, target)
+                        # Even an exact copy of the old override is Steam's now.
+                        logo.write_bytes(PNG)
+                        return result
+            return rename(path, target)
+
+        rollback = contextlib.nullcontext()
+        if edit == 'full':
+            rollback = patch('os.link', side_effect=OSError(errno.ENOSPC, 'Disk full'))
+        with patch.object(Path, 'rename', save), rollback, self.assertRaises(server.Failure):
+            change()
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertTrue((self.art / 'logo.original').exists())
+        expected = {'clear': None, 'newer': PNG}.get(edit, OTHER_PNG)
+        if edit == 'full':
+            staged, = self.grid.glob('.frame-art-*/' + logo.name)
+            self.assertEqual(staged.read_bytes(), OTHER_PNG)
+            # A folder with the expected name alone cannot vouch for a
+            # different image. The real staging directory can still return.
+            moved = staged.parent.rename(self.grid / 'unavailable')
+            staged.parent.mkdir()
+            staged.write_bytes(PNG)
+            with self.assertRaises(server.Failure):
+                server.custom_artwork_status(self.query)
+            self.assertFalse(logo.exists())
+            self.assertEqual(staged.read_bytes(), PNG)
+            staged.unlink()
+            staged.parent.rmdir()
+            moved.rename(staged.parent)
+        else:
+            self.assertEqual(logo.read_bytes() if logo.exists() else None, expected)
+        self.refresh_probe()
+        server.custom_artwork_status(self.query)
+        self.assertEqual(logo.read_bytes() if logo.exists() else None, expected)
+        change()
+        self.assertEqual(logo.read_bytes() if logo.exists() else None, expected)
+        if edit == 'newer':
+            backup, = self.art.glob('kept-*/' + logo.name)
+            self.assertEqual(backup.read_bytes(), OTHER_PNG)
+        self.assertEqual(jpeg.read_bytes() if jpeg.exists() else None, None if edit == 'clear' else JPG)
+        self.assertFalse((self.art / 'retiring').exists())
+        self.assertFalse(list(self.grid.glob('.frame-art-*')))
+        self.assertEqual(bool(frame_existing.saved_items_for(headset_id=self.hid)), not remove)
+
     def test_changed_options_repair_interrupted_reset(self):
         self.check_changed_recovery(remove=False, stop=True)
 
