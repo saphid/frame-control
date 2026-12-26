@@ -36,13 +36,17 @@ def read(path, limit):
     return path.read_bytes()
 
 
-def write(path, data):
+def write(path, data, *, verify=None):
     safe(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         try:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
+            # A Steam edit can land while the journal is syncing. Check
+            # before publishing the pending change and calling its setter.
+            if verify:
+                verify()
             os.replace(out.name, path)
         finally:
             Path(out.name).unlink(missing_ok=True)
@@ -73,6 +77,11 @@ class Artwork:
         self.root = safe(Path(ART_ROOT) / job["id"])
         self.grid = Path(USERDATA) / self.account / "config/grid"
         self.launcher = job["launcher"]
+        self.executable = os.path.expanduser(job["executable"])
+        if "/" in self.executable and not os.path.isabs(self.executable):
+            self.executable = os.path.join(os.path.expanduser(job["start_dir"]) or HOME, self.executable)
+        target = job["target"] or ""
+        self.target = os.path.join(HOME, target[2:]) if target.startswith("~/") else target
         self.identity = self.root / "launcher"
         self.signature = job["signature"].encode()
         if present(self.identity) and read(self.identity, 64) != self.signature:
@@ -103,6 +112,9 @@ class Artwork:
         """
 
     def checked(self, expression="", timeout=20):
+        # An absolute shortcut path can be a link that changed since the probe.
+        if self.target and os.path.isabs(self.executable) and os.path.realpath(self.executable) != self.target:
+            sys.exit("The Steam shortcut changed. Refresh this app's status first.")
         return steam.evaluate("(async () => {" + self.guard + expression + "})()", timeout=timeout)
 
     def icon(self, required=True):
@@ -142,7 +154,9 @@ class Artwork:
         state = json.loads(read(record, 2 * steam.MAX_ART))
         if slot == "icon":
             if state.get("pending") and images is not None and self.icon_identity(images) == state["after"]:
-                state.pop("pending")
+                # Once confirmed, choosing the previous icon again is a new
+                # Steam edit. Retain the old file without claiming ownership.
+                state = {"before": state["after"], "after": state["after"]}
                 write(record, json.dumps(state).encode())
             return state
         if state.get("clearing"):
@@ -167,29 +181,58 @@ class Artwork:
                 write(record, json.dumps(state).encode())
         return state
 
+    def referenced_icons(self):
+        # Steam may still be saving a shortcut. Check both the saved paths
+        # across accounts and the paths the live client can already see.
+        _, accounts, errors = _read_vdf_accounts(include_icon=True)
+        if errors or self.account not in accounts:
+            sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
+        icons = [row["icon"] for rows in accounts.values() for row in rows]
+        others = self.checked("""
+          return appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
+            .map(a => [a.appid, typeof appDetailsStore !== 'undefined'
+              ? appDetailsStore.GetAppDetails(a.appid)?.strShortcutIcon ?? null : null]);
+        """)
+        saved = {row["appid"] for row in accounts[self.account]}
+        for appid, icon in others:
+            if icon is not None:
+                icons.append(icon)
+            elif appid not in saved:
+                sys.exit("Steam hasn't saved all shortcut icons. Try again in a moment.")
+        # A saved original is a path, including after Keep or a reimport.
+        for folder in self.root.parent.iterdir():
+            if not re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", folder.name):
+                continue
+            archives = [p for p in safe(folder).iterdir() if p.name.startswith("kept-")]
+            for source in [folder, *archives]:
+                original = safe(source) / "icon.original"
+                if present(original):
+                    icons.append(json.loads(read(original, steam.MAX_ART)))
+        icons.append(self.icon())
+        if any(not isinstance(icon, str) or "\ufffd" in icon for icon in icons):
+            sys.exit("Can't read a shortcut icon path. Check the icons in Steam and try again.")
+        return {Path(icon.strip().strip('"')).expanduser().resolve() for icon in icons if icon}
+
     def protect_icons(self, paths):
-        # Steam lets the shortcut icon point directly at a grid asset.
-        # Protect both the current path and the one a reset would restore.
-        icons = [self.icon()]
-        original = self.root / "icon.original"
-        if present(original):
-            icons.append(json.loads(read(original, steam.MAX_ART)))
-        for value in icons:
-            if value and Path(value.strip().strip('"')).resolve() in paths:
-                sys.exit("The shortcut icon uses this file. Reset the icon and choose another in Steam first.")
+        if paths and paths.intersection(self.referenced_icons()):
+            sys.exit("A shortcut icon uses this file. Choose another icon in Steam and try again.")
+
+    def verify_grid(self, slot, live):
+        if self.hashes(self.current(slot)) != live:
+            sys.exit("The artwork changed in Steam. Check it and try again.")
 
     def change_grid(self, slot, record, state, before, after, restoring):
         live = self.hashes(before)
         owned = state.get("owned", {})
         known = [state.get("before"), state.get("after")]
-        # A timeout can leave the writer holding an open file. Only a
-        # fragment observed when the setter returned is safe to repair.
-        ext = state.get("awaiting") or next(iter(state.get("writing", {})), None)
-        if state.get("clearing") or ext:
-            if not ext or not state.get("fragment") or live.get(ext) != state["fragment"]:
+        # Only a prefix observed at a normal reply is eligible for repair.
+        # Its writer may still be open, so detach it before writing again.
+        fragment_ext = state.get("awaiting") or next(iter(state.get("writing", {})), None)
+        if state.get("clearing") or fragment_ext:
+            if not fragment_ext or not state.get("fragment") or live.get(fragment_ext) != state["fragment"]:
                 sys.exit("Steam didn't finish saving the artwork. Wait and open artwork again.")
-            owned[ext] = live[ext]
-            known.append({**state["before"], ext: live[ext]})
+            owned[fragment_ext] = live[fragment_ext]
+            known.append({**state["before"], fragment_ext: live[fragment_ext]})
         files = self.files(slot)
         if state and live not in known:
             if not restoring:
@@ -198,26 +241,32 @@ class Artwork:
             for ext, path in files.items():
                 if ext in live and live[ext] == owned.get(ext):
                     self.protect_icons({path})
-                    if read(path, steam.MAX_ART) == base64.b64decode(before[ext]):
-                        path.unlink()
+                    self.verify_grid(slot, live)
+                    path.unlink()
+                    del live[ext]
             return
 
         kind = steam.ASSETS[slot]
         # Journal each transition before touching Steam. Either side is a
         # valid retry point, including mixed original/override formats.
-        def checkpoint(next_live, awaiting=None, clearing=False, fragment=None):
+        def verify_live():
+            self.verify_grid(slot, live)
+
+        def checkpoint(next_live, awaiting=None, clearing=False, fragment=None, verify=None):
             write(record, json.dumps({"owned": owned, "before": live, "after": next_live, "clearing": clearing,
                                       "awaiting": awaiting, "fragment": fragment, "restoring": restoring,
-                                      "attempt": os.urandom(16).hex()}).encode())
+                                      "attempt": os.urandom(16).hex()}).encode(), verify=verify)
 
         for ext, data in after.items():
             if before.get(ext) == data:
                 continue
-            if self.hashes(self.current(slot)) != live:
-                sys.exit("The artwork changed in Steam. Check it and try again.")
             self.protect_icons({files[ext]})
+            if ext == fragment_ext:
+                # A late write through the original handle must never reach
+                # the restored file, even when Steam truncates it in place.
+                write(files[ext], base64.b64decode(before[ext]), verify=verify_live)
             next_live = {**live, ext: digest(data.encode())}
-            checkpoint(next_live, awaiting=ext)
+            checkpoint(next_live, awaiting=ext, verify=verify_live)
             returned = False
             try:
                 self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
@@ -241,10 +290,8 @@ class Artwork:
             if not restoring:
                 owned[ext] = live[ext]
         if not after and before:
-            if self.current(slot) != before:
-                sys.exit("The artwork changed in Steam. Check it and try again.")
             self.protect_icons(set(files.values()))
-            checkpoint({}, clearing=True)
+            checkpoint({}, clearing=True, verify=verify_live)
             try:
                 self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});")
             except SystemExit:
@@ -256,10 +303,8 @@ class Artwork:
             for ext in before.keys() - after.keys():
                 next_live = live.copy()
                 del next_live[ext]
-                checkpoint(next_live)
                 self.protect_icons({files[ext]})
-                if read(files[ext], steam.MAX_ART) != base64.b64decode(before[ext]):
-                    sys.exit("The artwork changed in Steam. Check it and try again.")
+                checkpoint(next_live, verify=verify_live)
                 files[ext].unlink()
                 live = next_live
         if self.current(slot) != after:
@@ -315,9 +360,13 @@ class Artwork:
             if not Path(protected).is_file():
                 sys.exit("The saved icon is missing. Restore its file on the Frame and try again.")
         if before != after:
+            def verify_icon():
+                if self.icon_identity(self.icon()) != live:
+                    sys.exit("The icon changed in Steam. Check it and try again.")
+
             pending = {"before": live, "after": target, "pending": True, "restoring": restoring,
                        "attempt": os.urandom(16).hex()}
-            write(record, json.dumps(pending).encode())
+            write(record, json.dumps(pending).encode(), verify=verify_icon)
             try:
                 self.checked("SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");")
             except SystemExit:
@@ -335,7 +384,7 @@ class Artwork:
             if entry and len(entry) == 2 and entry[0] not in (target[0], protected):
                 path = Path(entry[0])
                 if (path.parent == self.root and path.name == entry[1] + ".png" and path.is_file()
-                        and digest(read(path, steam.MAX_ART)) == entry[1]):
+                        and path not in self.referenced_icons() and digest(read(path, steam.MAX_ART)) == entry[1]):
                     path.unlink()
         if not restoring:
             write(record, json.dumps({"before": target, "after": target}).encode())
@@ -363,6 +412,7 @@ class Artwork:
             # the first backup. Repeat the check at each mutation below.
             files = self.files(slot)
             self.protect_icons({path for ext, path in files.items() if before.get(ext) != after.get(ext)})
+            self.verify_grid(slot, self.hashes(before))
         if not present(original):
             write(original, json.dumps(before).encode())
         if slot == "icon":

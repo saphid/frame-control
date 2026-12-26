@@ -3151,7 +3151,8 @@ def _artwork_signature(shortcut, item):
     # A launcher can stay in place when the app behind it changes. Use the
     # same verified identities as import, excluding mutable names/versions.
     app = [item.get(key) for key in ("kind", "package", "flatpak_id", "devkit_id", "android_folder")]
-    identity = [shortcut["steam_account"], shortcut["appid"], _artwork_launcher(shortcut), app]
+    target = _normalize_launcher_target(item["launcher"].get("target"))
+    identity = [shortcut["steam_account"], shortcut["appid"], _artwork_launcher(shortcut), target, app]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
@@ -3743,7 +3744,7 @@ def launch_imported(item_id, device_id=None, *, import_ref=None):
 
 # Imported apps have no managed install folder. Keep Steam's original assets
 # and Frame Control's overrides together on the Frame, scoped by import ID.
-def _run_artwork(item, headset, shortcut, action, slot=None, image=None, keep_revision=None):
+def _run_artwork(item, headset, shortcut, check, action, slot=None, image=None, keep_revision=None):
     launcher = item["launcher"]
     appid = _valid_shortcut_appid(launcher.get("appid"))
     account = _saved_account_of(item)
@@ -3754,6 +3755,8 @@ def _run_artwork(item, headset, shortcut, action, slot=None, image=None, keep_re
         raise ConflictError("The Steam shortcut changed. Refresh this app's status first.")
     job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
            "launcher": _artwork_launcher(shortcut), "signature": signature,
+           "target": launcher.get("target"), "executable": check.get("token") or "",
+           "start_dir": _normalize_shortcut_start_dir(shortcut.get("start_dir")),
            "action": action, "slot": slot, "image": image, "keep_revision": keep_revision}
     scripts = Path(frame_android.SHORTCUTS).parent
     script = REMOTE_STEAM + """
@@ -3798,10 +3801,12 @@ def _artwork(target, action, slot=None, image=None, probe=None, keep_revision=No
     shortcuts, _, _, duplicates = _collect_live_shortcuts(probe, account, state)
     appid = item["launcher"].get("appid")
     shortcut = next((sc for sc in shortcuts if sc["appid"] == appid), None)
-    if (not shortcut or (account, appid) in duplicates or
-            (item["status"] != "ready" and not (action == "remove" and item["status"] in ("missing", "stale")))):
+    check = _shortcut_check_lookup(probe.get("shortcut_checks"), shortcut) if shortcut else {}
+    missing_launcher = (action == "remove" and item["status"] in ("missing", "stale")
+                        and check.get("exists") is False and not check.get("resolved"))
+    if not shortcut or (account, appid) in duplicates or (item["status"] != "ready" and not missing_launcher):
         raise ConflictError("The Steam shortcut changed or is missing. Refresh this app's status first.")
-    result = _run_artwork(item, headset, shortcut, action, slot, image, keep_revision)
+    result = _run_artwork(item, headset, shortcut, check, action, slot, image, keep_revision)
     if action in ("image", "remove"):
         return result
     slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]

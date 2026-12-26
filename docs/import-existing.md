@@ -52,11 +52,13 @@ changed, refresh the app's status and choose **Forget without restoring
 artwork…** to remove just the local entry. This leaves the shortcut and
 saved originals on the Frame. If you import the changed shortcut again,
 Frame Control keeps its artwork separate from the old originals. This also
-applies when a different Android package uses the same launcher.
+applies when a different Android package uses the same launcher or a link
+now points to a different executable.
 
-If a shortcut icon uses a cover, logo, banner or background file, Frame
-Control stops before changing that file. Reset any custom icon, then choose
-a separate icon file in Steam and try again.
+If any Steam shortcut uses a cover, logo, banner or background as its icon,
+Frame Control stops before changing that file. Choose a separate icon for
+that shortcut in Steam, let Steam save it and try again. Frame Control keeps
+icon files that another shortcut or a saved original still needs.
 
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.

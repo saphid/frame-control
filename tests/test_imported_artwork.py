@@ -83,6 +83,8 @@ class ImportedArtwork(unittest.TestCase):
             return {"images": source["images"]}
         self.assertIn(f"const id = {APP};", js)
         self.assertIn("String(111111)", js)
+        if "GetAppDetails(a.appid)" in js:
+            return []
         if "strShortcutIcon" in js:
             return self.icon
         if "SetShortcutIcon" in js:
@@ -125,6 +127,12 @@ class ImportedArtwork(unittest.TestCase):
         return self.keep_request(slot)
 
     def test_timeout_with_open_writer_cannot_restore_over_live_prefix(self):
+        self.check_open_writer(timeout_reply=True)
+
+    def test_returned_setter_with_open_writer_cannot_damage_restored_original(self):
+        self.check_open_writer(timeout_reply=False)
+
+    def check_open_writer(self, timeout_reply):
         self.cover.unlink()
         jpeg = self.cover.with_suffix('.jpg')
         personal = JPG[:2] + b'\xff\xfe\x00\x07Steam' + JPG[2:]
@@ -135,7 +143,9 @@ class ImportedArtwork(unittest.TestCase):
             if 'SetCustomArtworkForApp' in js:
                 writers.append(jpeg.open('wb', buffering=0))
                 writers[0].write(JPG[:100])
-                raise TimeoutError()
+                if timeout_reply:
+                    raise TimeoutError()
+                return
             return evaluate(js, timeout)
 
         with patch.object(self, 'evaluate', side_effect=partial), self.assertRaises(server.Failure):
@@ -143,6 +153,11 @@ class ImportedArtwork(unittest.TestCase):
         with writers[0] as writer:
             self.refresh_probe()
             self.keep_request('grid')
+            if not timeout_reply:
+                self.remove(headset=self.hid)
+                writer.write(JPG[100:])
+                self.assertEqual(jpeg.read_bytes(), personal)
+                return
             saved = snapshot_tree(self.art)
             with self.assertRaises(server.Failure):
                 self.remove(headset=self.hid)
@@ -153,6 +168,172 @@ class ImportedArtwork(unittest.TestCase):
             writer.write(JPG[100:])
         self.remove(headset=self.hid)
         self.assertEqual(jpeg.read_bytes(), personal)
+
+    def retarget_link(self, refresh=True):
+        self.remove(headset=self.hid)
+        link = self.hs['home'] / 'Apps/active'
+        link.symlink_to(self.hs['heroic'])
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([{
+            'appid': APP, 'name': 'Active', 'exe': f'"{link}"', 'start_dir': f'"{link.parent}"',
+        }]))
+        self.refresh_probe()
+        report = frame_existing.scan()
+        self.id = next(c['id'] for c in report['candidates'] if c['name'] == 'Active')
+        self.select_reference(frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0])
+        self.art = self.art.parent / self.id
+        self.upload('grid', JPG)
+        self.upload('icon', OTHER_PNG)
+        replacement = link.with_name('another-game')
+        replacement.write_bytes(self.hs['heroic'].read_bytes())
+        replacement.chmod(0o755)
+        link.unlink()
+        link.symlink_to(replacement)
+        if refresh:
+            self.refresh_probe()
+        return snapshot_tree(self.art)
+
+    def test_retargeted_link_blocks_removal(self):
+        saved = self.retarget_link()
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertFalse(self.cover.exists())
+
+    def test_retargeted_link_after_probe_is_checked_on_frame(self):
+        saved = self.retarget_link(refresh=False)
+        with self.assertRaisesRegex(server.Failure, 'shortcut changed'):
+            self.remove(headset=self.hid)
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertFalse(self.cover.exists())
+
+    def test_retargeted_link_isolates_reimport(self):
+        saved = self.retarget_link()
+        self.remove(headset=self.hid, forget_only=True)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        self.select_reference(frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0])
+        self.refresh_probe()
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], [])
+        server.imported_action(dict(action='remove', id=self.id, headset=self.hid, import_ref=self.ref))
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertEqual(Path(self.icon).read_bytes(), OTHER_PNG)
+        self.assertFalse(self.cover.exists())
+
+    def save_other_shortcut_icon(self, icon):
+        rows = [s for s in self.probe['vdf_shortcuts']['111111'] if s['appid'] in (APP, 3200000103)]
+        self.assertEqual([r['appid'] for r in rows], [APP, 3200000103])
+        raw = build_shortcuts_vdf(rows)
+        self.hs['acct1_vdf'].write_bytes(raw[:-3] + _vdf_str('icon', str(icon)) + raw[-3:])
+        self.refresh_probe()
+
+    def test_other_shortcut_icon_blocks_logo_clear(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.save_other_shortcut_icon(logo)
+        with self.assertRaisesRegex(server.Failure, 'icon'):
+            self.remove(headset=self.hid)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.save_other_shortcut_icon(self.old_icon)
+        self.remove(headset=self.hid)
+        self.assertFalse(logo.exists())
+
+    def test_unsaved_other_shortcut_icon_blocks_logo_clear(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        evaluate = self.evaluate
+
+        def live(js, timeout=None):
+            if 'GetAppDetails(a.appid)' in js:
+                return [[3200000103, str(logo)]]
+            return evaluate(js, timeout)
+
+        with patch.object(self, 'evaluate', side_effect=live), self.assertRaisesRegex(server.Failure, 'icon'):
+            self.remove(headset=self.hid)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+
+    def test_other_shortcut_icon_survives_managed_cleanup(self):
+        self.upload('icon', OTHER_PNG)
+        icon = Path(self.icon)
+        self.save_other_shortcut_icon(icon)
+        self.remove(headset=self.hid)
+        self.assertEqual(self.icon, self.old_icon)
+        self.assertEqual(icon.read_bytes(), OTHER_PNG)
+
+    def test_manual_icon_after_recovery_wins(self):
+        self.upload('icon', OTHER_PNG)
+        first = self.icon
+        evaluate = self.evaluate
+
+        def interrupt(js, timeout=None):
+            result = evaluate(js, timeout)
+            if 'SetShortcutIcon' in js:
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(self, 'evaluate', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.upload('icon', PNG)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        server.custom_artwork_status(self.query)
+        self.assertNotIn('pending', json.loads((self.art / 'icon.json').read_bytes()))
+        self.icon = first
+        self.save_icon(first)
+        self.refresh_probe()
+        self.assertEqual(server.custom_artwork_image(self.query + '&slot=icon'), (OTHER_PNG, 'image/png'))
+        self.remove(headset=self.hid)
+        self.assertEqual(self.icon, first)
+        self.assertEqual(Path(first).read_bytes(), OTHER_PNG)
+
+    def test_archived_managed_original_survives_reuse(self):
+        self.upload('icon', OTHER_PNG)
+        first = self.icon
+        server.custom_artwork_post(self.stop_before_setter('icon', PNG))
+        self.stop_before_setter('icon', PNG)
+        self.icon = ''
+        self.save_icon('')
+        self.refresh_probe()
+        server.custom_artwork_post(self.keep_request('icon'))
+        self.assertIn(first, [json.loads(p.read_bytes()) for p in self.art.glob('kept-*/icon.original')])
+        self.upload('icon', OTHER_PNG)
+        self.reset('icon')
+        self.assertEqual(self.icon, '')
+        self.assertEqual(Path(first).read_bytes(), OTHER_PNG)
+
+    def test_steam_edit_during_icon_lookup_blocks_clear(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.refresh_probe()
+        evaluate = self.evaluate
+
+        def edit(js, timeout=None):
+            if 'strShortcutIcon' in js:
+                logo.write_bytes(OTHER_PNG)
+            return evaluate(js, timeout)
+
+        with patch.object(self, 'evaluate', side_effect=edit), self.assertRaisesRegex(server.Failure, 'changed'):
+            self.remove(headset=self.hid)
+        self.assertEqual(logo.read_bytes(), OTHER_PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.remove(headset=self.hid)
+        self.assertEqual(logo.read_bytes(), OTHER_PNG)
+
+    def test_steam_edit_during_journal_sync_blocks_restore(self):
+        self.upload('grid', OTHER_PNG)
+        saved = (self.art / 'grid.original').read_bytes()
+        sync = os.fsync
+
+        def edit(fd):
+            sync(fd)
+            self.cover.write_bytes(PNG + b'Steam')
+
+        with patch('os.fsync', side_effect=edit), self.assertRaisesRegex(server.Failure, 'changed'):
+            self.reset('grid')
+        self.assertEqual(self.cover.read_bytes(), PNG + b'Steam')
+        self.assertEqual((self.art / 'grid.original').read_bytes(), saved)
+        self.reset('grid')
+        self.assertEqual(self.cover.read_bytes(), PNG + b'Steam')
 
     def test_package_change_behind_same_launcher_isolates_forgotten_artwork(self):
         from test_frame_existing import make_test_apk
@@ -352,7 +533,7 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def use_vdf(js, timeout=None):
-            if "strShortcutIcon" in js:
+            if "return typeof d.strShortcutIcon" in js:
                 return None
             result = evaluate(js, timeout)
             if "SetShortcutIcon" in js:
@@ -595,7 +776,7 @@ class ImportedArtwork(unittest.TestCase):
         attempts = []
 
         def use_vdf(js, timeout=None):
-            if "strShortcutIcon" in js:
+            if "return typeof d.strShortcutIcon" in js:
                 return None
             if "SetShortcutIcon" in js:
                 attempts.append(js)
