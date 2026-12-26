@@ -339,8 +339,12 @@ class WindowsInput:
     def __init__(self, host, source):
         self.host, self.source = host, source
         self.buttons, self.keys = set(), set()
+        # Unicode input sends down and up together. Keep the physical code
+        # until keyup so only a press accepted here can repeat as text.
+        self.text_codes = set()
 
     def release(self):
+        self.text_codes.clear()
         error = None
         for button in list(self.buttons):
             try:
@@ -427,7 +431,8 @@ class WindowsInput:
             if down and 'monitors' in self.source:
                 # Focus may have rejected a press that the viewer sent. Only
                 # injected keys count, plus the modifier being pressed now.
-                if m.get('repeat') and vk and vk not in self.keys:
+                held = vk in self.keys if vk else code in self.text_codes
+                if m.get('repeat') and not held:
                     return
                 mods = m.get('mods', [])
                 if not isinstance(mods, list):
@@ -444,6 +449,10 @@ class WindowsInput:
                 (self.keys.add if down else self.keys.discard)(vk)
             elif down and len(str(m.get('key', ''))) == 1:
                 self.handle({'t': 'text', 's': m['key']})
+                if 'monitors' in self.source and code:
+                    self.text_codes.add(code)
+            elif not down:
+                self.text_codes.discard(code)
         elif t == 'text':
             self.focus()
             raw = str(m.get('s', ''))[:4096].encode('utf-16-le')

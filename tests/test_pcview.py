@@ -436,6 +436,43 @@ class MonitorTests(unittest.TestCase):
             mock.call(key=(160, 0, 0)), mock.call(key=(13, 0, 0)),
             mock.call(key=(13, 0, 2)), mock.call(key=(160, 0, 2))])
 
+    def test_rejected_shortcut_cannot_repeat_as_punctuation_after_focus_returns(self):
+        for code, mod, key in [('ControlLeft', 'ctrl', '/'), ('ShiftLeft', 'shift', '?')]:
+            with self.subTest(mod=mod):
+                self.windows.send.reset_mock()
+                ws = mock.Mock()
+                session = agent.Session(self.host, ws, 'resume', self.host.source('display:all', 'display:9'), {})
+                session.produce = lambda: None
+                self.windows.user.MonitorFromWindow.side_effect = [4, 9, 9]
+                ws.receive.side_effect = [
+                    dict(t='k', e='down', code=code, mods=[mod]),
+                    dict(t='k', e='down', code='Slash', key=key, mods=[mod]),
+                    dict(t='k', e='up', code=code, mods=[]),
+                    dict(t='k', e='down', code='Slash', key='/', mods=[], repeat=True),
+                    dict(t='k', e='up', code='Slash', key='/', mods=[]), ConnectionError('closed')]
+                with self.assertRaises(ConnectionError):
+                    session.start()
+                ws.send.assert_any_call(dict(t='focus-screen'))
+                self.windows.send.assert_not_called()
+
+    def test_punctuation_repeats_only_while_its_own_press_is_held(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all'))
+        slash = dict(t='k', e='down', code='Slash', key='/')
+        repeat = dict(slash, repeat=True)
+        pair = [mock.call(key=(0, ord('/'), 4)), mock.call(key=(0, ord('/'), 6))]
+        target.handle(slash)
+        target.handle(dict(repeat, code='NumpadDivide'))
+        self.assertEqual(self.windows.send.call_args_list, pair)
+        target.handle(repeat)
+        self.assertEqual(self.windows.send.call_args_list, pair * 2)
+        target.handle(dict(slash, e='up'))
+        target.handle(repeat)
+        self.assertEqual(self.windows.send.call_args_list, pair * 2)
+        target.handle(slash)
+        target.release()
+        target.handle(repeat)
+        self.assertEqual(self.windows.send.call_args_list, pair * 3)
+
     def test_modifier_checks_use_held_keys_and_never_block_release(self):
         target = capture.WindowsInput(self.windows, self.host.source('display:all'))
         target.handle(dict(t='k', e='down', code='ControlRight', mods=['ctrl']))
