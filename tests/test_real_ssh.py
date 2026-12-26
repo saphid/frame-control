@@ -89,8 +89,8 @@ class RealServers(unittest.TestCase):
             return own([args[0], "-o", "BatchMode=yes", *args[1:]] if args[0] == "ssh" else args, run, **{"capture_output": True, **kwargs})
         out = io.StringIO()
         with mock.patch.multiple(fc, SSH_DIR=home, CONFIG=home / "config", KEY=self.dir / "me", DEVKIT_KEY=self.dir / "me", make_key=mock.Mock(), USER_FROM_ENV=True,
-                                 FRAME_USER=ME, app_has_key=mock.Mock(return_value=in_the_app),
-                                 **({} if keys is None else {"saved_keys": mock.Mock(return_value=(keys, []))}),
+                                 FRAME_USER=ME,
+                                 **({} if keys is None else {"saved_keys": mock.Mock(return_value=(keys, [], "app" if in_the_app else "ssh"))}),
                                  pick_host=mock.Mock(return_value=("127.0.0.1", 22)), pair_with_devkit=lambda h, p, u, *_: (u, "no pairing here")), \
                 mock.patch.object(fc.frame_host, "run_ssh", side_effect=own), mock.patch.object(fc.subprocess, "run", side_effect=password), \
                 mock.patch("builtins.input", return_value="y"), contextlib.redirect_stdout(out):

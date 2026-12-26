@@ -746,15 +746,51 @@ def _retryable_windows_ssh(result):
     return bool(_WINDOWS_SSH_DROPPED.search(_get("strip_ansi")(text)))
 
 
+def _run_checked_ssh(command, **kwargs):
+    """Check even a frozen command at dispatch. A concurrent writer must not
+    change the file between our check and OpenSSH opening it."""
+    link, run = _get("LINK"), _get("frame_host").run_ssh
+    if not link:
+        return run(command, **kwargs)
+    if not link.reg.pins_ready():
+        raise Failure(frame_devices.PIN_RECOVERY)
+    prefix = "HostKeyAlias=frame-control-"
+    did = next((arg[len(prefix):] for flag, arg in zip(command, command[1:])
+                if flag == "-o" and arg.startswith(prefix)), None)
+    if not did or not frame_devices.NAME_RE.fullmatch(did):
+        return run(command, **kwargs)  # an alias the user manages
+    option = f"UserKnownHostsFile={frame_devices.known_hosts_opt(did)}"
+    if option not in command:
+        return run(command, **kwargs)
+    try:
+        with link.reg.pin_snapshot():
+            path = frame_devices.known_hosts(did)
+            if "StrictHostKeyChecking=accept-new" in command and not frame_devices.identity_established(link.reg.get(did)):
+                # Only first contact needs write access to the actual pin.
+                return run(command, **kwargs)
+            saved = path.read_bytes()
+    except (OSError, frame_devices.DeviceError) as exc:
+        raise Failure(frame_devices.PIN_RECOVERY) from exc
+    # Release the writer lock before long transfers. A private copy also
+    # keeps an interrupted replacement out of a status query with no master.
+    with tempfile.TemporaryDirectory(prefix="frame-ssh-") as folder:
+        copy = Path(folder) / "known_hosts"
+        copy.write_bytes(saved)
+        argv = list(command)
+        argv[argv.index(option)] = 'UserKnownHostsFile="%s"' % copy.as_posix().replace("%", "%%")
+        if "StrictHostKeyChecking=accept-new" in argv:
+            argv[argv.index("StrictHostKeyChecking=accept-new")] = "StrictHostKeyChecking=yes"
+        return run(argv, **kwargs)
+
+
 def _run_retryable_ssh(command, **kwargs):
     """Retry one Windows connection drop. Only use for operations safe to restart.
     command() builds the argv from the current route, so the retry follows a new address
     the connector picked; it is never retried on a different headset."""
-    fh = _get("frame_host")
     link = _get("LINK")
     route_gen = link.gen if link else None
     alias = _get("FRAME")
-    result = fh.run_ssh(command(), **kwargs)
+    result = _run_checked_ssh(command(), **kwargs)
     if not _get("_retryable_windows_ssh")(result):
         return result
     if link:
@@ -765,7 +801,7 @@ def _run_retryable_ssh(command, **kwargs):
         _get("ensure_master")()
     if _get("FRAME") != alias:
         return result  # switched headsets meanwhile: the first failure stands
-    return fh.run_ssh(command(), **kwargs)
+    return _run_checked_ssh(command(), **kwargs)
 
 
 def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None):
@@ -789,7 +825,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
         if retry and route is None:
             r = _get("_run_retryable_ssh")(lambda: [*_get("SSH"), _get("FRAME"), remote], **run)
         else:
-            r = fh.run_ssh([*(route if route is not None else [*_get("SSH"), _get("FRAME")]), remote], **run)
+            r = _run_checked_ssh([*(route if route is not None else [*_get("SSH"), _get("FRAME")]), remote], **run)
     except sub.TimeoutExpired:
         raise fh.link_failure(Failure(f"Timed out talking to {alias}"))
     except OSError as error:
@@ -921,7 +957,7 @@ def fetch_file(remote, local):
     sub = _get("subprocess")
     try:
         # Modern scp uses SFTP, so the remote path isn't parsed by a shell. -p keeps its time.
-        r = _get("frame_host").run_ssh(
+        r = _run_checked_ssh(
             ["scp", "-p", *_get("SSH")[1:], f"{_get('FRAME')}:{remote}", str(local)],
             capture_output=True, stdin=sub.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=3600,
         )

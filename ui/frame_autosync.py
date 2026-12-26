@@ -24,7 +24,6 @@ The server supplies how to reach the headset, so this can be tested without one:
   busy() -> True while other work runs on the headset (installs, jobs, a recording)
   offline(error) -> a plain message if the error means the headset couldn't be reached
 """
-import copy
 import errno
 import json
 import math
@@ -100,10 +99,10 @@ class AutoSync:
         self._s = self._load()
 
     # ---- settings and what the page shows ----
-    def _load(self):
+    def _load(self, current=None):
         s = _defaults()
-        saved, self._problem = frame_host.load_saved(self.path)  # with one, copying stays off
-        there = copy.deepcopy(saved)
+        self._disk = current or frame_host.load_saved(self.path)
+        saved, self._problem = self._disk
         s.update({k: v for k, v in (saved or {}).items() if k in s})
         s["screenshots"], s["clips"] = s["screenshots"] is True, s["clips"] is True
         s["since"] = _finite_timestamp(s["since"])
@@ -131,23 +130,29 @@ class AutoSync:
             kind: _finite_timestamp(raw_by_kind[kind]) if kind in raw_by_kind else s["since"]
             for kind in KINDS
         }
-        self._dropped = frame_host.loses(there, s)  # it has something that this version doesn't know
+        if frame_host.loses(saved, s):
+            self._problem = frame_host.DAMAGED
+        self._replacing_damage = self._problem == frame_host.DAMAGED
+        if self._problem:
+            s["screenshots"] = s["clips"] = False
         return s
 
     def _ready(self):
-        """Before a change that the user makes. Raises frame_host.CantReplace if the file can't be read."""
-        if self._problem:
-            self._look_again()
+        """Only an explicit choice may replace damaged history, after keeping a copy."""
+        self._refresh()
         if self._problem:
             frame_host.before_saving(self.path, self._problem)
-            self._dropped = False
-        else:
-            self._keep_copy()
-        self._problem = None
+            self._problem = None
 
-    def _look_again(self):
-        """The file may be readable by now: then what was chosen counts again. What was copied since stays known."""
-        copied, self._s = self._s["synced"], self._load()
+    def _refresh(self):
+        """Retire a stale pass and use the same validation as startup. Keep completed work."""
+        current = frame_host.load_saved(self.path)
+        if current == self._disk:
+            return False
+        self._revision += 1
+        copied, self._s = self._s["synced"], self._load(current)
+        if self._problem:
+            self._all = False
         for device, per in copied.items():
             for kind, ids in per.items():
                 known = self._s["synced"].setdefault(device, {}).setdefault(kind, [])
@@ -155,27 +160,27 @@ class AutoSync:
                 known.extend(i for i in ids if i not in there)
                 del known[:-KEEP]
 
-    def _keep_copy(self):
-        problem = frame_host.load_saved(self.path)[1]
-        frame_host.before_saving(self.path, problem or (frame_host.DAMAGED if self._dropped else None))
-        self._dropped = False
+        return True
 
     def _save(self):
-        if self._problem:
-            return  # the user hasn't chosen anything since
-        try:
-            self._keep_copy()
-        except frame_host.CantReplace:  # what's copied from now on couldn't be remembered: stop, and say so
-            self._problem = frame_host.load_saved(self.path)[1] or "a copy of it can't be made"
-            self._s["screenshots"] = self._s["clips"] = False
-            self._revision += 1  # a pass that's running stops too
+        if self._problem or self._refresh():
             return
         tmp = self.path.with_suffix(".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(self._s, indent=1), encoding="utf-8")
+            tmp_text = json.dumps(self._s, indent=1)
+            tmp.write_text(tmp_text, encoding="utf-8")
+            if self._refresh():  # a change during the write also wins
+                tmp.unlink()
+                return
             os.replace(tmp, self.path)
+            self._disk = (json.loads(tmp_text), None)
+            self._replacing_damage = False
         except OSError:
+            if self._replacing_damage:
+                self._problem = frame_host.DAMAGED
+                self._s["screenshots"] = self._s["clips"] = self._all = False
+                self._revision += 1
             try:
                 if tmp.exists():
                     tmp.unlink()
@@ -253,15 +258,7 @@ class AutoSync:
     def tick(self):
         """One look. -> seconds until the next."""
         with self._lock:
-            if self._problem not in (None, frame_host.DAMAGED):
-                self._look_again()
-                self._save()  # if that still can't be done, nothing is copied
-            elif not self._problem and (self.enabled() or self._all) and (problem := frame_host.load_saved(self.path)[1]):
-                self._problem = problem
-                self._s["screenshots"] = self._s["clips"] = False
-                self._revision += 1
-            elif self._dropped and self.enabled():
-                self._save()  # likewise: what's copied has to be remembered
+            self._refresh()
             if self._problem:
                 return INTERVAL
             want_all = self._all
@@ -383,7 +380,7 @@ class AutoSync:
             # Manual Copy everything now requests survive toggle changes.
             # Automatic listings belong to the settings that started them,
             # even if a switch was quickly turned off and back on again.
-            return revision is not None and revision != self._revision
+            return self._refresh() or bool(self._problem) or (revision is not None and revision != self._revision)
 
     def _pass(self, device, shots, clips, since, revision):
         """-> (copied, clips still being written, finished without stopping for other work)."""

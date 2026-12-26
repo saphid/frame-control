@@ -716,7 +716,7 @@ class MacOSParityAndRecovery(unittest.TestCase):
         reason = "command-line: line 0: Bad configuration option: hostkeyalias"
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
                 fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), hand_written=mock.Mock(return_value=None),
-                saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAA")], [])), pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(), pair_with_devkit=mock.Mock()):
+                saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAA")], [], "ssh")), pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(), pair_with_devkit=mock.Mock()):
             for answer in (dict(return_value=mock.Mock(returncode=255, stderr=reason + "\n")), dict(side_effect=subprocess.TimeoutExpired("ssh", 10))):
                 with mock.patch.object(fc.frame_host, "run_ssh", **answer):
                     self.assertEqual(fc.main([]), 1)
@@ -754,7 +754,7 @@ class FindingTheFrame(unittest.TestCase):
                 mock.patch.object(fc, "port_open", side_effect=lambda h, p=22, timeout=3: p == port and h in ssh), \
                 mock.patch.object(fc, "resolved_ips", side_effect=lambda h: names.get(h, [] if h[0].isalpha() else [h])), \
                 mock.patch.object(fc, "is_devkit", side_effect=lambda h, *a, **k: h in devkits), \
-                mock.patch.object(fc, "paired_headset", return_value=(list(keys), list(last_ips))), \
+                mock.patch.object(fc, "paired_headset", return_value=(list(keys), list(last_ips), "app")), \
                 mock.patch.object(fc, "with_key", side_effect=lambda h, k, p=22: h if p == port and h in key_at else None), \
                 mock.patch.object(fc, "configured_host", return_value=configured), \
                 mock.patch.object(fc, "say", side_effect=self.said.append):
@@ -799,7 +799,7 @@ class FindingTheFrame(unittest.TestCase):
         for address, name in ((("192.168.1.50", 22), "192.168.1.50"), (("Frame.local", 2222), "[frame.local]:2222")):
             with self.subTest(address=address), tempfile.TemporaryDirectory() as d, mock.patch.multiple(
                     fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
-                    paired_headset=mock.Mock(return_value=(keys, [])), pick_host=mock.Mock(return_value=address), wont_start=mock.Mock(return_value=None), hand_written=mock.Mock(return_value=None),
+                    paired_headset=mock.Mock(return_value=(keys, [], "ssh")), pick_host=mock.Mock(return_value=address), wont_start=mock.Mock(return_value=None), hand_written=mock.Mock(return_value=None),
                     pair_with_devkit=mock.Mock(return_value=("steamos", "off"))), mock.patch("builtins.input", return_value="y"):
                 (Path(d) / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
                 logins = []
@@ -826,7 +826,7 @@ class FindingTheFrame(unittest.TestCase):
             for link in (False, True) if there and os.name != "nt" else (False,):
                 with self.subTest(what, link=link), tempfile.TemporaryDirectory() as d, mock.patch.multiple(
                         fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
-                        paired_headset=mock.Mock(return_value=([ours], [])), pick_host=mock.Mock(return_value=("192.168.1.60", 22)),
+                        paired_headset=mock.Mock(return_value=([ours], [], "ssh" if "no key of its own" in what else "app")), pick_host=mock.Mock(return_value=("192.168.1.60", 22)),
                         key_login_works=lambda h, p, u, keys: keys is not None):
                     known, real = Path(d) / "known_hosts", Path(d) / ("dotfiles" if link else "known_hosts")
                     if there:
@@ -835,8 +835,7 @@ class FindingTheFrame(unittest.TestCase):
                         known.symlink_to(real)
                     (Path(d) / "known_hosts.old").write_text("a backup", encoding="utf-8")
                     stops = "no key of its own" in what
-                    with mock.patch.object(fc, "app_has_key", return_value=not stops):
-                        self.assertEqual(fc.main([]), int(stops))
+                    self.assertEqual(fc.main([]), int(stops))
                     self.assertEqual(fc.configured_host(), None if stops else "192.168.1.60")
                     added = real.read_text(encoding="utf-8")
                     self.assertTrue(added.startswith(there or ""))
@@ -968,10 +967,10 @@ class FindingTheFrame(unittest.TestCase):
                 mock.patch.object(fc, "resolved_ips", side_effect=lambda h: [] if h[0].isalpha() else [h]), \
                 mock.patch.object(fc, "say"), \
                 mock.patch.object(fc, "with_key", side_effect=lambda h, k, p=22: h if p == 22 else None) as shown, \
-                mock.patch.object(fc, "paired_headset", return_value=(["pin"], [])):
+                mock.patch.object(fc, "paired_headset", return_value=(["pin"], [], "ssh")):
             self.assertEqual(fc.find_address("192.168.1.50:2222"), (ip, 22))
             self.assertEqual({c.args[2] for c in shown.call_args_list}, {22, 2222})
-            with mock.patch.object(fc, "paired_headset", return_value=([], [])):
+            with mock.patch.object(fc, "paired_headset", return_value=([], [], "ssh")):
                 self.assertEqual(fc.find_address("192.168.1.50:2222"), (ip, 2222))  # one Frame, not two
 
     def test_several_headsets_are_the_users_choice(self):
@@ -1116,15 +1115,15 @@ class FindingTheFrame(unittest.TestCase):
     def test_a_headset_the_app_knows_but_the_config_doesnt(self):
         """Its entry was removed from ~/.ssh/config, say. A login that fails there is an ordinary failure."""
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
-                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAA")], [])),
-                wont_start=mock.Mock(return_value=None), app_has_key=mock.Mock(return_value=True), pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(return_value=False),
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAA")], [], "app")),
+                wont_start=mock.Mock(return_value=None), pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(return_value=False),
                 pair_with_devkit=mock.Mock(return_value=("steamos", "off")), send_password=mock.Mock(return_value=False)):
             self.assertEqual(fc.main([]), 1)
             self.assertIn("use Check its key", str(fc.say.call_args_list))
             # Known only by ssh, and found at a new address: the old key is saved for the address it had.
             fc.write_config("192.168.1.40")
             fc.say.reset_mock()
-            fc.app_has_key.return_value = False
+            fc.saved_keys.return_value = ([("ssh-ed25519", "AAAA")], [], "ssh")
             (Path(d) / "known_hosts").write_text("nas ssh-ed25519 AAAA\n192.168.1.40 ssh-ed25519 AAAA\n", encoding="utf-8")
             with mock.patch.object(fc, "known_keys", side_effect=lambda host, port: ["a key"] if host == "192.168.1.40" else []):
                 self.assertEqual(fc.main([]), 1)
@@ -1190,7 +1189,7 @@ class FindingTheFrame(unittest.TestCase):
         for (host, port), saved, old in itertools.product((("192.168.1.60", 22), ("fd00::60", 2222), ("fe80::1%en0", 22)), (True, False), (None, 22, 2222)):
             with self.subTest(host=host, port=port, saved=saved, old=old), tempfile.TemporaryDirectory(prefix="with space ") as d, \
                     mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", make_key=mock.Mock(), say=mock.Mock(),
-                                        pick_host=mock.Mock(return_value=(host, port)), saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh")] if saved else [], [])), hand_written=mock.Mock(return_value=None),
+                                        pick_host=mock.Mock(return_value=(host, port)), saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh")] if saved else [], [], "ssh")), hand_written=mock.Mock(return_value=None),
                                         pair_with_devkit=mock.Mock(return_value=("deck", "off"))), mock.patch("builtins.input", return_value="y"):
                 block = "\n".join(fc.config_block("10.0.0.5", old, "other")) + "\n" if old else ""
                 fc.CONFIG.write_text(block + rest, encoding="utf-8")
@@ -1236,7 +1235,7 @@ class FindingTheFrame(unittest.TestCase):
     def test_a_login_that_works_but_cannot_be_saved_says_so(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
                 fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", make_key=mock.Mock(), say=mock.Mock(), pick_host=mock.Mock(return_value=("192.168.1.60", 22)),
-                saved_keys=mock.Mock(return_value=([], [])), key_login_works=mock.Mock(return_value=True), write_config=mock.Mock(side_effect=PermissionError("read-only"))):
+                saved_keys=mock.Mock(return_value=([], [], "ssh")), key_login_works=mock.Mock(return_value=True), write_config=mock.Mock(side_effect=PermissionError("read-only"))):
             self.assertEqual(fc.main([]), 1)
             self.assertIn("couldn't be saved", fc.say.call_args.args[0])
 
@@ -1247,7 +1246,7 @@ class FindingTheFrame(unittest.TestCase):
                         mock.patch.object(fc, "SSH_DIR", Path(d)), mock.patch.object(fc, "CONFIG", Path(d) / "config"), \
                         mock.patch.object(fc, "KEY", Path(d) / "key"), mock.patch.object(fc, "make_key"), \
                         mock.patch.object(fc, "pick_host", return_value=(host, port)), \
-                        mock.patch.object(fc, "saved_keys", return_value=([], [])), \
+                        mock.patch.object(fc, "saved_keys", return_value=([], [], "ssh")), \
                         mock.patch.object(fc, "key_login_works", return_value=False), \
                         mock.patch.object(fc, "pair_with_devkit", return_value=("deck", "off")), \
                         mock.patch.object(fc, "say"), \
@@ -1408,7 +1407,7 @@ class FindingTheFrame(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "damaged or missing"):
                             fc.paired_headset("192.168.1.60")
                     else:
-                        self.assertEqual(fc.paired_headset("192.168.1.60"), ([("ssh-ed25519", ours)], []))
+                        self.assertEqual(fc.paired_headset("192.168.1.60"), ([("ssh-ed25519", ours)], [], "recorded"))
                     fd.Registry().sync_from_config()  # the app goes by the same
                     device = fd.Registry().by_alias("frame")
                     self.assertEqual((fd.pinned(device["id"]), fd.identity_established(device)), (not stops, True))
@@ -1427,7 +1426,7 @@ class FindingTheFrame(unittest.TestCase):
                             fc.paired_headset("192.168.1.60")
                     else:
                         fd.forget_pin(device["id"])
-                        self.assertEqual(fc.paired_headset("192.168.1.60"), ([("ssh-ed25519", ours)], []))
+                        self.assertEqual(fc.paired_headset("192.168.1.60"), ([("ssh-ed25519", ours)], [], "recorded"))
                         (Path(d) / "known_hosts").write_text(f"192.168.1.60 ssh-ed25519 {other}\n", encoding="utf-8")
                         with self.assertRaisesRegex(ValueError, "use Check its key"):
                             fc.paired_headset("192.168.1.60")
@@ -1501,7 +1500,7 @@ class FindingTheFrame(unittest.TestCase):
     def test_a_first_setup_says_nothing_about_other_keys(self):
         """ssh has saved the key it met, which is the one it goes by."""
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
-                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), saved_keys=mock.Mock(return_value=([], [])),
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), saved_keys=mock.Mock(return_value=([], [], "ssh")),
                 pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(return_value=True)):
             (Path(d) / "known_hosts").write_text("192.168.1.60 ssh-ed25519 AAAA\n", encoding="utf-8")
             self.assertEqual(fc.main([]), 0)

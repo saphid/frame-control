@@ -798,6 +798,8 @@ class Link:
 
     def status_route(self, device_id, status_id):
         """Freeze the command destination for one connected attempt, or reject an obsolete read."""
+        if not self.reg.pins_ready():
+            return None
         with self.route_lock, self.cond:
             state = self.state
             if (not status_id or self.stopped or self.kicks or state["phase"] != "connected"
@@ -960,16 +962,10 @@ class Link:
         if not device or device.get("transient") or device.get("none") or not device.get("id"):
             return
         did = device["id"]
-        if self.reg.pins_ready() and frame_devices.pinned(did):
-            fps = [f for _, f in frame_devices.pinned_keys(did)]
-            if fps and (device.get("identity") != fps or not device.get("identity_established")):
-                try:
-                    current = self.reg.get(did)
-                except frame_devices.DeviceError:
-                    return
-                if current.get("identity") != fps or not current.get("identity_established"):
-                    frame_host.make_private(frame_devices.known_hosts(did))  # ssh wrote it
-                    self.reg.record_identity(did, fps)
+        try:
+            self.reg.settle_pin(did, private=True)
+        except OSError:
+            return  # wait for the next pass to reconcile and record the key
         if not tighten:
             return
         with self.route_lock:
@@ -1367,7 +1363,7 @@ class Link:
         if device.get("transient"):
             return
         self.reg.record_success(device["id"], host, net.get("id"), rtt, ip=ip)
-        self.reg.record_identity(device["id"], [f for _, f in frame_devices.pinned_keys(device["id"])])
+        self.reg.settle_pin(device["id"])
         # Set Up Connection may have changed the block while this attempt ran: take that
         # in (and reconnect) rather than writing this attempt's older settings over it.
         with self.work_lock:
@@ -1903,9 +1899,14 @@ class Link:
 
 def devices_view(link):
     """Every headset with its addresses, the networks they worked on, and the current network."""
-    ready = link.reg.pins_ready()
-    snap = link.reg.snapshot()
-    active = link.active_device()
+    try:
+        with link.reg.pin_snapshot():
+            snap = link.reg.snapshot()
+            active = link.active_device()
+            pins = {d["id"]: (frame_devices.pinned(d["id"]), frame_devices.pinned_keys(d["id"]))
+                    for d in snap["devices"]}
+    except OSError:
+        snap, active, pins = link.reg.snapshot(), link.active_device(), {}
     networks = {nid: n for nid, n in (snap.get("networks") or {}).items() if isinstance(nid, str) and isinstance(n, dict)}
     names = {nid: link.reg.network_name(dict(n, id=nid)) for nid, n in networks.items()}
     devices = []
@@ -1917,8 +1918,8 @@ def devices_view(link):
     for d in snap["devices"]:
         view = {k: v for k, v in d.items() if k not in ("config_host", "addresses")}
         view["active"] = d["id"] == active["id"]
-        view["pinned"] = ready and frame_devices.pinned(d["id"])
-        view["keys"] = [{"type": t, "fingerprint": f} for t, f in frame_devices.pinned_keys(d["id"])] if ready else []
+        view["pinned"], keys = pins.get(d["id"], (False, []))
+        view["keys"] = [{"type": t, "fingerprint": f} for t, f in keys]
         # It had an identity, but the saved key is gone or unusable: nothing is trusted until checked.
         view["identity_lost"] = not view["pinned"] and frame_devices.identity_established(d)
         view["addresses"] = [dict(a, network_names=[names.get(n, "an unnamed network") for n in a["networks"]])

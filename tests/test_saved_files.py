@@ -555,6 +555,40 @@ class SavedFiles(unittest.TestCase):
         self.assertEqual(sync.state()["problem"], frame_host.DAMAGED)
         self.assertEqual(path.read_bytes(), b"{")
 
+    def test_copy_worker_stops_if_the_file_changes(self):
+        path = self.dir / 'auto-sync.json'
+        for data, when in itertools.product((b'{', b'{"screenshots":false,"synced":{"frame":{"shots":"prior"}},"since":55}',
+                                            b'{"screenshots":false}'), ('before', 'listing', 'saving')):
+            with self.subTest(data=data, when=when):
+                path.unlink(missing_ok=True)
+
+                def listing(device):
+                    if when == 'listing':
+                        path.write_bytes(data)
+                    return {'shots': [{'id': 'new', 'time': 101}]}
+
+                save = mock.Mock(side_effect=lambda *_: path.write_bytes(data) if when == 'saving' else None)
+                sync = frame_autosync.AutoSync(listing, save, mock.Mock(), mock.Mock(), lambda: 'frame', lambda: False,
+                                               path=path, clock=lambda: 100, space=lambda _: 10**12)
+                sync.update({'screenshots': True})
+                if when == 'before':
+                    path.write_bytes(data)
+                sync.tick()
+                sync.tick()
+                self.assertEqual(save.call_count, int(when == 'saving'))
+                self.assertFalse(sync.enabled())
+                if b'synced' in data or data == b'{':
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertEqual(sync.state()['problem'], frame_host.DAMAGED)
+                    sync.update({'clips': True})
+                    self.assertIn(data, [p.read_bytes() for p in self.kept(path)])
+                    self.assertFalse(sync.state()['screenshots'])
+                else:
+                    saved = json.loads(path.read_bytes())
+                    self.assertFalse(saved['screenshots'])
+                    if when == 'saving':
+                        self.assertEqual(saved['synced']['frame']['shots'], ['new'])
+
     def test_copying_new_screenshots(self):
         path = self.dir / "auto-sync.json"
 
@@ -584,13 +618,16 @@ class SavedFiles(unittest.TestCase):
             path.write_bytes(text)
             sync._s = sync._load()
             sync.update({"clips": True})
-            self.assertTrue(sync.state()["screenshots"])
+            self.assertFalse(sync.state()["screenshots"])
             self.assertIn(text, [p.read_bytes() for p in self.kept(path)])
         count = len(self.kept(path))
         sync.update({"clips": False})
         self.assertEqual(len(self.kept(path)), count)
         path.write_bytes(b"{")
         sync._save()
+        self.assertEqual(path.read_bytes(), b"{")
+        self.assertFalse(sync.enabled())
+        sync.update({"screenshots": True})
         self.assertIn(b"{", [p.read_bytes() for p in self.kept(path)])
         self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["screenshots"])
         good = path.read_bytes()
@@ -625,18 +662,20 @@ class SavedFiles(unittest.TestCase):
                     if "moment" in what:
                         path.rename(path.with_name("away"))
                         path.mkdir()
+                    else:
+                        path.write_bytes(b'{"screenshots": true, "newer": 5}')
                     sync._save()
                     return 0, 0, True
-                path.write_bytes(b'{"screenshots": true, "newer": 5}' if "copy" in what else b'{"screenshots": true}')
+                path.write_bytes(b'{"screenshots": true}')
                 sync._s = sync._load()
                 with mock.patch.object(sync, "_pass", side_effect=one_pass):
                     if "copy" in what:
                         with mock.patch.object(frame_host.os, "open", side_effect=PermissionError(13, "Permission denied")):
-                            sync._dropped = False  # as if it had only turned up during the pass
-                            with mock.patch.object(sync, "_keep_copy", side_effect=frame_host.CantReplace("no")):
-                                revision = sync._revision
-                                sync.tick()
-                                self.assertGreater(sync._revision, revision)  # so a pass that's running stops
+                            revision = sync._revision
+                            sync.tick()
+                            self.assertGreater(sync._revision, revision)
+                            with self.assertRaises(frame_host.CantReplace):
+                                sync.update({"screenshots": True})
                             sync._all = True  # Copy everything now was still waiting
                             for _ in range(3):
                                 sync.tick()
@@ -646,7 +685,8 @@ class SavedFiles(unittest.TestCase):
                             with mock.patch.object(again, "_pass") as first:  # nor after a restart
                                 again.tick()
                                 first.assert_not_called()
-                            self.assertIn("a copy of it can't be made", sync.state()["problem"])
+                            self.assertEqual(sync.state()["problem"], frame_host.DAMAGED)
+                        sync.update({"screenshots": True})
                     else:
                         sync.tick()
                         self.assertEqual((len(passes), sync.enabled(), bool(sync.state()["problem"])), (1, False, True))
@@ -1253,6 +1293,126 @@ class ListOfHeadsets(unittest.TestCase):
                     self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
                     self.assertEqual(None if not pin.exists() else pin.read_bytes(), None if delete else b'')
 
+    @locked
+    def test_deleting_a_failed_replacement_is_not_a_restore_request(self):
+        pin = fd.known_hosts(self.id)
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        for links, symlink in itertools.product((True, False), repeat=2):
+            with self.subTest(links=links, symlink=symlink):
+                fd.pin_key(self.id, *KEY.split())
+                if symlink:
+                    pin.replace(pin.with_name('.original'))
+                    pin.symlink_to('.original')
+
+                def full():
+                    pin.parent.chmod(0o500)
+                    return 'Full'
+
+                fallback = contextlib.nullcontext() if links else mock.patch.object(fd, '_link_pin', return_value=False)
+                try:
+                    with fallback, mock.patch.object(self.reg, '_replace', full), self.assertRaises(OSError):
+                        self.trust_other_key()
+                    self.assertIn(OTHER.encode(), pin.read_bytes())
+                finally:
+                    pin.parent.chmod(0o700)
+                pin.unlink()
+                self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
+                self.assertFalse(os.path.lexists(pin))
+
+    @unittest.skipIf(os.name == 'nt', 'uses the POSIX no-link fallback')
+    def test_moving_evidence_survives_a_full_volume(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        pin = fd.known_hosts(self.id)
+        pin.chmod(0o400)
+        before, replace, write = fd._pin_state(pin), os.replace, Path.write_text
+
+        def no_restore(source, target):
+            if target == pin:
+                raise OSError(errno.ENOSPC, 'Full')
+            return replace(source, target)
+
+        def no_journal(path, *args, **kwargs):
+            if path.name.endswith('.pins.tmp') and not pin.exists():
+                raise OSError(errno.ENOSPC, 'Full')
+            return write(path, *args, **kwargs)
+
+        with mock.patch.object(fd, '_link_pin', return_value=False), mock.patch.object(os, 'replace', no_restore), \
+                mock.patch.object(Path, 'write_text', no_journal), \
+                mock.patch.object(fd, '_rename_new_pin', side_effect=OSError(errno.ENOSPC, 'Full')), \
+                self.assertRaisesRegex(OSError, 'Full'):
+            self.trust_other_key()
+        self.assertFalse(pin.exists())
+        self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
+        self.assertEqual(fd._pin_state(pin), before)
+
+    def test_frozen_commands_keep_the_reconciled_key_until_ssh_reads_it(self):
+        import server_ssh
+        fd.pin_key(self.id, *KEY.split())
+        opts = self.link.first_route(self.reg.get(self.id))
+        frozen = ['ssh', *opts, 'frame']
+        opened = []
+
+        def dispatch(argv, **kwargs):
+            fd.pin_key(self.id, *OTHER.split())
+            name = next(o.split('=', 1)[1] for o in argv if o.startswith('UserKnownHostsFile='))
+            opened.append(Path(name.strip('"')))
+            self.assertIn(KEY.encode(), opened[-1].read_bytes())
+            return subprocess.CompletedProcess([], 0, 'ok', '')
+
+        with mock.patch.object(server_ssh, 'LINK', self.link), mock.patch.object(frame_host, 'run_ssh', dispatch):
+            self.assertEqual(server_ssh.ssh('true', route=frozen), 'ok')
+        self.assertFalse(opened[0].exists())
+        self.assertIn(OTHER.encode(), fd.known_hosts(self.id).read_bytes())
+
+    @unittest.skipIf(os.name == 'nt', 'uses POSIX record locks')
+    def test_readers_exclude_another_window_until_they_finish_with_the_pin(self):
+        fd.pin_key(self.id, *KEY.split())
+        fc, device = fs.frame_connect, self.reg.get(self.id)
+        probe = """import fcntl, sys
+with open(sys.argv[1], 'a+') as lock:
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('locked')
+"""
+        for name, action in [('pinned', lambda: self.link.settle_pin(device)),
+                             ('pinned_keys', lambda: self.link.learn(device, '192.0.2.1', {'id': 'net'}, 1)),
+                             ('pinned_keys', lambda: frame_link.devices_view(self.link)),
+                             ('pinned_entries', lambda: fc.paired_headset('192.0.2.1'))]:
+            read, checks = getattr(fd, name), []
+
+            def check(*args):
+                checks.append(subprocess.check_output([sys.executable, '-I', '-c', probe, str(self.path) + '.lock'],
+                                                      text=True, timeout=10).strip())
+                return read(*args)
+
+            with self.subTest(name=name), mock.patch.multiple(fc, FRAME_ALIAS='frame', CONFIG=self.config), \
+                    mock.patch.object(fd, name, check):
+                action()
+                self.assertEqual(set(checks), {'locked'})
+        self.assertEqual(fd.Registry(self.path).recorded_keys('frame'), [fd.fingerprint(KEY.split()[1])])
+
+    def test_cached_commands_wait_for_key_recovery(self):
+        import server_ssh
+        fd.pin_key(self.id, *KEY.split())
+        link = self.link
+        opts = link.first_route(self.reg.get(self.id))
+        link.applied = link.connected_route = ('frame', opts)
+        link.state.update(phase='connected', status_id='test', via={'host': '192.0.2.1'},
+                          route_generation=link.gen, device={'id': self.id})
+        link.kicks.clear()
+        frozen = ['ssh', *opts, 'frame']
+        self.assertIsNotNone(link.status_route(self.id, 'test'))
+        with mock.patch.object(server_ssh, 'LINK', link), mock.patch.object(link, 'ensure'), \
+                mock.patch.object(server_ssh, 'SSH', frozen[:-1]), mock.patch.object(self.reg, 'pins_ready', return_value=False), \
+                mock.patch.object(frame_host, 'run_ssh', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            for route, retry in ((None, False), (None, True), (frozen, False)):
+                with self.subTest(route=route, retry=retry), self.assertRaisesRegex(server_ssh.Failure, 'recover'):
+                    server_ssh.ssh('true', route=route, retry=retry)
+            self.assertIsNone(link.status_route(self.id, 'test'))
+            run.assert_not_called()
+
     def test_a_failed_restore_keeps_the_original_and_stops_using_the_new_key(self):
         fd.pin_key(self.id, *KEY.split())
         self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
@@ -1268,9 +1428,10 @@ class ListOfHeadsets(unittest.TestCase):
                 self.assertRaisesRegex(PermissionError, 'Cannot restore'):
             self.trust_other_key()
         self.assertFalse(pin.exists())
-        self.assertEqual([p.read_bytes() for p in pin.parent.iterdir()], [before])
+        self.assertEqual([p.read_bytes() for p in pin.parent.glob('*.old')], [before])
         self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
         self.assertEqual(pin.read_bytes(), before)
+        self.assertEqual(list(pin.parent.iterdir()), [pin])
         self.assertIn('StrictHostKeyChecking=yes', self.link.first_route(self.reg.get(self.id)))
 
     def test_failed_address_import_removes_only_its_own_key(self):

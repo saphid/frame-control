@@ -585,7 +585,7 @@ def pin_dir():
 
 
 @contextlib.contextmanager
-def _prepared_pin(lines):
+def _prepared_pin(lines, *, replacing=False):
     fd_, tmp = tempfile.mkstemp(prefix=".seed-", dir=str(pin_dir()))
     try:
         with os.fdopen(fd_, "wb") as fh:
@@ -594,7 +594,10 @@ def _prepared_pin(lines):
         yield tmp
     finally:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
+            # The moving journal needs both the stage and the original to
+            # distinguish a failed move from a subsequent user deletion.
+            if not replacing or _pin_stamp(Path(tmp + '.old')) is None:
+                os.unlink(tmp)
 
 
 def _write_pin(device_id, lines):
@@ -690,6 +693,9 @@ def _link_pin(source, target):
 
 def _rename_new_pin(tmp, target):
     """Publish a complete file without replacing a concurrent save on a volume without hard links."""
+    if frame_host.WINDOWS:
+        os.rename(tmp, target)  # Windows never replaces an existing name
+        return
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     source, dest = os.fsencode(tmp), os.fsencode(target)
@@ -737,7 +743,7 @@ def replacing_pin(device_id, keys, *, journal=None):
     lines = [_pin_line(device_id, kind, blob) for kind, blob in keys]
     if not lines:
         raise DeviceError("No SSH host key to save")
-    with _prepared_pin(lines) as tmp:
+    with _prepared_pin(lines, replacing=True) as tmp:
         original = Path(tmp + ".old")
         if journal:
             journal(path, _pin_stamp(Path(tmp))[:-1], original if before else None, before[0] if before else None)
@@ -772,13 +778,13 @@ def replacing_pin(device_id, keys, *, journal=None):
                     try:
                         os.replace(original, path)
                     except OSError:
-                        # Record our own deletion before removing the candidate. If
-                        # this also fails, the existing journal still blocks use.
-                        if journal:
-                            journal(path, installed or _pin_stamp(Path(tmp))[:-1], original,
-                                    _pin_stamp(original), "restoring")
-                        if installed is not None and _pin_stamp(path) == installed:
-                            path.unlink()
+                        # Keep the moving stage if publication itself failed. If
+                        # the replacement was installed, move it back to its
+                        # unique stage. Intent alone never proves removal.
+                        if journal and installed is not None and _pin_stamp(path) == installed:
+                            journal(path, installed, original, _pin_stamp(original), "moving")
+                            if _pin_stamp(path) == installed:
+                                _rename_new_pin(path, Path(tmp))
                         raise
             if not moved and before is not None and (installed or _pin_state(path) == before):
                 original.unlink(missing_ok=True)
@@ -1038,16 +1044,12 @@ class Registry:
                     if len(stamp) not in (5, 7, 8) or (old and len(previous) not in (7, 8)):
                         raise ValueError
                     if current is None:
-                        # The staged file disappears at installation. Once it has
-                        # gone, only a recorded rollback can explain a missing key.
-                        if not old:
+                        if not old or phase != ["moving"]:
                             continue
-                        if phase == ["moving"]:
-                            stage = _pin_stamp(path.with_name(old[:-4]))
-                            if not stage or stage[:-1] != tuple(stamp):
-                                continue
-                        elif phase != ["restoring"]:
-                            continue
+                        stage = path.with_name(old[:-4])
+                        evidence = _pin_stamp(stage)
+                        if not evidence or evidence[:-1] != tuple(stamp[:7]):
+                            continue  # no proof that we left the active name vacant
                     elif current[:len(stamp)] != tuple(stamp):
                         continue
                     elif len(stamp) == 5 and [hashlib.sha256(path.read_bytes()).hexdigest()] != phase:
@@ -1058,7 +1060,12 @@ class Registry:
                         saved = _pin_stamp(original)
                         if not saved or saved[:len(previous)] != tuple(previous):
                             raise OSError("The previous headset key changed during recovery")
-                        os.replace(original, path)
+                        if current is None:
+                            _rename_new_pin(original, path)
+                            with contextlib.suppress(OSError):
+                                stage.unlink()
+                        else:
+                            os.replace(original, path)
                     else:
                         path.unlink()
         except (ValueError, TypeError, RecursionError) as exc:
@@ -1075,6 +1082,26 @@ class Registry:
                 return True
             except OSError:
                 return False
+
+    def pin_snapshot(self):
+        """Hold the writer lock from reconciliation through the last dependent read."""
+        return self._changing(asked=False)
+
+    def settle_pin(self, device_id, *, private=False):
+        """Record only the key we read under the lock, including any permission change."""
+        with self.pin_snapshot():
+            try:
+                current = self._find(device_id)
+            except DeviceError:
+                return
+            if private and not pinned(device_id):
+                return
+            fps = [f for _, f in pinned_keys(device_id)][:8]
+            if fps and (current.get('identity') != fps or not current.get('identity_established')):
+                if private:
+                    frame_host.make_private(known_hosts(device_id))
+                self.record_identity(device_id, fps)
+                self.save()  # the nested record_identity defers to this transaction
 
     def keys_for_comparison(self, device_id):
         """Check again under the writer lock after a slow lookup."""

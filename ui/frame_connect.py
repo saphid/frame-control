@@ -457,17 +457,23 @@ def setup_registry():
 
 
 def paired_headset(configured):
-    """(keys, last IPs) already saved for this alias's headset. The keys, [(type, blob)],
+    """(keys, last IPs, source) already saved for this alias's headset. The keys, [(type, blob)],
     are Frame Control's pin, else what ssh's known_hosts has for the address that setup saved.
     Raises OSError or ValueError if the headset had a key that can't be found or read."""
     registry = setup_registry()
+    with registry.pin_snapshot():
+        return _paired_headset(registry, configured)
+
+
+def _paired_headset(registry, configured):
     device = registry.by_alias(FRAME_ALIAS)
     if not device and (why := registry.cant_change()):
         raise OSError(f"{why}. Repair that, then run this again")
     pins = [(kind, blob) for kind, blob, _ in frame_devices.pinned_entries(device["id"])] if device else []
     if pins:
         import frame_discovery
-        return pins, frame_discovery.usable_ips(a["last_ip"] for a in device.get("addresses") or [] if a.get("last_ip"))
+        ips = frame_discovery.usable_ips(a["last_ip"] for a in device.get("addresses") or [] if a.get("last_ip"))
+        return pins, ips, "app"
     # For an entry the user wrote, ssh's own rules apply: it may name another file, or another name for the key.
     keys = known_keys(*split_port(configured)) if configured and managed_block() else []
     if (own := registry.recorded_keys(FRAME_ALIAS)) is not None:  # another computer may have had its address before
@@ -478,7 +484,7 @@ def paired_headset(configured):
                          "if it asks for that, or add your headset if it isn't there. Then run this again")
     if not keys and device and frame_devices.identity_established(device):
         raise ValueError("it's missing or damaged. In Frame Control, open Devices and use Check its key")
-    return keys, []
+    return keys, [], "recorded" if own is not None else "ssh"
 
 
 def new_to_the_app():
@@ -501,12 +507,6 @@ def listed_again():
         except (OSError, frame_devices.DeviceError):
             return False
     return True
-
-
-def app_has_key():
-    """Whether Frame Control has a key of its own for the alias's headset."""
-    device = setup_registry().by_alias(FRAME_ALIAS)
-    return bool(device and frame_devices.pinned_entries(device["id"]))
 
 
 def with_key(host, keys, port=22):
@@ -571,7 +571,7 @@ def find_address(configured=None, ports=None):
     """Look for the Frame without being told where it is. -> (host, port), None, or () if the user has to choose. An already
     paired headset is only accepted elsewhere if it shows the SSH key saved for it."""
     ports = ports or ssh_ports(configured)
-    keys, last_ips = saved_keys(configured)
+    keys, last_ips, _ = saved_keys(configured)
 
     def last_addresses(paired, ports):
         return [at for found in together(lambda ip: usable(ip, paired, ports), last_ips) for at in found]
@@ -1010,9 +1010,10 @@ def main(argv):
         arg = typed
         found = pick_host(typed)
     host, port = found
-    keys = saved_keys(configured)[0] if not arg or is_configured(host, port, configured) else []
-    in_the_app = bool(keys) and app_has_key()
-    if not in_the_app and is_configured(host, port, configured) and frame_devices.Registry().recorded_keys(FRAME_ALIAS) is None:
+    same_address = is_configured(host, port, configured)
+    keys, _, source = saved_keys(configured) if not arg or same_address else ([], [], None)
+    in_the_app = source == "app"
+    if same_address and source == "ssh":
         keys = []  # what known_hosts has for this address is ssh's own business
     say(f"    found: {host}" + (f" port {port}" if port != 22 else ""))
 

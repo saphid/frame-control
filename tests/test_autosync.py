@@ -740,8 +740,10 @@ class AutoSyncTest(unittest.TestCase):
         self.frame.shots = [shot(1, NOW + 5)]
         self.frame.clips = [clip(1, NOW + 5)]
         self.assertEqual(sync.tick(), fa.INTERVAL)
-        self.assertEqual(self.frame.saved, [("frame-a", [shot(1, 0)["id"]])])
-        self.assertEqual(self.frame.exported, [("frame-a", clip(1, 0)["id"])])
+        self.assertEqual(self.frame.saved, [])
+        self.assertEqual(self.frame.exported, [])
+        self.assertFalse(sync.enabled())
+        self.assertEqual(sync.state()["problem"], fa.frame_host.DAMAGED)
 
     def test_mark_deduplicates_within_batch_and_update_guards_non_dict(self):
         self.sync._mark("frame-a", "shots", ["a", "a", "b", "a"])

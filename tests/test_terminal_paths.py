@@ -97,7 +97,7 @@ class EveryPath(unittest.TestCase):
                 if answers == "pairing only" and (then in ("pairing approved", "yes")):
                     return bool(logins)
                 return meets(at, port, "yes" if keys is None or known_keys(at, port) else "accept-new", keys) and (then == "key login works" or then == "yes" and bool(logins))
-            with mock.patch.multiple(fc, SSH_DIR=home, CONFIG=home / "config", KEY=home / "key", make_key=mock.Mock(), say=said.append, wont_start=lambda *_: None, app_has_key=lambda: saved.startswith("the app's key"),
+            with mock.patch.multiple(fc, SSH_DIR=home, CONFIG=home / "config", KEY=home / "key", make_key=mock.Mock(), say=said.append, wont_start=lambda *_: None,
                                      known_keys=known_keys, together=lambda check, items: [check(i) for i in items], key_login_works=key_login,
                                      resolved_ips=lambda h: ips.get(h, [h] if not h[0].isalpha() or ":" in h else []),
                                      is_devkit=lambda h, *a, **k: any((i, 32000) in up for i in fc.resolved_ips(h)),
@@ -122,8 +122,8 @@ class EveryPath(unittest.TestCase):
                     if saved == "lost":
                         raise ValueError("it's missing or damaged")
                     if saved.startswith("the app's key"):
-                        return [("ssh-ed25519", OURS)], last
-                    return known_keys(*fc.split_port(configured)) if configured else [], last
+                        return [("ssh-ed25519", OURS)], last, "app"
+                    return known_keys(*fc.split_port(configured)) if configured else [], last, "ssh"
                 with mock.patch.object(fc, "paired_headset", side_effect=paired_headset):
                     before = fc.CONFIG.read_text(encoding="utf-8") if fc.CONFIG.exists() else ""
                     lines = known.read_text(encoding="utf-8") if known.exists() else ""

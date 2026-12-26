@@ -194,7 +194,7 @@ class EveryAddress(unittest.TestCase):
         """Terminal setup's view of the network."""
         ips = list(frame.at)
         with mock.patch.object(discovery, "discover_devkit", return_value=services or ([frame.service] if found_by == "announcement" else [])), \
-                mock.patch.object(fc, "paired_headset", return_value=(list(keys), ips if found_by == "last IP" else [])), \
+                mock.patch.object(fc, "paired_headset", return_value=(list(keys), ips if found_by == "last IP" else [], "app" if keys else "ssh")), \
                 mock.patch.object(fc, "port_open", side_effect=frame.answers), \
                 mock.patch.object(fc, "is_devkit", side_effect=lambda h, *a, **k: frame.answers(h, DEVKIT)), \
                 mock.patch.object(fc, "resolved_ips", side_effect=lambda h: [ip for ip in [frame.ip(h)] if ip]), \
@@ -289,7 +289,7 @@ class EveryAddress(unittest.TestCase):
                 fc.write_config("192.168.1.50", port)
                 for ip in order:
                     frame = Frame(*(("both", None) if ip == V4 else (None, "both")), port, key_at=(ip,))
-                    with self.terminal(frame), mock.patch.object(fc, "remember"), mock.patch.object(fc, "app_has_key", return_value=True), mock.patch.object(fc, "wont_start", return_value=None), mock.patch.object(fc, "login_options", return_value=[]), \
+                    with self.terminal(frame), mock.patch.object(fc, "remember"), mock.patch.object(fc, "wont_start", return_value=None), mock.patch.object(fc, "login_options", return_value=[]), \
                             mock.patch.object(fc, "make_key"), mock.patch.object(fc, "key_login_works", return_value=True):
                         self.assertEqual(fc.main([]), 0)
                     self.assertEqual(fc.configured_host(), fc.join_port(ip, port))
