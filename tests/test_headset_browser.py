@@ -72,9 +72,12 @@ esac''')
         unit = self.home / '.config/systemd/user/frame-control-headset.service'
         for path, text in ((base / 'receipt.json', '{"managedBy": "Frame Control", "version": "old"}'),
                            (base / 'bundle/ui/server.py', '# the installed version'),
+                           (base / 'bundle/ui/frame_headset_runtime.py', '# the installed runtime'),
                            (base / 'profile/Preferences', '{}'), (unit, '[Unit]')):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
+        self.tool('.local/share/frame-control/headset/bundle/ui/local-bin/ssh', 'exit 1')
+        return base
 
     def ssh(self, command, *, stdin=None, text=True, timeout=30):
         self.calls.append(command)
@@ -166,6 +169,45 @@ esac''')
                 frame_headset.change(self.ssh, action, self.fail)
                 self.assertNotIn(READS[1], self.calls)
 
+    def test_interrupted_update_blocks_both_starts_before_any_download(self):
+        base = self.add_installation()
+        (base / 'bundle').rename(base / 'old-interrupted')
+        self.assertTrue(frame_headset.status(self.ssh)['managed'])
+        for action in ('update', 'open'):
+            with self.subTest(action=action):
+                (self.home / 'flatpak-chromium').unlink(missing_ok=True)
+                self.calls.clear()
+                before = self.files()
+                job, stages, finished, _ = self.run_job(action)
+                self.assertEqual(self.calls, READS[:1])
+                self.assertEqual(stages, [])
+                finished.assert_not_called()
+                self.assertEqual(self.files(), before)
+                self.assertIn('Remove', job['error'])
+                self.assertIn('Install & open', job['error'])
+
+    def test_stopped_panel_needs_its_runtime_but_update_can_replace_it(self):
+        base = self.add_installation()
+        (base / 'bundle/ui/frame_headset_runtime.py').unlink()
+        job, _, _, _ = self.run_job('open')
+        self.assertEqual(self.calls, READS[:1])
+        self.assertIn('Update', job['error'])
+        job, _, _, _ = self.run_job('update')
+        self.assertIsNone(job['error'])
+        self.assertIn(INSTALL, self.calls)
+
+    def test_remove_after_interrupted_update_leaves_a_clean_install_path(self):
+        base = self.add_installation()
+        (base / 'bundle').rename(base / 'old-interrupted')
+        self.tool('tools/systemctl', 'exit 0')
+        subprocess.run([sys.executable, '-', 'remove', 'fixture', 'none'],
+                       input=frame_headset.APPLY.replace('/tmp/', str(self.home) + '/'),
+                       text=True, capture_output=True, check=True, timeout=5,
+                       env={'HOME': str(self.home), 'PATH': str(self.tools)})
+        self.assertFalse(frame_headset.status(self.ssh)['panelFilesExist'])
+        self.assertTrue((base / 'old-interrupted/ui/server.py').is_file())
+        self.assertTrue((base / 'profile/Preferences').is_file())
+
     def test_install_refuses_even_one_existing_panel_path_before_checking_chromium(self):
         base = self.home / '.local/share/frame-control/headset'
         unit = self.home / '.config/systemd/user/frame-control-headset.service'
@@ -226,7 +268,8 @@ esac''')
                 self.assertEqual(json.loads(self.ssh(READS[1], stdin=runtime)), {'browser': found})
 
     def test_an_open_panel_and_close_and_remove_need_no_browser_check(self):
-        self.add_installation()
+        base = self.add_installation()
+        (base / 'bundle').rename(base / 'old-interrupted')
         (self.home / 'open').touch()
         for action in ('open', 'close', 'remove'):
             with self.subTest(action=action):

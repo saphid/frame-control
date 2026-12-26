@@ -80,10 +80,20 @@ MAX_MEMBER = 8 * 1024 * 1024
 MAX_ARCHIVE = 32 * 1024 * 1024
 
 
-PROBE = r'''
+_BUNDLE_CHECK = r'''
+def runtime_ready(folder):
+    wrapper = folder/'ui/local-bin/ssh'
+    return ((folder/'ui/server.py').is_file() and (folder/'ui/frame_headset_runtime.py').is_file()
+            and not wrapper.parent.is_symlink() and not wrapper.is_symlink() and wrapper.is_file()
+            and os.access(wrapper, os.X_OK))
+'''
+
+
+PROBE = _BUNDLE_CHECK + r'''
 import json, os, pathlib, platform, subprocess
 home = pathlib.Path.home()
 base = home / '.local/share/frame-control/headset'
+bundle = base / 'bundle'
 unit = home / '.config/systemd/user/frame-control-headset.service'
 try:
     receipt = json.loads((base/'receipt.json').read_text(encoding='utf-8', errors='replace'))
@@ -113,14 +123,15 @@ except (OSError, subprocess.TimeoutExpired): registered = False
 print(json.dumps({'arch':platform.machine(),'variant':release.get('VARIANT_ID'),
     'os':release.get('VERSION_ID'),'build':release.get('BUILD_ID'),
     'managed':unit.is_file() and receipt.get('managedBy') == 'Frame Control',
-    'panelFilesExist':unit.exists() or (base/'receipt.json').exists() or (base/'bundle').exists(),
+    'panelFilesExist':unit.exists() or (base/'receipt.json').exists() or bundle.exists(),
+    'bundlePresent':bundle.is_dir(),'runtimeReady':runtime_ready(bundle),
     'version':receipt.get('version'),'running':active,'overlayRegistered':registered,
     'window':state.get('window') if active else None,
     'extensionsFolder':str(home/'.local/share/frame-control/extensions')}))
 '''
 
 
-APPLY = r'''
+APPLY = _BUNDLE_CHECK + r'''
 import hashlib, io, json, os, pathlib, platform, shutil, subprocess, sys, tarfile, time
 action, token, digest = sys.argv[1:]
 home = pathlib.Path.home()
@@ -164,7 +175,7 @@ try:
         systemd('stop','frame-control-headset.service')
         unit.unlink()
         systemd('daemon-reload')
-        shutil.rmtree(bundle)
+        if bundle.exists(): shutil.rmtree(bundle)
         receipt.unlink()
         (base/'server.log').unlink(missing_ok=True)
         print(json.dumps({'message':'Removed the Frame Control headset service and app bundle. Extensions and browser profile were kept.'}))
@@ -194,10 +205,7 @@ try:
                    or m.size > 8*1024*1024 for m in members):
                 raise RuntimeError('Invalid headset bundle member')
             archive.extractall(stage, members=members, filter='data')
-        wrapper = stage/'ui/local-bin/ssh'
-        if (not (stage/'ui/server.py').is_file() or not (stage/'ui/frame_headset_runtime.py').is_file()
-                or wrapper.parent.is_symlink() or wrapper.is_symlink() or not wrapper.is_file()
-                or not os.access(wrapper, os.X_OK)):
+        if not runtime_ready(stage):
             raise RuntimeError('Incomplete headset bundle')
         unit.parent.mkdir(parents=True, exist_ok=True)
         previous_unit = unit.read_bytes() if unit.exists() else None
@@ -317,11 +325,16 @@ def change(ssh, action, install_chromium=None):
         raise ValueError('This feature needs a Steam Frame running Frame OS')
     if action == 'install' and current.get('panelFilesExist'):
         raise ValueError('Headset panel files already exist; no existing installation was changed')
-    data = bundle() if action in ('install', 'update') else None
     # Show only brings a panel that's already open to the front: that one has its browser.
     already_open = action == 'open' and current.get('running') and current.get('overlayRegistered')
-    will_start = action == 'install' or (action in ('update', 'open') and current.get('managed'))
-    added = will_start and not already_open and ensure_browser(ssh, install_chromium)
+    start_existing = action in ('update', 'open') and current.get('managed') and not already_open
+    if start_existing and not current.get('bundlePresent'):
+        raise MissingPrerequisite('The headset panel files are missing. Choose Remove, then Install & open. '
+                                  'Your extensions and browser profile will stay.', 'headset')
+    if start_existing and action == 'open' and not current.get('runtimeReady'):
+        raise MissingPrerequisite('The headset panel is incomplete. Choose Update to repair it.', 'headset')
+    data = bundle() if action in ('install', 'update') else None
+    added = (action == 'install' or start_existing) and ensure_browser(ssh, install_chromium)
     digest = hashlib.sha256(data or b'').hexdigest()
     token = secrets.token_hex(12)
     remote = '/tmp/frame-control-headset-' + token
