@@ -1489,6 +1489,9 @@
       if (dirty) { dirty.android = false; dirty.imported = false; }
       const seq = ++androidSeq;
       const impSeq = ++importedSeq;
+      for (const job of sourceState.jobs.values()) {
+        if (job.checking && job.done) { job.done = false; updateInstall(); }
+      }
       const gen = shared.devGen;
       $("andApps")?.setAttribute("aria-busy", "true");
       const promise = (async () => {
@@ -1661,8 +1664,12 @@
     function dropLists() {
       // Keep progress and block duplicate installs, but never inherit a completed action.
       for (const [key, job] of sourceState.jobs) {
-        if (job.done) sourceState.jobs.delete(key);
-        else job.retired = true;
+        if (!job.done) job.retired = true;
+        else if (job.result || job.checking) {
+          // The install may have finished before the first name arrived. Keep
+          // only the inventory check, never the old launch or game-data action.
+          sourceState.jobs.set(key, { checking: true, done: true, stage: "Checking installed apps" });
+        } else sourceState.jobs.delete(key);
       }
       sourceState.detail = null; sourceState.detailRequest++;
       if ($("appDetail")?.open) $("appDetail").close();

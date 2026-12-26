@@ -346,9 +346,13 @@ for (const phase of ['connecting', 'connected']) for (const action of ['View ins
     assert.deepEqual(p.sent.filter(([method]) => method === 'POST'), []);
     assert.equal(p.els.appDetail.open, false);
     assert.equal(p.els.detailBody.innerHTML, '');
-    assert.equal(store.sourceState.jobs.size, 0);
+    for (const job of store.sourceState.jobs.values()) {
+      assert.equal(job.checking, true);
+      assert.equal(job.result, undefined);
+    }
     assert.equal(store.gm.storeDraft, 'portal');
     list(); await loading;
+    assert.equal(store.sourceState.jobs.size, 0);
     const fresh = store.openStoreApp(0); details(); await fresh;
     assert.equal(p.els.detailInstall.textContent, 'Install on the Frame');
   });
@@ -374,6 +378,34 @@ for (const id of ['A', 'B']) test(`late name ${id} keeps one install pending unt
   assert.equal(button.textContent, id === 'A' ? 'View installed app' : 'Install on the Frame');
   assert.equal(button.disabled, false); assert.equal(store.sourceState.jobs.size, 0);
 });
+
+for (const github of [false, true]) for (const gameData of [false, true]) {
+  test(`install finishes before the first headset name, GitHub ${github}, game data ${gameData}`, async () => {
+    const p = latePage(); let starts = 0;
+    const { store, details, lists } = browseApps(p, async () => {
+      starts++; return { package: 'org.player', game_data: gameData };
+    });
+    if (github) Object.assign(store.sourceState.apps[0].offers[0],
+      { source: 'github', id: 'KhronosGroup/OpenXR-SDK-Source', package: null });
+    const open = async () => { const opening = store.openStoreApp(0); details(); await opening; };
+    const installed = { apps: [{ package: 'org.player', label: 'On A' }] };
+    await open(); await store.installStoreApp(); lists[0](installed); await tick();
+    const button = p.els.detailInstall;
+    assert.equal(button.textContent, gameData ? 'Add game data' : 'Open in Steam');
+    p.on('A');
+    const named = store.loadAndroid(); await open();
+    assert.equal(button.disabled, true);
+    void store.installStoreApp(); assert.equal(starts, 1);
+    lists[1]({ error: 'HTTP 200' }); await named; await open();
+    assert.equal(button.textContent, 'Check installed apps');
+    const retry = store.installStoreApp(); assert.equal(starts, 1);
+    lists[2](installed); await retry;
+    assert.equal(button.textContent, 'View installed app');
+    await store.installStoreApp(); assert.equal(store.installedPackage, 'org.player');
+    assert.equal(starts, 1);
+    assert.deepEqual(p.sent.filter(([method]) => method === 'POST'), []);
+  });
+}
 
 test('a missed post-install read retries the inventory, never the download', async () => {
   const p = latePage(); let finish, starts = 0;
