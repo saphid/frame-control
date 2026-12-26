@@ -532,7 +532,7 @@ class SavedFiles(unittest.TestCase):
 
     def test_recovering_copy_settings_uses_the_read_that_succeeded(self):
         path = self.dir / "auto-sync.json"
-        saved = {"screenshots": True, "synced": {"d": {"shots": ["one"]}}}
+        saved = {"screenshots": True, "since": 100, "synced": {"d": {"shots": ["one"]}}}
         path.write_text(json.dumps(saved), encoding="utf-8")
         read = frame_host.load_saved
         with mock.patch.object(frame_host, "load_saved", side_effect=[(None, "busy"), (None, "busy"), read(path), read(path), read(path)]):
@@ -764,7 +764,7 @@ class SavedFiles(unittest.TestCase):
                         path.write_bytes(b'{"screenshots": true, "newer": 5}')
                     sync._save()
                     return 0, 0, True
-                path.write_bytes(b'{"screenshots": true}')
+                path.write_bytes(b'{"screenshots": true, "since": 100}')
                 sync._s = sync._load()
                 with mock.patch.object(sync, "_pass", side_effect=one_pass):
                     if "copy" in what:

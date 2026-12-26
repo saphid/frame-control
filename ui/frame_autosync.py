@@ -45,7 +45,7 @@ MIN_FREE = 512 * 1024**2  # pause below this much free space on this computer
 KEEP = 5000  # copied ids remembered per headset and kind
 BATCH = 100  # screenshots per copy
 TRIES = 3  # failed attempts per item until Resume, Copy everything now, or restart
-KINDS = ("shots", "clips")
+SWITCHES = {"shots": "screenshots", "clips": "clips"}
 _WRITERS = threading.Lock()  # POSIX record locks only exclude other processes
 
 
@@ -77,8 +77,11 @@ def _defaults():
 
 
 def _finite_timestamp(value):
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return value if math.isfinite(value) else None
+        except OverflowError:  # JSON integers can exceed the range of a float
+            return None
     return None
 
 
@@ -95,7 +98,9 @@ class AutoSync:
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._pending_off = set()  # a failed disable still applies here until it can be saved
+        self._pending_pause = None  # the full disk may also prevent saving the pause
         self._revision = 0  # automatic passes retire when their settings change
+        self._request_id = 0  # a new request can replace one on the same headset
         self._manual_device = None  # Copy everything now and its retries belong to this headset
         self._running = False
         self._backoff = 0
@@ -131,11 +136,15 @@ class AutoSync:
                 clean_synced[dev] = clean_per
         s["synced"] = clean_synced
         raw_by_kind = s["sinceByKind"] if isinstance(s["sinceByKind"], dict) else {}
-        # Keep the old shared date for existing enabled switches on upgrade.
-        s["sinceByKind"] = {
-            kind: _finite_timestamp(raw_by_kind[kind]) if kind in raw_by_kind else s["since"]
-            for kind in KINDS
-        }
+        # Only legacy settings predate per-kind dates. A missing or invalid date
+        # in a newer file must never turn an automatic pass into a full import.
+        legacy = "sinceByKind" not in (saved or {})
+        s["sinceByKind"] = {}
+        for kind, key in SWITCHES.items():
+            start = s["since"] if legacy else _finite_timestamp(raw_by_kind.get(kind))
+            s["sinceByKind"][kind] = start
+            if s[key] and (start is None or start <= 0):
+                self._problem = frame_host.DAMAGED
         if frame_host.loses(saved, s):
             self._problem = frame_host.DAMAGED
         self._replacing_damage = self._problem == frame_host.DAMAGED
@@ -162,6 +171,7 @@ class AutoSync:
             self._manual_device = None
         elif self._pending_off:
             self._apply_switches(dict.fromkeys(self._pending_off, False))
+        self._retire_pause()
         for device, per in copied.items():
             for kind, ids in per.items():
                 known = self._s["synced"].setdefault(device, {}).setdefault(kind, [])
@@ -174,27 +184,37 @@ class AutoSync:
     def _apply_switches(self, changes):
         was = self.enabled()
         before = self._s["screenshots"], self._s["clips"]
-        for key, kind in (("screenshots", "shots"), ("clips", "clips")):
+        for kind, key in SWITCHES.items():
             if key in changes:
                 if bool(changes[key]) and not self._s[key]:
                     self._s["sinceByKind"][kind] = self.clock()
                 self._s[key] = bool(changes[key])
         if before != (self._s["screenshots"], self._s["clips"]):
             self._revision += 1
+            self._retire_pause()
         if self.enabled() and (not was or self._s["since"] is None):
             self._s["since"] = self.clock()
         if not self.enabled():
             self._s["error"], self._s["waiting"] = None, 0
 
-    def _pause_applies(self, kind, staged):
-        # A manual copy survives toggle changes. An automatic transfer belongs
-        # to the same uninterrupted period of its own switch.
-        if kind == "manual":
-            return True
-        key = "screenshots" if kind == "shots" else "clips"
-        return self._s[key] and self._s["sinceByKind"][kind] == staged["sinceByKind"][kind]
+    def _retire_pause(self):
+        """An unsaved pause belongs to its request or uninterrupted automatic start date."""
+        if not self._pending_pause:
+            return
+        kind, since, _ = self._pending_pause
+        if since is None:  # manual requests survive toggle changes but not cancellation
+            if self._manual_device is None:
+                self._pending_pause = None
+        elif not self._problem and (not self._s[SWITCHES[kind]] or self._s["sinceByKind"][kind] != since):
+            self._pending_pause = None
 
-    def _save(self, changes=None, *, pause_for=None):
+    def _with_pause(self):
+        if self._pending_pause:
+            _, _, message = self._pending_pause
+            return dict(self._s, paused=message, error=message)
+        return self._s
+
+    def _save(self, changes=None):
         if self._problem:
             return
         if changes is not None:
@@ -204,24 +224,23 @@ class AutoSync:
             # Stage independently. Only the final read and publication need to exclude other writers.
             with tempfile.TemporaryDirectory(dir=self.path.parent) as folder:
                 tmp = Path(folder) / self.path.with_suffix(".tmp").name
-                tmp_text = json.dumps(self._s, indent=1)
+                tmp_text = json.dumps(self._with_pause(), indent=1)
                 tmp.write_text(tmp_text, encoding="utf-8")
                 with _WRITERS, frame_devices.file_lock(self.path.with_suffix(".lock")):
-                    staged = self._s
                     if self._refresh():
                         if self._problem:
                             return
                         # Replay only the local decision on top of the peer's history and choices.
                         if changes is not None:
                             self._apply_switches(changes)
-                        elif pause_for is not None and self._pause_applies(pause_for, staged):
-                            self._s.update(paused=staged["paused"], error=staged["error"])
-                        else:
+                        elif not self._pending_pause:
                             return
-                        tmp_text = json.dumps(self._s, indent=1)
+                        tmp_text = json.dumps(self._with_pause(), indent=1)
                         tmp.write_text(tmp_text, encoding="utf-8")
                     os.replace(tmp, self.path)
                     self._disk = (json.loads(tmp_text), None)
+                    self._s = self._with_pause()
+                    self._pending_pause = None
                     self._pending_off.clear()
                     self._replacing_damage = False
         except OSError:
@@ -240,7 +259,7 @@ class AutoSync:
 
     def state(self):
         with self._lock:
-            s = self._s
+            s = self._with_pause()
             if self._pending_off:
                 kinds = " and ".join(sorted(self._pending_off))
                 s = {**s, "error": f"Couldn't save the change. Automatic copying of {kinds} is off here, but may continue "
@@ -269,7 +288,9 @@ class AutoSync:
             device = self.device()
         with self._lock:
             self._ready()
+            self._request_id += 1
             self._manual_device, self._s["paused"] = device, None
+            self._pending_pause = None
             self._tries.clear()
             self._failures.clear()
             self._s["error"] = None
@@ -282,6 +303,7 @@ class AutoSync:
         with self._lock:
             self._ready()
             self._s["paused"], self._s["error"] = None, None
+            self._pending_pause = None
             self._tries.clear()
             self._failures.clear()
             self._backoff = 0
@@ -303,9 +325,9 @@ class AutoSync:
             self._refresh()
             if self._problem:
                 return INTERVAL
-            if self._pending_off:
-                self._save(dict.fromkeys(self._pending_off, False))
-                if self._problem:
+            if self._pending_off or self._pending_pause:
+                self._save(dict.fromkeys(self._pending_off, False) if self._pending_off else None)
+                if self._problem or self._pending_pause:
                     return INTERVAL
             if self._manual_device is None and not self.enabled():
                 return INTERVAL
@@ -318,8 +340,9 @@ class AutoSync:
             clips = self._s["clips"] or want_all
             if not (shots or clips) or self._s["paused"]:
                 return INTERVAL
-            since = None if want_all else {kind: self._s["sinceByKind"][kind] or 0 for kind in KINDS}
+            since = None if want_all else dict(self._s["sinceByKind"])
             revision = None if want_all else self._revision
+            request_id = self._request_id
         if self.busy():
             return BUSY_WAIT
         with self._lock:
@@ -330,14 +353,14 @@ class AutoSync:
         except DiskFull as e:
             with self._lock:
                 current = device == self._manual_device if want_all else revision == self._revision
-                if current:
-                    self._s.update(paused=str(e), error=str(e))
-                    self._save(pause_for="manual" if want_all else e.kind)
+                if current and request_id == self._request_id:
+                    self._pending_pause = (e.kind, None if want_all else since[e.kind], str(e))
+                    self._save()
             return INTERVAL
         except Exception as e:
             friendly = self.offline(e)
             with self._lock:
-                if revision is not None and revision != self._revision:
+                if request_id != self._request_id or (revision is not None and revision != self._revision):
                     return INTERVAL
                 self._backoff = min(max(self._backoff * 2, INTERVAL * 2), MAX_BACKOFF)
                 self._s["error"] = friendly or str(e)
@@ -347,7 +370,7 @@ class AutoSync:
             with self._lock:
                 self._running = False
         with self._lock:
-            retired = revision is not None and revision != self._revision
+            retired = request_id != self._request_id or (revision is not None and revision != self._revision)
             if copied:
                 self._s.update(copied=copied, copied_time=self.clock())
             if retired:

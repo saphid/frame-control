@@ -172,6 +172,33 @@ class AutoSyncTest(unittest.TestCase):
                 self.assertEqual(self.frame.saved, [("frame-a", shots)])
                 self.assertEqual(self.frame.exported, [("frame-a", c) for c in clips])
 
+    def test_enabled_copy_needs_a_valid_start_date_at_load_and_refresh(self):
+        for kind in ("shots", "clips"):
+            for cutoff in (None, False, "", 0, -1, 10**400, "missing", "no dates"):
+                with self.subTest(kind=kind, cutoff=cutoff):
+                    path = self.dir / f"dates-{kind}.json"
+                    path.unlink(missing_ok=True)
+                    self.frame = FakeFrame()
+                    self.frame.shots = [shot(1, NOW - 10)]
+                    self.frame.clips = [clip(1, NOW - 10)]
+                    sync = self.make(path)
+                    sync.update({"screenshots": True, "clips": True})
+                    settings = json.loads(path.read_bytes())
+                    if cutoff == "no dates":
+                        del settings["sinceByKind"], settings["since"]
+                    elif cutoff == "missing":
+                        del settings["sinceByKind"][kind]
+                    else:
+                        settings["sinceByKind"][kind] = cutoff
+                    damaged = json.dumps(settings).encode()
+                    path.write_bytes(damaged)
+                    for worker in (sync, self.make(path)):
+                        worker.tick()
+                        self.assertEqual(self.frame.calls, [])
+                        self.assertEqual(worker.state()["problem"], fa.frame_host.DAMAGED)
+                        self.assertFalse(worker.enabled())
+                        self.assertEqual(path.read_bytes(), damaged)
+
     def test_legacy_settings_keep_the_start_date_of_enabled_kinds(self):
         path = self.dir / "legacy.json"
         path.write_text(json.dumps({"screenshots": True, "clips": True, "since": NOW - 1000}))
@@ -596,6 +623,69 @@ class AutoSyncTest(unittest.TestCase):
                     sync.resume()
                     sync.tick()
                     self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+
+    def test_unsaved_disk_pause_survives_peer_checks_and_retries_before_copying(self):
+        for kind, transfer, item in (("shots", "save_shots", shot), ("clips", "export_clip", clip)):
+            for manual in (False, True):
+                with self.subTest(kind=kind, manual=manual):
+                    path = self.dir / f"retry-{kind}-{manual}.json"
+                    self.frame = FakeFrame()
+                    setattr(self.frame, kind, [item(1, NOW - 10 if manual else NOW + 10)])
+                    sync = self.make(path)
+                    sync.update({"screenshots": True, "clips": True})
+                    if manual:
+                        sync.copy_all()
+                    peer = fa.AutoSync(lambda _: {"shots": []}, mock.Mock(), lambda _: {"clips": []}, mock.Mock(),
+                                       lambda: "frame-b", lambda: False, path=path, clock=lambda: NOW + 5)
+                    write = Path.write_text
+
+                    def no_room(tmp, text, **kwargs):
+                        if tmp.name == path.with_suffix(".tmp").name and json.loads(text)["paused"]:
+                            raise OSError(errno.ENOSPC, "No space left on device")
+                        return write(tmp, text, **kwargs)
+
+                    with mock.patch.object(Path, "write_text", no_room):
+                        with mock.patch.object(sync, transfer, side_effect=OSError(errno.ENOSPC, "disk full")):
+                            sync.tick()
+                        self.assertTrue(sync.state()["paused"])
+                        self.assertIsNone(self.make(path).state()["paused"])
+                        peer.tick()
+                        sync.tick()  # still cannot save the pause
+                        self.assertFalse(getattr(self.frame, kind)[0]["saved"])
+                        self.assertTrue(sync.state()["paused"])
+
+                    def late_check(tmp, text, **kwargs):
+                        # Another check lands after staging, before the final locked read.
+                        if tmp.name == path.with_suffix(".tmp").name and json.loads(text)["checked"] == NOW + 5:
+                            peer.tick()
+                        return write(tmp, text, **kwargs)
+
+                    peer.clock = lambda: NOW + 10
+                    with mock.patch.object(Path, "write_text", late_check):
+                        sync.tick()  # writable again, but nobody pressed Resume
+                    self.assertFalse(getattr(self.frame, kind)[0]["saved"])
+                    saved = self.make(path).state()
+                    self.assertEqual(saved["checked"], NOW + 10)
+                    self.assertIn("ran out of space", saved["paused"])
+                    self.assertEqual(saved["error"], saved["paused"])
+                    sync.resume()
+                    sync.tick()
+                    self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+
+    def test_late_disk_failure_does_not_pause_a_replacement_request(self):
+        self.frame.shots = [shot(1, NOW - 10)]
+        self.sync.copy_all()
+
+        def replace_request(device, ids):
+            self.sync.copy_all()  # same headset, new request
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(self.sync, "save_shots", replace_request):
+            self.sync.tick()
+        self.assertTrue(self.sync.state()["pending"])
+        self.assertIsNone(self.sync.state()["paused"])
+        self.sync.tick()
+        self.assertTrue(self.frame.shots[0]["saved"])
 
     def test_disk_pause_does_not_restore_a_switch_disabled_by_a_peer(self):
         self.sync.update({"screenshots": True, "clips": True})
