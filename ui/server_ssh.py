@@ -948,11 +948,11 @@ def _pipe_reader(pipe):
 
 
 def _next_chunk(chunks, timeout):
-    """The next chunk, or b"" at end of stream or after `timeout` seconds of silence."""
+    """The next chunk, b"" at end of stream, or None after `timeout` seconds of silence."""
     try:
         return chunks.get(timeout=timeout)
     except queue.Empty:
-        return b""
+        return None
 
 
 # rsync 3.5 prints a byte unit even with --no-human-readable ("16384B 100%").

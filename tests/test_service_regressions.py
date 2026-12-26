@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -42,6 +43,71 @@ class StartupTests(unittest.TestCase):
             worker.assert_not_called()
             telemetry.assert_not_called()
             contact.assert_not_called()
+
+
+class VideoStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.link = mock.Mock(gen=1)
+        self.link.active_device.return_value = {'id': 'a', 'name': 'Headset A'}
+        self.proc = mock.Mock(stdout=io.BytesIO())
+        self.proc.poll.return_value = 1
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.multiple(server, LINK=self.link, FRAME='test-a', _stream_proc=None))
+        self.spawn = stack.enter_context(mock.patch.object(server.subprocess, 'Popen', return_value=self.proc))
+
+    def failure(self, status, message):
+        handler = mock.Mock()
+        with self.assertRaisesRegex(server.Failure, message) as caught:
+            server.Handler.stream_video(handler, '')
+        self.assertEqual(caught.exception.status, status)
+        handler.send_response.assert_not_called()
+        self.assertNotIn(self.proc, server._live_tunnels)
+
+    def test_switch_before_first_bytes(self):
+        def switch(*args, **kwargs):
+            self.link.gen += 1
+            self.link.active_device.return_value = {'id': 'b', 'name': 'Headset B'}
+            return self.proc
+
+        self.spawn.side_effect = switch
+        self.failure(409, 'headset')
+
+    def test_another_viewer_replaces_the_starting_stream(self):
+        replacement = mock.Mock(stdout=io.BytesIO(b'video'))
+        replacement.poll.return_value = 0
+        self.proc.poll.return_value = None
+        self.spawn.side_effect = [self.proc, replacement]
+        viewer = mock.Mock()
+        read = server._pipe_reader
+
+        def start_viewer(pipe):
+            if pipe is self.proc.stdout:
+                server.Handler.stream_video(viewer, '')
+            return read(pipe)
+
+        with mock.patch.object(server, '_pipe_reader', start_viewer):
+            self.failure(409, 'another')
+        self.proc.terminate.assert_called()
+        viewer.wfile.write.assert_called_once_with(b'video')
+
+    def test_silent_early_exit_is_not_a_timeout(self):
+        self.failure(502, 'ended before')
+
+    def test_encoder_error_is_preserved(self):
+        def fail(*args, stderr, **kwargs):
+            stderr.write(b'encoder failed\n')
+            return self.proc
+
+        self.spawn.side_effect = fail
+        self.failure(502, '^encoder failed$')
+
+    def test_only_a_full_wait_reports_twenty_seconds(self):
+        chunks = mock.Mock()
+        chunks.get.side_effect = queue.Empty
+        with mock.patch.object(server, '_pipe_reader', return_value=chunks):
+            self.failure(502, 'no video for 20 s')
+        chunks.get.assert_called_once_with(timeout=20)
 
 
 class TargetTests(unittest.TestCase):
