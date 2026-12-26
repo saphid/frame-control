@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Show Server Log** keeps recent diagnostics without carrying the entire log
+  from one desktop session to the next. When the server starts and its log is
+  over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.
+
 - **Your privacy choices** no longer change if their file is damaged or can't be read.
   Before, usage statistics counted as on again, even if you had turned them off. Now
   no statistics, compatibility results or error details are sent then, and the page says
