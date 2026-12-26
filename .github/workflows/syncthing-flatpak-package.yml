@@ -100,12 +100,32 @@ jobs:
             *) exit 1 ;;
           esac
           sudo python3 scripts/ci-ubuntu-packages.py python3-gi "$emulator"
+      - name: Flatpak fixture tests
+        run: /usr/bin/python3 -m unittest discover -s tests -p 'test_syncthing_flatpak*.py' -q
+      # The bundles depend only on pinned commits and the files in this key. Pull requests
+      # reuse the pair main prepared. Main and manual runs, which release gates read, always
+      # fetch, verify signatures and content, and bundle again.
+      - name: Key for the prepared bundles
+        id: bundles-key
+        run: echo "key=framey-flatpak-bundles-v1-${{ runner.arch }}-${{ hashFiles('scripts/framey-prepare-syncthing-flatpak.py', 'scripts/framey-fetch-syncthing-flatpak.py', 'scripts/framey-verify-syncthing-flatpak.py', 'tests/decky-runtime/Containerfile.flatpak-bundles') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore the bundles main prepared
+        id: bundles
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ${{ runner.temp }}/flatpak-generated/bundles/*.flatpak
+            ${{ runner.temp }}/flatpak-generated/bundles/flathub-key.gpg
+            ${{ runner.temp }}/flatpak-generated/bundles/preparation.json
+            ${{ runner.temp }}/flatpak-payload/fetch-report.json
+          key: ${{ steps.bundles-key.outputs.key }}
       - name: Bounded exact app and runtime objects (download is not proof)
+        if: steps.bundles.outputs.cache-hit != 'true'
         run: |
-          /usr/bin/python3 -m unittest discover -s tests -p 'test_syncthing_flatpak*.py' -q
           /usr/bin/python3 scripts/framey-prepare-syncthing-flatpak.py fetch \
             --architecture "$(uname -m)" --directory "$RUNNER_TEMP/flatpak-payload"
       - name: Offline signatures, full content and retained-signature local bundles
+        if: steps.bundles.outputs.cache-hit != 'true'
         run: |
           audit_image="framey-flatpak-bundles:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           audit_container="framey-flatpak-bundles-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -120,6 +140,17 @@ jobs:
             --mount "type=bind,source=$RUNNER_TEMP/flatpak-generated,target=/output" \
             "$audit_image" /scripts/framey-prepare-syncthing-flatpak.py bundle \
             --architecture "$(uname -m)" --directory /payload --output /output/bundles
+      # Saves nothing when this key is already stored.
+      - name: Save the prepared bundles
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ${{ runner.temp }}/flatpak-generated/bundles/*.flatpak
+            ${{ runner.temp }}/flatpak-generated/bundles/flathub-key.gpg
+            ${{ runner.temp }}/flatpak-generated/bundles/preparation.json
+            ${{ runner.temp }}/flatpak-payload/fetch-report.json
+          key: ${{ steps.bundles-key.outputs.key }}
       - name: Actual native package with Decky RPC, owned service, sync and preserving uninstall
         env:
           FRAMEY_BROWSER: ${{ matrix.browser }}
@@ -169,6 +200,7 @@ jobs:
           FRAMEY_BROWSER: ${{ matrix.browser }}
           FRAMEY_PARENT: ${{ matrix.parent || false }}
           FRAMEY_MIGRATION_STACKS: ${{ inputs.migration_stacks || false }}
+          FRAMEY_BUNDLES_FROM_CACHE: ${{ steps.bundles.outputs.cache-hit == 'true' }}
         run: |
           python3 - <<'PY'
           import hashlib,json,os,runpy,subprocess
@@ -186,6 +218,8 @@ jobs:
           paths=list(dict.fromkeys(paths))
           report={'httpBrowserParentRequested':os.environ['FRAMEY_PARENT']=='true','httpGatewayRequested':os.environ['FRAMEY_BROWSER']=='true','browserSetupRequested':os.environ['FRAMEY_BROWSER']=='true','headSha':head,'architecture':os.uname().machine,'sourceSha256':{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths},'packagePass':False}
           report['migrationStacksRequested']=os.environ['FRAMEY_MIGRATION_STACKS']=='true' and os.environ['FRAMEY_BROWSER']!='true'
+          # When true, fetch-report.json and preparation.json are from the main run that saved them.
+          report['preparedBundlesFromCache']=os.environ['FRAMEY_BUNDLES_FROM_CACHE']=='true'
           result=Path(os.environ['RUNNER_TEMP'])/'flatpak-package/result.json'
           if result.exists():report['packagePass']=json.loads(result.read_text()).get('success') is True
           (Path(os.environ['RUNNER_TEMP'])/'flatpak-exact-head.json').write_text(json.dumps(report,indent=2)+'\n')

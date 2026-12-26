@@ -421,7 +421,7 @@ class PublishRelease(unittest.TestCase):
 
     def test_refuses_failed_e2e_or_cancelled_installer_before_mutation(self):
         for gates in ({"bad_job": "e2e", "bad_job_conclusion": "failure"},
-                      {"bad_job": "decky-runtime (ubuntu-24.04-arm)",
+                      {"bad_job": "decky-runtime (ubuntu-24.04-arm, 3/4)",
                        "bad_job_conclusion": "failure"},
                       {"bad_job": "build (macos-latest, dist, app/dist/*.dmg app/dist/*.zip)",
                        "bad_job_conclusion": "cancelled"}):
@@ -444,7 +444,7 @@ class PublishRelease(unittest.TestCase):
                 self.assertFalse(any("-X" in call for call in log))
 
     def test_prior_main_or_native_run_cannot_be_hidden_by_later_success(self):
-        for kind, job in (('main', 'e2e'), ('decky', 'decky-runtime (ubuntu-24.04-arm)')):
+        for kind, job in (('main', 'e2e'), ('decky', 'decky-runtime (ubuntu-24.04-arm, 3/4)')):
             cases = [{f'prior_{kind}_conclusion': state}
                      for state in ('failure', 'cancelled', 'skipped')]
             cases += [{f'prior_{kind}_status': 'in_progress', f'prior_{kind}_conclusion': None},

@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -101,3 +102,27 @@ class PrimaryShutdownGate(unittest.TestCase):
             self.assertNotIn('Sending SIGKILL!', cases[0]['runtimeConsole']['text'])
             for control in cases[1:]:
                 self.assertIn('Sending SIGKILL!', control['runtimeConsole']['text'])
+
+
+class Shards(unittest.TestCase):
+    """CI splits the probes over runners. Together the shards must run every probe once."""
+
+    def test_shards_cover_every_probe_once(self):
+        for count in (1, 3, 109):
+            probes = list(range(count))
+            parts = [gate.shard(probes, f'{i}/4') for i in range(1, 5)]
+            self.assertEqual(sorted(sum(parts, [])), probes)
+            self.assertEqual(gate.shard(probes, '1/1'), probes)
+        for bad in ('0/4', '5/4'):
+            with self.assertRaises(ValueError):
+                gate.shard([1], bad)
+
+    def test_ci_runs_all_shards_and_the_release_gate_requires_them(self):
+        workflow = (ROOT/'.github/workflows/decky-runtime.yml').read_text(encoding='utf-8')
+        shards = re.search(r'^ +shard: \[(.+)\]$', workflow, re.M)[1].split(', ')
+        self.assertEqual(shards, [f'{i}/{len(shards)}' for i in range(1, len(shards)+1)])
+        release = importlib.util.spec_from_file_location('release_gates', ROOT/'scripts/verify-release-gates.py')
+        gates = importlib.util.module_from_spec(release)
+        release.loader.exec_module(gates)
+        self.assertEqual(gates.DECKY_JOBS, {f'decky-runtime ({runner}, {shard})' for shard in shards
+                                            for runner in ('ubuntu-latest', 'ubuntu-24.04-arm')})
