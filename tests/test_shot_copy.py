@@ -42,6 +42,28 @@ class ShotCopyTest(unittest.TestCase):
             (target / Path(remote).name).write_bytes(self.payloads[remote])
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    @unittest.skipUnless(sys.platform == "linux", "SteamOS uses GNU find")
+    def test_listing_skips_unrelated_game_data(self):
+        root = self.folder / server.SHOT_ROOT
+        shots = [f"1/760/remote/620/screenshots/{NAME}",
+                 "2/760/remote/730/screenshots/20261025020001_2.png"]
+        for rel in shots:
+            path = root / rel
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"shot")
+        thumbs = root / "1/760/remote/620/screenshots/thumbnails"
+        thumbs.mkdir()
+        (thumbs / NAME).touch()
+        (root / "3").symlink_to(root / "1", target_is_directory=True)
+        unrelated = root / "1/gamerecordings"
+        unrelated.mkdir()
+        unrelated.chmod(0)
+        self.addCleanup(unrelated.chmod, 0o700)
+
+        listing = subprocess.check_output(["bash", "-c", server.LIST_SHOTS],
+                                          env={"HOME": str(self.folder)}, text=True)
+        self.assertCountEqual([line.split("\t")[0] for line in listing.splitlines()], shots)
+
     def test_windows_copy_retries_one_pending_socket_failure(self):
         attempts = []
 
