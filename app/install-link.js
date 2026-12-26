@@ -30,4 +30,11 @@ function linkFromArgv(argv) {
   return (argv || []).find((a) => typeof a === "string" && a.toLowerCase().startsWith(`${SCHEME}:`)) || null;
 }
 
-module.exports = { SCHEME, parseInstallLink, linkFromArgv };
+function onInstallPageChange(contents, reset) {
+  // Tab changes also fire did-start-loading, but the same page keeps its IPC listener.
+  contents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) reset();
+  });
+}
+
+module.exports = { SCHEME, parseInstallLink, linkFromArgv, onInstallPageChange };

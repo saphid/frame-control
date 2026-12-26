@@ -3,8 +3,24 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { parseInstallLink } = require("../install-link");
+const { EventEmitter } = require("node:events");
+const { parseInstallLink, onInstallPageChange } = require("../install-link");
 const checkResources = require("../build/check-resources");
+
+test("install links stay ready across tab and subframe navigation, but wait again on reload", () => {
+  const contents = new EventEmitter();
+  let ready = true;
+  onInstallPageChange(contents, () => { ready = false; });
+
+  // Electron also emits did-start-loading when the user clicks a #games link.
+  contents.emit("did-start-loading");
+  contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+  assert.equal(ready, true);
+  contents.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+  assert.equal(ready, true);
+  contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+  assert.equal(ready, false);
+});
 
 test("parseInstallLink rejects credentials, ports, and control characters", () => {
   assert.deepEqual(
