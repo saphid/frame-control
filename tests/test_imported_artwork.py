@@ -370,6 +370,8 @@ class ImportedArtwork(unittest.TestCase):
 
     def test_changed_options_can_be_forgotten_even_if_launch_still_works(self):
         self.upload("grid", JPG)
+        self.upload("icon", PNG)
+        old_path = self.icon
         row = next(s for s in self.probe["vdf_shortcuts"]["111111"] if s["appid"] == APP)
         self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([{**row, "launch_options": "--different"}]))
         self.refresh_probe()
@@ -378,6 +380,28 @@ class ImportedArtwork(unittest.TestCase):
         self.remove(headset=self.hid, forget_only=True)
         self.assertTrue((self.art / "grid.original").is_file())
         self.assertFalse(self.cover.exists())
+
+        saved = snapshot_tree(self.art)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        result = frame_existing.import_selected(report["scan_token"], [self.id])
+        self.assertEqual(result["imported"][0]["id"], self.id)
+        self.refresh_probe()
+        self.assertEqual(server.custom_artwork_status(self.query)["custom_slots"], [])
+        self.assertFalse(result["items"][0].get("can_forget"))
+        self.upload("hero", JPG)
+        self.upload("grid", PNG)
+        self.upload("icon", PNG + b"new")
+        self.refresh_probe()
+        self.assertEqual(set(server.custom_artwork_status(self.query)["custom_slots"]), {"hero", "grid", "icon"})
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(self.cover.with_suffix(".jpg").read_bytes(), JPG)
+        self.assertFalse(self.cover.exists())
+        self.assertFalse((self.grid / f"{APP}_hero.jpg").exists())
+        self.assertEqual(self.icon, old_path)
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertEqual(list(self.art.parent.iterdir()), [self.art])
 
     def test_ambiguous_failed_write_keeps_backup_for_recovery(self):
         evaluate = self.evaluate
@@ -573,3 +597,64 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(jpeg.read_bytes(), newer)
         self.assertFalse(self.art.exists())
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def lose_setter_reply(self, operation, error):
+        evaluate = self.evaluate
+
+        def lose_reply(js, timeout=None):
+            result = evaluate(js, timeout)
+            if "SetCustomArtworkForApp" in js:
+                raise error
+            return result
+
+        with patch.object(self, "evaluate", side_effect=lose_reply), self.assertRaises(server.Failure):
+            operation()
+        self.refresh_probe()
+        self.assertEqual(server.custom_artwork_status(self.query)["custom_slots"], ["grid"])
+
+    def test_complete_upload_lost_reply_then_steam_edit(self):
+        self.cover.unlink()
+        jpeg = self.cover.with_suffix(".jpg")
+        self.lose_setter_reply(lambda: self.upload("grid", JPG), TimeoutError())
+        self.assertEqual(jpeg.read_bytes(), JPG)
+        newer = JPG[:2] + b"\xff\xfe\x00\x07Steam" + JPG[2:]
+        jpeg.write_bytes(newer)
+        self.refresh_probe()
+        self.assertEqual(self.reset("grid")["custom_slots"], [])
+        self.refresh_probe()
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        self.assertEqual(jpeg.read_bytes(), newer)
+        self.assertFalse(self.art.exists())
+
+    def test_complete_upload_lost_reply_then_steam_clear(self):
+        jpeg = self.cover.with_suffix(".jpg")
+        self.cover.rename(jpeg)
+        jpeg.write_bytes(JPG + b"original")
+        self.lose_setter_reply(lambda: self.upload("grid", JPG), TimeoutError())
+        self.assertEqual(jpeg.read_bytes(), JPG)
+        jpeg.unlink()
+        self.refresh_probe()
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        self.assertFalse(jpeg.exists())
+        self.assertFalse(self.art.exists())
+
+    def test_complete_restore_lost_reply_then_steam_edit(self):
+        self.upload("grid", JPG)
+        self.lose_setter_reply(lambda: self.reset("grid"), EOFError())
+        self.assertEqual(self.cover.read_bytes(), PNG)
+        self.cover.write_bytes(PNG + b"newer")
+        self.refresh_probe()
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        self.assertEqual(self.cover.read_bytes(), PNG + b"newer")
+        self.assertFalse(self.cover.with_suffix(".jpg").exists())
+        self.assertFalse(self.art.exists())
+
+    def test_complete_upload_lost_reply_then_steam_adds_another_format(self):
+        self.lose_setter_reply(lambda: self.upload("grid", PNG + b"custom"), TimeoutError())
+        jpeg = self.cover.with_suffix(".jpg")
+        jpeg.write_bytes(JPG)
+        self.refresh_probe()
+        self.reset("grid")
+        self.assertEqual(jpeg.read_bytes(), JPG)
+        self.assertFalse(self.cover.exists())
+        self.assertFalse(self.art.exists())

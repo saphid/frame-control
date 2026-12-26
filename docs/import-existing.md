@@ -50,7 +50,8 @@ Steam take precedence. If Steam can't restore the artwork, the reference
 stays so you can try again. If the original shortcut is missing or has
 changed, refresh the app's status and choose **Forget without restoring
 artwork…** to remove just the local entry. This leaves the shortcut and
-saved originals on the Frame.
+saved originals on the Frame. If you import the changed shortcut again,
+Frame Control keeps its artwork separate from the old originals.
 
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.

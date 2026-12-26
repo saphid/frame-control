@@ -292,6 +292,9 @@ def _normalize_saved_item(raw):
         location = ""
     launcher = _normalize_launcher(raw.get("launcher"))
     steam_account = _valid_steam_account(raw.get("steam_account")) or launcher.get("steam_account")
+    variant = raw.get("artwork_variant")
+    if not isinstance(variant, str) or not re.fullmatch(r"[0-9a-f]{64}", variant):
+        variant = None
     notes = [
         _clean_text(n, 240)
         for n in (raw.get("notes") if isinstance(raw.get("notes"), list) else [])
@@ -312,6 +315,7 @@ def _normalize_saved_item(raw):
         "version": _clean_text(raw.get("version"), 64),
         "vr": vr,
         "launcher": launcher,
+        **({"artwork_variant": variant} if variant else {}),
         "steam_account": steam_account,
         "location": location,
         "notes": notes,
@@ -1390,7 +1394,8 @@ def main():
     artwork_unavailable = os.path.realpath(ART_ROOT) != ART_ROOT
     if not artwork_unavailable:
         try:
-            artwork_ids = [k for k in os.listdir(ART_ROOT) if re.fullmatch(r"imp_[0-9a-f]{16}", k)]
+            artwork_ids = [k for k in os.listdir(ART_ROOT)
+                           if re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", k)]
         except FileNotFoundError:
             pass
         except OSError:
@@ -1841,7 +1846,7 @@ def _candidate_identity_matches(scanned_cand, live_cand):
         return False
     for key in (
         "kind", "category", "package", "flatpak_id", "devkit_id",
-        "compat_id", "desktop_file", "android_folder", "steam_account", "location",
+        "compat_id", "desktop_file", "android_folder", "steam_account", "location", "artwork_variant",
     ):
         if scanned_cand.get(key) != live_cand.get(key):
             return False
@@ -2156,6 +2161,8 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                     "reason": "Already managed in Games → Sideloaded.",
                 })
 
+    by_appid = {sc["appid"]: sc for sc in active_shortcuts}
+
     def add_candidate(cand):
         if _already_imported_match(cand, saved_items):
             skipped.append({
@@ -2168,6 +2175,16 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                 "location": cand.get("location") or "",
             })
             return
+        # Forget leaves the old files (including any live icon path) in
+        # place. Select a separate folder only at verified import time,
+        # never by following a changed launcher on an existing reference.
+        shortcut = by_appid.get(cand["launcher"].get("appid"))
+        if shortcut:
+            signature = _artwork_signature(shortcut)
+            item_id = cand["id"]
+            prior = probe.get("artwork_launchers", {}).get(item_id)
+            if (prior and prior != signature) or f"{item_id}.{signature}" in probe.get("artwork_ids", ()):
+                cand["artwork_variant"] = signature
         candidates.append(cand)
 
     # 1. Process unmatched active Steam shortcuts (external Android/Lepton shortcuts + general non-Steam shortcuts)
@@ -3129,6 +3146,11 @@ def _artwork_signature(shortcut):
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
+def _artwork_key(item):
+    variant = item.get("artwork_variant")
+    return f"{item['id']}.{variant}" if variant else item["id"]
+
+
 def reconcile_items(saved_items, probe):
     """Attach live status and safe-open eligibility to persisted reference imports."""
     active_account, account_state, steam_accounts, steam_running = _determine_steam_account(probe)
@@ -3436,10 +3458,11 @@ def reconcile_items(saved_items, probe):
             launch_supported=launch_supported,
             steam_running=steam_running,
         )
-        if (item["id"] in probe.get("artwork_ids", ()) and account_state == "active"
+        artwork_key = _artwork_key(item)
+        if (artwork_key in probe.get("artwork_ids", ()) and account_state == "active"
                 and active_account == _saved_account_of(item)):
             shortcut = active_by_appid.get(launcher.get("appid"))
-            signature = probe.get("artwork_launchers", {}).get(item["id"])
+            signature = probe.get("artwork_launchers", {}).get(artwork_key)
             if (status in ("missing", "stale", "unsupported", "already_managed", "ambiguous")
                     or not shortcut or (signature and signature != _artwork_signature(shortcut))):
                 item["can_forget"] = True
@@ -3635,7 +3658,9 @@ def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False
         if probe.get("artwork_unavailable"):
             raise ConflictError("Can't check the saved artwork. Restore the imported-artwork folder on the Frame "
                                 "without links, check its permissions and try again.")
-        if forget_only or item_id in probe.get("artwork_ids", ()):
+        saved = saved_items_for(headset_id=live, device_id=device_id)
+        if forget_only or any(item["id"] == item_id and _artwork_key(item) in probe.get("artwork_ids", ())
+                              for item in saved):
             _artwork((item_id, headset), "forget" if forget_only else "remove", probe=probe)
         resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
@@ -3701,8 +3726,11 @@ def _run_artwork(item, headset, shortcut, action, slot=None, image=None):
     account = _saved_account_of(item)
     if not appid or not account or not headset:
         raise ConflictError("Sign in to Steam and refresh this app's status first.")
-    job = {"headset": headset, "id": item["id"], "account": account, "appid": appid,
-           "launcher": _artwork_launcher(shortcut), "signature": _artwork_signature(shortcut),
+    signature = _artwork_signature(shortcut)
+    if item.get("artwork_variant", signature) != signature:
+        raise ConflictError("The Steam shortcut changed. Refresh this app's status first.")
+    job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
+           "launcher": _artwork_launcher(shortcut), "signature": signature,
            "action": action, "slot": slot, "image": image}
     scripts = Path(frame_android.SHORTCUTS).parent
     script = REMOTE_STEAM + """

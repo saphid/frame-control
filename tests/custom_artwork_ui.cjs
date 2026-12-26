@@ -283,3 +283,48 @@ test('an imported upload with a lost reply refreshes the reset buttons on the or
   assert.doesNotMatch(dom.get('customArtGrid').innerHTML, /data-art-reset="hero" disabled/);
   ctrl.close();
 });
+
+for (const transition of ['first identification during load', 'first identification after load', 'same-device route change']) {
+  test(`imported artwork closes on ${transition} and requires a fresh open`, async t => {
+    const f = require('./workspace_fixture.cjs').workspaceFixture();
+    t.after(() => f.connUI.destroy());
+    const dom = fakeDom(), win = f.context.window;
+    const event = {phase: 'connected', device: {id: 'a', name: 'A'}, route_generation: 1, devices_rev: 1, now: 0};
+    if (transition === 'same-device route change') f.connUI.onConnection(event);
+    const target = {kind: 'imported', id: 'imp_cccccccccccccccc', headset: 'aaaaaaaaaaaaaaaa'};
+    const status = {...sampleStatus(['grid']), kind: target.kind, headset_id: target.headset};
+    const writes = [];
+    let resolve;
+    const pending = new Promise(done => { resolve = done; });
+    const ctrl = win.frameCustomArtwork = ui.mount({
+      document: dom.document,
+      getContext: () => ({generation: f.shared.devGen, device: win.connDevice}),
+      api: async (path, body, device) => {
+        if (body) writes.push(device);
+        return pending;
+      },
+      fetchRaw: async (path, opts) => {
+        if (opts.method === 'POST') writes.push(opts.device);
+        return {ok: true, blob: async () => new Blob(), json: async () => status};
+      },
+    });
+    const opening = ctrl.open(target);
+    if (transition !== 'first identification during load') {
+      resolve(status);
+      await opening;
+    }
+    assert.equal(dom.get('customArtDlg').open, true);
+    f.connUI.onConnection({...event, route_generation: 2});
+    resolve(status);
+    await opening;
+    assert.equal(dom.get('customArtDlg').open, false);
+    await ctrl.uploadSlot('grid', {size: 1024, type: 'image/png', name: 'cover.png'});
+    await ctrl.resetSlot('grid');
+    assert.deepEqual(writes, []);
+    await ctrl.open(target);
+    f.connUI.onConnection({...event, route_generation: 2});
+    assert.equal(await ctrl.resetSlot('grid'), true);
+    assert.deepEqual(writes, ['a']);
+    ctrl.close();
+  });
+}

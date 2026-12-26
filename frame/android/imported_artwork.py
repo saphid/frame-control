@@ -178,9 +178,17 @@ class Artwork:
                 if self.hashes(self.current(slot)) != next_live:
                     sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
             except (SystemExit, OSError, EOFError, ValueError):
-                # An unchanged destination (including a still-empty slot)
-                # means a later Steam edit is independent of this attempt.
-                if self.grid_data(files[ext]) == before.get(ext):
+                # A lost reply can follow a complete write. Only keep a
+                # pending write when neither endpoint can be verified.
+                saved = self.grid_data(files[ext])
+                if saved == data:
+                    live = next_live
+                    if restoring:
+                        owned.pop(ext, None)
+                    else:
+                        owned[ext] = live[ext]
+                    checkpoint(live)
+                elif saved == before.get(ext):
                     checkpoint(next_live)
                 raise
             live = next_live
@@ -351,7 +359,7 @@ def imported_artwork(job):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return Artwork(job).run(job)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, EOFError, ValueError, KeyError, TypeError):
         sys.exit("Couldn't read or save the artwork. Check the files and free space on the Frame.")
     finally:
         os.close(lock)
