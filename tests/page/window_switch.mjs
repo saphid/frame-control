@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
+import test from 'node:test';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const page = readFileSync(join(root, 'ui', 'mac-view.html'), 'utf8');
@@ -23,7 +24,12 @@ assert.match(page, /switchButton\.hidden = !src\.startsWith\("display:"\)/);
 console.log('window switch sequences passed');
 
 // Exercise the viewer's reconnect and input handlers with an inert PC.
-const sockets = [], sent = [], handlers = {}, elements = {};
+const sockets = [], sent = [], handlers = {}, elements = {}, timers = new Map();
+function runTimer(ms) {
+  const callbacks = timers.get(ms) || [];
+  timers.delete(ms);
+  return Promise.all(callbacks.map(fn => fn()));
+}
 const element = () => ({
   hidden: true, width: 16, height: 9, children: [],
   addEventListener(name, fn) { this[name] = fn; },
@@ -34,7 +40,10 @@ const element = () => ({
 });
 class Socket {
   constructor(url) { this.params = new URL(url).searchParams; this.readyState = 1; sockets.push(this); }
-  send(data) { sent.push(JSON.parse(data)); }
+  send(data) {
+    const message = JSON.parse(data);
+    if (message.t !== 'ping') sent.push(message);
+  }
   close() { this.readyState = 3; this.onclose(); }
 }
 let finishJPEG;
@@ -43,7 +52,8 @@ const viewer = vm.createContext({
   URLSearchParams, location: {host: 'fixture.invalid', search: '?host=windows&src=display:all&t=once&codec=jpeg'},
   document: {getElementById: id => elements[id] ??= element(), createElement: element},
   window: {}, WebSocket: Socket, performance: {now: () => 10},
-  requestAnimationFrame() {}, setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+  requestAnimationFrame() {}, setTimeout(fn, ms) { timers.set(ms, [...(timers.get(ms) || []), fn]); },
+  clearTimeout() {}, setInterval() {}, clearInterval() {},
   addEventListener(name, fn) { handlers[name] = fn; },
 });
 vm.runInContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], viewer);
@@ -91,3 +101,84 @@ assert.equal(sent.at(-1).t, 'release', 'letterbox is outside the new display');
 click(68.75);
 assert.equal(sent.at(-1).x, .25);
 assert.equal(sent.at(-1).y, .5);
+
+const key = (down, repeat = false) => handlers[down ? 'keydown' : 'keyup']({
+  target: c, code: 'Backspace', key: 'Backspace', repeat, preventDefault() {},
+});
+const up = () => handlers.pointerup({target: c, clientX: 90, clientY: 45, button: 0});
+async function reconnect() {
+  const previous = sockets.at(-1);
+  sockets.at(-1).close();
+  await runTimer(1000);
+  assert.notEqual(sockets.at(-1), previous);
+  sockets.at(-1).onopen();
+  control({t: 'monitors', screens: ['display:9'], active: 'display:9', fallback: true});
+}
+
+await test('held input cannot continue on the fallback screen', async () => {
+  key(true);
+  await reconnect();
+  draw(1600, 900);
+  sent.length = 0;
+  key(true, true); key(false); up();
+  assert.deepEqual(sent, []);
+  key(true); key(true, true); key(false); click(80); up();
+  assert.deepEqual(sent.map(m => m.e), ['down', 'down', 'up', 'down', 'up']);
+  key(true); click(80); handlers.blur();
+  sent.length = 0;
+  key(true, true); key(false); up();
+  assert.deepEqual(sent, []);
+});
+
+await test('no partial Alt+Tab across the first picture', async () => {
+  await reconnect();
+  sent.length = 0;
+  elements.switchWindow.click();
+  draw(1600, 900);
+  await runTimer(40); await runTimer(60);
+  assert.deepEqual(sent, []);
+});
+
+await test('a shortcut cannot finish on a replacement socket', async () => {
+  sent.length = 0;
+  elements.switchWindow.click();
+  const original = sent.splice(0);
+  await reconnect();
+  draw(1600, 900);
+  await runTimer(40); await runTimer(60);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(original.map(m => m.t), ['switch-window']);
+});
+
+await test('delayed benchmark input stays on the originating socket', async () => {
+  control({t: 'bench', action: 'click'});
+  control({t: 'bench', action: 'type', text: 'x'});
+  await reconnect();
+  draw(1600, 900);
+  sent.length = 0;
+  await runTimer(0); await runTimer(30); await runTimer(40);
+  assert.deepEqual(sent, []);
+});
+
+await test('Stop and refresh survive a gap with only one monitor left', async () => {
+  const desktop = readFileSync(join(root, 'ui', 'index.html'), 'utf8');
+  const nodes = {}, $ = id => nodes[id] ??= {closest() { return this; }, offsetParent: {}};
+  const state = {host: 'windows', enabled: true, available: true, screen: true, streams: [],
+    displays: [{src: 'display:all', authorized: true}, {src: 'display:9', name: 'Display 1'}]};
+  let refresh;
+  const ctx = vm.createContext({$, api: async () => state, location: {hash: '#macview'}, document: {},
+    setTimeout(fn) { refresh = fn; }, clearTimeout() { refresh = null; }, esc: x => x});
+  vm.runInContext(desktop.slice(desktop.indexOf('let mvSeq = '), desktop.indexOf('$("mvRefresh").onclick')), ctx);
+  await ctx.loadMacView();
+  const row = $('mvDisplays');
+  assert.match(row.innerHTML, /data-mv="stop" data-src="display:all"/);
+  assert.match(row.innerHTML, /reconnecting/i);
+  state.streams.push({src: 'display:all'});
+  refresh(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(row.innerHTML, /in the headset/);
+  assert.doesNotMatch(row.innerHTML, /reconnecting/i);
+  state.streams = []; state.displays.shift();
+  await ctx.loadMacView();
+  assert.doesNotMatch(row.innerHTML, /display:all/);
+  assert.equal(refresh, null);
+});

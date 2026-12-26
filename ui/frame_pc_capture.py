@@ -375,6 +375,16 @@ class WindowsInput:
         t, u = m['t'], self.host.user
         if t == 'release':
             return self.release()
+        if t == 'switch-window':
+            # The session holds its input lock throughout. Reuse normal key
+            # tracking so an injection failure still releases held keys.
+            for code, event in (('AltLeft', 'down'), ('Tab', 'down'), ('Tab', 'up'), ('AltLeft', 'up')):
+                self.handle(dict(t='k', code=code, e=event))
+            return
+        if t == 'm' and m.get('e') == 'up' and 'monitors' in self.source:
+            button = m.get('b', 0)
+            if type(button) is not int or button not in self.buttons:
+                return  # reject before moving the cursor
         if t in ('m', 'wheel'):
             nx, ny = (max(0, min(1, _finite_float(m.get(k, 0)))) for k in ('x', 'y'))
             source = self.source

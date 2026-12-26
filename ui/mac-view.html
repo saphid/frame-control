@@ -152,7 +152,14 @@ function show(text, ms) {
 const monitors = document.getElementById("monitors");
 const canSwitch = host === "windows" && src === "display:all";
 let monitor = "", switching = false, waitingForPicture = canSwitch;
+const pressedKeys = new Set(), pressedPointers = new Map();
+function forgetPresses() {
+  pressedKeys.clear();
+  pressedPointers.clear();
+  pendingMove = null;
+}
 function send(obj) {
+  if (canSwitch && obj.t === "release") forgetPresses();
   if (waitingForPicture && ["m", "wheel", "k", "text"].includes(obj.t)) return;
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
@@ -284,14 +291,23 @@ function windowSwitchEvents(hostName) {
 }
 switchButton.addEventListener("click", () => {
   if (!ws || ws.readyState !== 1) return show("Connect to your computer before switching windows.", 4000);
+  if (waitingForPicture) return;
+  // The switching panel can reconnect mid-chord. Send one request so
+  // the host checks focus once and completes it on the original session.
+  if (canSwitch) return send(stamp({ t: "switch-window" }));
   const events = windowSwitchEvents(host);
   if (!events.length) return;
+  const socket = ws;
   switchButton.disabled = true;
   send(stamp(events[0]));
   setTimeout(() => {
+    if (ws !== socket) { switchButton.disabled = false; return; }
     send(stamp(events[1]));
     send(events[2]);
-    setTimeout(() => { send(events[3]); switchButton.disabled = false; }, 60);
+    setTimeout(() => {
+      if (ws === socket) send(events[3]);
+      switchButton.disabled = false;
+    }, 60);
   }, 40);
 });
 let lastKeyAsk = 0;
@@ -416,7 +432,8 @@ async function connect() {
   ws.onclose = () => {
     dropWheelCarry();
     if (canSwitch) {
-      pendingMove = shownPending = null;
+      forgetPresses();
+      shownPending = null;
       reports = [];
       waitingForPicture = true;
       monitors.hidden = true;
@@ -544,6 +561,7 @@ function ignorePointer(e) {
 }
 addEventListener("pointermove", e => {
   if (waitingForPicture || ignorePointer(e)) return;
+  if (canSwitch && e.buttons && !pressedPointers.has(e.pointerId)) return;
   const p = toPicture(e);
   if (!p.inside && !e.buttons) return;
   pendingMove = { t: "m", e: "move", x: p.x, y: p.y };
@@ -560,13 +578,18 @@ addEventListener("pointerdown", e => {
   if (casting) c.focus();
   if (e.pointerId !== undefined) try { c.setPointerCapture(e.pointerId); } catch (err) {}
   pendingMove = null;
-  send(stamp({ t: "m", e: "down", b: e.button < 0 ? 0 : e.button, x: p.x, y: p.y }, e));
+  const b = e.button < 0 ? 0 : e.button;
+  if (canSwitch) pressedPointers.set(e.pointerId, b);
+  send(stamp({ t: "m", e: "down", b, x: p.x, y: p.y }, e));
   e.preventDefault();
 });
 addEventListener("pointerup", e => {
   if (ignorePointer(e)) return;
+  const b = e.button < 0 ? 0 : e.button;
+  if (canSwitch && pressedPointers.get(e.pointerId) !== b) return;
+  pressedPointers.delete(e.pointerId);
   const p = toPicture(e);
-  send({ t: "m", e: "up", b: e.button < 0 ? 0 : e.button, x: p.x, y: p.y });
+  send({ t: "m", e: "up", b, x: p.x, y: p.y });
 });
 // Let go of any held button where the pointer is on the Mac, not at a corner.
 addEventListener("pointercancel", () => send({ t: "release" }));
@@ -611,6 +634,11 @@ function onKey(e, down) {
     if (down) showHud(hud.hidden);
     return e.preventDefault();
   }
+  if (canSwitch) {
+    if (waitingForPicture || ((!down || e.repeat) && !pressedKeys.has(e.code))) return e.preventDefault();
+    if (down) pressedKeys.add(e.code);
+    else pressedKeys.delete(e.code);
+  }
   const m = { t: "k", e: down ? "down" : "up", code: e.code, key: e.key, mods: mods(e) };
   send(down ? stamp(m, e) : m);
   e.preventDefault();
@@ -623,19 +651,22 @@ function keyCode(ch) {
   return { " ": "Space", "\n": "Enter", ".": "Period", ",": "Comma" }[ch] || "";
 }
 function bench(m) {
+  const socket = ws;
   if (m.action === "overlay") return showHud(m.on !== 0 && m.on !== "0");
+  if (waitingForPicture) return;
   if (m.action === "click") {
     const at = { x: +m.x || 0.5, y: +m.y || 0.5 };
     send(stamp({ t: "m", e: "down", b: 0, ...at }));
-    setTimeout(() => send({ t: "m", e: "up", b: 0, ...at }), 40);
+    setTimeout(() => { if (ws === socket) send({ t: "m", e: "up", b: 0, ...at }); }, 40);
   } else if (m.action === "type") {
     const text = String(m.text || ""), gap = +m.interval || 150;
     [...text].forEach((ch, n) => setTimeout(() => {
+      if (ws !== socket) return;
       const code = keyCode(ch);
       if (!code) return send(stamp({ t: "text", s: ch }));
       const mods = ch !== ch.toLowerCase() ? ["shift"] : [];
       send(stamp({ t: "k", e: "down", code, key: ch, mods }));
-      setTimeout(() => send({ t: "k", e: "up", code, key: ch, mods }), 30);
+      setTimeout(() => { if (ws === socket) send({ t: "k", e: "up", code, key: ch, mods }); }, 30);
     }, n * gap));
   }
 }

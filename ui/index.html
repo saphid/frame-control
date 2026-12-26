@@ -3640,8 +3640,9 @@ function mvHealth(st) {
   return bits.length ? " · " + esc(bits.join(" · ")) : "";
 }
 function mvRow(src, title, sub, w, h, streaming, st) {
+  const status = st ? 'in the headset' : 'reconnecting…';
   return `<div class="item"><div class="grow"><div class="t">${esc(title)}</div>
-      <div class="s">${esc(sub)}${streaming ? ' · <span class="mv-live">in the headset</span>' + mvHealth(st) : ""}</div></div>
+      <div class="s">${esc(sub)}${streaming ? ` · <span class="mv-live">${status}</span>` + mvHealth(st) : ""}</div></div>
     ${streaming ? `<button class="small" data-mv="stop" data-src="${esc(streaming)}">Stop</button>`
                 : `<button class="small action" data-mv="show" data-src="${esc(src)}" data-title="${esc(title)}" data-w="${w}" data-h="${h}">Show</button>`}
   </div>`;
@@ -3685,9 +3686,10 @@ async function loadMacView(restart) {
   if (pc) $("mvPerm").hidden = true;  // Windows asks for no permission; elevated apps just refuse input
   const liveAs = src => live.has(src) ? src : src.startsWith("window:") && live.has("separate:" + src.slice(7)) ? "separate:" + src.slice(7) : "";
   const displays = s.displays || [], group = displays.find(d => d.src === "display:all");
-  const switchRow = group || live.has("display:all") ?
+  const sharing = group?.authorized || live.has("display:all");
+  const switchRow = group || sharing ?
     mvRow("display:all", "Switch screens in VR", "Share all connected PC screens, one at a time. Includes screens you connect later.",
-      group?.w, group?.h, liveAs("display:all"), byStream("display:all")) : "";
+      group?.w, group?.h, sharing ? "display:all" : "", byStream("display:all")) : "";
   $("mvDisplays").innerHTML = switchRow + displays.filter(d => d !== group).map(d =>
     mvRow(d.src, `Whole screen: ${d.name}`, `${d.w}×${d.h}${d.main ? " · main display" : ""}`, d.w, d.h, liveAs(d.src), byStream(liveAs(d.src)))).join("");
   const wins = s.windows || [];
@@ -3698,7 +3700,7 @@ async function loadMacView(restart) {
   // Keep the numbers fresh while something is in the headset and the card is on screen.
   clearTimeout(mvTimer);
   const tick = () => { mvTimer = document.hidden || !box.offsetParent ? setTimeout(tick, 3000) : (loadMacView(), 0); };
-  if (live.size) mvTimer = setTimeout(tick, 3000);
+  if (live.size || sharing) mvTimer = setTimeout(tick, 3000);
 }
 $("mvRefresh").onclick = () => loadMacView(true);
 // The choice is remembered on this computer; the server starts with it off.

@@ -19,7 +19,8 @@ later. The panel starts on Display 1. Pick a numbered display at the top
 right to switch. Only one screen streams in this panel at a time. If a
 window on another screen still has keyboard focus, click a window on the
 screen you're looking at before typing. If the screen disconnects, the
-panel switches to the first remaining display and tells you.
+panel switches to the first remaining display and tells you. **Stop**
+stays available on the PC while the panel reconnects.
 
 To share only one screen, choose **Show** beside that screen. Its ticket
 can't list or switch to other screens. **Stop** beside the switching panel
@@ -83,14 +84,16 @@ The pieces it shares with Mac in the headset:
   (`ui/frame_pc_agent.py`, `ui/frame_pc_capture.py`, `desktop/capture.c`) and
   holds the on/off switch. `/api/macview` is the endpoint for both.
 - `ui/mac-view.html` is the one viewer in the headset. Its frame header, H.264
-  and JPEG payloads, reconnect handshake, clock sync, timing reports and input
-  messages are unchanged. Only the Windows **Switch screens in VR** panel
+  and JPEG payloads, reconnect handshake, clock sync and timing reports
+  are unchanged. Only the Windows **Switch screens in VR** panel
   gets a `display:all` ticket. After authentication the host sends the ordered
   monitor IDs and the current one over the socket. The viewer numbers them
   locally. A switch reconnects with the same panel key and the selected
   monitor ID. The host checks the live list and starts capture and input
   with the same monitor bounds. The viewer waits for a new picture before
-  sending clicks or keys.
+  sending clicks or keys. Held input ends on disconnect. This panel sends
+  **Switch PC window** as one request so a reconnect can't split Alt+Tab
+  between screens.
 - `desktop/controller.c` is a C port of the Mac helper's Swift rate controller,
   for the Windows helper. The Mac keeps its Swift original;
   `tests/test_pc_controller.py` checks the port against a frozen 600-state

@@ -371,6 +371,22 @@ class MonitorTests(unittest.TestCase):
             self.host.stop('display:all')
             self.assertIn(b'403', self.request(path))
 
+    def test_switch_panel_stays_stoppable_between_connections(self):
+        ticket = self.host.grants.ticket('display:all')
+        key = self.host.grants.redeem('display:all', {'t': ticket})
+        self.host.grants.ack(key)
+        self.screens.pop(0)
+        view = frame_pcview.PCView([], mock.Mock(), 'fixture')
+        view.shown.add('display:all')
+        view.unavailable = lambda: None
+        view.call = lambda path: json.loads(self.request(path+'?k=master').split(b'\r\n\r\n')[1])
+        state = view.state()
+        self.assertEqual(state['streams'], [])
+        self.assertIn('display:all', [d['src'] for d in state['displays'] if d.get('authorized')])
+        self.host.stop('display:all')
+        self.assertEqual([d['src'] for d in view.state()['displays']], ['display:9'])
+        self.assertIn(b'403', self.request('/stream?src=display:all&r='+key))
+
     def test_numbered_offer_and_keyboard_follow_the_selected_screen(self):
         ws = mock.Mock()
         session = agent.Session(self.host, ws, 'resume', self.host.source('display:all', 'display:9'), {})
@@ -398,6 +414,25 @@ class MonitorTests(unittest.TestCase):
         session.start()
         self.windows.send.assert_not_called()
         ws.close.assert_called()
+
+    def test_window_shortcut_is_one_focus_checked_action(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all'), {})
+        session.produce = lambda: None
+        self.windows.user.MonitorFromWindow.side_effect = [9, 4]
+        ws.receive.side_effect = [dict(t='switch-window'), dict(t='switch-window'), ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        ws.send.assert_any_call(dict(t='focus-screen'))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(164, 0, 0)), mock.call(key=(9, 0, 0)),
+            mock.call(key=(9, 0, 2)), mock.call(key=(164, 0, 2))])
+
+    def test_unmatched_release_cannot_move_the_pointer(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all', 'display:9'))
+        self.windows.user.GetSystemMetrics.side_effect = [-2160, -800, 4080, 3840]
+        target.handle(dict(t='m', e='up', b=0, x=.75, y=.5))
+        self.windows.send.assert_not_called()
 
 
 class AdapterTests(unittest.TestCase):

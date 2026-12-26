@@ -71,6 +71,10 @@ class Grants:
     def ack(self, key):
         self.tickets = {k: v for k, v in self.tickets.items() if v[2] != key}
 
+    def authorized(self, src):
+        return src in self.keys.values() or any(source == src and expires > time.monotonic()
+                                                for source, expires, _ in self.tickets.values())
+
     def revoke(self, src=None):
         self.tickets = {k: v for k, v in self.tickets.items() if src is not None and v[0] != src}
         self.keys = {k: v for k, v in self.keys.items() if src is not None and v != src}
@@ -358,7 +362,7 @@ class Session:
                         pass
                     if t == 'rx' and type(m.get('s')) is int:
                         self.controller.call('ack', m['s'] & 0xffffffff, self.native.now())
-                elif t in ('m', 'wheel', 'k', 'text', 'release'):
+                elif t in ('m', 'wheel', 'k', 'text', 'release') or (t == 'switch-window' and self.src == ALL_DISPLAYS):
                     with self.input_lock:
                         if self.stop_event.is_set():
                             break
@@ -369,10 +373,10 @@ class Session:
                                 break
                             # Switching capture doesn't move Windows focus.
                             # Let the user choose a window before typing.
-                            if self.src == ALL_DISPLAYS and (t == 'text' or (t == 'k' and m.get('e') == 'down')):
-                                if not self.input.screen_focused():
-                                    self.ws.send(dict(t='focus-screen'))
-                                    continue
+                            typing = t in ('text', 'switch-window') or (t == 'k' and m.get('e') == 'down')
+                            if self.src == ALL_DISPLAYS and typing and not self.input.screen_focused():
+                                self.ws.send(dict(t='focus-screen'))
+                                continue
                             try:
                                 self.input.handle(m)
                                 self.stats.input(m)
@@ -572,9 +576,14 @@ class Handler(BaseHTTPRequestHandler):
                                     title=s.source.get('title', ''), stats=s.stats.summary(), controller=s.controller.state())
                                     for i, s in agent.sessions.items() if not s.stop_event.is_set()])
                 elif method == 'GET' and url.path in ('/windows', '/displays'):
-                    if agent.windows and url.path == '/displays' and len(displays) > 1:
-                        displays = [dict(src=ALL_DISPLAYS, name='All screens', w=displays[0]['w'],
-                                         h=displays[0]['h']), *displays]
+                    if agent.windows and url.path == '/displays':
+                        # Stop must outlive the capture, including reconnects
+                        # with just one screen (or none) still attached.
+                        authorized = agent.grants.authorized(ALL_DISPLAYS)
+                        if authorized or len(displays) > 1:
+                            first = displays[0] if displays else {}
+                            displays = [dict(src=ALL_DISPLAYS, name='All screens', authorized=authorized,
+                                             w=first.get('w'), h=first.get('h')), *displays]
                     data = dict(windows=windows, displays=displays, screen=True)
                 elif method == 'POST' and url.path == '/ticket':
                     agent.source(q.get('src'))
