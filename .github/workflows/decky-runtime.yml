@@ -14,11 +14,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # scripts/verify-release-gates.py requires every one of these jobs by name.
   decky-runtime:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
+        shard: [1/4, 2/4, 3/4, 4/4]
     runs-on: ${{ matrix.os }}
     # The full native suite includes 46+ primary probes and forced-kill negative
     # controls. Keep room for image build and cleanup without relaxing probes.
@@ -29,11 +31,11 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/actions/framey-runtime-inputs
       - name: Actual Decky 3.3.0 discovery and safe backend probes
-        run: python3 scripts/framey-test-decky-runtime.py --loader "$RUNNER_TEMP/framey-runtime-inputs/loader" --output "$RUNNER_TEMP/decky-runtime.json"
+        run: python3 scripts/framey-test-decky-runtime.py --loader "$RUNNER_TEMP/framey-runtime-inputs/loader" --shard ${{ matrix.shard }} --output "$RUNNER_TEMP/decky-runtime.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decky-runtime-${{ matrix.os }}
+          name: decky-runtime-${{ matrix.os }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/decky-runtime.json
           if-no-files-found: warn
 
