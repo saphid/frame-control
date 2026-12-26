@@ -656,8 +656,12 @@ SHOT_ROOT = ".local/share/Steam/userdata"
 SHOT_ID = re.compile(r"(\d{1,12})/(\d{1,20})/(\d{14}_\d{1,4}\.(?:jpg|png))", re.ASCII)
 SHOTS_DIR = Path.home() / "Pictures" / "SteamFrame"
 _shots_copy_lock = threading.Lock()
+# At depth two, descend only into each account's 760 folder. Otherwise every
+# poll walks unrelated game saves and recording chunks too.
 LIST_SHOTS = f"""cd ~/{SHOT_ROOT} 2>/dev/null || exit 0
-find . -mindepth 6 -maxdepth 6 -path './*/760/remote/*/screenshots/*' -type f \\
+find . -mindepth 2 -maxdepth 6 \\
+  -type d ! -name 760 ! -path './*/760/*' -prune -o \\
+  -path './*/760/remote/*/screenshots/*' -type f \\
   \\( -name '*.jpg' -o -name '*.png' \\) -printf '%P\\t%s\\t%T@\\n'"""
 
 
