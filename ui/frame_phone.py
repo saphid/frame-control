@@ -786,13 +786,13 @@ def pump(proc, fwd, display, call, save, icons=None):
                 return False
             for sig in parse_monitor(ready):
                 deliver(sig, fwd, display, call, save)
-            pending = not ended and display.busy() and any(key.fileobj is proc.stdout for key, _ in sel.select(0))
-            if display.busy() and not (awaiting_argument or buf or pending):
+            if display.busy() and not (awaiting_argument or buf):
                 shown = display.shown
                 with changing_config():
                     if not refresh_settings():
                         return False
-                    error = display.poll()
+                    pending = not ended and any(key.fileobj is proc.stdout for key, _ in sel.select(0))
+                    error = None if pending else display.poll()
                 if error or display.shown != shown:
                     save(error)
             if ended:

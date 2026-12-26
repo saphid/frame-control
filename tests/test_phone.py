@@ -510,6 +510,10 @@ class ChatUpdates(unittest.TestCase):
         self.fwd = phone.Forwarder(self.bus.call)
         self.path = phone.device_path(PHONE) + "/notifications"
         self.ready = f"signal time=1 path={self.path}/1; interface={phone.NOTIFICATION}; member=ready\n"
+        self.removed = (f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationRemoved\n'
+                        '   string "1"\n')
+        self.unpaired = (f"signal time=1 path={phone.device_path(PHONE)}; interface={phone.DEV}; member=pairStateChanged\n"
+                         "   int32 0\n")
         config = mock.patch.object(phone, "CONFIG", self.bus.folder / "phone.json")
         config.start()
         self.addCleanup(config.stop)
@@ -546,8 +550,49 @@ class ChatUpdates(unittest.TestCase):
 
     def unpair(self):
         self.bus.devices[PHONE]["pairStateAsInt"] = 0
-        self.pump(f"signal time=1 path={phone.device_path(PHONE)}; interface={phone.DEV}; member=pairStateChanged\n"
-                  "   int32 0\n")
+        self.pump(self.unpaired)
+
+    def withdraw_during_locked_refresh(self, signal):
+        before = list(self.started)
+        read_config = phone.read_config
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb") as output:
+            def refresh():
+                config = read_config()
+                if not output.closed:
+                    if signal == self.removed:
+                        del self.bus.notifications[PHONE, "1"]
+                    else:
+                        self.bus.devices[PHONE]["pairStateAsInt"] = 0
+                    output.write(signal.encode())
+                    output.close()
+                return config
+
+            with mock.patch.object(phone, "read_config", refresh):
+                phone.pump(mock.Mock(stdout=stream), self.fwd, self.display, self.bus.call, lambda *args, **kwargs: None)
+        self.assertEqual(self.started, before)
+        self.assertFalse(self.display.busy())
+
+    def test_dismissal_during_locked_refresh_prevents_launch(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.pump(self.ready)
+        self.proc.done = True
+        self.withdraw_during_locked_refresh(self.removed)
+
+    def test_unpair_during_locked_refresh_prevents_launch(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.pump(self.ready)
+        self.proc.done = True
+        self.withdraw_during_locked_refresh(self.unpaired)
+
+    def test_dismissal_during_locked_refresh_prevents_due_retry(self):
+        self.pump(self.ready)
+        self.proc.done, self.proc.out = True, "VROverlayError_KeyInUse"
+        self.display.poll()
+        self.now += phone.Display.RETRY
+        self.withdraw_during_locked_refresh(self.removed)
 
     def test_app_only_during_lookup_discards_old_details_but_allows_new_alerts(self):
         self.during_lookup(lambda: self.change_settings(action="options", privacy="app"))
@@ -604,8 +649,7 @@ class ChatUpdates(unittest.TestCase):
         self.pump(self.ready)
         del self.bus.notifications[PHONE, "1"]
         self.proc.done = True
-        self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationRemoved\n'
-                  '   string "1"\n')
+        self.pump(self.removed)
         self.assertEqual(self.started, ["Prior alert"])
         self.bus.notifications[PHONE, "1"] = self.chat
         self.pump(self.ready)
@@ -626,8 +670,7 @@ class ChatUpdates(unittest.TestCase):
         self.bus.notifications[PHONE, "2"] = dict(self.chat, text="Other chat")
         self.pump(self.ready.replace("/1;", "/2;"))
         self.now += phone.Display.RETRY
-        self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationRemoved\n'
-                  '   string "1"\n')
+        self.pump(self.removed)
         self.assertEqual(self.started, ["Messages: Sam — New message", "Messages: Sam — Other chat"])
 
     def test_unpair_before_busy_result_prevents_retry(self):

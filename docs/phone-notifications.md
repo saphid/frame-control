@@ -130,6 +130,11 @@ real network discovery are still untested. Details and the run log:
 
 ### New messages in the same chat (24 December 2026)
 
+If phone notifications were already on when you updated Frame Control, restart
+the headset, then open **Tools → Phone notifications** in the updated app. This
+starts the new helper. Quickly turning notifications off and back on can leave
+the old helper running.
+
 A tester's real phone was paired and the test notification showed, but messages
 didn't. Messaging apps put each new message into the notification the chat
 already has, and KDE Connect 24.02 reports that change with a different signal
