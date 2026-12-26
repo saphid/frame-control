@@ -61,12 +61,13 @@ You can't undo it. Frame Control won't delete an app, and says why, when:
   or in a folder that might contain other apps. A Steam **Start In** folder
   alone doesn't establish which files belong to the app. For ordinary programs,
   look for a dedicated app folder under `Games`, `Apps`, `Applications` or
-  `SideQuestApps`, named for the app or its desktop entry. A second executable
-  in that folder can block deletion, even if it's a helper for the same app.
+  `SideQuestApps`, named for the app or its desktop entry. A second executable,
+  script or ZIP package can block deletion, even if it's part of the same app.
 - Another shortcut, desktop or login launcher, or Devkit game uses the same
-  files. This includes folders shared through a bind mount.
-- A desktop launcher has changed or was imported before Frame Control recorded
-  its identity. Check the launcher, remove the reference and import it again.
+  files. This includes folders shared through a bind mount or linked from
+  another game's save profile, even if you leave the saves box unchecked.
+- The Steam shortcut or desktop launcher changed, or the import predates
+  these checks. Check the launcher, remove the reference and import it again.
   For Android apps, a single APK must still match the imported package.
 - The shortcut opens something through another program, such as a game started by
   Heroic or RetroArch, or a website in a browser. Deleting would remove that program.
@@ -74,12 +75,14 @@ You can't undo it. Frame Control won't delete an app, and says why, when:
   or a Devkit game. Steam's Devkit removal tool can affect other games.
 - Frame Control couldn't check all launchers or running programs, or the files
   are in use. Close the app and any programs using its files, then try again.
-  A launcher with a shell command can also prevent verification. **Remove
+  A launcher with a shell command, an inaccessible profile, or too many
+  files to check can also prevent verification. **Remove
   reference…** still works without deleting any files.
 - It's running, belongs to a different Steam account, or its status isn't
   **Ready to open** or **Reference only**.
 - The launcher list or the files changed after you looked. Review the new list
-  before confirming again.
+  before confirming again. If you remove and reimport an app, refresh the list
+  and reopen its details. An old confirmation won't delete the new import.
 
 **If the connection drops or deletion stops partway through**, some files may
 already be gone. Frame Control refreshes the app's status and keeps the reference

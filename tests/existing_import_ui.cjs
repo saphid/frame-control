@@ -426,17 +426,19 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
 });
 
 const moon = {
+  import_ref: '1'.repeat(32),
   id: 'imp_cccccccccccccccc', kind: 'shortcut', category: 'shortcut', name: 'Moon Lander',
   source_label: 'Steam non-Steam shortcut', launcher: { method: 'steam_shortcut', appid: 3200000201 },
   status: 'ready', status_label: 'Ready to open', status_detail: '', launch_supported: true, notes: [],
 };
 const moonPlan = {
+  import_ref: moon.import_ref,
   id: moon.id, name: moon.name, can_delete: true, token: 'a'.repeat(64),
   files: [{ path: '~/Games/Moon <Lander>', folder: true, size: 2147483648, count: 41, names: ['data', 'moon.sh'], more: 3 }],
   flatpak: null, shortcut: 'Moon Lander', data: [{ path: '~/.local/share/Steam/steamapps/compatdata/3200000201', size: 1048576 }],
 };
 const pressing = f => (imp, id = moon.id) => f.listeners['body-click']({ target: {
-  dataset: imp === 'cancel' ? { impDeleteCancel: id } : { imp, impId: id, name: moon.name },
+  dataset: imp === 'cancel' ? { impDeleteCancel: id } : { imp, impId: id, name: moon.name, importRef: moon.import_ref },
   disabled: false, textContent: '',
   closest(sel) { return sel === (imp === 'cancel' ? '[data-imp-delete-cancel]' : '[data-imp]') ? this : null; },
 } });
@@ -467,9 +469,33 @@ test('deleting an imported app shows what goes, then sends the token and the sav
   await press('delete-preview');
   f.el('importedDeleteData').checked = true;
   await press('delete');
-  assert.deepEqual(calls.at(-1), { action: 'delete', id: moon.id, token: moonPlan.token, delete_data: true });
+  assert.deepEqual(calls.at(-1), { action: 'delete', id: moon.id, import_ref: moon.import_ref, token: moonPlan.token, delete_data: true });
   assert.equal(storeUI.importedApps.length, 0);
   assert.equal(f.el('installedDetail').open, false);
+});
+
+test('an old details window cannot show a plan for a replacement import', async () => {
+  const { calls, press, body } = moonSetup(() => ({ ...moonPlan, name: 'Other', import_ref: '2'.repeat(32) }));
+  assert.match(body(), /data-imp="delete-preview"[^>]*data-import-ref="1{32}"/);
+  await press('delete-preview');
+  assert.deepEqual(calls[0], { action: 'delete-preview', id: moon.id, import_ref: moon.import_ref });
+  assert.doesNotMatch(body(), /data-imp="delete"/);
+  assert.match(body(), /open its details again/);
+});
+
+test('a late delete response leaves a new import with the same ID visible', async () => {
+  const pending = deferred();
+  const { storeUI, press, body } = moonSetup(request => request.action === 'delete' ? pending.promise : moonPlan);
+  await press('delete-preview');
+  const deleting = press('delete');
+  const replacement = { ...moon, import_ref: '2'.repeat(32), name: 'Other' };
+  storeUI.importedApps = [replacement];
+  storeUI.openInstalledImported(moon.id);
+  pending.resolve({ removed: moon, message: 'Deleted' });
+  await deleting;
+  assert.deepEqual(storeUI.importedApps, [replacement]);
+  assert.match(body(), /Other/);
+  assert.doesNotMatch(body(), /data-imp="delete"/);
 });
 
 test('an app that cannot be deleted says why and offers no delete button', async () => {

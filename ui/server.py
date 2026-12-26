@@ -1520,13 +1520,13 @@ def imported_action(body):
         if action == "refresh":
             return frame_existing.list_imported(device_id=dev_id, force_probe=True)
         if action == "launch":
-            return frame_existing.launch_imported(body["id"], device_id=dev_id)
+            return frame_existing.launch_imported(body["id"], device_id=dev_id, import_ref=body.get('import_ref'))
         if action == "delete-preview":
-            return frame_existing_delete.preview(body["id"], device_id=dev_id)
+            return frame_existing_delete.preview(body["id"], device_id=dev_id, import_ref=body.get('import_ref'))
         if action == "delete":
-            return frame_existing_delete.delete(body["id"], body["token"],
+            return frame_existing_delete.delete(body["id"], body["token"], import_ref=body.get('import_ref'),
                                                 delete_data=body.get("delete_data", False), device_id=dev_id)
-        return frame_existing.remove_reference(body["id"], device_id=dev_id)
+        return frame_existing.remove_reference(body["id"], device_id=dev_id, import_ref=body.get('import_ref'))
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e
     except frame_existing.NotFoundError as e:

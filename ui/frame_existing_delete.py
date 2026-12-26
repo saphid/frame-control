@@ -143,7 +143,7 @@ class _Frame:
                 raise ConflictError(f"{entry.get('name')} also uses {self.show(path)}, "
                                     "so Frame Control won't delete it.")
         for app in self.rows('devkit'):
-            if uses(app.get('target_resolved')):
+            if uses(app.get('target_resolved')) or any(uses(arg) for arg in app['argument_paths']):
                 raise ConflictError(f"{app['name']} in Devkit also uses {self.show(path)}.")
         for app in self.rows('managed_android') + self.rows('devkit'):
             if uses(app.get("path")) or _inside(path, app.get("path")):
@@ -200,10 +200,15 @@ def _data_paths(frame, own, instance, folder, item):
         taken |= {app.get("instance"), app.get("shortcut")}
     for app in frame.rows('unmanaged_android'):
         if app.get('path') != folder:
+            if app.get('unknown_instance'):
+                return []
             taken.add(app.get('instance'))
     for shortcut in frame.shortcuts:
+        hint = frame.check(shortcut).get('script_hint') or {}
+        if hint.get('unknown_instance'):
+            return []
         if shortcut is not own:
-            taken.add((frame.check(shortcut).get('script_hint') or {}).get('instance'))
+            taken.add(hint.get('instance'))
     if appid in taken or f'lepton-steamlaunch-{appid}' in frame.probe['running_containers']:
         return []
     paths = []
@@ -239,6 +244,8 @@ def _find(item, frame):
         own = next((sc for sc in frame.active if sc["appid"] == launcher.get("appid")), None)
         if not own or own.get('devkit_gameid'):
             raise ConflictError("Can't verify this Steam shortcut. Check it on the Frame.")
+        if item.get('shortcut_identity') != frame_existing._shortcut_identity(own):
+            raise ConflictError('The Steam shortcut changed. Remove the reference and import again.')
     if own and not frame.steam_ready:
         raise ConflictError("Start Steam on the Frame and sign in first, so its Steam shortcut can go too.")
 
@@ -305,8 +312,10 @@ def _find(item, frame):
         if not frame.probe.get('containers_checked'):
             raise ConflictError("Can't check running Android apps. Check Lepton on the Frame first.")
         running = frame.probe['running_containers']
-        if f'lepton-steamlaunch-{instance}' in running or (not instance and any(
-                container.startswith('lepton-steamlaunch-') for container in running)):
+        instances = {str(instance), item.get('compat_id')}
+        active = {container.removeprefix('lepton-steamlaunch-') for container in running
+                  if container.startswith('lepton-steamlaunch-')}
+        if active and (not instance or instances & active):
             raise ConflictError(f'{name} is running. Close it on the Frame first.')
     found["data"] = _data_paths(frame, own, instance, found['files'][0]['path'], item)
     return found
@@ -353,35 +362,46 @@ def identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def shared_data(paths, mounted):
-    """Find reverse links from other Steam prefixes or Flatpak profiles, without following them."""
+def profile_dependencies(paths, mounted):
+    """Check every deletion target against bounded, possibly relocated profile trees."""
+    if not paths:
+        return set()
     shared = set()
-    for root in {os.path.dirname(path) for path in paths}:
-        targets = [path for path in paths if os.path.dirname(path) == root]
-        pending = [root]
-        remaining = PROFILE_SCAN_LIMIT
-        try:
-            if os.path.realpath(root) != root or any(point.startswith(root + '/') for point in mounted):
-                raise OSError('linked or mounted data')
-            while pending:
-                with os.scandir(pending.pop()) as entries:
-                    for entry in entries:
-                        remaining -= 1
-                        if remaining < 0:
-                            raise OSError('cannot verify every profile')
-                        if targets == [entry.path]:
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(entry.path)
-                        elif entry.is_symlink():
-                            if os.path.dirname(entry.path) == root:
-                                raise OSError('relocated profile')
-                            dest = os.path.realpath(entry.path)
-                            for target in targets:
-                                if not entry.path.startswith(target + '/') and _path_within(dest, target):
+    pending = []
+    visited = set()
+    remaining = PROFILE_SCAN_LIMIT
+    try:
+        for root in (COMPATDATA, os.path.join(STEAM, 'steamapps/shadercache'), os.path.join(HOME, '.var/app')):
+            try:
+                os.lstat(root)
+            except FileNotFoundError:
+                continue
+            if os.path.realpath(root) != root:
+                raise OSError('linked profile root')
+            pending.append(root)
+        while pending:
+            folder = pending.pop()
+            if folder in visited:
+                continue
+            visited.add(folder)
+            if not _path_within(folder, HOME) or any(_path_within(folder, point) for point in mounted):
+                raise OSError('external profile')
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise OSError('cannot verify every profile')
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.is_symlink():
+                        for dest in _path_dependencies(entry.path):
+                            for target in paths:
+                                if not _path_within(entry.path, target) and _path_within(dest, target):
                                     shared.add(target)
-        except OSError:
-            shared.update(targets)
+                        if entry.is_dir():
+                            pending.append(os.path.realpath(entry.path, strict=True))
+    except (OSError, ValueError):
+        shared.update(paths)
     return shared
 
 
@@ -404,6 +424,8 @@ def look(want, mounted, manifest, *, data=False):
     prefix = data and os.path.dirname(path) == COMPATDATA
 
     def visit(current, info):
+        if len(manifest) >= PROFILE_SCAN_LIMIT or current.count('/') - path.count('/') > 128:
+            raise OSError('too many files or subfolders to check safely')
         if info.st_dev != root.st_dev:
             raise OSError('another drive is connected inside it')
         relative = os.path.relpath(current, path)
@@ -413,8 +435,15 @@ def look(want, mounted, manifest, *, data=False):
                 raise OSError('cannot verify exclusive ownership of Android data')
         if not data and current != path and current != out['program']:
             name = os.path.basename(current).lower()
-            if stat.S_ISREG(info.st_mode) and info.st_mode & 0o111:
-                raise OSError('it may contain another app')
+            if stat.S_ISREG(info.st_mode) and not name.endswith('.apk'):
+                if info.st_mode & 0o111:
+                    raise OSError('it may contain another app')
+                descriptor = os.open(current, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if os.read(descriptor, 4).startswith((b'PK\x03\x04', b'#!', b'\x7fELF', b'MZ')):
+                        raise OSError('it may contain another app')
+                finally:
+                    os.close(descriptor)
             if (name.endswith(('.appimage', '.desktop', '.flatpak', '.flatpakref', '.exe', '.app', '.appdir'))
                     or name in ('apprun', 'meta.json') or ('/' in relative and name in ('launch.sh', 'run-lepton.sh'))):
                 raise OSError('it may contain another app')
@@ -456,6 +485,7 @@ def users(paths):
     if not paths:
         return None
     home = os.fsencode(HOME + '/')
+    programs = {os.path.basename(item.get('program') or item['path']) for item in JOB['files']}
     for pid in filter(str.isdigit, os.listdir(PROC)):
         if int(pid) == os.getpid():
             continue
@@ -472,7 +502,13 @@ def users(paths):
                 except FileNotFoundError:
                     continue
             with open(base + '/cmdline', 'rb') as cmd:
-                used.extend(cmd.read(65536).decode('utf-8', 'replace').split('\0'))
+                args = cmd.read(65537)
+                if len(args) > 65536:
+                    raise OSError('incomplete program arguments')
+                argv = os.fsdecode(args).split('\0')
+                if any(not os.path.isabs(arg) and os.path.basename(arg) in programs for arg in argv):
+                    return 'a running program'
+                used.extend(argv)
             with open(base + '/maps', 'rb') as mappings:
                 for line in mappings:
                     if home in line:
@@ -536,10 +572,10 @@ def execute():
     count = len(JOB['files'])
     seen = [look(target, mounted, manifest, data=index >= count)
             for index, (target, manifest) in enumerate(zip(targets, manifests))]
-    shared = shared_data([item['path'] for item in seen[count:] if item and not item.get('problem')], mounted)
-    for item in seen[count:]:
+    shared = profile_dependencies([item['path'] for item in seen if item and not item.get('problem')], mounted)
+    for item in seen:
         if item and item['path'] in shared:
-            item['problem'] = 'another app may use this data'
+            item['problem'] = 'another app profile may use these files'
     app = JOB['flatpak']
     if JOB['delete']:
         if any(not now or now.get('problem') or now['inventory'] != want['inventory']
@@ -604,7 +640,7 @@ def _on_frame(item_id, headset_id, files, data, flatpak, inventory_token=None):
 
 # ---- Preview and delete -----------------------------------------------------
 
-def _plan(item_id, device_id):
+def _plan(item_id, device_id, import_ref):
     if not isinstance(item_id, str) or not frame_existing.IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
     probe = frame_existing.probe_frame()
@@ -613,6 +649,9 @@ def _plan(item_id, device_id):
     item = next((i for i in frame_existing.reconcile_items(saved, probe) if i["id"] == item_id), None)
     if not item:
         raise NotFoundError("That imported app is not registered for this Frame.")
+    frame_existing._check_import_ref(item, import_ref)
+    if import_ref == 'legacy':
+        raise ConflictError('Cannot verify this older import. Remove the reference and import again.')
     if not headset_id:
         raise ConflictError("Frame Control can't tell which Frame this is, so it won't delete anything.")
     frame = _Frame(probe)
@@ -628,21 +667,24 @@ def _plan(item_id, device_id):
             raise ConflictError(f"Frame Control won't delete {frame.show(want['path'])}: {now['problem']}.")
     found["files"] = seen["files"]
     found["data"] = [entry for entry in seen["data"] if not entry.get("problem")]
-    agreed = [headset_id, item_id, probe['inventory_token'], found]
+    current = frame_existing.saved_items_for(headset_id=headset_id, device_id=device_id)
+    if not any(row['id'] == item_id and row['import_ref'] == import_ref for row in current):
+        raise ConflictError('This imported app changed. Refresh the list and open its details again.')
+    agreed = [headset_id, item_id, import_ref, probe['inventory_token'], found]
     found["token"] = hashlib.sha256(json.dumps(agreed, sort_keys=True).encode()).hexdigest()
     return item, frame, headset_id, found
 
 
-def preview(item_id, device_id=None):
+def preview(item_id, device_id=None, *, import_ref):
     """What deleting this imported app would remove. Changes nothing."""
     try:
-        item, frame, _, found = _plan(item_id, device_id)
+        item, frame, _, found = _plan(item_id, device_id, import_ref)
     except NotFoundError:
         raise
     except ConflictError as e:
         return {"id": item_id, "can_delete": False, "reason": str(e)}
     return {
-        "id": item_id, "name": item["name"], "can_delete": True, "token": found["token"],
+        "id": item_id, "import_ref": import_ref, "name": item["name"], "can_delete": True, "token": found["token"],
         "files": [{"path": frame.show(f["path"]), "folder": f["type"] == "dir", "size": f["size"], "count": f["count"],
                    "names": f["names"][:MAX_NAMES], "more": max(0, len(f["names"]) - MAX_NAMES)}
                   for f in found["files"]],
@@ -652,14 +694,14 @@ def preview(item_id, device_id=None):
     }
 
 
-def delete(item_id, token, delete_data=False, device_id=None):
+def delete(item_id, token, delete_data=False, device_id=None, *, import_ref):
     """Delete an imported app that preview() described, and forget its reference."""
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         raise FrameError("Look at what will be deleted first.")
     if not frame_android._install_lock.acquire(blocking=False):  # an install may be writing to the same folders
         raise ConflictError("An install is running. Delete the app when it has finished.")
     try:
-        item, frame, headset_id, found = _plan(item_id, device_id)
+        item, frame, headset_id, found = _plan(item_id, device_id, import_ref)
         if found["token"] != token:
             raise ConflictError("The app changed on the Frame since you looked. Nothing was deleted. "
                                 "Look at it again before deleting.")
@@ -691,9 +733,9 @@ def delete(item_id, token, delete_data=False, device_id=None):
                                  "Refresh status, then choose Remove reference.")
             warnings.extend(result.get('warnings') or [])
         try:
-            frame_existing.forget(item_id, headset_id=headset_id, device_id=device_id)
-        except NotFoundError:
-            pass  # another window forgot it meanwhile
+            frame_existing.forget(item_id, headset_id=headset_id, device_id=device_id, import_ref=import_ref)
+        except (NotFoundError, ConflictError):
+            pass
         except (OSError, FrameError) as exc:
             raise FrameError(f'Deleted {name}, but could not remove its reference. Refresh status and choose Remove reference.') from exc
     finally:

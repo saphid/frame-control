@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -40,6 +41,7 @@ class DeleteImportedAppTests(unittest.TestCase):
         self.steam = {"running": True, "active_account": ACCOUNT, "running_appids": []}
         self.commands = []
         self.shortcuts_removed = []
+        self.refs = {}
         self.shortcut_error = None
         self.before_delete = None
         self.lose_reply = False
@@ -120,7 +122,12 @@ class DeleteImportedAppTests(unittest.TestCase):
         return '{"removed":true}'
 
     def act(self, action, **body):
-        return server.imported_action({"action": action, **body})
+        if body.get('id') in self.refs:
+            body.setdefault('import_ref', self.refs[body['id']])
+        result = server.imported_action({"action": action, **body})
+        for item in result.get('imported', []):
+            self.refs[item['id']] = item.get('import_ref')
+        return result
 
     def add(self, name):
         report = self.act("scan")
@@ -419,6 +426,198 @@ sys.stdin.read()
         self.act('remove', id=item_id)
         self.assertNotIn(name, self.saved())
         self.assertFalse(self.shortcuts_removed)
+
+    def test_revision_reused_desktop_id(self):
+        item_id = self.add('Local Native Tool')
+        original = self.refs[item_id]
+        self.act('remove', id=item_id)
+        entry = self.home / '.local/share/applications/local-tool.desktop'
+        entry.write_text(entry.read_text().replace('Local Native Tool', 'Other'))
+        program = self.write('Apps/LocalTool/tool', '#!/bin/sh\necho other\n')
+        self.assertEqual(self.add('Other'), item_id)
+        for stale in (original, None):
+            denied = self.act('delete-preview', id=item_id, import_ref=stale)
+            self.assertFalse(denied['can_delete'], denied)
+        with self.assertRaises(server.Failure):
+            self.act('remove', id=item_id, import_ref=original)
+        self.assertTrue(program.exists())
+        self.assertEqual(self.saved(), ['Other'])
+
+    def test_revision_identical_reimport_invalidates_token(self):
+        item_id = self.add('Moon Lander')
+        original = self.refs[item_id]
+        token = self.act('delete-preview', id=item_id)['token']
+        self.act('remove', id=item_id)
+        self.assertEqual(self.add('Moon Lander'), item_id)
+        for stale in (original, self.refs[item_id], None):
+            with self.assertRaises(server.Failure):
+                self.act('delete', id=item_id, token=token, import_ref=stale)
+        self.assertTrue(self.game.exists())
+
+    def test_revision_delayed_success_preserves_replacement(self):
+        item_id = self.add('Local Native Tool')
+        token = self.act('delete-preview', id=item_id)['token']
+
+        def delayed(cmd, input, timeout):
+            result = self.ssh(cmd, input, timeout)
+            if '"delete": true' in input:
+                self.act('remove', id=item_id)
+                program = self.write('Apps/New/new', '#!/bin/sh\necho new\n')
+                self.write('.local/share/applications/local-tool.desktop',
+                           f'[Desktop Entry]\nType=Application\nName=New\nExec={program}\n')
+                self.assertEqual(self.add('New'), item_id)
+            return result
+
+        frame_android.ssh.side_effect = delayed
+        self.act('delete', id=item_id, token=token)
+        self.assertEqual(self.saved(), ['New'])
+        self.assertTrue((self.home / 'Apps/New/new').exists())
+
+    def test_revision_reimport_during_confirmation(self):
+        item_id = self.add('Moon Lander')
+        token = self.act('delete-preview', id=item_id)['token']
+
+        def delayed(cmd, input, timeout):
+            result = self.ssh(cmd, input, timeout)
+            if '"delete": false' in input:
+                self.act('remove', id=item_id)
+                self.assertEqual(self.add('Moon Lander'), item_id)
+            return result
+
+        frame_android.ssh.side_effect = delayed
+        with self.assertRaisesRegex(server.Failure, 'changed'):
+            self.act('delete', id=item_id, token=token)
+        self.assertTrue(self.game.exists())
+        self.assertFalse(self.shortcuts_removed)
+
+    def test_revision_browser_shortcut_repurposed(self):
+        browser = self.write('Apps/Chrome/chrome', 'browser')
+        row = self.shortcut(3200000503, 'Calendar', browser, '--profile-directory=Default --app-id=abcd')
+        self.rows.append(row)
+        item_id = self.add('Calendar')
+        self.check_blocked(item_id, 'opens something')
+        row.update(name='Chrome', launch_options='')
+        self.check_blocked(item_id, 'shortcut changed')
+        self.assertTrue(browser.exists())
+
+    def test_revision_nested_relocated_prefix(self):
+        root = self.home / '.local/share/Steam/steamapps/compatdata'
+        save = self.write(root / str(GAME) / 'pfx/drive_c/users/steamuser/Documents/save', 'shared')
+        other = self.home / 'OtherLibrary/Editor/pfx'
+        other.mkdir(parents=True)
+        (other / 'drive_c').symlink_to(root / str(GAME) / 'pfx/drive_c')
+        alias = root / '3200000999/pfx'
+        alias.parent.mkdir()
+        item_id = self.add('Moon Lander')
+        token = self.act('delete-preview', id=item_id)['token']
+        self.before_delete = lambda: alias.symlink_to(other)
+        with self.assertRaises(server.Failure):
+            self.act('delete', id=item_id, token=token, delete_data=True)
+        self.before_delete = None
+        self.check_withheld(item_id, save)
+        self.assertTrue(save.samefile(alias / 'drive_c/users/steamuser/Documents/save'))
+
+    def test_revision_profile_points_inside_app(self):
+        save = self.write(self.game / 'data/Editor/save.dat', 'shared')
+        alias = self.home / '.local/share/Steam/steamapps/compatdata/3200000999/pfx/drive_c/users/steamuser/Documents'
+        alias.parent.mkdir(parents=True)
+        self.check_new_dependency(lambda: alias.symlink_to(self.game / 'data'), 'profile')
+        self.assertTrue(save.samefile(alias / 'Editor/save.dat'))
+
+    def test_revision_unmanaged_linked_instance(self):
+        root = self.home / 'Applications/Android'
+        reader = root / 'org.unlinked.reader'
+        shutil.copyfile(ROOT / 'frame/android/lepton-app.sh', reader / 'launch.sh')
+        (reader / 'instance.id').symlink_to(self.write(root / 'shared.id', '2800002222'))
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800002222/internal/data/media/0/Documents/reading', 'keep')
+        self.check_withheld(self.add('Quest Media Player'), save)
+
+    def test_revision_running_prior_android_instance(self):
+        instance = self.write('Applications/Android/org.unlinked.reader/instance.id', '2800001009')
+        scan = self.act('scan')
+        item_id = next(row['id'] for row in scan['candidates'] if row.get('package') == 'org.unlinked.reader')
+        self.act('import', scan_token=scan['scan_token'], ids=[item_id])
+        (self.hs['bin'] / 'podman').write_text('#!/bin/sh\necho lepton-steamlaunch-2800001009\n')
+        self.check_blocked(item_id, 'running')
+        instance.write_text('2800001010')
+        self.check_blocked(item_id, 'running')
+        self.assertTrue((instance.parent / 'app.apk').exists())
+
+    def test_revision_dotdot_after_link(self):
+        alias = self.home / 'Levels'
+        alias.symlink_to(self.game / 'data')
+        viewer = self.shortcut(3200000999, 'Viewer', 'ls', start_dir=alias / '..')
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Viewer in Steam also uses')
+
+    def test_revision_intermediate_link(self):
+        alias = self.home / 'Viewer'
+        (self.game / 'view').symlink_to(self.home / 'Games/Keep Me')
+        alias.symlink_to(self.game / 'view')
+        viewer = self.shortcut(3200000999, 'Viewer', 'ls', start_dir=alias)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Viewer in Steam also uses')
+
+    def test_revision_script_dependency(self):
+        script = self.write('Games/Viewer/view.sh', '#!/bin/sh\nexec cat "$HOME/Games/Moon Lander/data/levels.bin"\n')
+        viewer = self.shortcut(3200000999, 'Viewer', script)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Viewer in Steam also uses')
+        self.assertEqual(subprocess.check_output([script], env={'HOME': str(self.home)}), b'x' * 5000)
+
+    def test_revision_opaque_script_and_bundled_launcher(self):
+        launcher = self.home / 'Applications/Android/org.fc.managed/launch.sh'
+        shutil.copyfile(frame_android.LAUNCHER, launcher)
+        self.rows.append(self.shortcut(3100000001, 'Managed', launcher))
+        script = self.write('Games/Viewer/view.sh', '#!/bin/sh\necho viewer\n')
+        self.rows.append(self.shortcut(3200000999, 'Viewer', script))
+        self.check_new_dependency(lambda: script.write_text('#!/bin/sh\nexec cat "$UNRESOLVED"\n'), 'launcher script')
+
+    def test_revision_devkit_argument(self):
+        folder = self.home / 'devkit-game/Editor'
+        folder.mkdir()
+        shutil.copy('/usr/bin/cat', folder / 'cat')
+        self.write('devkit-game/Editor-settings.json', '{"compat_tool":"native"}')
+        argv = ['./cat', str(self.game / 'data/levels.bin')]
+        self.check_new_dependency(lambda: self.write('devkit-game/Editor-argv.json', json.dumps(argv)), 'Editor')
+        self.assertEqual(subprocess.check_output(argv, cwd=folder), b'x' * 5000)
+
+    def test_revision_attached_option(self):
+        (self.home / 'Levels').symlink_to(self.game / 'data')
+        self.write(self.game / 'data/patterns', 'hello')
+        viewer = self.shortcut(3200000999, 'Filter', '/usr/bin/grep', '-fLevels/patterns', self.home)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Filter in Steam also uses')
+
+    def test_revision_ordinary_flags(self):
+        self.rows.append(self.shortcut(3200000999, 'Count', '/usr/bin/wc', '-c other.txt', self.home / 'Games/Keep Me'))
+        self.rows.append(self.shortcut(3200000998, 'Editor', '/usr/bin/editor', '-console'))
+        self.write('Desktop/Editor.desktop', '[Desktop Entry]\nType=Application\nName=Editor\nExec=flatpak run --command=editor org.example.Editor\n')
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        self.assertTrue(plan['can_delete'], plan)
+        self.act('delete', id=item_id, token=plan['token'])
+        self.assertTrue((self.home / 'Games/Keep Me/other.txt').exists())
+
+    def test_revision_nested_zip_application(self):
+        saved = self.write(self.game / 'Reader/bookmarks', 'work')
+
+        def package():
+            with zipfile.ZipFile(saved.parent / 'reader.pyz', 'w') as archive:
+                archive.writestr('__main__.py', "print(open('bookmarks').read())")
+
+        self.check_new_dependency(package, 'another app')
+        self.assertEqual(subprocess.check_output([sys.executable, 'reader.pyz'], cwd=saved.parent), b'work\n')
+
+    def test_revision_running_relative_interpreter(self):
+        (self.game / 'moon.sh').unlink()
+        program = self.write(self.game / 'moon.py', '#!/usr/bin/python3\nimport os\nos.chdir(os.environ["HOME"])\nprint("ready", flush=True)\ninput()\n')
+        self.rows[0] = self.shortcut(GAME, 'Moon Lander', program)
+        with subprocess.Popen(['./moon.py'], cwd=self.game, env={'HOME': str(self.home)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b'ready\n')
+                self.check_new_dependency(lambda: self.track_process(child.pid), 'in use')
+                self.assertIsNone(child.poll())
+                self.assertTrue(program.exists())
+            finally:
+                child.communicate(b'done\n')
 
     def test_exclusive_bind_source(self):
         alias = self.home / 'Games/Editor/data'
@@ -731,6 +930,7 @@ with open(os.environ['LEVEL'], 'ab') as stream:
             frame = frame_existing_delete._Frame(frame_existing.probe_frame())
             frame_existing_delete._find({
                 "name": "Firefox", "kind": "flatpak", "flatpak_id": "org.mozilla.firefox", "status": "ready",
+                "shortcut_identity": frame_existing._shortcut_identity(frame.active[0]),
                 "launcher": {"method": "steam_shortcut", "appid": 3200000104}}, frame)
 
     def test_refuses_while_the_app_is_in_use(self):
