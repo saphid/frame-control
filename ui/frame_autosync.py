@@ -29,10 +29,12 @@ import json
 import math
 import os
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
 
+import frame_devices
 import frame_host
 
 INTERVAL = 60  # seconds between looks
@@ -44,6 +46,7 @@ KEEP = 5000  # copied ids remembered per headset and kind
 BATCH = 100  # screenshots per copy
 TRIES = 3  # failed attempts per item until Resume, Copy everything now, or restart
 KINDS = ("shots", "clips")
+_WRITERS = threading.Lock()  # POSIX record locks only exclude other processes
 
 
 class DiskFull(Exception):
@@ -147,7 +150,8 @@ class AutoSync:
     def _refresh(self):
         """Retire a stale pass and use the same validation as startup. Keep completed work."""
         current = frame_host.load_saved(self.path)
-        if current == self._disk:
+        # Python considers True and 1 equal. A change of JSON type needs startup validation too.
+        if json.dumps(current) == json.dumps(self._disk):
             return False
         self._revision += 1
         copied, self._s = self._s["synced"], self._load(current)
@@ -162,30 +166,50 @@ class AutoSync:
 
         return True
 
-    def _save(self):
-        if self._problem or self._refresh():
+    def _apply_switches(self, changes):
+        was = self.enabled()
+        before = self._s["screenshots"], self._s["clips"]
+        for key, kind in (("screenshots", "shots"), ("clips", "clips")):
+            if key in changes:
+                if bool(changes[key]) and not self._s[key]:
+                    self._s["sinceByKind"][kind] = self.clock()
+                self._s[key] = bool(changes[key])
+        if before != (self._s["screenshots"], self._s["clips"]):
+            self._revision += 1
+        if self.enabled() and (not was or self._s["since"] is None):
+            self._s["since"] = self.clock()
+        if not self.enabled():
+            self._s["error"], self._s["waiting"] = None, 0
+
+    def _save(self, changes=None):
+        if self._problem:
             return
-        tmp = self.path.with_suffix(".tmp")
+        if changes is not None:
+            self._apply_switches(changes)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_text = json.dumps(self._s, indent=1)
-            tmp.write_text(tmp_text, encoding="utf-8")
-            if self._refresh():  # a change during the write also wins
-                tmp.unlink()
-                return
-            os.replace(tmp, self.path)
-            self._disk = (json.loads(tmp_text), None)
-            self._replacing_damage = False
+            # Stage independently. Only the final read and publication need to exclude other writers.
+            with tempfile.TemporaryDirectory(dir=self.path.parent) as folder:
+                tmp = Path(folder) / self.path.with_suffix(".tmp").name
+                tmp_text = json.dumps(self._s, indent=1)
+                tmp.write_text(tmp_text, encoding="utf-8")
+                with _WRITERS, frame_devices.file_lock(self.path.with_suffix(".lock")):
+                    if self._refresh():
+                        if self._problem or changes is None:
+                            return
+                        # A peer saved newer history. Keep it and replay just the requested switches.
+                        self._apply_switches(changes)
+                        tmp_text = json.dumps(self._s, indent=1)
+                        tmp.write_text(tmp_text, encoding="utf-8")
+                    os.replace(tmp, self.path)
+                    self._disk = (json.loads(tmp_text), None)
+                    self._replacing_damage = False
         except OSError:
             if self._replacing_damage:
                 self._problem = frame_host.DAMAGED
                 self._s["screenshots"] = self._s["clips"] = self._all = False
                 self._revision += 1
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass  # the settings still apply until the app restarts
+            # Otherwise the settings still apply until the app restarts.
 
     def enabled(self):
         with self._lock:
@@ -206,20 +230,7 @@ class AutoSync:
             changes = {}
         with self._lock:
             self._ready()
-            was = self.enabled()
-            before = self._s["screenshots"], self._s["clips"]
-            for key, kind in (("screenshots", "shots"), ("clips", "clips")):
-                if key in changes:
-                    if bool(changes[key]) and not self._s[key]:
-                        self._s["sinceByKind"][kind] = self.clock()
-                    self._s[key] = bool(changes[key])
-            if before != (self._s["screenshots"], self._s["clips"]):
-                self._revision += 1
-            if self.enabled() and (not was or self._s["since"] is None):
-                self._s["since"] = self.clock()
-            if not self.enabled():
-                self._s["error"], self._s["waiting"] = None, 0
-            self._save()
+            self._save(changes)
         self._wake.set()
         return self.state()
 

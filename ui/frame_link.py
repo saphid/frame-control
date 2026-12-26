@@ -27,10 +27,12 @@ Python stdlib only. Runs on this computer, never on the Frame.
 """
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import copy
 import hashlib
 import ipaddress
 import os
+from pathlib import Path
 import queue
 import re
 import secrets
@@ -435,6 +437,47 @@ def ssh_target(host, ip):
         return ip
     except ValueError:
         return host
+
+
+class MissingPin(frame_devices.DeviceError):
+    pass
+
+
+def checked_ssh(reg, command, lifetime, *, first_contact=False):
+    """Bind a managed command to one reconciled key until its caller closes lifetime.
+    Only a synchronous first contact may hold the writer lock while ssh saves a new key.
+    Long-running channels use a private file and may finish on a different thread.
+    """
+    if not reg.pins_ready():
+        raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
+    prefix = "HostKeyAlias=frame-control-"
+    did = next((arg[len(prefix):] for flag, arg in zip(command, command[1:])
+                if flag == "-o" and arg.startswith(prefix)), None)
+    if not did or not frame_devices.NAME_RE.fullmatch(did):
+        return command  # an alias the user manages
+    option = f"UserKnownHostsFile={frame_devices.known_hosts_opt(did)}"
+    if option not in command:
+        return command
+    try:
+        with contextlib.ExitStack() as reading:
+            reading.enter_context(reg.pin_snapshot())
+            if (first_contact and "StrictHostKeyChecking=accept-new" in command
+                    and "StrictHostKeyChecking=yes" not in command
+                    and not frame_devices.identity_established(reg.get(did))):
+                lifetime.enter_context(reading.pop_all())
+                return command
+            try:
+                saved = frame_devices.known_hosts(did).read_bytes()
+            except OSError as exc:
+                raise MissingPin("Check the headset's saved key on the Devices tab before connecting.") from exc
+        folder = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="frame-ssh-"))
+        copy_path = Path(folder) / "known_hosts"
+        copy_path.write_bytes(saved)
+    except OSError as exc:
+        raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY) from exc
+    snapshot = 'UserKnownHostsFile="%s"' % copy_path.as_posix().replace("%", "%%")
+    options = {option: snapshot, "StrictHostKeyChecking=accept-new": "StrictHostKeyChecking=yes"}
+    return [options.get(arg, arg) if i and command[i - 1] == "-o" else arg for i, arg in enumerate(command)]
 
 
 def _unlink(path):
@@ -1477,6 +1520,18 @@ class Link:
                     "-o", "ServerAliveCountMax=2", "-N", alias]
         else:
             argv = [*self.mux_base, *extra, *opts, "-v", "-o", "ConnectTimeout=10", alias, "true"]
+        with contextlib.ExitStack() as lifetime:
+            try:
+                argv = checked_ssh(self.reg, argv, lifetime, first_contact=True)
+            except MissingPin:
+                return self.failed("identity", [], True, alias, host=a["host"], device=device)
+            except frame_devices.DeviceError as exc:
+                self.fail("identity", str(exc), str(exc))
+                return "stop"
+            return self._open_ssh(argv, device, a, user, opts, target)
+
+    def _open_ssh(self, argv, device, a, user, opts, target):
+        alias = device["alias"]
         lines = queue.Queue()
         collecting = [True]
         reader_done = threading.Event()
@@ -1720,8 +1775,10 @@ class Link:
                     "-o", "StrictHostKeyChecking=yes",
                     *self.host_opts(device, ssh_target(a["host"], res.get("ip"))), device["alias"], "true"]
             try:
-                r = frame_host.run_ssh(argv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                                       encoding="utf-8", errors="replace", timeout=20)
+                with contextlib.ExitStack() as lifetime:
+                    argv = checked_ssh(self.reg, argv, lifetime)
+                    r = frame_host.run_ssh(argv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                                           encoding="utf-8", errors="replace", timeout=20)
                 err = r.stderr.strip()
                 if r.returncode == 0:
                     rows[i].update(ssh="ok", detail=f"{lead} · SSH works")
@@ -1734,6 +1791,10 @@ class Link:
                     rows[i].update(ssh="denied", detail="Answered, but refused this computer's key")
                 else:
                     rows[i].update(ssh="failed", detail=self.explain(err) or (err.splitlines() or ["SSH failed"])[-1])
+            except MissingPin:
+                rows[i].update(ssh="unpinned", detail=f"{lead} · identity not saved yet")
+            except frame_devices.DeviceError as exc:
+                rows[i].update(ssh="failed", detail=str(exc))
             except (OSError, subprocess.TimeoutExpired):
                 rows[i].update(ssh="failed", detail="SSH took too long")
             put()

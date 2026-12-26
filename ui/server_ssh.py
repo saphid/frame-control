@@ -746,41 +746,36 @@ def _retryable_windows_ssh(result):
     return bool(_WINDOWS_SSH_DROPPED.search(_get("strip_ansi")(text)))
 
 
-def _run_checked_ssh(command, **kwargs):
-    """Check even a frozen command at dispatch. A concurrent writer must not
-    change the file between our check and OpenSSH opening it."""
-    link, run = _get("LINK"), _get("frame_host").run_ssh
+def _checked_command(command, lifetime, *, first_contact=False):
+    link = _get("LINK")
     if not link:
-        return run(command, **kwargs)
-    if not link.reg.pins_ready():
-        raise Failure(frame_devices.PIN_RECOVERY)
-    prefix = "HostKeyAlias=frame-control-"
-    did = next((arg[len(prefix):] for flag, arg in zip(command, command[1:])
-                if flag == "-o" and arg.startswith(prefix)), None)
-    if not did or not frame_devices.NAME_RE.fullmatch(did):
-        return run(command, **kwargs)  # an alias the user manages
-    option = f"UserKnownHostsFile={frame_devices.known_hosts_opt(did)}"
-    if option not in command:
-        return run(command, **kwargs)
+        return command
     try:
-        with link.reg.pin_snapshot():
-            path = frame_devices.known_hosts(did)
-            if "StrictHostKeyChecking=accept-new" in command and not frame_devices.identity_established(link.reg.get(did)):
-                # Only first contact needs write access to the actual pin.
-                return run(command, **kwargs)
-            saved = path.read_bytes()
-    except (OSError, frame_devices.DeviceError) as exc:
-        raise Failure(frame_devices.PIN_RECOVERY) from exc
-    # Release the writer lock before long transfers. A private copy also
-    # keeps an interrupted replacement out of a status query with no master.
-    with tempfile.TemporaryDirectory(prefix="frame-ssh-") as folder:
-        copy = Path(folder) / "known_hosts"
-        copy.write_bytes(saved)
-        argv = list(command)
-        argv[argv.index(option)] = 'UserKnownHostsFile="%s"' % copy.as_posix().replace("%", "%%")
-        if "StrictHostKeyChecking=accept-new" in argv:
-            argv[argv.index("StrictHostKeyChecking=accept-new")] = "StrictHostKeyChecking=yes"
-        return run(argv, **kwargs)
+        return frame_link.checked_ssh(link.reg, command, lifetime, first_contact=first_contact)
+    except frame_devices.DeviceError as exc:
+        raise Failure(str(exc)) from exc
+
+
+def _run_checked_ssh(command, **kwargs):
+    with contextlib.ExitStack() as lifetime:
+        argv = _checked_command(command, lifetime, first_contact=True)
+        return _get("frame_host").run_ssh(argv, **kwargs)
+
+
+def open_channel(command, *, rsync=None, **kwargs):
+    """Keep the checked key available after Popen, until the channel owner releases it."""
+    with contextlib.ExitStack() as lifetime:
+        argv = _checked_command(command, lifetime)
+        if rsync is not None:
+            argv = [*rsync[0], "-e", shlex.join(argv), *rsync[1]]
+        proc = _get("subprocess").Popen(argv, **kwargs)
+        proc._frame_ssh_files = lifetime.pop_all()
+        return proc
+
+
+def release_channel(proc):
+    _get("_live_tunnels").discard(proc)
+    proc._frame_ssh_files.close()
 
 
 def _run_retryable_ssh(command, **kwargs):
@@ -1168,14 +1163,14 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30)
     if cancel:
         cancel.check()
-    argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2",
-            "-e", shlex.join(_get("SSH")), str(path), f"{_get('FRAME')}:{remote_part}"]
+    argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2"]
+    paths = [str(path), f"{_get('FRAME')}:{remote_part}"]
     deadline = tm.monotonic() + timeout
     errors = _get("tempfile").TemporaryFile()
     proc = None
     stop_hook = None
     try:
-        proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors)
+        proc = open_channel(_get("SSH"), rsync=(argv, paths), stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors)
         tunnels.add(proc)
         if cancel:
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1247,7 +1242,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
                     proc.stdout.close()
                 except OSError:
                     pass
-            tunnels.discard(proc)
+            release_channel(proc)
         try:
             errors.close()
         except OSError:
@@ -1294,7 +1289,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         deadline_timer = None
         timed_out = th.Event()
         try:
-            proc = sub.Popen(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors)
+            proc = open_channel(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors)
             tunnels.add(proc)
             if cancel:
                 stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1397,7 +1392,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                         proc.stdin.close()
                     except OSError:
                         pass
-                tunnels.discard(proc)
+                release_channel(proc)
             try:
                 errors.close()
             except OSError:

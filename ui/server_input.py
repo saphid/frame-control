@@ -434,8 +434,7 @@ class InputAgent:
                 command = [*route, self.command(folder)] if not stopped else None
             if stopped:  # turned off while copying
                 raise Failure("stopped")
-            proc = sub.Popen(command, stdin=sub.PIPE,
-                             stdout=sub.PIPE, stderr=errors)
+            proc = server_ssh.open_channel(command, stdin=sub.PIPE, stdout=sub.PIPE, stderr=errors)
         except (Failure, OSError) as e:
             if errors is not None:
                 errors.close()
@@ -461,6 +460,7 @@ class InputAgent:
         try:
             wanted, heard = self._watch(proc, errors, retry=not force)
         finally:
+            server_ssh.release_channel(proc)
             errors.close()
         if not heard:
             # The agent never started (or was stopped first), so it can't tidy the copy up.
@@ -494,7 +494,6 @@ class InputAgent:
                     if self.proc is proc:
                         self.status = status
         proc.wait()
-        _get("_live_tunnels").discard(proc)
         try:
             errors.seek(0)
             detail = _get("strip_ansi")(errors.read().decode(errors="replace")).strip()

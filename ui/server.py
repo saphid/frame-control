@@ -822,13 +822,13 @@ def stream_command(query):
 
 def _record_channel(command, stderr):
     ensure_master()
-    proc = subprocess.Popen([*SSH, FRAME, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+    proc = server_ssh.open_channel([*SSH, FRAME, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
     _live_tunnels.add(proc)  # killed if the server stops: the Frame then finishes the file
     return proc
 
 
 recorder = frame_clips.Recorder(_record_channel, lambda cmd, timeout: ssh(cmd, timeout=timeout), fetch_file,
-                                lambda fn: busy_thread(fn).start(), release=lambda proc: _live_tunnels.discard(proc))
+                                lambda fn: busy_thread(fn).start(), release=server_ssh.release_channel)
 
 
 def _headset_record_run(command, timeout):
@@ -3606,7 +3606,7 @@ class Handler(BaseHTTPRequestHandler):
         # pipe would stall ffmpeg. It's only read if the stream fails to start.
         errors = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen([*SSH, FRAME, remote], stdin=subprocess.PIPE,
+            proc = server_ssh.open_channel([*SSH, FRAME, remote], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=errors)
         except BaseException:
             errors.close()
@@ -3679,7 +3679,7 @@ class Handler(BaseHTTPRequestHandler):
                         f.close()
                     except OSError:
                         pass
-            _live_tunnels.discard(proc)
+            server_ssh.release_channel(proc)
 
     def upload(self):
         """Raw file body. X-Filename names it; X-Mode is 'push', 'push-replace', 'apk' (install), 'apkinfo' (read only)

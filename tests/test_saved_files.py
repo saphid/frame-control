@@ -589,6 +589,67 @@ class SavedFiles(unittest.TestCase):
                     if when == 'saving':
                         self.assertEqual(saved['synced']['frame']['shots'], ['new'])
 
+    def test_copy_switch_survives_another_windows_check(self):
+        for when in ('save', 'write'):
+            with self.subTest(when=when):
+                path = self.dir / (when + '.json')
+                shots, copied = [], mock.Mock()
+
+                def window(now):
+                    return frame_autosync.AutoSync(lambda _: {'shots': shots}, copied, mock.Mock(), mock.Mock(),
+                                                   lambda: 'frame', lambda: False, path=path,
+                                                   clock=lambda: now, space=lambda _: 10**12)
+
+                first = window(100)
+                first.update({'screenshots': True})
+                peer = window(105)
+                save, write = first._save, Path.write_text
+                checked = []
+
+                def check():
+                    if not checked:
+                        checked.append(True)
+                        peer.tick()
+
+                def before_save(*args, **kwargs):
+                    check()
+                    return save(*args, **kwargs)
+
+                def before_write(tmp, *args, **kwargs):
+                    if tmp.name == path.with_suffix('.tmp').name:
+                        check()
+                    return write(tmp, *args, **kwargs)
+
+                with (mock.patch.object(first, '_save', before_save) if when == 'save' else
+                      mock.patch.object(Path, 'write_text', before_write)):
+                    result = first.update({'screenshots': False})
+                shots.append({'id': 'new', 'time': 120})
+                first.tick()
+                peer.tick()
+                self.assertTrue(checked)
+                self.assertIs(result['screenshots'], False)
+                self.assertEqual(result['checked'], 105)
+                self.assertIs(json.loads(path.read_bytes())['screenshots'], False)
+                copied.assert_not_called()
+
+    def test_running_copy_worker_checks_switch_types(self):
+        path = self.dir / 'auto-sync.json'
+        copied = mock.Mock()
+        sync = frame_autosync.AutoSync(lambda _: {'shots': [{'id': 'new', 'time': 120}]}, copied,
+                                      mock.Mock(), mock.Mock(), lambda: 'frame', lambda: False,
+                                      path=path, clock=lambda: 100, space=lambda _: 10**12)
+        sync.update({'screenshots': True})
+        damaged = json.dumps({**json.loads(path.read_bytes()), 'screenshots': 1}).encode()
+        path.write_bytes(damaged)
+        sync.tick()
+        copied.assert_not_called()
+        self.assertFalse(sync.enabled())
+        self.assertEqual(sync.state()['problem'], frame_host.DAMAGED)
+        self.assertEqual(path.read_bytes(), damaged)
+        self.assertFalse(frame_host.damaged_copies(path))
+        sync.update({'screenshots': False})
+        self.assertIn(damaged, [p.read_bytes() for p in frame_host.damaged_copies(path)])
+
     def test_copying_new_screenshots(self):
         path = self.dir / "auto-sync.json"
 
@@ -1392,6 +1453,58 @@ with open(sys.argv[1], 'a+') as lock:
                 action()
                 self.assertEqual(set(checks), {'locked'})
         self.assertEqual(fd.Registry(self.path).recorded_keys('frame'), [fd.fingerprint(KEY.split()[1])])
+
+    def test_direct_channels_wait_for_key_recovery(self):
+        import server
+        fd.pin_key(self.id, *KEY.split())
+        opts = self.link.first_route(self.reg.get(self.id))
+        upload = self.dir / 'test.txt'
+        upload.write_bytes(b'upload')
+        with mock.patch.multiple(server, LINK=self.link, SSH=['ssh', *opts], FRAME='frame', ensure_master=mock.Mock()), \
+                mock.patch.object(self.reg, 'pins_ready', return_value=False), \
+                mock.patch.object(server.shutil, 'which', return_value=None), \
+                mock.patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected launch')) as launch:
+            for name, start in [('video', lambda: server.Handler.stream_video(None, {})),
+                                ('recording', lambda: server._record_channel('test', None)),
+                                ('upload', lambda: server.push_file(upload))]:
+                with self.subTest(channel=name), self.assertRaisesRegex(server.Failure, 'recover'):
+                    start()
+            launch.assert_not_called()
+
+    def test_handshake_and_recording_keep_the_selected_key(self):
+        import server
+        device = self.reg.get(self.id)
+        for mode in ('master', 'one-shot', 'recording'):
+            with self.subTest(mode=mode):
+                fd.pin_key(self.id, *KEY.split())
+                opts = self.link.first_route(device)
+                self.link.control = mode == 'master'
+                with mock.patch.multiple(server, LINK=self.link, SSH=['ssh', *opts], FRAME='frame', ensure_master=mock.Mock()), \
+                        mock.patch.object(self.link, 'check', return_value=False), \
+                        mock.patch.object(subprocess, 'Popen') as launch:
+                    opened = []
+
+                    def read_key(argv):
+                        self.assertIn('StrictHostKeyChecking=yes', argv)
+                        fd.pin_key(self.id, *OTHER.split())
+                        name = next(o.split('=', 1)[1] for o in argv if o.startswith('UserKnownHostsFile='))
+                        opened.append(Path(name.strip('"')))
+                        self.assertIn(KEY.encode(), opened[-1].read_bytes())
+
+                    if mode == 'recording':
+                        proc = server._record_channel('test', None)
+                        try:
+                            read_key(launch.call_args.args[0])  # the child runs after launch returns
+                        finally:
+                            server.recorder.release(proc)
+                    else:
+                        def start(argv, **kwargs):
+                            read_key(argv)
+                            raise OSError('test launch ended')
+
+                        launch.side_effect = start
+                        self.assertEqual(self.link.handshake(device, {'host': '192.0.2.1'}, {}, 'deck'), 'stop')
+                    self.assertFalse(opened[0].exists())
 
     def test_cached_commands_wait_for_key_recovery(self):
         import server_ssh

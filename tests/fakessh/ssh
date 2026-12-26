@@ -116,7 +116,7 @@ if what == "slow":
     time.sleep(30)
 say(f"debug1: Authenticating to {host}:22 as '{opts.get('user', 'tester')}'")
 if os.environ.get("FAKESSH_PINS") and "hostkeyalias" in opts and "userknownhostsfile" in opts:
-    name, path = opts["hostkeyalias"], os.path.expanduser(opts["userknownhostsfile"])
+    name, path = opts["hostkeyalias"], os.path.expanduser(opts["userknownhostsfile"].strip('"').replace("%%", "%"))
     blob = base64.b64encode(b"fake-" + {"wrong": b"other", "evil": b"evil"}.get(what, b"headset") + b"-key").decode()
     fp = base64.b64encode(hashlib.sha256(base64.b64decode(blob)).digest()).decode().rstrip("=")
     say(f"debug1: Server host key: ssh-ed25519 SHA256:{fp}")
