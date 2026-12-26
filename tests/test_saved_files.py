@@ -876,6 +876,60 @@ class ListOfHeadsets(unittest.TestCase):
             return real(a, b)
         return replace
 
+    def test_failed_import_keeps_an_edit_to_the_first_of_two_new_keys(self):
+        for n in (18, 17):
+            fs.write_managed_config(f"frame-{n}", f"192.0.2.{n}")
+        (self.dir / "known_hosts").touch()
+        pins, edited = fd.pin_dir(), {}
+
+        def lookup(flag, host, *args):
+            if host == "192.0.2.18":
+                first, = pins.iterdir()
+                edited[first] = b"# saved elsewhere\n" + first.read_bytes()
+                copy = pins / "replacement"
+                copy.write_bytes(edited[first])
+                copy.replace(first)
+            return mock.Mock(stdout=f"{host} {KEY}\n")
+
+        with mock.patch.object(fd, "_keygen", lookup), mock.patch.object(self.reg, "_replace", return_value="full"):
+            self.assertIsNone(self.reg.sync_from_config())
+        self.assertTrue(edited)
+        self.assertEqual({p: p.read_bytes() for p in pins.iterdir()}, edited)
+
+    def test_failed_address_import_removes_only_its_own_key(self):
+        before = self.path.read_bytes()
+        fs.write_managed_config("frame", "192.0.2.17")
+        (self.dir / "known_hosts").touch()
+        pin = fd.known_hosts(self.id)
+        with mock.patch.object(fd, "_keygen", return_value=mock.Mock(stdout=f"192.0.2.17 {KEY}\n")), \
+                mock.patch.object(self.reg, "_replace", return_value="full"):
+            self.assertIsNone(self.reg.sync_from_config())
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertFalse(pin.exists())
+            fd.pin_key(self.id, *OTHER.split())
+            saved = pin.read_bytes()
+            self.assertIsNone(self.reg.sync_from_config())
+            self.assertEqual(pin.read_bytes(), saved)
+
+    def test_address_import_keeps_a_key_saved_during_lookup(self):
+        fs.write_managed_config("frame", "192.0.2.17")
+        (self.dir / "known_hosts").touch()
+        pin = fd.pin_dir() / self.id
+        saved = f"# another save\n{fd.host_key_alias(self.id)} {OTHER}\n".encode()
+
+        def lookup(*args):
+            pin.write_bytes(saved)
+            return mock.Mock(stdout=f"192.0.2.17 {KEY}\n")
+
+        for fails in (True, False):
+            with self.subTest(fails=fails), mock.patch.object(fd, "_keygen", lookup), \
+                    mock.patch.object(self.reg, "_replace", side_effect=(lambda: "full") if fails else self.reg._replace):
+                pin.unlink(missing_ok=True)
+                self.assertIs(self.reg.sync_from_config(), None if fails else True)
+                self.assertEqual(pin.read_bytes(), saved)
+                if not fails:
+                    self.assertEqual(self.reg.get(self.id)["identity"], [fd.fingerprint(OTHER.split()[1])])
+
     def test_an_import_that_fails_is_tried_again(self):
         self.link.watch_config()
         fs.write_managed_config("frame-2", "192.0.2.9")

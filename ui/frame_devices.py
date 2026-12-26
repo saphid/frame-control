@@ -531,7 +531,7 @@ def as_ssh_writes(host):
         return host.lower()
 
 
-def seed_pin(device_id, hosts, port=22, sources=None, known=None):
+def seed_pin(device_id, hosts, port=22, sources=None, known=None, *, seeded=None):
     """Copy the host keys ssh already trusts for one of `hosts` into the headset's file
     under its alias, so moving to per-headset pinning asks nobody to trust anything again.
     -> True if a key is pinned. Never replaces what's in the file already, also if it can't be used.
@@ -556,7 +556,17 @@ def seed_pin(device_id, hosts, port=22, sources=None, known=None):
                 if len(f) >= 3 and not line.startswith("#") and not f[0].startswith("@") and (known is None or fingerprint(f[2]) in known):
                     keys.append(f"{name} {f[1]} {f[2]}")
         if keys:
-            _write_pin(device_id, keys)
+            # A key may have been saved during the lookup. Only publish a complete
+            # file at an absent path, and remember exactly what we installed.
+            target = known_hosts(device_id)
+            with _prepared_pin(keys) as tmp:
+                candidate = _pin_state(Path(tmp))
+                try:
+                    os.link(tmp, target)
+                except FileExistsError:
+                    return pinned(device_id)
+                if seeded is not None:
+                    seeded.append((target, candidate))
             return True
     return False
 
@@ -1325,13 +1335,20 @@ class Registry:
                 raise
             finally:
                 unsaved = self._unsaved
-                if unsaved:  # these headsets aren't there, and get another id the next time
-                    for device_id in seeded:
-                        forget_pin(device_id)
+                if unsaved:
+                    for path, installed in seeded:
+                        # Even on an existing headset, a key for an unsaved address
+                        # doesn't belong to the old one. Leave later edits alone.
+                        try:
+                            unchanged = _pin_state(path) == installed
+                        except OSError:
+                            continue  # can't identify this file, still check the rest
+                        if unchanged:
+                            path.unlink(missing_ok=True)
         return None if unsaved else changed
 
     def _import(self, blocks, seed, seeded):
-        """sync_from_config()'s change. seeded: gets the id of each new headset that a key is saved for."""
+        """sync_from_config()'s change. seeded records only files created by this import."""
         changed = False
         try:
             lost = self._lost()
@@ -1367,8 +1384,7 @@ class Registry:
                     # Another computer may have had its address before.
                     own = recovered
                     lost.remove(b["alias"])
-                if seed and host and seed_pin(d["id"], [host], b["port"], known=own):
-                    seeded.append(d["id"])
+                if seed and host and seed_pin(d["id"], [host], b["port"], known=own, seeded=seeded):
                     d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or d.get("identity")
                     d["identity_established"] = True
             elif host and host != d.get("config_host"):
@@ -1376,7 +1392,8 @@ class Registry:
                 d["config_host"] = host
                 if not any(a["host"] == host for a in d["addresses"]):
                     d["addresses"].insert(0, dict(new_address(host), label="From Set Up Connection"))
-                if seed and seed_pin(d["id"], [host], b["port"], known=self.recorded_keys(d["alias"])) and not d.get("identity"):
+                if seed and seed_pin(d["id"], [host], b["port"], known=self.recorded_keys(d["alias"]),
+                                     seeded=seeded) and not d.get("identity"):
                     d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or None
                     d["identity_established"] = True
                 changed = True

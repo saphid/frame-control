@@ -701,11 +701,7 @@ def write_config(host, port=22, user=FRAME_USER, instead_of=None):
     connection since then, which stays."""
     make_ssh_dir()
     with config_lock():
-        users_part(read_to_edit())  # it may have become unclear since the first look
-        if instead_of is not None and managed_block() != instead_of:
-            return is_configured(host, port, configured_host()) and configured_user() == user
-        _write_config(host, port, user)
-        return True
+        return _write_config(host, port, user, instead_of)
 
 
 def read_to_edit():
@@ -715,21 +711,25 @@ def read_to_edit():
         raise SystemExit(f"{e}. Repair that, then run the setup again.") from e
 
 
-def users_part(text):
-    """The lines of the config that aren't our block. Stops the setup if it isn't clear which those are."""
+def config_parts(text):
+    """Split one validated read into our block and everything that must stay."""
     lines = frame_devices.config_lines(text)
     try:
         at = frame_devices.find_block(lines, FRAME_ALIAS)
     except frame_devices.BrokenBlock as e:
         raise SystemExit(f"{e}. Nothing was changed in it.") from e
-    return lines[:at[0]] + lines[at[1] + 1:] if at else lines
+    if not at:
+        return [], lines
+    return lines[at[0]:at[1] + 1], lines[:at[0]] + lines[at[1] + 1:]
 
 
-def _write_config(host, port, user):
+def _write_config(host, port, user, instead_of):
     """Replace our managed block and put it first: ssh uses the first value it sees per
     option. The trailing "Host *" returns the rest of the file to global scope."""
     old = read_to_edit()
-    kept = users_part(old)
+    current, kept = config_parts(old)
+    if instead_of is not None and current != instead_of:
+        return is_configured(host, port, configured_host()) and configured_user() == user
     block = config_block(host, port, user)
     tmp = CONFIG.with_name(f"config.frame-control.{os.getpid()}.tmp")
     try:
@@ -741,10 +741,10 @@ def _write_config(host, port, user):
         # and locked, so the swap can fail for a moment; keep trying for a while.
         for attempt in range(60):
             if read_to_edit() != old:  # someone else wrote it meanwhile
-                return _write_config(host, port, user)
+                return _write_config(host, port, user, instead_of)
             try:
                 os.replace(tmp, CONFIG)
-                return
+                return True
             except PermissionError:
                 if attempt == 0:
                     say("    ~/.ssh/config is in use by another ssh; waiting for it...")
@@ -978,9 +978,9 @@ def main(argv):
         (use_alias if argv[0] == "--alias" else use_user)(argv[1])
         argv = argv[2:]
     say("==> Looking for the Steam Frame")
-    users_part(read_to_edit())  # before the password is used for nothing
+    before, _ = config_parts(read_to_edit())  # before even the first address lookup
     frame_devices.let_ssh_read(CONFIG)
-    arg, configured, before = (argv[0] if argv else None), address_before(), managed_block()
+    arg, configured = (argv[0] if argv else None), address_before()
     found = pick_host(arg)
     while not found:
         if found is None:

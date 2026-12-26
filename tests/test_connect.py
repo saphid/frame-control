@@ -206,6 +206,15 @@ class ConfigBlock(unittest.TestCase):
         self.assertNotIn("frame.local", text)
         self.assertTrue(text.endswith("Host other\n  User me\n"))
 
+    def test_retry_still_compares_with_the_initial_block(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config"):
+            fc.write_config("192.0.2.1")
+            before = fc.managed_block()
+            newer = ("\n".join(fc.config_block("192.0.2.72", 2222, "deck")) + "\n").encode()
+            with mock.patch.object(fc.frame_host, "make_private", side_effect=lambda tmp: fc.CONFIG.write_bytes(newer)):
+                self.assertFalse(fc.write_config("192.0.2.83", instead_of=before))
+            self.assertEqual(fc.CONFIG.read_bytes(), newer)
+
     def test_configured_host_preserves_custom_port_on_reconnect(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as d:
@@ -835,6 +844,27 @@ class FindingTheFrame(unittest.TestCase):
                     self.assertEqual(any("take '192.168.1.60' out of line 2, which is for other names too" in str(c) for c in fc.say.call_args_list), warns)
                     self.assertEqual(any("Done" in str(c) for c in fc.say.call_args_list), not stops)
                     self.assertEqual((known.is_symlink(), (Path(d) / "known_hosts.old").read_text(encoding="utf-8")), (link, "a backup"))
+
+    def test_terminal_keeps_an_app_save_during_the_first_address_query(self):
+        import frame_setup as fs
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": d, "FRAME_CONTROL_DATA_DIR": d}), \
+                mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", make_key=mock.Mock(),
+                                    pick_host=mock.Mock(return_value=("192.0.2.83", 22)), key_login_works=mock.Mock(return_value=True),
+                                    remember=mock.Mock(return_value=True)):
+            unrelated = b"Host work\r\n  User me\r\n"
+            fc.CONFIG.write_bytes(unrelated)
+            saved = []
+
+            def query(config, *args):
+                if not saved:
+                    fs.write_managed_config(fc.FRAME_ALIAS, "192.0.2.72", 2222, "deck")
+                    saved.append(config.read_bytes())
+                return mock.Mock(stdout=f"hostname {args[-1]}\nport 22\n", stderr="")
+
+            with mock.patch.object(fc.frame_devices, "ask_ssh", query):
+                result = fc.main(["192.0.2.83:22"])
+            self.assertIn(unrelated, saved[0])
+            self.assertEqual((result, fc.CONFIG.read_bytes()), (1, saved[0]))
 
     @unittest.skipIf(os.name == "nt", "needs process groups")
     def test_ctrl_c_at_the_password_prompt_saves_nothing(self):
