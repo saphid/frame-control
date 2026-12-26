@@ -934,6 +934,14 @@
       }
     }
 
+    // Some listings only reveal their package after installation. A match still
+    // requires an entry in the current headset's installed apps.
+    const resolvedPackages = new Map();
+    function installedOffer(o) {
+      const pkg = o.package || resolvedPackages.get(`${o.source}:${o.id}`);
+      return pkg && androidApps.some(app => app.package === pkg) ? pkg : null;
+    }
+
     function updateInstall() {
       const o = currentOffer();
       if (!o || !$("detailInstall")) return;
@@ -945,7 +953,7 @@
         $("detailOffers")?.querySelectorAll("input").forEach(input => input.disabled = false);
         return;
       }
-      if (!job && o.package && androidApps.some(app => app.package === o.package)) {
+      if (!job && installedOffer(o)) {
         b.disabled = false; b.textContent = "View installed app";
         if ($("detailProgress")) $("detailProgress").hidden = true;
         if ($("detailInstallNote")) $("detailInstallNote").textContent = "Already on this Frame. Open its details to launch it or manage its settings.";
@@ -1001,8 +1009,9 @@
         if (!existing.done) return;
         existing.done = false; updateInstall(); await loadAndroid(); return;
       }
-      if (!existing && o.package && androidApps.some(app => app.package === o.package)) {
-        $("appDetail")?.close(); openInstalledApp(o.package); return;
+      const installed = !existing && installedOffer(o);
+      if (installed) {
+        $("appDetail")?.close(); openInstalledApp(installed); return;
       }
       if (existing?.result?.game_data) {
         let error = ""; existing.addingData = true; existing.dataError = ""; updateInstall();
@@ -1022,6 +1031,7 @@
         updateInstall();
       });
       if (!current(jobState)) return;
+      if (result?.package) resolvedPackages.set(key, result.package);
       if (jobState.retired) {
         // The install began before we knew the target. Only a fresh list can say what's here.
         if (result) {
@@ -1485,7 +1495,8 @@
         try {
           const result = await api("/api/android");
           if (seq !== androidSeq || gen !== shared.devGen) return;
-          androidApps = Array.isArray(result.apps) ? result.apps : [];
+          if (!Array.isArray(result?.apps)) throw new Error("The installed apps list was incomplete. Try again.");
+          androidApps = result.apps;
           // Only a current read that started after the install may retire its progress.
           for (const [key, job] of sourceState.jobs) if (job.checking) sourceState.jobs.delete(key);
           androidLoaded = true;

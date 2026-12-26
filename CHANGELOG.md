@@ -14,7 +14,10 @@
   buttons, imported shortcuts, artwork dialog, desktop panel selection and
   media list. It closes Browse apps details so the old headset’s install and
   launch buttons can’t act on the new one. An install in progress stays visible
-  when you reopen the listing. Meta’s Test again waits for the new headset’s
+  when you reopen the listing. After installation, listings without a package
+  name can find the installed app too. If the list is incomplete, you can
+  check again without downloading the app twice.
+  Meta’s Test again waits for the new headset’s
   installed apps and names the headset before restarting an app.
   Phone pairing, session cancellation
   and travel mode wait for a fresh check. Steam details keep your search and

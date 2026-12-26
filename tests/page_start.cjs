@@ -389,6 +389,37 @@ test('a missed post-install read retries the inventory, never the download', asy
   assert.equal(p.els.detailInstall.textContent, 'View installed app');
 });
 
+for (const missingPackage of [false, true]) for (const broken of [false, true]) {
+  test(`post-install inventory with unknown package ${missingPackage} and broken reply ${broken}`, async () => {
+    const p = latePage(); let finish, starts = 0;
+    const { store, details, lists } = browseApps(p, () => { starts++; return new Promise(done => { finish = done; }); });
+    const offer = store.sourceState.apps[0].offers[0];
+    if (missingPackage) Object.assign(offer, { source: 'github', id: 'KhronosGroup/OpenXR-SDK-Source', package: null });
+    const open = async () => { const opening = store.openStoreApp(0); details(); await opening; };
+    await open(); const job = store.installStoreApp(); p.on('A');
+    const early = store.loadAndroid(); lists[0]({ apps: [] }); await early;
+    await open(); finish({ package: 'org.player', game_data: true }); await tick();
+    const installed = { apps: [{ package: 'org.player', label: 'On A' }] };
+    if (broken) {
+      lists[1]({ error: 'HTTP 200' }); await job; await open();
+      assert.equal(p.els.detailInstall.textContent, 'Check installed apps');
+      for (const reply of [null, { apps: {} }, installed]) {
+        const retry = store.installStoreApp(); assert.equal(starts, 1);
+        lists.at(-1)(reply); await retry;
+      }
+    } else { lists[1](installed); await job; }
+    assert.equal(p.els.detailInstall.textContent, 'View installed app');
+    p.els.appDetail.close(); await open();
+    assert.equal(p.els.detailInstall.textContent, 'View installed app');
+    void store.installStoreApp(); assert.equal(starts, 1);
+    assert.equal(store.installedPackage, 'org.player');
+    store.clearOnSwitch(); await open();
+    const refresh = store.loadAndroid(); lists.at(-1)({ apps: [] }); await refresh;
+    assert.equal(p.els.detailInstall.textContent, 'Install on the Frame');
+    assert.equal(store.installedPackage, null);
+  });
+}
+
 function metaPage(confirm) {
   const p = latePage(), posts = [], prompts = []; let click;
   const box = { addEventListener(type, fn) { click = fn; } };
