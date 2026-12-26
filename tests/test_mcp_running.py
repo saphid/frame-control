@@ -29,7 +29,7 @@ class RunningTools(unittest.TestCase):
             {'running': [{'appid': 620, 'name': 'Portal 2', 'kind': 'steam'}]}
             if args == ('list',) else {'method': 'steam', 'message': 'Quit Portal 2'})
         self.httpd = server.LoopbackServer(('127.0.0.1', 0), server.Handler)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.thread.start()
         self.client = mcp.Client('http://127.0.0.1:%d' % self.httpd.server_port, server.UI_KEY)
 

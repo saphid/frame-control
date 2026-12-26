@@ -125,7 +125,7 @@ class HeadsetHTTP(unittest.TestCase):
         self.server = panels.HTTPServer(('127.0.0.1', 0), panels.Handler)
         self.server.key = 'test-key'
         self.server.closing = False
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.thread.start()
 
     def tearDown(self):
