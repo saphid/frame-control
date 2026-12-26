@@ -659,8 +659,13 @@
     }
 
     // ---- Auto-sync ----
+    let syncRevision = 0, syncSaving = false, syncRetry = false;
+    const unconfirmed = new Set();
     function renderAutoSync(s) {
       autoSync.s = s;
+      syncRetry = false;
+      for (const box of unconfirmed) box.indeterminate = box.disabled = false;
+      unconfirmed.clear();
       if ($("syncShots")) $("syncShots").checked = s.screenshots;
       if ($("syncClips")) $("syncClips").checked = s.clips;
       if ($("syncResume")) $("syncResume").hidden = !(s.paused || s.error);
@@ -693,13 +698,54 @@
       autoSync.copied = s.copied_time;
     }
 
-    async function loadAutoSync() {
-      try { renderAutoSync(await api("/api/autosync")); } catch {}
+    async function requestAutoSync(body) {
+      const state = await api("/api/autosync", body);
+      // An interrupted 200 body can return just an error. A real copy error still has both choices.
+      if (typeof state?.screenshots !== "boolean" || typeof state?.clips !== "boolean") {
+        throw new Error("Couldn’t confirm automatic copying settings.");
+      }
+      return state;
     }
 
-    async function setAutoSync(body, label) {
-      try { renderAutoSync(await api("/api/autosync", body)); }
-      catch (e) { toast(`${label} failed: ${e.message}`, true); loadAutoSync(); }
+    async function loadAutoSync(retrySwitch = true) {
+      if (syncSaving) return;
+      const revision = ++syncRevision;
+      try {
+        const state = await requestAutoSync();
+        if (revision !== syncRevision) return;
+        renderAutoSync(state);
+      } catch (e) {
+        if (revision !== syncRevision) return;
+        if (retrySwitch && e.stale) return loadAutoSync(false);
+        syncRetry = e.status !== 400;
+        for (const id of ["shotsSyncNote", "clipsSyncNote", "syncResume"]) if ($(id)) $(id).hidden = true;
+        if ($("syncStatus")) $("syncStatus").textContent = "Couldn’t confirm automatic copying settings.";
+        for (const id of ["syncShots", "syncClips"]) {
+          const box = $(id);
+          if (box && !box.disabled) {
+            unconfirmed.add(box);
+            box.indeterminate = box.disabled = true;
+          }
+        }
+      }
+    }
+
+    async function setAutoSync(body, label, button) {
+      if (syncSaving) return;
+      ++syncRevision;  // retire a read started before this choice
+      syncSaving = true;
+      const controls = ["syncShots", "syncClips", "syncNow", "syncResume"].map(id => $(id)).filter(el => el && !el.disabled);
+      for (const el of controls) el.disabled = true;
+      const send = () => requestAutoSync(body);
+      let state;
+      try { state = button ? await act(label, send, button) : await send(); }
+      catch (e) { toast(`${label} failed: ${e.message}`, true); }
+      finally {
+        syncSaving = false;
+        for (const el of controls) el.disabled = false;
+      }
+      if (state) renderAutoSync(state);
+      else await loadAutoSync();  // a lost answer is never a reason to repeat a command
     }
 
     // ---- Recording & OBS relay ----
@@ -937,8 +983,8 @@
       if ($("shotsFolder")) $("shotsFolder").onclick = e => act($("shotsFolder").textContent, () => api("/api/open", { what: "shots" }), e.currentTarget);
       if ($("syncShots")) $("syncShots").onchange = e => setAutoSync({ action: "settings", screenshots: e.target.checked }, "Saving");
       if ($("syncClips")) $("syncClips").onchange = e => setAutoSync({ action: "settings", clips: e.target.checked }, "Saving");
-      if ($("syncNow")) $("syncNow").onclick = async e => { const r = await act("Copy everything now", () => api("/api/autosync", { action: "now" }), e.currentTarget); if (r) renderAutoSync(r); };
-      if ($("syncResume")) $("syncResume").onclick = async e => { const r = await act("Resume copying", () => api("/api/autosync", { action: "resume" }), e.currentTarget); if (r) renderAutoSync(r); };
+      if ($("syncNow")) $("syncNow").onclick = e => setAutoSync({ action: "now" }, "Copy everything now", e.currentTarget);
+      if ($("syncResume")) $("syncResume").onclick = e => setAutoSync({ action: "resume" }, "Resume copying", e.currentTarget);
       if ($("recBtn")) {
         $("recBtn").onclick = async e => {
           const start = rec.state !== "recording";
@@ -1065,7 +1111,7 @@
         shotsPollInterval = setInt(() => { if (shouldPollShots()) loadShots(true); }, SHOTS_POLL_MS);
         autoSyncInterval = setInt(() => {
           const s = autoSync.s;
-          if (!(doc && doc.hidden) && s && (s.screenshots || s.clips || s.pending || s.running)) loadAutoSync();
+          if (!(doc && doc.hidden) && (syncRetry || s && (s.screenshots || s.clips || s.pending || s.running))) loadAutoSync();
         }, 20000);
         if (shotsPollInterval && typeof shotsPollInterval.unref === "function") shotsPollInterval.unref();
         if (autoSyncInterval && typeof autoSyncInterval.unref === "function") autoSyncInterval.unref();

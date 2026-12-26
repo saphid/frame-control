@@ -146,6 +146,133 @@ test('ConnectionUI exports pure helpers, idle polling backoff, comfort gating, a
   ui.destroy();
 });
 
+test('automatic copying reads again after a switch and never starts a copy', async () => {
+  const { doc, win, el } = mockDom();
+  const calls = [];
+  const ui = CaptureUI.mount({ document: doc, window: win, $: el, startPolling: false,
+    api: async (path, body) => {
+      calls.push([path, body]);
+      if (calls.length === 1) throw Object.assign(new Error('Switched headsets'), { stale: true });
+      return { screenshots: true, clips: false };
+    } });
+  await ui.loadAutoSync();
+  assert.equal(el('syncShots').checked, true);
+  assert.equal(el('syncClips').checked, false);
+  assert.deepEqual(calls, [['/api/autosync', undefined], ['/api/autosync', undefined]]);
+  ui.destroy();
+});
+
+test('late automatic copying reads cannot overwrite a pending or saved choice', async () => {
+  const { doc, win, el } = mockDom();
+  const calls = [];
+  let read, save;
+  const ui = CaptureUI.mount({ document: doc, window: win, $: el, startPolling: false,
+    api: (path, body) => {
+      calls.push(body);
+      return new Promise(resolve => { if (body) save = resolve; else read = resolve; });
+    } });
+  const initial = ui.loadAutoSync();
+  el('syncShots').checked = true;
+  const saving = el('syncShots').onchange({ target: el('syncShots') });
+  assert.ok(el('syncClips').disabled);
+  await ui.loadAutoSync(); // a poll during the save
+  save({ screenshots: true, clips: false });
+  await saving;
+  read({ screenshots: false, clips: true });
+  await initial;
+  assert.deepEqual(calls, [undefined, { action: 'settings', screenshots: true }]);
+  assert.equal(el('syncShots').checked, true);
+  assert.equal(el('syncClips').checked, false);
+  assert.equal(el('syncClips').disabled, false);
+  ui.destroy();
+});
+
+test('a switch during an automatic copying action rechecks status without replaying the action', async () => {
+  for (const [id, action] of [['syncShots', 'settings'], ['syncNow', 'now'], ['syncResume', 'resume']]) {
+    const { doc, win, el } = mockDom();
+    const calls = [];
+    const ui = CaptureUI.mount({ document: doc, window: win, $: el, startPolling: false,
+      api: async (path, body) => {
+        calls.push(body?.action);
+        if (body) throw Object.assign(new Error('Switched headsets'), { stale: true });
+        return { screenshots: true, clips: true };
+      }, act: async (_, run) => run().catch(() => undefined) });
+    const button = el(id);
+    await (action === 'settings' ? button.onchange({ target: button }) : button.onclick({ currentTarget: button }));
+    assert.deepEqual(calls, [action, undefined]);
+    assert.equal(el('syncClips').checked, true);
+    ui.destroy();
+  }
+});
+
+test('incomplete automatic copying reads stay unconfirmed until both choices arrive', async () => {
+  const { doc, win, el } = mockDom();
+  let poll;
+  const answers = [{ screenshots: true, clips: true }, { error: 'HTTP 200' },
+    { screenshots: true, clips: 'false' }, { clips: false },
+    { screenshots: true, clips: false, error: 'No space left' }];
+  const ui = CaptureUI.mount({ document: doc, window: win, $: el,
+    setInterval(fn, ms) { if (ms === 20000) poll = fn; }, api: async () => answers.shift() });
+  await ui.loadAutoSync();
+  for (let i = 0; i < 3; i++) {
+    poll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(el('syncShots').indeterminate && el('syncClips').disabled);
+    assert.match(el('syncStatus').textContent, /confirm/);
+  }
+  poll();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el('syncShots').checked, true);
+  assert.equal(el('syncClips').checked, false);
+  assert.equal(el('syncClips').disabled, false);
+  assert.match(el('syncStatus').textContent, /No space left/);
+  ui.destroy();
+});
+
+test('interrupted automatic copying replies trigger a read without repeating a command', async () => {
+  for (const action of ['settings', 'now', 'resume']) {
+    const { doc, win, el } = mockDom();
+    const calls = [];
+    const ui = CaptureUI.mount({ document: doc, window: win, $: el, startPolling: false,
+      api: async (path, body) => {
+        calls.push(body?.action);
+        return body ? { error: 'HTTP 200' } : { screenshots: false, clips: true };
+      }, act: async (_, run) => run().catch(() => undefined) });
+    await ui.setAutoSync({ action }, 'Saving', action === 'settings' ? null : el('syncNow'));
+    assert.deepEqual(calls, [action, undefined]);
+    assert.equal(el('syncClips').checked, true);
+    ui.destroy();
+  }
+});
+
+test('repeated automatic copying switches leave an unknown state until a visible poll succeeds', async () => {
+  const { doc, win, el } = mockDom();
+  let poll, reads = 0;
+  const ui = CaptureUI.mount({ document: doc, window: win, $: el,
+    setInterval(fn, ms) { if (ms === 20000) poll = fn; },
+    api: async () => {
+      if (++reads <= 2) throw Object.assign(new Error('Switched headsets'), { stale: true });
+      return { screenshots: true, clips: true };
+    } });
+  el('syncClips').disabled = true; // controlled separately
+  await ui.loadAutoSync();
+  assert.equal(reads, 2);
+  assert.ok(el('syncShots').indeterminate && el('syncShots').disabled);
+  assert.match(el('syncStatus').textContent, /confirm/);
+  doc.hidden = true;
+  poll();
+  assert.equal(reads, 2);
+  doc.hidden = false;
+  poll();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 3);
+  assert.equal(el('syncShots').checked, true);
+  assert.equal(el('syncShots').indeterminate, false);
+  assert.equal(el('syncShots').disabled, false);
+  assert.equal(el('syncClips').disabled, true);
+  ui.destroy();
+});
+
 test('CaptureUI exports pure helpers and mounts cleanly in Node', () => {
   assert.equal(CaptureUI.panelKey({ display: ':0', window: '0x123' }), ':0/0x123');
   assert.equal(CaptureUI.panelKey(null), null);

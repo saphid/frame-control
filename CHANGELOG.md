@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Copy to this computer** checks its settings again if you switch headsets
+  while they load. An earlier reply can no longer undo what the checkboxes
+  show after you save a change. Copy and Resume commands run only once.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your
