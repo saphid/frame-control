@@ -362,8 +362,9 @@ def _parse_remote_dict(raw, what="headset"):
     return parsed
 
 
-def _read_status(**options):
-    return _parse_remote_dict(ssh("python3 -", stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
+def _read_status(*, basic=False, **options):
+    command = "python3 - --basic" if basic else "python3 -"
+    return _parse_remote_dict(ssh(command, stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
                                   timeout=20, **options))
 
 
@@ -379,12 +380,12 @@ def _public_status(sample, device=None):
     return sample
 
 
-def status(_body):
+def status(query):
     def route():
         with LINK.route_lock:
             return LINK.gen, LINK.routed_device and LINK.routed_device["id"]
     asked = route() if LINK else None
-    sample = _read_status()
+    sample = _read_status(basic=query.get("detail") == ["basic"])
     # Switched while it was being read: nobody knows which headset answered.
     return _public_status(sample, asked[1] if asked and asked == route() else None)
 
@@ -3448,7 +3449,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/status":
                 meant, attempt = self.headers.get("X-Frame-Device"), self.headers.get("X-Frame-Attempt")
                 with reading(meant if attempt is None else None):  # attempt_status() checks its own
-                    answer = status({}) if attempt is None else attempt_status(meant, attempt)
+                    answer = status(parse_qs(url.query)) if attempt is None else attempt_status(meant, attempt)
                 self.send_json(answer)
             elif path == "/api/audio-routes":
                 with working(self.headers.get("X-Frame-Device")):
