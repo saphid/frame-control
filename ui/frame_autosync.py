@@ -94,7 +94,7 @@ class AutoSync:
         self._wake = threading.Event()
         self._pending_off = set()  # a failed disable still applies here until it can be saved
         self._revision = 0  # automatic passes retire when their settings change
-        self._all = False  # Copy everything now, waiting for the next pass
+        self._manual_device = None  # Copy everything now and its retries belong to this headset
         self._running = False
         self._backoff = 0
         self._tries = {}  # (device, id) -> failed attempts this run
@@ -157,7 +157,7 @@ class AutoSync:
         self._revision += 1
         copied, self._s = self._s["synced"], self._load(current)
         if self._problem:
-            self._all = False
+            self._manual_device = None
         elif self._pending_off:
             self._apply_switches(dict.fromkeys(self._pending_off, False))
         for device, per in copied.items():
@@ -211,7 +211,8 @@ class AutoSync:
         except OSError:
             if self._replacing_damage:
                 self._problem = frame_host.DAMAGED
-                self._s["screenshots"] = self._s["clips"] = self._all = False
+                self._s["screenshots"] = self._s["clips"] = False
+                self._manual_device = None
                 self._revision += 1
             elif self._pending_off:
                 # Even a later request to turn it back on must save successfully first.
@@ -230,7 +231,8 @@ class AutoSync:
                                    "in other windows or after a restart. Keep this window open to retry."}
             return {"problem": self._problem} | {k: s[k] for k in ("screenshots", "clips", "since", "paused", "checked", "copied",
                                       "copied_time", "error", "waiting")} | {
-                "pending": self._all, "running": self._running,
+                "pending": self._manual_device is not None and self._manual_device == self.device(),
+                "running": self._running,
                 "sinceByKind": dict(s["sinceByKind"]),
                 "folders": {"shots": str(self.shots_folder), "clips": str(self.clips_folder)}}
 
@@ -245,11 +247,13 @@ class AutoSync:
         self._wake.set()
         return self.state()
 
-    def copy_all(self):
-        """Copy everything on the headset that isn't on this computer, once (also resumes)."""
+    def copy_all(self, device=None):
+        """Copy everything on the requested headset that isn't on this computer, once (also resumes)."""
+        if device is None:
+            device = self.device()
         with self._lock:
             self._ready()
-            self._all, self._s["paused"] = True, None
+            self._manual_device, self._s["paused"] = device, None
             self._tries.clear()
             self._failures.clear()
             self._s["error"] = None
@@ -287,16 +291,19 @@ class AutoSync:
                 self._save(dict.fromkeys(self._pending_off, False))
                 if self._problem:
                     return INTERVAL
-            want_all = self._all
+            if self._manual_device is None and not self.enabled():
+                return INTERVAL
+        device = self.device()
+        if not device:
+            return INTERVAL  # nothing connected: nothing to ask
+        with self._lock:
+            want_all = device == self._manual_device
             shots = self._s["screenshots"] or want_all
             clips = self._s["clips"] or want_all
             if not (shots or clips) or self._s["paused"]:
                 return INTERVAL
             since = None if want_all else {kind: self._s["sinceByKind"][kind] or 0 for kind in KINDS}
             revision = None if want_all else self._revision
-        device = self.device()
-        if not device:
-            return INTERVAL  # nothing connected: nothing to ask
         if self.busy():
             return BUSY_WAIT
         with self._lock:
@@ -336,8 +343,8 @@ class AutoSync:
                 self._s["error"] = self._errors[0] if self._errors else None
                 # Keep manual work available for unsettled clips and bounded
                 # retries, including Resume when the automatic switches are off.
-                if want_all and not waiting and not self._errors:
-                    self._all = False
+                if want_all and self._manual_device == device and not waiting and not self._errors:
+                    self._manual_device = None
             self._save()
         return INTERVAL if done else BUSY_WAIT
 
@@ -403,10 +410,14 @@ class AutoSync:
         if self.busy() or self.device() != device:
             return True
         with self._lock:
-            # Manual Copy everything now requests survive toggle changes.
-            # Automatic listings belong to the settings that started them,
-            # even if a switch was quickly turned off and back on again.
-            return self._refresh() or bool(self._problem) or (revision is not None and revision != self._revision)
+            self._refresh()
+            if self._problem or self._s["paused"]:
+                return True
+            # A peer's history or toggle change doesn't cancel a manual request.
+            # Automatic listings still belong to the settings that started them.
+            if revision is None:
+                return device != self._manual_device
+            return revision != self._revision
 
     def _pass(self, device, shots, clips, since, revision):
         """-> (copied, clips still being written, finished without stopping for other work)."""

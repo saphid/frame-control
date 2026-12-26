@@ -446,6 +446,94 @@ class AutoSyncTest(unittest.TestCase):
         self.assertEqual(len(self.frame.exported), 1)
         self.assertFalse(self.sync.state()["pending"])
 
+    def test_manual_copy_finishes_when_another_window_checks_for_new_captures(self):
+        for kind in ("shots", "clips"):
+            with self.subTest(kind=kind):
+                path = self.dir / (kind + ".json")
+                self.frame = FakeFrame()
+                self.frame.shots = [shot(1, NOW - 10)]
+                sync = self.make(path)
+                sync.update({"screenshots": True})
+                other = FakeFrame()
+                other.device = "frame-b"
+                other.shots = [shot(2, NOW - 10)]
+                peer = fa.AutoSync(other.list_shots, other.save_shots, other.list_clips, other.export_clip,
+                                   lambda: other.device, lambda: False, path=path, clock=lambda: NOW + 5)
+                listing = getattr(sync, "list_" + kind)
+
+                def check_during_listing(device):
+                    peer.tick()
+                    return listing(device)
+
+                sync.copy_all()
+                with mock.patch.object(sync, "list_" + kind, check_during_listing):
+                    delay = sync.tick()
+                self.assertEqual(other.calls, ["list_shots"])
+                self.assertEqual(delay, fa.INTERVAL)
+                self.assertFalse(sync.state()["pending"])
+                self.frame.device, self.frame.shots = other.device, other.shots
+                sync.tick()
+                self.assertEqual(self.frame.saved, [("frame-a", [shot(1, 0)["id"]])])
+
+    def test_manual_copy_and_retries_wait_for_the_requested_headset(self):
+        for when in ("queued", "listing", "failed", "resume", "unsettled"):
+            with self.subTest(when=when):
+                self.frame = f = FakeFrame()
+                sync = self.make(self.dir / (when + ".json"))
+                sync.update({"screenshots": True})
+                old, new = shot(1, NOW - 10), shot(2, NOW + 10)
+                f.shots = [old]
+                sync.copy_all()
+                if when == "listing":
+                    def switch_during_listing(device):
+                        f.device = "frame-b"
+                        return {"shots": [old]}
+
+                    with mock.patch.object(sync, "list_shots", switch_during_listing):
+                        self.assertEqual(sync.tick(), fa.BUSY_WAIT)
+                    self.assertEqual(f.saved, [])
+                elif when == "unsettled":
+                    f.clips = [clip(1, NOW - 10, idle=0)]
+                    sync.tick()
+                elif when != "queued":
+                    f.save_error = RuntimeError("try again")
+                    for _ in range(fa.TRIES if when == "resume" else 1):
+                        sync.tick()
+                    f.save_error = None
+                f.device, f.shots, f.clips = "frame-b", [shot(1, NOW - 10), new], [clip(1, NOW - 10)]
+                if when == "resume":
+                    sync.resume()
+                sync.tick()
+                self.assertFalse(sync.state()["pending"])
+                self.assertEqual(f.saved[-1], ("frame-b", [new["id"]]))
+                self.assertEqual(f.exported, [])
+                f.device, f.shots, f.clips = "frame-a", [old], [clip(1, NOW - 10)]
+                self.assertTrue(sync.state()["pending"])
+                sync.tick()
+                self.assertEqual(f.saved.count(("frame-a", [old["id"]])), 1)
+                self.assertEqual(f.exported, [("frame-a", f.clips[0]["id"])])
+                self.assertFalse(sync.state()["pending"])
+
+    def test_unreadable_settings_during_manual_listing_cancel_the_request(self):
+        self.sync.copy_all()
+        path = self.sync.path
+        saved = path.with_suffix(".saved")
+
+        def listing(device):
+            path.rename(saved)
+            path.mkdir()
+            return {"shots": [shot(1, NOW - 10)]}
+
+        with mock.patch.object(self.sync, "list_shots", listing):
+            self.sync.tick()
+        self.assertTrue(self.sync.state()["problem"])
+        self.assertFalse(self.sync.state()["pending"])
+        path.rmdir()
+        saved.rename(path)
+        self.frame.shots = [shot(1, NOW - 10)]
+        self.sync.tick()
+        self.assertEqual(self.frame.saved, [])
+
     def test_backs_off_while_unreachable(self):
         self.sync.update({"screenshots": True})
         self.frame.down = True

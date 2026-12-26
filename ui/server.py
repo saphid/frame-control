@@ -1029,9 +1029,10 @@ def auto_sync(body):
     if action == "settings":
         return autosync.update({k: body[k] for k in ("screenshots", "clips") if isinstance(body.get(k), bool)})
     if action == "now":
-        if not _sync_device():
+        device = _sync_device()
+        if not device:
             raise Failure("Connect a headset first", 409)
-        return dict(autosync.copy_all(), message="Copying everything that isn't on this computer yet…")
+        return dict(autosync.copy_all(device), message="Copying everything that isn't on this computer yet…")
     if action == "resume":
         return dict(autosync.resume(), message="Copying again")
     raise Failure("action must be settings, now or resume", 400)

@@ -774,10 +774,10 @@ class SavedFiles(unittest.TestCase):
                             self.assertGreater(sync._revision, revision)
                             with self.assertRaises(frame_host.CantReplace):
                                 sync.update({"screenshots": True})
-                            sync._all = True  # Copy everything now was still waiting
+                            sync._manual_device = "device"  # Copy everything now was still waiting
                             for _ in range(3):
                                 sync.tick()
-                            sync._all = False
+                            sync._manual_device = None
                             self.assertEqual((len(passes), sync.enabled()), (1, False))
                             again = frame_autosync.AutoSync(*[mock.Mock(return_value=[])] * 4, lambda: "device", lambda: False, shots_folder=self.dir, clips_folder=self.dir, path=path)
                             with mock.patch.object(again, "_pass") as first:  # nor after a restart
