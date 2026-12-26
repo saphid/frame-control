@@ -838,25 +838,41 @@ class FindingTheFrame(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "needs process groups")
     def test_ctrl_c_at_the_password_prompt_saves_nothing(self):
-        """A real one, in both scripts, once ssh is asking. It isn't a wrong password."""
+        self.interrupt_setup()
+
+    @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+    def test_ctrl_c_during_validation_removes_both_config_copies(self):
+        self.interrupt_setup(validating=True)
+
+    def interrupt_setup(self, validating=False):
+        """Send SIGINT to the whole process group while ssh waits."""
         python = ("import sys; sys.path.insert(0, sys.argv[1]); import frame_connect as fc; fc.pick_host = lambda arg: ('192.0.2.60', 22); "
                   "fc.pair_with_devkit = lambda h, p, u, *_: (u, 'off'); sys.exit(fc.main(['192.0.2.60']))")
         zsh = shutil.which("zsh")
         before = self.config_text("192.0.2.40")
         for name, command in (("python", [sys.executable, "-B", "-c", python, str(ROOT / "ui")]), ("connect.sh", zsh and [zsh, str(ROOT / "scripts" / "connect.sh"), "192.0.2.60"])):
-            if not command:
+            if not command or validating and name == "python":
                 continue
             with self.subTest(name), tempfile.TemporaryDirectory() as d:
                 home, tools = Path(d), Path(d) / "bin"
                 tools.mkdir()
                 (home / ".ssh").mkdir()
-                (home / ".ssh" / "config").write_text(before, encoding="utf-8")
+                config = home / ".ssh" / "config"
+                config.write_bytes((before.replace("\n", "\r\n") if validating else before).encode())
+                if validating:
+                    config.chmod(0o400)
+                original = config.read_bytes()
                 asks = 'touch "$HOME/asking"; exec sleep 30'
-                for tool, body in {"ssh": f'case "$*" in *"-G "*|*BatchMode*) exit 1;; esac; {asks}', "ssh-copy-id": asks, "ssh-keygen": '[ "$1" = -q ] || exit 1; for f; do :; done; echo "ssh-ed25519 AAAA me" > "$f.pub"',
+                ssh = f'case "$*" in *"-G "*|*BatchMode*) exit 1;; esac; {asks}'
+                if validating:
+                    ssh = f'[ "$1" = -F ] || exit 0; {asks}'
+                for tool, body in {"ssh": ssh, "ssh-copy-id": asks, "ssh-keygen": '[ "$1" = -q ] || exit 1; for f; do :; done; echo "ssh-ed25519 AAAA me" > "$f.pub"',
                                    "nc": 'case "$*" in *" 22") exit 0;; esac; exit 1', "curl": "exit 1", "python3": "exit 1", "dns-sd": "exit 1"}.items():
                     (tools / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
                     (tools / tool).chmod(0o755)
                 env = {**os.environ, "HOME": d, "FRAME_CONTROL_SSH_DIR": f"{d}/.ssh", "FRAME_CONTROL_DATA_DIR": f"{d}/data", "PATH": f"{tools}:{os.environ['PATH']}"}
+                if validating:
+                    env["FRAME_ALIAS"] = "aurora"
                 proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True)
                 proc.stdin.write("y\n")
                 proc.stdin.flush()
@@ -870,7 +886,10 @@ class FindingTheFrame(unittest.TestCase):
                 self.assertIn("Stopped. The SSH alias wasn't changed.", out)
                 self.assertNotIn("Check the password", out)
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertEqual((home / ".ssh" / "config").read_text(encoding="utf-8"), before)
+                self.assertEqual(config.read_bytes(), original)
+                if validating:
+                    self.assertEqual((proc.returncode, config.stat().st_mode & 0o777), (130, 0o400))
+                    self.assertEqual([p for p in config.parent.glob("config.frame-control.*") if p.suffix != ".lock"], [])
 
     @staticmethod
     def config_text(host):

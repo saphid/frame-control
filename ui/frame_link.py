@@ -1876,16 +1876,7 @@ class Link:
             if not isinstance(fingerprint, str) or fingerprint != scan["fingerprint"]:
                 raise frame_devices.DeviceError("That isn't the key the headset showed. Check its key again")
             self.scans.pop(device_id)
-        d = self.reg.get(device_id)  # still a headset here
-        if why := self.reg.cant_change():
-            raise frame_devices.DeviceError(why)
-        if (d["port"], d["user"]) != (scan["port"], scan["user"]) or \
-                scan["host"] not in [a["host"] for a in d["addresses"]]:
-            raise frame_devices.DeviceError("The headset's address, port or user changed since its key was read. "
-                                            "Check its key again")
-        with frame_devices.restoring_pin(device_id):
-            frame_devices.pin_key(device_id, scan["type"], scan["blob"])
-            self.reg.record_identity(device_id, [scan["fingerprint"]], asked=True)
+        self.reg.trust_identity(device_id, scan)
         return scan
 
 

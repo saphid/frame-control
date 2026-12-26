@@ -631,40 +631,62 @@ def pinned_keys(device_id):
     return [(kind, fp) for kind, _, fp in pinned_entries(device_id)]
 
 
-def pin_key(device_id, key_type, blob):
-    """Save one key as the headset's whole identity, replacing whatever was saved: what the
-    person confirmed after seeing its fingerprint (see frame_link.Link.trust_identity)."""
+def _pin_line(device_id, key_type, blob):
     if (not isinstance(key_type, str) or not KEY_TYPE_RE.fullmatch(key_type)
             or not isinstance(blob, str) or not fingerprint(blob)):
         raise DeviceError("That isn't an SSH host key")
-    _write_pin(device_id, [f"{host_key_alias(device_id)} {key_type} {blob}"])
+    return f"{host_key_alias(device_id)} {key_type} {blob}"
+
+
+def pin_key(device_id, key_type, blob):
+    _write_pin(device_id, [_pin_line(device_id, key_type, blob)])
+
+
+def _pin_state(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    # Renaming or linking changes ctime. An editor can replace the inode, edit in place,
+    # or change just the permissions. None of those changes belongs to our rollback.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_mtime_ns, path.read_bytes())
 
 
 @contextlib.contextmanager
-def restoring_pin(device_id):
-    """If what happens inside fails, the headset's saved key is as it was."""
+def replacing_pin(device_id, keys):
+    """Install the confirmed key while saving Devices. Keep the original inode for rollback."""
     path = known_hosts(device_id)
     try:
-        before = path.read_bytes()
-    except FileNotFoundError:
-        if os.path.lexists(path):
-            raise
-        try:
-            yield
-        except BaseException:
-            path.unlink(missing_ok=True)
-            raise
+        before = _pin_state(path)
     except OSError as exc:
         raise DeviceError("The saved SSH key can't be read, so it was left unchanged. "
                           "Restore read access to the key file, then check its key again.") from exc
-    else:
-        # Prepare the original while there's still space. A failed registry save may leave none.
-        with _prepared_pin(before) as original:
+    lines = [_pin_line(device_id, kind, blob) for kind, blob in keys]
+    if not lines:
+        raise DeviceError("No SSH host key to save")
+    with _prepared_pin(lines) as tmp:
+        candidate = _pin_state(Path(tmp))
+        original = Path(tmp + ".old")
+        if before is not None:
+            # Keep the link itself, including a relative symlink. No allocation on rollback.
+            os.link(path, original, follow_symlinks=False)
+        try:
+            if _pin_state(path) != before or (before is not None and _pin_state(original) != before):
+                raise DeviceError("The saved SSH key changed. Check its key again.")
+            os.replace(tmp, path)
             try:
                 yield
             except BaseException:
-                os.replace(original, path)
+                if _pin_state(path) == candidate:
+                    if before is None:
+                        path.unlink()
+                    else:
+                        os.replace(original, path)
                 raise
+        finally:
+            if before is not None:
+                original.unlink(missing_ok=True)
 
 
 def scan_file(device_id):
@@ -1179,6 +1201,18 @@ class Registry:
                 a["last_ip_network"] = net_id
             self._find(device_id)["identity_established"] = True  # survives editing the address away
             self.save()
+
+    def trust_identity(self, device_id, scan):
+        """Recheck the route, install its key and save the matching identity under one lock."""
+        with self._changing():
+            d = self._find(device_id)
+            if (d["port"], d["user"]) != (scan["port"], scan["user"]) or \
+                    scan["host"] not in [a["host"] for a in d["addresses"]]:
+                raise DeviceError("The headset's address, port or user changed since its key was read. "
+                                  "Check its key again")
+            with replacing_pin(device_id, [(scan["type"], scan["blob"])]):
+                self.record_identity(device_id, [scan["fingerprint"]], asked=True)
+                self.save()  # nested registry changes leave saving to the outer operation
 
     def record_identity(self, device_id, fingerprints, asked=False):
         """Remember the fingerprints of the key saved for a headset, so that losing the pin

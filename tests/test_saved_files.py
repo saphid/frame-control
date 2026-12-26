@@ -962,6 +962,94 @@ class ListOfHeadsets(unittest.TestCase):
         reg.sync_from_config()
         self.assertFalse(fd.pinned(device["id"]))
 
+    def trust_other_key(self):
+        kind, blob = OTHER.split()
+        self.link.scans[self.id] = dict(at=frame_link.now(), fingerprint=fd.fingerprint(blob), type=kind,
+                                       blob=blob, port=22, user="deck", host="192.0.2.1", matches=False)
+        self.act("identity-trust", fingerprint=fd.fingerprint(blob))
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX record locks")
+    def test_key_install_and_rollback_hold_the_registry_lock(self):
+        fd.pin_key(self.id, *KEY.split())
+        pin, replace, checks = fd.known_hosts(self.id), os.replace, []
+        probe = """import fcntl, sys
+with open(sys.argv[1], 'a+') as lock:
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('locked')
+"""
+
+        def check_lock(source, target):
+            if target == pin:
+                checks.append(subprocess.check_output([sys.executable, "-I", "-c", probe, str(self.path) + ".lock"],
+                                                      text=True, timeout=10).strip())
+            return replace(source, target)
+
+        with mock.patch.object(os, "replace", check_lock), mock.patch.object(self.reg, "_replace", return_value="Disk full"), \
+                self.assertRaisesRegex(fd.DeviceError, "Disk full"):
+            self.trust_other_key()
+        self.assertEqual(checks, ["locked", "locked"])
+
+    def test_failed_key_save_keeps_an_edit_during_registry_write(self):
+        pin = fd.known_hosts(self.id)
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        for existing, edit in itertools.product((False, True), ("replace", "write", "remove")):
+            with self.subTest(existing=existing, edit=edit):
+                pin.unlink(missing_ok=True)
+                if existing:
+                    fd.pin_key(self.id, *KEY.split())
+                edited = b"# edited while saving\n"
+
+                def editor():
+                    self.assertIn(OTHER.encode(), pin.read_bytes())
+                    if edit == "remove":
+                        pin.unlink()
+                    elif edit == "write":
+                        pin.write_bytes(edited)
+                    else:
+                        tmp = pin.with_suffix(".editor")
+                        tmp.write_bytes(edited)
+                        tmp.replace(pin)
+                    raise PermissionError("can't save Devices")
+
+                with mock.patch.object(self.reg, "_replace", editor), self.assertRaises(PermissionError):
+                    self.trust_other_key()
+                self.assertEqual(pin.read_bytes() if pin.exists() else None, None if edit == "remove" else edited)
+
+    @locked
+    def test_a_failed_key_save_preserves_the_original_file_or_link(self):
+        pin = fd.known_hosts(self.id)
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        for link, first in itertools.product((False, True), repeat=2):
+            with self.subTest(link=link, first=first):
+                fd.pin_key(self.id, *KEY.split())
+                pin.chmod(0o400)
+                if link:
+                    pin.rename(self.dir / "original")
+                    pin.symlink_to("../original")
+                before = pin.read_bytes(), pin.lstat().st_ino, pin.stat().st_mode
+                attempts, replace = [], os.replace
+
+                def install(source, target):
+                    if target == pin:
+                        attempts.append(source)
+                        if first and len(attempts) == 1:
+                            raise OSError(errno.ENOSPC, "Disk full")
+                    return replace(source, target)
+
+                try:
+                    if not first:
+                        self.dir.chmod(0o500)
+                    with mock.patch.object(os, "replace", install), self.assertRaises(OSError):
+                        self.trust_other_key()
+                finally:
+                    self.dir.chmod(0o700)
+                self.assertEqual(len(attempts), 1 if first else 2)
+                self.assertEqual((pin.read_bytes(), pin.lstat().st_ino, pin.stat().st_mode), before)
+                self.assertEqual(pin.is_symlink(), link)
+                self.assertEqual(list(pin.parent.iterdir()), [pin])
+
     def test_replacing_a_key_when_space_runs_out(self):
         fd.pin_key(self.id, *KEY.split())
         path = fd.known_hosts(self.id)
@@ -991,8 +1079,8 @@ class ListOfHeadsets(unittest.TestCase):
         before = path.read_bytes()
         path.chmod(0)
         try:
-            with self.assertRaisesRegex(fd.DeviceError, "left unchanged"), fd.restoring_pin(self.id):
-                fd.pin_key(self.id, *OTHER.split())
+            with self.assertRaisesRegex(fd.DeviceError, "left unchanged"):
+                self.trust_other_key()
         finally:
             path.chmod(0o600)
         self.assertEqual(path.read_bytes(), before)

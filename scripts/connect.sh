@@ -181,7 +181,11 @@ find_block() {
 
 # Checks each step itself, since set -e is off here.
 write_config_locked() {
-  local original present=0 rc=0
+  setopt localtraps
+  local original="" new="" present=0 rc=0
+  trap 'rm -f "$original" "$new"; print "\nStopped. The SSH alias wasn'\''t changed."; exit 130' INT
+  trap 'rm -f "$original" "$new"; exit 129' HUP
+  trap 'rm -f "$original" "$new"; exit 143' TERM
   original=$(mktemp "$CONFIG.frame-control.XXXXXXXX") || return 1
   if [[ -e "$CONFIG" || -L "$CONFIG" ]]; then
     present=1
@@ -193,13 +197,14 @@ write_config_locked() {
   if (( rc == 0 )); then
     write_snapshot "$CONFIG" "$original" "$present" || rc=$?
   fi
-  rm -f "$original"
+  rm -f "$original" "$new"
   return $rc
 }
 
 # find_block and managed_block read the same bytes we copy into the proposed config.
 write_snapshot() {
-  local live=$1 CONFIG=$2 present=$3 at why new="$1.frame-control.$$"
+  local live=$1 CONFIG=$2 present=$3 at why
+  new=$(mktemp "$live.frame-control.XXXXXXXX") || return 1
   at=$(find_block) || return 1
   if [[ "$(managed_block)" != "$block_before" ]]; then
     print -u2 "The SSH config changed during setup. Run this again."
@@ -226,18 +231,16 @@ $END_MARK"
         { (( first == 1 )) || head -n $(( first - 1 )) "$CONFIG"; } && tail -n +$(( last + 1 )) "$CONFIG"
       elif [[ -e "$CONFIG" ]]; then cat "$CONFIG"
       fi
-  } > "$new" && chmod 600 "$new" || { rm -f "$new"; print -u2 "!! Writing $live failed. It's as it was."; return 1; }
+  } > "$new" && chmod 600 "$new" || { print -u2 "!! Writing $live failed. It's as it was."; return 1; }
   if ! why=$(ssh -F "$new" -G "$FRAME_ALIAS" 2>&1 >/dev/null); then
-    rm -f "$new"
     print -u2 "!! ssh can't read $live with the new entry, so it's as it was: ${${why%%$'\n'*}##*$new(:|) line <->: }"
     return 1
   fi
   if { (( present )) && ! cmp -s "$CONFIG" "$live"; } || { (( ! present )) && [[ -e "$live" || -L "$live" ]]; }; then
-    rm -f "$new"
     print -u2 "The SSH config changed during setup. Run this again."
     return 3
   fi
-  mv -f "$new" "$live" || { rm -f "$new"; print -u2 "!! Writing $live failed. It's as it was."; return 1; }
+  mv -f "$new" "$live" || { print -u2 "!! Writing $live failed. It's as it was."; return 1; }
 }
 
 # ssh's options for whom it may log in to, by its own rules: trust a first-seen host key (as ssh-copy-id's prompt
