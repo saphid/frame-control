@@ -34,6 +34,7 @@ for arg in "$@"; do
   case "$arg" in
     --harden) harden=1 ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -*) print -u2 "Unknown option: $arg"; exit 2 ;;
     *) host_arg="$arg" ;;
   esac
 done
@@ -100,6 +101,16 @@ pick_host() {
   return 1
 }
 
+# With Python, the setup is ui/frame_connect.py, as in the app. macOS's own python3 is a stub that opens an
+# installer until the command line tools are there.
+finder="${0:A:h}/../ui/frame_connect.py"
+python_ready() {
+  local py
+  [[ -r "$finder" ]] && py=$(command -v python3) || return 1
+  [[ "$OSTYPE" != darwin* || "$py" != /usr/bin/python3 ]] || xcode-select -p >/dev/null 2>&1 || return 1
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null
+}
+
 make_key() {  # path type comment [extra ssh-keygen args]
   if [[ ! -f "$1" ]]; then
     ssh-keygen -q -t "$2" "${@:4}" -N '' -C "$3" -f "$1"
@@ -111,17 +122,24 @@ make_key() {  # path type comment [extra ssh-keygen args]
 
 # Takes the lock Frame Control uses to edit ~/.ssh/config (ui/frame_devices.py), so a
 # running app and this script never write over each other's change.
+# Fails with 3 if the app has saved another connection since this started, which stays.
 write_config() {
   local lockfd="" rc
   zmodload zsh/system 2>/dev/null
   touch "$CONFIG.frame-control.lock" 2>/dev/null
   zsystem flock -t 30 -f lockfd "$CONFIG.frame-control.lock" 2>/dev/null || lockfd=""
-  write_config_locked; rc=$?
+  if [[ "$(managed_block)" == "$block_before" ]]; then write_config_locked; rc=$?
+  elif [[ "$(configured HostName)" == "$HOST" && "$(configured User)" == "$FRAME_USER" && "${$(configured Port):-22}" == "$PORT" ]]; then rc=0
+  else
+    rc=3
+    print -u2 "Frame Control saved another connection for '$FRAME_ALIAS' while this was running, so that one was kept: $(configured User) at $(configured HostName)."
+    print -u2 "To use $HOST instead, run this again with it."
+  fi
   [[ -n "$lockfd" ]] && zsystem flock -u "$lockfd"
   return $rc
 }
 
-# Checks each step itself: pair_with_devkit calls this from an `elif`, where set -e is off.
+# Checks each step itself, since set -e is off here.
 write_config_locked() {
   touch "$CONFIG" && chmod 600 "$CONFIG" || return 1
   local tmp new="$CONFIG.frame-control.$$"
@@ -138,6 +156,7 @@ write_config_locked() {
     print -r -- "$BEGIN_MARK"
     print -r -- "Host $FRAME_ALIAS"
     print -r -- "  HostName $HOST"
+    print -r -- "  Port $PORT"
     print -r -- "  User $FRAME_USER"
     print -r -- "  IdentityFile $KEY"
     print -r -- "  IdentityFile $DEVKIT_KEY"
@@ -151,20 +170,32 @@ write_config_locked() {
   rm -f "$tmp"
 }
 
-# accept-new: after pairing, this is the first contact, so trust a first-seen host
-# key (as ssh-copy-id's prompt would); a changed one still fails.
-key_login_works() {
-  ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new "$FRAME_ALIAS" true 2>/dev/null
+# ssh's options for whom it may log in to, by its own rules: trust a first-seen host key (as ssh-copy-id's prompt
+# would); a changed one still fails. Setup never uses a shared connection.
+login_options=(-o ControlPath=none -o StrictHostKeyChecking=accept-new)
+
+# The port that ssh takes for the alias, if it already leads to $HOST. Otherwise 22.
+alias_port() {
+  local port=$(ssh -G "$FRAME_ALIAS" 2>/dev/null | awk -v at="${HOST:l}" '$1 == "hostname" {host = tolower($2)} $1 == "port" {port = $2} END {if (host == at) print port}')
+  if [[ "$port" =~ '^[0-9]+$' ]]; then print $port; else print 22; fi
 }
 
-# The User in our managed block, so a re-run keeps one the headset named earlier.
-configured_user() {
-  [[ -f "$CONFIG" ]] || return 0
-  awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
-    $0==b {inside=1; next}
-    $0==e {exit}
-    inside && $1=="User" {print $2; exit}
-  ' "$CONFIG"
+# Whether `ssh ALIAS` would log in with $HOST in our block. The block isn't there yet: it's only
+# written for an address where a login has worked, since the app reads it as a headset that was set
+# up, and saves its key. An earlier one still is, so everything it can set is given here.
+key_login_works() {
+  ssh -o BatchMode=yes -o ConnectTimeout=5 -o HostName="$HOST" -o User="$FRAME_USER" -o Port="$PORT" -o IdentitiesOnly=yes \
+    -i "$KEY" -i "$DEVKIT_KEY" "${login_options[@]}" "$FRAME_ALIAS" true 2>/dev/null
+}
+
+# Our managed block as it is now.
+managed_block() {
+  [[ ! -f "$CONFIG" ]] || awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0==b {inside=1} inside {print} $0==e {exit}' "$CONFIG"
+}
+
+# What it has for $1: the User, say, so a re-run keeps one the headset named earlier.
+configured() {
+  managed_block | awk -v key="$1" 'tolower($1)==tolower(key) {print $2; exit}'
 }
 
 devkit_url() {
@@ -196,7 +227,6 @@ pair_with_devkit() {
     else
       FRAME_USER=$login
       print "    the headset logs in as '$FRAME_USER'"
-      write_config || { print -u2 "Could not rewrite $CONFIG."; exit 1; }
     fi
   fi
   # One word: the headset splits the body on spaces and shows the third field.
@@ -229,45 +259,71 @@ pair_with_devkit() {
   devkit_why="paired, but key login still fails"; return 1
 }
 
-print "==> Looking for the Steam Frame"
-while ! HOST=$(pick_host); do
-  print -u2 "Could not reach the Frame on port 22 or $DEVKIT_PORT."
-  print -u2 "SteamOS 0.5.6 stopped publishing .local names; use its IP from Quick Settings."
-  print -u2 "Check: Developer Mode on + user password set; same Wi-Fi; no client isolation."
-  printf "Type the Frame's IP address (Quick Settings shows it), or press Enter to quit: " >&2
-  typed=""
-  if ! IFS= read -r typed; then
-    exit 1
-  fi
-  typed=$(printf '%s' "$typed" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-  [[ -n "$typed" ]] || exit 1
-  host_arg="$typed"
-done
-print "    found: $HOST"
-
-print "==> SSH keys"
-mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-make_key "$KEY" ed25519 "mac->steam-frame"
-make_key "$DEVKIT_KEY" rsa "frame-control@$(hostname -s | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^[-.]*//; s/[-.]*$//')" -b 3072
-
-if (( ! user_from_env )); then
-  prev_user=$(configured_user)
-  if [[ "$prev_user" =~ $NAME_RE ]]; then FRAME_USER=$prev_user; fi
-fi
-print "==> ~/.ssh/config alias '$FRAME_ALIAS' -> $HOST"
-write_config
-
-print "==> Checking key login"
-if key_login_works; then
-  print "    key login already works"
-elif pair_with_devkit; then
-  print "    paired; key login OK"
+if python_ready; then
+  python3 "$finder" --alias "$FRAME_ALIAS" ${host_arg:+"$host_arg"} || exit $?
 else
-  print "    $devkit_why; falling back to the password"
-  print "    copying key (enter the Developer Mode password once)"
-  ssh-copy-id -i "$KEY.pub" -o IdentitiesOnly=yes "$FRAME_USER@$HOST"
-  key_login_works || { print -u2 "Key login still failing after ssh-copy-id."; exit 1; }
-  print "    key login OK"
+  print "==> Looking for the Steam Frame"
+  block_before=$(managed_block)
+  while ! HOST=$(pick_host); do
+    print -u2 "Could not reach the Frame on port 22 or $DEVKIT_PORT."
+    print -u2 "SteamOS 0.5.6 stopped publishing .local names; use its IP from Quick Settings."
+    print -u2 "Check: Developer Mode on + user password set; same Wi-Fi; no client isolation."
+    printf "Type the Frame's IP address (Quick Settings shows it), or press Enter to quit: " >&2
+    typed=""
+    if ! IFS= read -r typed; then
+      exit 1
+    fi
+    typed=$(printf '%s' "$typed" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [[ -n "$typed" ]] || exit 1
+    host_arg="$typed"
+  done
+  PORT=$(alias_port) at=$HOST known=$HOST  # how to show the address, and how known_hosts has it
+  [[ "$PORT" == 22 ]] || at="$HOST port $PORT" known="[$HOST]:$PORT"
+  print "    found: $at"
+
+  print "==> SSH keys"
+  mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+  make_key "$KEY" ed25519 "mac->steam-frame"
+  make_key "$DEVKIT_KEY" rsa "frame-control@$(hostname -s | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^[-.]*//; s/[-.]*$//')" -b 3072
+
+  if (( ! user_from_env )); then
+    prev_user=$(configured User)
+    if [[ "$prev_user" =~ $NAME_RE ]]; then FRAME_USER=$prev_user; fi
+  fi
+
+  print "==> Checking key login"
+  trap 'print "\nStopped. The SSH alias wasn'\''t changed."; exit 130' INT  # at ssh's password prompt too
+  [[ ! -f "$CONFIG" ]] || chmod 600 "$CONFIG" || true  # ssh refuses every login while others can write to it
+  if key_login_works; then
+    print "    key login already works"
+  elif pair_with_devkit; then
+    print "    paired; key login OK"
+  else
+    print "    $devkit_why; falling back to the password"
+    printf "Send the Developer Mode password to %s at %s? Only if that's your Frame [y/N]: " "$FRAME_USER" "$at"
+    answer=""
+    IFS= read -r answer || true
+    answer=${answer:l}
+    if [[ "$answer" != y && "$answer" != yes ]]; then
+      print "\nNothing was sent. To use another address, run this again with it."
+      exit 1
+    fi
+    print "    copying key (enter the Developer Mode password once)"
+    # HostName: exactly this host, whatever ~/.ssh/config has for its name.
+    ssh-copy-id -i "$KEY.pub" -o IdentitiesOnly=yes -o HostName="$HOST" -o Port="$PORT" "${login_options[@]}" "$FRAME_USER@$HOST" || true
+    if ! key_login_works; then
+      print -u2 "Key login still failing after ssh-copy-id. Check the password and run this again."
+      [[ -z "$(ssh-keygen -F "$known" 2>/dev/null | grep -v '^[#@]')" ]] ||
+        print -u2 "If you reset or reinstalled the Frame, it has a new SSH key. Remove the old one: ssh-keygen -R '$known'. Then run this again."
+      [[ -z "$host_arg" ]] || write_config || true  # typed, and then confirmed: the next try starts with it
+      exit 1
+    fi
+    print "    key login OK"
+  fi
+  print "==> ~/.ssh/config alias '$FRAME_ALIAS' -> $HOST"
+  write_config || { [[ $? == 3 ]] || print -u2 "Could not write $CONFIG."; exit 1; }
+  trap - INT
+  (( harden )) || print "\nDone. Try: ssh $FRAME_ALIAS"
 fi
 
 if (( harden )); then
@@ -290,6 +346,7 @@ if (( harden )); then
   fi
   if ssh -o BatchMode=yes -o ConnectTimeout=5 "$FRAME_ALIAS" true; then
     print "    key login still OK after hardening"
+    print "\nDone. Try: ssh $FRAME_ALIAS"
   else
     print -u2 "!! Key login FAILED after hardening. Password SSH is now off."
     print -u2 "!! Recover via RDP or 'adb shell' (USB-C), then run:"
@@ -297,5 +354,3 @@ if (( harden )); then
     exit 1
   fi
 fi
-
-print "\nDone. Try: ssh $FRAME_ALIAS"

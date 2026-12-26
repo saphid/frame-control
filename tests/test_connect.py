@@ -4,18 +4,31 @@ steamos-devkit-service, the ~/.ssh/config block, and the mDNS output parsers.
 Run: python3 -m unittest discover -s tests
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import contextlib
+import getpass
+import io
+import itertools
 import json
+import os
+import shlex
+import shutil
+import signal
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "ui"))
 
 import frame_connect as fc  # noqa: E402
+import frame_discovery as discovery  # noqa: E402
 
 PUB = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC+/x= frame-control@old\n"
 
@@ -166,7 +179,7 @@ class ConfigBlock(unittest.TestCase):
         self.assertEqual(block[0], fc.BEGIN)
         self.assertEqual(block[-1], fc.END)
         self.assertIn("  User steamos", block)
-        self.assertNotIn("  Port 22", block)
+        self.assertIn("  Port 22", block)  # else one from further down in the config would apply
         files = [line for line in block if line.startswith("  IdentityFile")]
         self.assertEqual(files, ["  IdentityFile ~/.ssh/id_ed25519_frame", "  IdentityFile ~/.ssh/id_rsa_frame_devkit"])
         self.assertIn("  IdentitiesOnly yes", block)
@@ -174,7 +187,6 @@ class ConfigBlock(unittest.TestCase):
         self.assertIn("  Port 2222", fc.config_block("10.0.0.5", 2222))
 
     def test_write_config_replaces_block(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as d:
             saved = fc.SSH_DIR, fc.CONFIG
             fc.SSH_DIR, fc.CONFIG = Path(d), Path(d) / "config"
@@ -195,7 +207,6 @@ class ConfigBlock(unittest.TestCase):
         self.assertTrue(text.endswith("Host other\n  User me\n"))
 
     def test_configured_host_preserves_custom_port_on_reconnect(self):
-        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as d:
             saved = fc.SSH_DIR, fc.CONFIG
@@ -214,7 +225,6 @@ class ConfigBlock(unittest.TestCase):
     def test_a_guessed_name_must_be_a_steamos_devkit_not_any_ssh_server(self):
         # #922: on a domain network whose DNS answers every name, "frame" reached a reverse-proxy
         # VM with SSH open, and the setup paired with it as if it were the headset.
-        import io
         from unittest import mock
 
         def answers(body):
@@ -227,7 +237,9 @@ class ConfigBlock(unittest.TestCase):
         said = []
         with mock.patch.object(fc, "configured_host", return_value=None), \
                 mock.patch.object(fc, "reachable", return_value=True), \
-                mock.patch.object(fc, "discover_devkit", return_value=[]), \
+                mock.patch.object(fc, "port_open", return_value=True), \
+                mock.patch.object(discovery, "discover_devkit", return_value=[]), \
+                mock.patch.object(fc, "resolved_ips", return_value=["192.168.1.60"]), \
                 mock.patch.object(fc, "say", side_effect=said.append):
             # Nothing on the devkit port, some other JSON service there, or a reply too deeply
             # nested to read: none of them is a Frame, and setup carries on to mDNS.
@@ -257,7 +269,6 @@ class ConfigBlock(unittest.TestCase):
 
     def test_write_config_cleans_tmp_file_on_oserror(self):
         import errno
-        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as d:
             saved = fc.SSH_DIR, fc.CONFIG
@@ -311,7 +322,6 @@ class Hardening(unittest.TestCase):
             self.assertIn("ssh-rsa", reason)
 
     def test_ipv6_zone_escaped_in_devkit_url_and_ssh_config_round_trip(self):
-        import tempfile
         self.assertEqual(fc.devkit_url("fe80::1%en0", 32000, "/register"),
                          "http://[fe80::1%25en0]:32000/register")
         block = fc.config_block("fe80::1%en0", 22, "steamos")
@@ -337,17 +347,30 @@ class Hardening(unittest.TestCase):
         captured = {}
 
         def fake_run(cmd, **kwargs):
-            captured.update(kwargs)
+            captured.update(kwargs, cmd=cmd)
             return subprocess.CompletedProcess(cmd, 0)
 
         with mock.patch.object(fc.frame_host, "run_ssh", side_effect=fake_run):
-            self.assertTrue(fc.key_login_works())
+            self.assertTrue(fc.key_login_works("fe80::1%en0", 2222, "deck"))
         self.assertIsNotNone(captured.get("timeout"))
+        # Its options give what the alias's block will, whatever else ~/.ssh/config has.
+        if shutil.which("ssh"):
+            with tempfile.TemporaryDirectory() as d:
+                rest = "Host frame\n  HostName 10.0.0.9\n  Port 2299\n  User other\n  Compression yes\n"
+                blocks = {"options": rest, "block": "\n".join(fc.config_block("fe80::1%en0", 2222, "deck")) + "\n" + rest}
+                said = {}
+                for what, text in blocks.items():
+                    (Path(d) / what).write_text(text, encoding="utf-8")
+                    args = captured["cmd"][1:-1] if what == "options" else ["frame"]
+                    out = subprocess.run(["ssh", "-F", str(Path(d) / what), "-G", *args], capture_output=True, text=True, check=True).stdout
+                    said[what] = {line for line in out.splitlines() if line.split()[0] in ("hostname", "port", "user", "identitiesonly", "compression")}
+                self.assertEqual(said["options"], said["block"])
+                self.assertIn("port 2222", said["options"])
 
         with mock.patch.object(fc.frame_host, "run_ssh", side_effect=subprocess.TimeoutExpired("ssh", 15)):
-            self.assertFalse(fc.key_login_works())
+            self.assertFalse(fc.key_login_works("192.168.1.60", 22, "steamos"))
         with mock.patch.object(fc.frame_host, "run_ssh", side_effect=FileNotFoundError("ssh")):
-            self.assertFalse(fc.key_login_works())
+            self.assertFalse(fc.key_login_works("192.168.1.60", 22, "steamos"))
 
 
 class MacOSParityAndRecovery(unittest.TestCase):
@@ -370,7 +393,6 @@ class MacOSParityAndRecovery(unittest.TestCase):
         self.assertEqual(seen[1][0], "/usr/bin/dns-sd")
 
     def test_config_lock_acquires_and_releases_posix_lock(self):
-        import tempfile
         from unittest import mock
         if fc.os.name == "nt":
             self.skipTest("POSIX fcntl lock test")
@@ -388,7 +410,6 @@ class MacOSParityAndRecovery(unittest.TestCase):
         self.assertEqual(calls, [fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_UN])
 
     def test_interactive_ip_retry_and_macos_local_network_hint(self):
-        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as d:
             saved = fc.SSH_DIR, fc.CONFIG, fc.KEY, fc.DEVKIT_KEY, fc.FRAME_ALIAS, fc.BEGIN, fc.END
@@ -423,10 +444,8 @@ class MacOSParityAndRecovery(unittest.TestCase):
                 fc.SSH_DIR, fc.CONFIG, fc.KEY, fc.DEVKIT_KEY, fc.FRAME_ALIAS, fc.BEGIN, fc.END = saved
 
     def test_connect_sh_prompts_for_ip_and_avoids_broken_relative_command(self):
-        import os
         import shutil
         import subprocess
-        import tempfile
         script = ROOT / "scripts" / "connect.sh"
         bash = shutil.which("bash")
         if bash:
@@ -438,7 +457,7 @@ class MacOSParityAndRecovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp) / "bin"
             bindir.mkdir()
-            for tool in ("nc", "ssh", "dns-sd"):
+            for tool in ("nc", "ssh", "dns-sd", "python3", "curl"):
                 stub = bindir / tool
                 stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
                 stub.chmod(0o755)
@@ -449,6 +468,816 @@ class MacOSParityAndRecovery(unittest.TestCase):
             self.assertIn("Type the Frame's IP address", res.stderr)
             self.assertIn("isn't a host name or IP address", res.stderr)
             self.assertNotIn("scripts/connect.sh 192.168.x.y", res.stderr)
+
+    def run_connect_sh(self, stubs, config=None, answer="\n", args=(), mode=0o600):
+        """connect.sh with every tool that finds or reaches a headset replaced, and config as the
+        SSH config. -> (the address it chose or None, stderr). self.logins_made has the ssh and
+        ssh-copy-id calls that would log in, self.config the SSH config afterwards."""
+        import re
+        import shutil
+        import subprocess
+        zsh = shutil.which("zsh")
+        if not zsh:
+            self.skipTest("needs zsh to execute connect.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            defaults = dict.fromkeys(("nc", "ssh", "dns-sd", "python3", "curl", "ssh-keyscan", "ssh-copy-id"), "exit 1")
+            for tool, body in {**defaults, "ssh-keygen": "exit 1", **stubs}.items():
+                log = f'case " $* " in *" -G "*) ;; *) echo "{tool} $*" >> "$HOME/logins";; esac\n' if tool in ("ssh", "ssh-copy-id") else ""
+                if tool == "ssh" and '" -G "' not in body:  # whether ssh knows a login's options: this one does
+                    log += 'case " $* " in " -G "*) ;; *" -G "*) exit 0;; esac\n'
+                if log:  # the keys that this login may meet
+                    log += """for a in "$@"; do case "$a" in *UserKnownHostsFile=*) f=${a#*=}; f=${f#?}; cat "${f%?}" >> "$HOME/trusted";; esac; done\n"""
+                (bindir / tool).write_text(f"#!/bin/sh\n{log}{body}\n", encoding="utf-8")
+                (bindir / tool).chmod(0o755)
+            ssh_config = Path(tmp) / ".ssh" / "config"
+            if config:
+                ssh_config.parent.mkdir()
+                ssh_config.write_text(config, encoding="utf-8")
+                ssh_config.chmod(mode)
+            (Path(tmp) / "tmp").mkdir()
+            env = {**os.environ, "HOME": tmp, "FRAME_ALIAS": "frame", "TMPDIR": f"{tmp}/tmp",
+                   "PATH": f"{bindir}:{os.environ.get('PATH', '')}"}
+            res = subprocess.run([zsh, str(ROOT / "scripts" / "connect.sh"), *args], input=answer, capture_output=True,
+                                 text=True, env=env, timeout=60)
+            self.said, self.code = res.stdout, res.returncode
+            logins = Path(tmp) / "logins"
+            self.logins_made = logins.read_text(encoding="utf-8").splitlines() if logins.exists() else []
+            trusted = Path(tmp) / "trusted"
+            self.trusted = trusted.read_text(encoding="utf-8").splitlines() if trusted.exists() else []
+            self.left_over = [p.name for p in (Path(tmp) / "tmp").iterdir()]
+            self.config = ssh_config.read_text(encoding="utf-8") if ssh_config.exists() else None
+            found = re.search(r"found: (\S+)", res.stdout)
+            return found and found.group(1), res.stderr
+
+    def test_connect_sh_runs_the_python_setup(self):
+        """If there is a Python for it: the same address, alias and user, and nothing of its own but --harden, after a setup that worked."""
+        python = """case "$1" in -c) exit 0;; esac; echo "$FRAME_USER: ${@#*/ui/}"; exit %d"""
+        for args, code, hardens in (((), 0, False), (("192.168.1.50",), 0, False), (("192.168.1.50", "--harden"), 0, True), (("--harden",), 1, False), ((), 2, False)):
+            with self.subTest(args=args, code=code), mock.patch.dict(os.environ, {"FRAME_USER": "deck"}):
+                self.run_connect_sh({"python3": python % code, "ssh": "exit 0"}, self.HAND, args=args)
+                typed = [arg for arg in args if arg[0] != "-"]
+                self.assertEqual(self.said.splitlines()[0], " ".join(["deck:", "frame_connect.py --alias frame", *typed]))
+                self.assertEqual((self.code, self.config, bool(self.logins_made)), (code, self.HAND, hardens))
+        # A Python that's too old, which is what it's asked first: this script does it by itself.
+        old = 'case "$*" in *version_info*) exit 1;; esac; echo "ran: $*"'
+        self.run_connect_sh({**self.SHELL_FRAME, "python3": old, "ssh-keygen": "exit 0", "ssh": "exit 0"}, args=("192.168.1.50",))
+        self.assertNotIn("ran:", self.said)
+        self.assertIn("key login already works", self.said)
+        self.run_connect_sh({"python3": python % 0}, args=("--alias", "frame-2", "192.168.1.50"))
+        self.assertEqual((self.code, self.said), (2, ""))  # not an option of this script
+
+    SHELL_FRAME = {"nc": 'case "$*" in *"192.168.1.50 22") exit 0;; esac; exit 1'}
+    # What the shell sees without Python: a headset whose name answers, in Developer Mode.
+    ANNOUNCED = {
+        "dns-sd": 'case "$1" in\n'
+                  '-B) echo "1:0 Add 3 15 local. _steamos-devkit._tcp. my frame";;\n'
+                  '-L) echo "1:0 my frame._steamos-devkit._tcp.local. can be reached at myframe.local.:32000 (interface 15)";;\nesac',
+        "nc": 'case "$*" in *"myframe.local 22") exit 0;; esac; exit 1',
+    }
+
+    def test_connect_sh_without_python_looks_as_it_always_did(self):
+        """Names and the headset's own announcement. SSH alone is enough: port 32000 may be blocked."""
+        self.assertEqual(self.run_connect_sh(self.ANNOUNCED)[0], "myframe.local")
+        everything = {**self.ANNOUNCED, "nc": "exit 0"}
+        self.assertEqual(self.run_connect_sh(everything)[0], "frame.local")
+        self.assertEqual(self.run_connect_sh({**everything, "ssh": '[ "$1" = -G ] && echo "hostname 192.168.1.50"; exit 1'})[0], "192.168.1.50")
+
+    def test_connect_sh_goes_by_sshs_own_rules(self):
+        """Every login: a first-seen key is trusted, a changed one isn't, and a shared connection isn't used. After a failure, it
+        says how to remove an old key. ssh-keygen also lists lines for certificates and revoked keys."""
+        for listed, known in (("exit 1", False), ("echo '192.168.1.50 ssh-ed25519 AAAA'", True), ("echo '# Host found: line 1'; echo '@cert-authority * ssh-ed25519 AAAA'", False),
+                              ("echo '@revoked * ssh-ed25519 BBBB'; echo '192.168.1.50 ssh-ed25519 AAAA'", True)):
+            with self.subTest(listed):
+                _, err = self.run_connect_sh({**self.SHELL_FRAME, "ssh-keygen": f'[ "$1" = -F ] || exit 0; {listed}'}, answer="y\n", args=("192.168.1.50",))
+                self.assertEqual(len(self.logins_made), 3, self.logins_made)
+                for line in self.logins_made:
+                    self.assertIn(" HostName=192.168.1.50 ", line)
+                    self.assertIn(" -o Port=22 ", line)
+                    self.assertIn(" -o ControlPath=none -o StrictHostKeyChecking=accept-new ", line)
+                self.assertEqual("ssh-keygen -R '192.168.1.50'" in err, known)
+
+    BLOCK = "# >>> steam-frame (frame) >>>\nHost frame\n  HostName 192.168.1.40\n{}  User deck\nHost *\n# <<< steam-frame (frame) <<<\n"
+    HAND = "Host nas\n  HostName 192.168.1.9\n"
+
+    def test_connect_sh_asks_before_the_password(self):
+        """As the Python setup does: only a yes goes on. Only a login that works is saved, or an address typed and then confirmed."""
+        tools = {**self.SHELL_FRAME, "ssh-keygen": "exit 0"}
+        for config, answer in itertools.product((None, self.HAND, self.BLOCK.format("") + self.HAND), ("\n", "", "sure\n", "YES\n")):
+            for typed in (True, False) if answer == "YES\n" else (True,):
+                with self.subTest(config=config, answer=answer, typed=typed):
+                    user = "deck" if config and "deck" in config else "steamos"
+                    here = {} if typed else {"ssh": '[ "$1" = -G ] && echo "hostname 192.168.1.50"; exit 1'}
+                    found, err = self.run_connect_sh({**tools, **here}, config, answer=answer, args=("192.168.1.50",) if typed else ())
+                    self.assertEqual(found, "192.168.1.50", err)
+                    self.assertIn(f"Send the Developer Mode password to {user} at 192.168.1.50? Only if that's your Frame [y/N]: ", self.said)
+                    copies = [line for line in self.logins_made if line.startswith("ssh-copy-id")]
+                    self.assertEqual([line.split()[-1] for line in copies], [f"{user}@192.168.1.50"] * (answer == "YES\n"))
+                    if answer == "YES\n" and typed:
+                        self.assertIn(f"  HostName 192.168.1.50\n  Port 22\n  User {user}\n", self.config)
+                        self.assertTrue(self.config.endswith(self.HAND if config else ""))
+                    else:
+                        self.assertEqual(self.config, config)
+
+    def test_connect_sh_keeps_what_the_app_saved_meanwhile(self):
+        """In the wizard, say, while this waited for a login: another address, or only another user."""
+        for newer in (self.BLOCK.format("  Port 2222\n").replace(".40", ".60"), self.BLOCK.format("").replace("deck", "other")):
+            for works in (True, False):
+                with self.subTest(newer=newer, works=works):
+                    login = f"""[ "$1" = -G ] && exit 1; printf '%s' '{newer}{self.HAND}' > "$HOME/.ssh/config"; exit {int(not works)}"""
+                    _, err = self.run_connect_sh({**self.SHELL_FRAME, "ssh-keygen": "exit 0", "ssh": login}, self.BLOCK.format("") + self.HAND,
+                                                 answer="y\n", args=("192.168.1.50",))
+                    self.assertEqual(self.config, newer + self.HAND, err)
+                    self.assertIn("so that one was kept: " + ("deck at 192.168.1.60" if "Port" in newer else "other at 192.168.1.40"), err)
+                    self.assertNotIn("Done.", self.said)
+
+    def test_connect_sh_always_names_the_port(self):
+        """22 for a new address, whatever Port the config has for another one."""
+        for config in (self.BLOCK.format("  Port 2222\n"), self.BLOCK.format(""), "Host frame\n  Port 2222\n", None):
+            for works in (True, False):
+                with self.subTest(config=config, works=works):
+                    self.run_connect_sh({**self.SHELL_FRAME, "ssh-keygen": "exit 0", "ssh": f'[ "$1" != -G ] || exit 1; exit {int(not works)}'}, config,
+                                        answer="y\n", args=("192.168.1.50",))
+                    self.assertEqual([" Port=22 " in line for line in self.logins_made], [True] * (1 if works else 3), self.logins_made)
+                    ours = self.config[self.config.index("# >>>"):self.config.index("# <<<")]
+                    self.assertIn("  HostName 192.168.1.50\n  Port 22\n", ours)
+
+    def logins(self):
+        """Both commands that log in to a Frame that the app knows, as ssh gets them: [(which, its arguments)]."""
+        keys, out = [("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh")], []
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock()), \
+                mock.patch("builtins.input", return_value="y"), mock.patch.object(fc.frame_host, "run_ssh", return_value=mock.Mock(returncode=0)) as check, \
+                mock.patch.object(fc.subprocess, "run", return_value=mock.Mock(returncode=0)) as password:
+            (Path(d) / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
+            fc.send_password("192.168.1.50", 22, "deck", keys)
+            out += [("python, key", check.call_args.args[0][1:-1]), ("python, password", password.call_args.args[0][1:-1])]
+        return out
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
+    def test_ssh_takes_over_every_option_the_login_depends_on(self):
+        """Read back from ssh itself, against a config that says the opposite. And one that's misspelled, or that an old
+        ssh doesn't have, isn't skipped: ssh won't start."""
+        config = ("Host *\n  HostName 192.0.2.1\n  Port 2222\n  User nobody\n  IdentitiesOnly no\n  ControlPath /tmp/shared-%h\n  StrictHostKeyChecking no\n"
+                  "  UserKnownHostsFile /dev/null\n  GlobalKnownHostsFile /etc/other\n  HostKeyAlias other\n  VerifyHostKeyDNS yes\n  NoHostAuthenticationForLocalhost yes\n"
+                  "  PubkeyAuthentication yes\n  BatchMode no\n  ConnectTimeout 99\n  UpdateHostKeys yes\n  IgnoreUnknown *\n  NoHostAuthenticationForProxyCommand yes\n  GSSAPIKeyExchange yes\n  KnownHostsCommand /bin/echo %H\n")
+        needed = {"hostname", "controlpath", "stricthostkeychecking", "userknownhostsfile", "globalknownhostsfile", "hostkeyalias", "verifyhostkeydns", "nohostauthenticationforlocalhost"}
+        same = {"yes": ("yes", "true"), "no": ("no", "false")}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config"
+            path.write_text(config, encoding="utf-8")
+
+            def ask(args):
+                return subprocess.run(["ssh", "-F", str(path), "-G", *args], capture_output=True, text=True)
+            for which, args in self.logins():
+                given = [(a[2:] if a[:2] == "-o" else a).split("=", 1) for a in args if "=" in a]
+                skippable = [name for name, _ in given][[name for name, _ in given].index("IgnoreUnknown"):]
+                self.assertEqual(skippable, ["IgnoreUnknown", "UpdateHostKeys", "KnownHostsCommand", "NoHostAuthenticationForProxyCommand", "GSSAPIKeyExchange"], which)
+                said = dict(line.split(" ", 1) for line in ask(args).stdout.splitlines() if " " in line)
+                self.assertLessEqual(needed, {name.lower() for name, _ in given}, which)
+                for name, value in given[:-5]:
+                    with self.subTest(which, option=name):
+                        self.assertIn(said.get(name.lower(), "none"), same.get(value, (value.strip('"'),)))
+                        typo = [a.replace(f"{name}=", f"{name}x=") for a in args]
+                        self.assertNotEqual(typo, args)
+                        self.assertNotEqual(ask(typo).returncode, 0)
+                self.assertEqual((said["port"], said.get("knownhostscommand", "none"), said["updatehostkeys"] in ("no", "false")), ("22", "none", True), which)
+                for name in ("nohostauthenticationforproxycommand", "gssapikeyexchange"):  # where this ssh has them
+                    self.assertIn(said.get(name, "no"), ("no", "false"), which)
+
+    def test_setup_stops_if_ssh_cannot_hold_the_login(self):
+        reason = "command-line: line 0: Bad configuration option: hostkeyalias"
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), hand_written=mock.Mock(return_value=None),
+                saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAA")], [])), pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(), pair_with_devkit=mock.Mock()):
+            for answer in (dict(return_value=mock.Mock(returncode=255, stderr=reason + "\n")), dict(side_effect=subprocess.TimeoutExpired("ssh", 10))):
+                with mock.patch.object(fc.frame_host, "run_ssh", **answer):
+                    self.assertEqual(fc.main([]), 1)
+                self.assertIn("so nothing was changed: ", str(fc.say.call_args_list))
+            self.assertIn(reason, str(fc.say.call_args_list))
+            fc.key_login_works.assert_not_called()
+            fc.pair_with_devkit.assert_not_called()
+            self.assertFalse(fc.CONFIG.exists())
+
+    def test_connect_sh_repairs_a_config_that_ssh_refuses_before_the_first_login(self):
+        """Because others can write to it. The alias is saved only after a login, so saving it can't be what repairs it."""
+        config = "Host work\n  User me\n"
+        ssh = """[ -z "$(find "$HOME/.ssh/config" -perm -020 -o -perm -002)" ]"""  # what ssh looks at, before anything else
+        for mode in (0o666, 0o600):
+            with self.subTest(oct(mode)):
+                self.run_connect_sh({**self.SHELL_FRAME, "ssh-keygen": "exit 0", "ssh": ssh}, config, args=("192.168.1.50",), mode=mode)
+                self.assertIn("key login already works", self.said)
+                self.assertTrue(self.config.endswith(config))
+
+
+FRAME = {"host": "frame.local", "ips": ["192.168.1.50"]}
+
+
+class FindingTheFrame(unittest.TestCase):
+    """docs/finding-the-frame.md, for setup in a terminal."""
+
+    def find(self, services=(), ssh=(), names=None, devkits=(), keys=(), last_ips=(), key_at=(),
+             configured=None, port=22):
+        """The address setup would use, when SSH answers on `port` at the `ssh` addresses."""
+        self.said = []
+        names = names or {}
+        with mock.patch.object(discovery, "discover_devkit", return_value=list(services)), \
+                mock.patch.object(fc, "port_open", side_effect=lambda h, p=22, timeout=3: p == port and h in ssh), \
+                mock.patch.object(fc, "resolved_ips", side_effect=lambda h: names.get(h, [] if h[0].isalpha() else [h])), \
+                mock.patch.object(fc, "is_devkit", side_effect=lambda h, *a, **k: h in devkits), \
+                mock.patch.object(fc, "paired_headset", return_value=(list(keys), list(last_ips))), \
+                mock.patch.object(fc, "with_key", side_effect=lambda h, k, p=22: h if p == port and h in key_at else None), \
+                mock.patch.object(fc, "configured_host", return_value=configured), \
+                mock.patch.object(fc, "say", side_effect=self.said.append):
+            found = fc.pick_host(None)
+        if found:
+            self.assertEqual(found[1], port)
+        return found and found[0]
+
+    def test_name_fails_but_ip_answers(self):
+        self.assertEqual(self.find([FRAME], ssh=["192.168.1.50"]), "192.168.1.50")
+
+    def test_name_is_used_only_where_it_leads_to_the_advertised_ip(self):
+        both = ["frame.local", "192.168.1.50"]
+        self.assertEqual(self.find([FRAME], both, {"frame.local": ["192.168.1.50"]}), "frame.local")
+        elsewhere = {"frame.local": ["10.0.0.9"]}
+        self.assertEqual(self.find([FRAME], both, elsewhere, keys=["pin"], key_at=both), "192.168.1.50")
+        # A first setup has no key to go by. Pairing decides, and without it the name comes first.
+        self.assertEqual(self.find([FRAME], both, elsewhere, devkits=both[1:]), "192.168.1.50")
+        self.assertEqual(self.find([FRAME], both, elsewhere), "frame.local")
+
+    def test_a_first_pairing_can_start_with_ssh_off(self):
+        ip = "192.168.1.50"
+        self.assertEqual(self.find([FRAME], devkits=[ip]), ip)
+        self.assertIsNone(self.find([FRAME], devkits=[ip], keys=["pin"], key_at=[ip]))
+        self.assertTrue(any("SSH isn't reachable" in line for line in self.said), self.said)
+        self.assertEqual(self.find(devkits=["frame.local"]), "frame.local")
+
+    def test_dead_adverts_are_checked_together(self):
+        dead = [{"host": None, "ips": [f"10.0.{n}.{i}" for i in range(5)]} for n in range(8)]
+
+        def port_open(host, port=22, timeout=3):
+            time.sleep(0 if host == "192.168.1.50" else 0.2)
+            return host == "192.168.1.50"
+        with mock.patch.object(discovery, "discover_devkit", return_value=[*dead, {"host": None, "ips": ["192.168.1.50"]}]), \
+                mock.patch.object(fc, "port_open", side_effect=port_open), mock.patch.object(fc, "say"):
+            started = time.monotonic()
+            self.assertEqual(fc.advertised_headsets(True), [[("192.168.1.50", 22)]])
+            self.assertLess(time.monotonic() - started, 6)  # one after another: 8 s
+
+    def test_a_found_address_is_held_to_the_paired_key(self):
+        keys = [("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh")]
+        for address, name in ((("192.168.1.50", 22), "192.168.1.50"), (("Frame.local", 2222), "[frame.local]:2222")):
+            with self.subTest(address=address), tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                    fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
+                    paired_headset=mock.Mock(return_value=(keys, [])), pick_host=mock.Mock(return_value=address), wont_start=mock.Mock(return_value=None), hand_written=mock.Mock(return_value=None),
+                    pair_with_devkit=mock.Mock(return_value=("steamos", "off"))), mock.patch("builtins.input", return_value="y"):
+                (Path(d) / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
+                logins = []
+
+                def run(args, logins=logins, **_):
+                    said = dict(a.split("=", 1) for a in args if a[:1] != "-" and "=" in a and " " not in a.split("=")[0])
+                    logins.append((said["StrictHostKeyChecking"], said["GlobalKnownHostsFile"], Path(said["UserKnownHostsFile"].strip('"')).read_text(encoding="utf-8")))
+                    return mock.Mock(returncode=255)
+                with mock.patch.object(fc.subprocess, "run", side_effect=run), mock.patch.object(fc.frame_host, "run_ssh", side_effect=run):
+                    self.assertEqual(fc.main([]), 1)
+                self.assertEqual(logins, [("yes", "/dev/null", f"{name} {' '.join(keys[0])}\n")] * 2)  # the key check, then the password
+                self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["key.pub"])  # and nothing was saved
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_the_users_known_hosts_is_only_ever_added_to(self):
+        """Other names on a line, comments, ssh-keygen's own backup, a file kept with the user's dotfiles."""
+        ours, others = ("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"), "AAAAC3NzaC1lZDI1NTE5AAAAIGJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJi"
+        old = f"192.168.1.50 {' '.join(ours)}\n"
+        for what, there, adds, warns in (
+                ("nothing for it", old, True, False), ("no newline at the end", old[:-1], True, False), ("no file", None, True, False),
+                ("another computer, by several names", f"{old}nas.local,192.168.1.60 ssh-ed25519 {others} my NAS\n# mine\n", False, True),
+                ("the same, and the app has no key of its own", f"{old}nas.local,192.168.1.60 ssh-ed25519 {others} my NAS\n# mine\n", False, True),
+                ("the Frame", f"{old}192.168.1.60 {' '.join(ours)}\n", False, False)):
+            for link in (False, True) if there and os.name != "nt" else (False,):
+                with self.subTest(what, link=link), tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                        fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
+                        paired_headset=mock.Mock(return_value=([ours], [])), pick_host=mock.Mock(return_value=("192.168.1.60", 22)),
+                        key_login_works=lambda h, p, u, keys: keys is not None):
+                    known, real = Path(d) / "known_hosts", Path(d) / ("dotfiles" if link else "known_hosts")
+                    if there:
+                        real.write_text(there, encoding="utf-8")
+                    if link:
+                        known.symlink_to(real)
+                    (Path(d) / "known_hosts.old").write_text("a backup", encoding="utf-8")
+                    stops = "no key of its own" in what
+                    with mock.patch.object(fc, "app_has_key", return_value=not stops):
+                        self.assertEqual(fc.main([]), int(stops))
+                    self.assertEqual(fc.configured_host(), None if stops else "192.168.1.60")
+                    added = real.read_text(encoding="utf-8")
+                    self.assertTrue(added.startswith(there or ""))
+                    self.assertEqual(added[len(there or ""):].strip(), f"192.168.1.60 {' '.join(ours)}" if adds else "")
+                    self.assertEqual(any("ssh-keygen -R '192.168.1.60'" in str(c) for c in fc.say.call_args_list), warns)
+                    self.assertEqual(any("Done" in str(c) for c in fc.say.call_args_list), not stops)
+                    self.assertEqual((known.is_symlink(), (Path(d) / "known_hosts.old").read_text(encoding="utf-8")), (link, "a backup"))
+
+    @unittest.skipIf(os.name == "nt", "needs process groups")
+    def test_ctrl_c_at_the_password_prompt_saves_nothing(self):
+        """A real one, in both scripts, once ssh is asking. It isn't a wrong password."""
+        python = ("import sys; sys.path.insert(0, sys.argv[1]); import frame_connect as fc; fc.pick_host = lambda arg: ('192.0.2.60', 22); "
+                  "fc.pair_with_devkit = lambda h, p, u, *_: (u, 'off'); sys.exit(fc.main(['192.0.2.60']))")
+        zsh = shutil.which("zsh")
+        before = self.config_text("192.0.2.40")
+        for name, command in (("python", [sys.executable, "-B", "-c", python, str(ROOT / "ui")]), ("connect.sh", zsh and [zsh, str(ROOT / "scripts" / "connect.sh"), "192.0.2.60"])):
+            if not command:
+                continue
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                home, tools = Path(d), Path(d) / "bin"
+                tools.mkdir()
+                (home / ".ssh").mkdir()
+                (home / ".ssh" / "config").write_text(before, encoding="utf-8")
+                asks = 'touch "$HOME/asking"; exec sleep 30'
+                for tool, body in {"ssh": f'case "$*" in *"-G "*|*BatchMode*) exit 1;; esac; {asks}', "ssh-copy-id": asks, "ssh-keygen": '[ "$1" = -q ] || exit 1; for f; do :; done; echo "ssh-ed25519 AAAA me" > "$f.pub"',
+                                   "nc": 'case "$*" in *" 22") exit 0;; esac; exit 1', "curl": "exit 1", "python3": "exit 1", "dns-sd": "exit 1"}.items():
+                    (tools / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                    (tools / tool).chmod(0o755)
+                env = {**os.environ, "HOME": d, "FRAME_CONTROL_SSH_DIR": f"{d}/.ssh", "FRAME_CONTROL_DATA_DIR": f"{d}/data", "PATH": f"{tools}:{os.environ['PATH']}"}
+                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True)
+                proc.stdin.write("y\n")
+                proc.stdin.flush()
+                deadline = time.monotonic() + 30
+                while not (home / "asking").exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGINT)
+                out, _ = proc.communicate(timeout=20)
+                self.assertTrue((home / "asking").exists(), out)
+                self.assertIn("Stopped. The SSH alias wasn't changed.", out)
+                self.assertNotIn("Check the password", out)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual((home / ".ssh" / "config").read_text(encoding="utf-8"), before)
+
+    @staticmethod
+    def config_text(host):
+        return "\n".join(fc.config_block(host, 2222, "deck")) + "\nHost work\n  User me\n"
+
+    def test_a_config_that_ssh_refuses_is_repaired_before_the_first_login(self):
+        """Because others can write to it. The alias is saved only after a login, so saving it can't be what repairs it."""
+        if os.name == "nt":
+            self.skipTest("needs file modes")
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(),
+                pick_host=mock.Mock(return_value=("192.168.1.60", 22)), known_keys=mock.Mock(return_value=[]), hand_written=mock.Mock(return_value=None)):
+            fc.CONFIG.write_text("Host work\n  User me\n", encoding="utf-8")
+            fc.CONFIG.chmod(0o666)
+
+            def ssh(args, **_):
+                self.assertEqual(fc.CONFIG.read_text(encoding="utf-8"), "Host work\n  User me\n")
+                return mock.Mock(returncode=255 if fc.CONFIG.stat().st_mode & 0o022 else 0)
+            with mock.patch.object(fc.frame_host, "run_ssh", side_effect=ssh):
+                self.assertEqual(fc.main(["192.168.1.60"]), 0)
+            self.assertTrue(fc.CONFIG.read_text(encoding="utf-8").endswith("Host work\n  User me\n"))
+
+    def test_a_custom_ssh_port_survives_an_address_change(self):
+        ip = "192.168.1.60"
+        for paired in (dict(keys=["pin"], key_at=[ip, "frame.local"]), {}):
+            for where in (dict(services=[{"host": None, "ips": [ip]}]),
+                          *([dict(last_ips=[ip])] if paired else [])):
+                with self.subTest(paired=bool(paired), where=where):
+                    self.assertEqual(self.find(**where, **paired, ssh=[ip], devkits=[ip],
+                                               configured="192.168.1.50:2222", port=2222), ip)
+            self.assertEqual(self.find(**paired, ssh=["frame.local"], devkits=["frame.local"],
+                                       configured="192.168.1.50:2222", port=2222), "frame.local")
+            # It may be back on the usual port, but a port nobody set up isn't tried.
+            self.assertEqual(self.find([{"host": None, "ips": [ip]}], [ip], **paired,
+                                       configured="192.168.1.50:2222"), ip)
+            self.assertIsNone(self.find([{"host": None, "ips": [ip]}], [ip], **paired,
+                                        configured="192.168.1.50", port=2222))
+
+    def test_with_two_ports_open_the_paired_key_decides(self):
+        ip = "192.168.1.60"
+        with mock.patch.object(discovery, "discover_devkit", return_value=[{"host": None, "ips": [ip]}]), \
+                mock.patch.object(fc, "port_open", side_effect=lambda h, p=22, timeout=3: h == ip), \
+                mock.patch.object(fc, "is_devkit", side_effect=lambda h, *a, **k: h == ip), \
+                mock.patch.object(fc, "resolved_ips", side_effect=lambda h: [] if h[0].isalpha() else [h]), \
+                mock.patch.object(fc, "say"), \
+                mock.patch.object(fc, "with_key", side_effect=lambda h, k, p=22: h if p == 22 else None) as shown, \
+                mock.patch.object(fc, "paired_headset", return_value=(["pin"], [])):
+            self.assertEqual(fc.find_address("192.168.1.50:2222"), (ip, 22))
+            self.assertEqual({c.args[2] for c in shown.call_args_list}, {22, 2222})
+            with mock.patch.object(fc, "paired_headset", return_value=([], [])):
+                self.assertEqual(fc.find_address("192.168.1.50:2222"), (ip, 2222))  # one Frame, not two
+
+    def test_several_headsets_are_the_users_choice(self):
+        two = [FRAME, {"host": "frame-2.local", "ips": ["192.168.1.51"]}]
+        self.assertIsNone(self.find(two, ssh=["192.168.1.50", "192.168.1.51"]))
+        self.assertTrue(any("192.168.1.50, 192.168.1.51" in line for line in self.said), self.said)
+        self.assertEqual(self.find(two, ssh=["192.168.1.50", "192.168.1.51"], keys=["pin"],
+                                   key_at=["192.168.1.51"]), "192.168.1.51")
+
+    def test_a_first_pairing_starts_where_pairing_answers(self):
+        """An address where only SSH answers must not win over the headset, whatever
+        frame.local leads to. Neither may an address with only SSH open."""
+        old, frame, name = "192.168.1.50", "192.168.1.60", "frame.local"
+
+        def ad(*ips, host=None):
+            return {"host": host, "ips": list(ips)}
+        announced = {"both in one": [ad(old, frame)], "both in one, by name": [ad(old, frame, host=name)], "two headsets": [ad(old), ad(frame)],
+                     "only the old one": [ad(old)], "only the headset": [ad(frame)], "nothing": []}
+        for leads_to in (None, old, frame):
+            for what, services in announced.items():
+                for ssh_too in (True, False):
+                    with self.subTest(frame_local=leads_to, announced=what, ssh_too=ssh_too):
+                        names = {name: [leads_to]} if leads_to else {}
+                        ssh = [old, *([frame] if ssh_too else []), *([name] if leads_to == old or leads_to == frame and ssh_too else [])]
+                        found = self.find(services, ssh, names, devkits=[frame, *([name] if leads_to == frame else [])])
+                        listed = [ip for service in services for ip in service["ips"]]
+                        if frame in listed or leads_to == frame:
+                            self.assertIn(found, (frame, name) if leads_to == frame else (frame,))
+                        else:  # nothing else is known, so the password question names it
+                            self.assertEqual(found, old if old in listed else None)
+        # Neither is known to be the headset, or both are: the user says which.
+        for devkits in ([], [old, frame]):
+            self.assertIsNone(self.find([ad(old), ad(frame)], [old, frame], devkits=devkits))
+            self.assertTrue(any(f"more than one Frame answers: {old}, {frame}." in line for line in self.said), self.said)
+
+    def test_a_first_pairing_knows_one_headset_from_two(self):
+        old, frame, other, name = "192.168.1.50", "192.168.1.60", "192.168.1.70", "frame.local"
+
+        def ad(host, *ips):
+            return {"host": host, "ips": list(ips)}
+        # announced, what the name leads to, SSH answers at, pairing answers at -> the address, or None: it asks
+        cases = {
+            "its name only leads to a link-local address": ([ad(name, frame)], ["fe80::1%en0"], [], [name, frame], name),
+            "heard on a second card without an address": ([ad(name, frame), ad(name)], ["fe80::1%en0"], [], [name, frame], name),
+            "its name also leads to an old address": ([ad(None, old)], [frame, old], [old], [name], name),
+            "the same, announced twice": ([ad(None, frame), ad("deck.local", frame)], [old, frame], [], [name, frame], name),
+            "announced with an old address, no pairing": ([ad(name, old)], [frame], [name, old], [], name),
+            "the same, and the old one is off": ([ad(name, old)], [frame], [name], [], name),
+            "its name leads to another headset": ([ad(name, frame)], [other], [], [name, frame], None),
+            "another headset's name leads there too": ([ad("deck.local", frame)], [other], [], [name, frame], None),
+            "two old announcements, no pairing": ([ad(None, old), ad(name, old)], [frame, old], [name, old], [], None),
+            "an IPv4 and an IPv6 address": ([ad(name, frame, "fd00::60")], [frame], [], [name, frame, "fd00::60"], name),
+        }
+        for what, (services, leads_to, ssh, devkits, expected) in cases.items():
+            for services in (services, services[::-1]):
+                with self.subTest(what, services=services):
+                    self.assertEqual(self.find(services, ssh, {name: leads_to}, devkits=devkits), expected, self.said)
+
+    def test_a_refused_computer_never_becomes_the_headset(self):
+        """The open app imports any new alias it finds in ~/.ssh/config. One that the user refuses isn't written there."""
+
+        import frame_devices as fd
+        import frame_link
+        frame, deck = "192.168.1.60", "192.168.1.70"
+        blobs = {frame: "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh", deck: "AAAAC3NzaC1lZDI1NTE5AAAAIGJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJi"}
+        for stopped in ("", EOFError, KeyboardInterrupt, "wrong password", "Ctrl-C at ssh", "Ctrl-C while pairing"):
+            with self.subTest(stopped=stopped), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": d, "FRAME_CONTROL_DATA_DIR": d + "/data"}):
+                on = {deck}
+
+                def app():
+                    fd.Registry().sync_from_config()
+
+                def key_login(host, port, user, keys=()):
+                    if host in on:  # as ssh saves it on first contact
+                        with open(Path(d) / "known_hosts", "a", encoding="utf-8") as f:
+                            f.write(f"{host} ssh-ed25519 {blobs[host]}\n")
+                    return host == frame and host in on
+
+                def pair(host, port, user, keys=()):
+                    app()
+                    if stopped == "Ctrl-C while pairing":
+                        raise KeyboardInterrupt
+                    return user, "declined"
+
+                def answer(question=""):
+                    app()
+                    if "password" in question and isinstance(stopped, type):
+                        raise stopped
+                    return "y" if "password" in question and stopped else ""
+
+                def login(args, **_):
+                    app()
+                    if stopped == "Ctrl-C at ssh":
+                        raise KeyboardInterrupt
+                    return mock.Mock(returncode=255)
+                with mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", make_key=mock.Mock(), say=mock.Mock(),
+                                         key_login_works=key_login, pair_with_devkit=pair, resolved_ips=lambda h: [h] if h in blobs else [],
+                                         port_open=lambda h, p=22, timeout=3: h in on, is_devkit=lambda h, *a, **k: h in on), \
+                        mock.patch.object(discovery, "discover_devkit", side_effect=lambda: [{"host": None, "ips": [ip], "prefill": []} for ip in on]), \
+                        mock.patch("builtins.input", side_effect=answer), \
+                        mock.patch.object(frame_link, "matches_pinned_key", side_effect=lambda ip, p, keys: ip in on and ("ssh-ed25519", fd.fingerprint(blobs[ip])) in keys):
+                    (Path(d) / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
+                    with mock.patch.object(fc.subprocess, "run", side_effect=login):
+                        self.assertEqual(fc.main([]), 1)
+                    app()
+                    self.assertIsNone(fc.configured_host())
+                    on = {frame}
+                    self.assertEqual((fc.main([]), fc.configured_host()), (0, frame))
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_only_plain_lines_in_known_hosts_are_keys(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(fc, "SSH_DIR", Path(d)):
+            for lines, expected in ((f"@cert-authority * {key}\n@revoked * {key}\n", []), (f"@revoked * {key}\nframe.local {key}\n", [tuple(key.split())])):
+                (Path(d) / "known_hosts").write_text(lines, encoding="utf-8")
+                self.assertEqual(fc.known_keys("frame.local"), expected)
+
+    def test_what_helps_after_a_reset_depends_on_where_the_key_is(self):
+        with mock.patch.object(fc, "known_keys", return_value=["a key"]), mock.patch.object(fc, "say") as say:
+            fc.after_a_reset(("192.168.1.50", 2222), True)
+            self.assertIn("use Check its key", say.call_args.args[0])
+            fc.after_a_reset(("192.168.1.50", 2222), False)
+            self.assertIn("ssh-keygen -R '[192.168.1.50]:2222'", say.call_args.args[0])
+        with mock.patch.object(fc, "known_keys", return_value=[]), mock.patch.object(fc, "say") as say:
+            fc.after_a_reset(("192.168.1.50", 22), False)
+            say.assert_not_called()
+
+    def test_a_headset_the_app_knows_but_the_config_doesnt(self):
+        """Its entry was removed from ~/.ssh/config, say. A login that fails there is an ordinary failure."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAA")], [])),
+                wont_start=mock.Mock(return_value=None), app_has_key=mock.Mock(return_value=True), pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(return_value=False),
+                pair_with_devkit=mock.Mock(return_value=("steamos", "off")), send_password=mock.Mock(return_value=False)):
+            self.assertEqual(fc.main([]), 1)
+            self.assertIn("use Check its key", str(fc.say.call_args_list))
+            # Known only by ssh, and found at a new address: the old key is saved for the address it had.
+            fc.write_config("192.168.1.40")
+            fc.say.reset_mock()
+            fc.app_has_key.return_value = False
+            with mock.patch.object(fc, "known_keys", side_effect=lambda host, port: ["a key"] if host == "192.168.1.40" else []):
+                self.assertEqual(fc.main([]), 1)
+            self.assertNotIn("Check its key", str(fc.say.call_args_list))
+            self.assertIn("ssh-keygen -R '192.168.1.40'", str(fc.say.call_args_list))
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
+    def test_the_port_the_alias_has(self):
+        """A saved entry without a Port gets the one ssh takes for it. An address without a port gets the alias's, if it leads there."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", say=mock.Mock(), reachable=mock.Mock(return_value=True)):
+            fc.write_config("192.168.1.50")
+            ours = fc.CONFIG.read_text(encoding="utf-8")
+            for block, port in ((ours, 22), (ours.replace("  Port 22\n", ""), 2222), (ours.replace("Port 22", "Port 2200"), 2200)):
+                fc.CONFIG.write_text(f"{block}Host *\n  Port 2222\n", encoding="utf-8")
+                self.assertEqual(fc.configured_host(), fc.join_port("192.168.1.50", port))
+                for arg, expected in ((None, port), ("192.168.1.50", port), ("192.168.1.50:22", 22), ("192.168.1.60", 22)):
+                    self.assertEqual(fc.pick_host(arg), ((arg or "192.168.1.50").split(":")[0], expected))
+            fc.write_config("fd00::50", 2222)
+            for arg, expected in (("fd00::50", 2222), ("[fd00::50]", 2222), ("[FD00::50]", 2222), ("[fd00::50]:22", 22), ("[fd00::60]", 22)):
+                self.assertEqual(fc.pick_host(arg)[1], expected, arg)
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
+    def test_every_login_goes_to_the_address_and_reads_the_saved_key(self):
+        """What ssh makes of both logins, with a config that names other key files, hosts and ports."""
+        rest = ("Host frame 192.168.1.60 fd00::60\n  HostName 10.0.0.9\n  UserKnownHostsFile /dev/null\n  StrictHostKeyChecking no\n"
+                "Host *\n  UserKnownHostsFile ~/other_keys ~/.ssh/known_hosts2\n  GlobalKnownHostsFile /etc/other_keys\n")
+        # The alias's block is still the old one while the logins are tried: none, or on either port.
+        for (host, port), saved, old in itertools.product((("192.168.1.60", 22), ("fd00::60", 2222), ("fe80::1%en0", 22)), (True, False), (None, 22, 2222)):
+            with self.subTest(host=host, port=port, saved=saved, old=old), tempfile.TemporaryDirectory(prefix="with space ") as d, \
+                    mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", make_key=mock.Mock(), say=mock.Mock(),
+                                        pick_host=mock.Mock(return_value=(host, port)), saved_keys=mock.Mock(return_value=([("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh")] if saved else [], [])), hand_written=mock.Mock(return_value=None),
+                                        pair_with_devkit=mock.Mock(return_value=("deck", "off"))), mock.patch("builtins.input", return_value="y"):
+                block = "\n".join(fc.config_block("10.0.0.5", old, "other")) + "\n" if old else ""
+                fc.CONFIG.write_text(block + rest, encoding="utf-8")
+                (Path(d) / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
+                logins, real = [], subprocess.run
+
+                def run(args, logins=logins, real=real, **kwargs):
+                    if args[0] != "ssh" or "-G" in args:  # a question about the config, or about ssh itself
+                        return real(args, **kwargs)
+                    logins.append(args)
+                    return mock.Mock(returncode=255)
+                with mock.patch.object(fc.subprocess, "run", side_effect=run):
+                    self.assertEqual(fc.main([]), 1)
+                self.assertEqual(len(logins), 2)
+                for args in logins:
+                    out = subprocess.run(["ssh", "-F", str(fc.CONFIG), "-G", *args[1:-1]], capture_output=True, text=True, check=True).stdout
+                    said = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+                    self.assertEqual((said["hostname"], said["port"], said["user"]), (host, str(port), "deck" if "-p" in args else "other" if old else "steamos"))
+                    self.assertIn(said["stricthostkeychecking"], ("true", "yes") if saved else ("accept-new",))
+                    files = said["userknownhostsfile"]  # for a first connection, the user's own files still count
+                    self.assertEqual("other_keys" not in files and files != "/dev/null", saved, files)
+                    self.assertEqual(said["globalknownhostsfile"], "/dev/null" if saved else "/etc/other_keys")
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
+    def test_the_check_and_the_new_alias_agree(self):
+        """Whatever block was there before, also one whose host can't be read, and whatever port follows further down."""
+        old = {"none": "", "22 by default": fc.config_block("10.0.0.5"), "from before it had a Port": [line for line in fc.config_block("10.0.0.5") if "Port" not in line],
+               "2222": fc.config_block("10.0.0.5", 2222), "a host with an underscore": fc.config_block("fe80::1%wl_0", 2222)}
+        for (what, block), rest, port in itertools.product(old.items(), ("", "Host *\n  Port 2299\n", "Host frame\n  Port 2299\n"), (22, 2222)):
+            with self.subTest(old=what, rest=rest, port=port), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config"):
+                fc.CONFIG.write_text("\n".join([*block, rest]), encoding="utf-8")
+
+                def resolved(args):
+                    out = subprocess.run(["ssh", "-F", str(fc.CONFIG), "-G", *args], capture_output=True, text=True, check=True).stdout
+                    return {line for line in out.splitlines() if line.split()[0] in ("hostname", "port", "user")}
+                with mock.patch.object(fc.frame_host, "run_ssh", return_value=mock.Mock(returncode=0)) as run, mock.patch.object(fc, "known_keys", return_value=[]):
+                    self.assertTrue(fc.key_login_works("192.168.1.60", port, "deck"))
+                check = resolved(run.call_args.args[0][1:-1])
+                fc.write_config("192.168.1.60", port, "deck")
+                self.assertEqual(check, resolved(["frame"]))
+
+    def test_a_login_that_works_but_cannot_be_saved_says_so(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", make_key=mock.Mock(), say=mock.Mock(), pick_host=mock.Mock(return_value=("192.168.1.60", 22)),
+                saved_keys=mock.Mock(return_value=([], [])), key_login_works=mock.Mock(return_value=True), write_config=mock.Mock(side_effect=PermissionError("read-only"))):
+            self.assertEqual(fc.main([]), 1)
+            self.assertIn("couldn't be saved", fc.say.call_args.args[0])
+
+    def test_the_password_is_only_sent_after_a_yes_to_that_address(self):
+        for host, port, shown in (("192.168.1.60", 22, "192.168.1.60"), ("fd00::60", 2222, "fd00::60 port 2222")):
+            for answer in ("", "n", "no", "what", EOFError, KeyboardInterrupt, "y", " YES "):
+                with self.subTest(host=host, answer=answer), tempfile.TemporaryDirectory() as d, \
+                        mock.patch.object(fc, "SSH_DIR", Path(d)), mock.patch.object(fc, "CONFIG", Path(d) / "config"), \
+                        mock.patch.object(fc, "KEY", Path(d) / "key"), mock.patch.object(fc, "make_key"), \
+                        mock.patch.object(fc, "pick_host", return_value=(host, port)), \
+                        mock.patch.object(fc, "saved_keys", return_value=([], [])), \
+                        mock.patch.object(fc, "key_login_works", return_value=False), \
+                        mock.patch.object(fc, "pair_with_devkit", return_value=("deck", "off")), \
+                        mock.patch.object(fc, "say"), \
+                        mock.patch.object(fc.frame_host, "make_private", return_value=True), \
+                        mock.patch("builtins.input", side_effect=[answer]) as asked, \
+                        mock.patch.object(fc.subprocess, "run") as run:
+                    (Path(d) / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
+                    run.return_value.returncode = 255
+                    self.assertEqual(fc.main([]), 1)
+                    self.assertEqual(asked.call_args.args[0], f"Send the Developer Mode password to deck at {shown}? "
+                                     "Only if that's your Frame [y/N]: ")
+                    self.assertEqual(run.called, answer in ("y", " YES "))
+                    if run.called:
+                        self.assertIn(f"deck@{host}", run.call_args.args[0])
+
+    def test_a_paired_headset_is_only_accepted_with_its_key(self):
+        args = dict(services=[FRAME], ssh=["192.168.1.50", "192.168.1.70"], keys=["pin"], configured="10.0.0.5")
+        self.assertIsNone(self.find(**args))
+        self.assertTrue(any("a different SSH key" in line for line in self.said), self.said)
+        self.assertEqual(self.find(**args, key_at=["192.168.1.50"]), "192.168.1.50")
+        self.assertEqual(self.find(**args, last_ips=["192.168.1.70"], key_at=["192.168.1.70"]), "192.168.1.70")
+
+    def setup_paired(self, shown_key, argv=(), moved_by_app=False, damage=None, **patches):
+        """main() for a headset paired at 10.0.0.5, when another address shows shown_key.
+        moved_by_app: the app has since connected at that address, and moved the alias there.
+        damage(home) then breaks something saved.
+        -> (exit code, SSH config before, after, the ssh commands run)."""
+        import frame_devices
+        import frame_link
+        saved = "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+        self.said, logins = [], []
+
+        def run(args, **kw):
+            logins.append(args)
+            return mock.Mock(returncode=255, stdout="", stderr="")
+        shows = [("ssh-ed25519", frame_devices.fingerprint(shown_key or saved))]
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as stack:
+            home = Path(d)
+            (home / "known_hosts").write_text(f"10.0.0.5 ssh-ed25519 {saved}\n", encoding="utf-8")
+            (home / "key.pub").write_text("ssh-ed25519 AAAA me", encoding="utf-8")
+            replaced = {"SSH_DIR": home, "CONFIG": home / "config", "KEY": home / "key",
+                        "make_key": mock.Mock(), "say": self.said.append,
+
+                        "resolved_ips": lambda h: [] if h[0].isalpha() else [h],
+                        "is_devkit": lambda h, *a, **k: h == "192.168.1.50",
+                        "port_open": lambda h, *a, **k: h == "192.168.1.50",
+                        "pair_with_devkit": mock.Mock(return_value=("steamos", "refused")), **patches}
+            for name, value in replaced.items():
+                stack.enter_context(mock.patch.object(fc, name, value))
+            stack.enter_context(mock.patch.multiple(fc, hand_written=mock.Mock(return_value=None), wont_start=mock.Mock(return_value=None)))
+            stack.enter_context(mock.patch.object(
+                frame_link, "matches_pinned_key", side_effect=lambda ip, port, pins: any(k in shows for k in pins)))
+            stack.enter_context(mock.patch("builtins.input", side_effect=lambda text: "y" if "password" in text else ""))
+            stack.enter_context(mock.patch.object(discovery, "discover_devkit", return_value=[FRAME]))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"FRAME_CONTROL_SSH_DIR": d, "FRAME_CONTROL_DATA_DIR": str(home / "data")}))
+            fc.write_config("10.0.0.5", 22, "steamos")
+            if moved_by_app:
+                registry = frame_devices.Registry()
+                registry.sync_from_config()
+                self.assertTrue(frame_devices.pinned(registry.by_alias(fc.FRAME_ALIAS)["id"]))
+                # What frame_link does once a paired headset connects somewhere else.
+                self.assertTrue(frame_devices.rewrite_block(fc.FRAME_ALIAS, hostname="192.168.1.50"))
+                self.assertEqual(fc.known_keys("192.168.1.50"), [])
+            if damage:
+                damage(home)
+            before = fc.CONFIG.read_text(encoding="utf-8")
+            real = fc.frame_host.run_ssh
+            stack.enter_context(mock.patch.object(
+                fc.frame_host, "run_ssh", side_effect=lambda a, **k: (real if a[0] == "ssh-keygen" else run)(a, **k)))
+            # main()'s password login is the only caller of subprocess.run left.
+            real_run = fc.subprocess.run
+            stack.enter_context(mock.patch.object(
+                fc.subprocess, "run", side_effect=lambda a, **k: (run if a[0] == "ssh" else real_run)(a, **k)))
+            try:
+                code = fc.main(list(argv))
+            except SystemExit as e:
+                code = e.code
+            (home / "known_hosts").chmod(0o600)
+            self.known = (home / "known_hosts").read_text(encoding="utf-8")
+            return code, before, fc.CONFIG.read_text(encoding="utf-8"), logins
+
+    def test_setup_leaves_the_alias_alone_for_another_headsets_key(self):
+        other = "AAAAC3NzaC1lZDI1NTE5AAAAIGJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJi"
+        code, before, after, logins = self.setup_paired(other)
+        self.assertEqual((code, after, logins), (1, before, []))
+        self.assertTrue(any("a different SSH key" in line for line in self.said), self.said)
+        # The same run with the saved key goes on to log in, and only to that key.
+        _, _, after, logins = self.setup_paired(None)
+        self.assertEqual(after, before)  # the password was wrong, so nothing is written
+        self.assertEqual(len(logins), 2)
+        for args in logins:
+            self.assertIn("StrictHostKeyChecking=yes", args)
+
+    def test_setup_holds_an_address_the_app_moved_to_to_the_paired_key(self):
+        for argv in ([], ["192.168.1.50"]):
+            with self.subTest(argv=argv):
+                _, _, _, logins = self.setup_paired(None, argv, moved_by_app=True)
+                self.assertEqual(len(logins), 2)  # the key check, then the password
+                for args in logins:
+                    self.assertIn("StrictHostKeyChecking=yes", args)
+                self.assertNotIn("192.168.1.50", self.known)  # only once a login has worked
+
+    def test_a_paired_headset_whose_key_is_lost_is_not_new(self):
+
+        def pin(home):
+            return next((home / "frame-control-hosts").iterdir())
+
+        def locked(path):
+            path.chmod(0)
+            if os.access(path, os.R_OK):
+                self.skipTest("this user can read any file")
+        cases = {"pin deleted": lambda home: pin(home).unlink(),
+                 "pin damaged": lambda home: pin(home).write_bytes(b"\xff\xfe"),
+                 "device list damaged": lambda home: (home / "data" / "devices.json").write_text("{")}
+        if os.name != "nt":
+            cases["pin unreadable"] = lambda home: locked(pin(home))
+            cases["known_hosts unreadable"] = lambda home: (pin(home).unlink(), locked(home / "known_hosts"))
+        for name, damage in cases.items():
+            # Still answering where the app moved it, or found there with the alias elsewhere.
+            for away in (False, True):
+                def broken(home, damage=damage, away=away):
+                    if away:
+                        fc.write_config("10.0.0.9", 22, "steamos")
+                    damage(home)
+                with self.subTest(name, away=away):
+                    code, before, after, logins = self.setup_paired(None, moved_by_app=True, damage=broken)
+                    self.assertEqual((code, after, logins), (fc.KEY_PROBLEM, before, []))
+                    self.assertTrue(any("SSH key saved for" in line for line in self.said), self.said)
+
+    def test_setup_stops_when_the_saved_key_cannot_be_read(self):
+        read = fc.known_keys
+        failures = [fc.subprocess.TimeoutExpired("ssh-keygen", 5)]  # once: later reads work
+
+        def known_keys(*args):
+            if failures:
+                raise failures.pop()
+            return read(*args)
+        code, before, after, logins = self.setup_paired(None, known_keys=known_keys)
+        self.assertEqual((code, after, logins), (fc.KEY_PROBLEM, before, []))
+        self.assertTrue(any("couldn't read the SSH key" in line for line in self.said), self.said)
+
+    def test_a_first_setup_says_nothing_about_other_keys(self):
+        """ssh has saved the key it met, which is the one it goes by."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key", say=mock.Mock(), make_key=mock.Mock(), saved_keys=mock.Mock(return_value=([], [])),
+                pick_host=mock.Mock(return_value=("192.168.1.60", 22)), key_login_works=mock.Mock(return_value=True)):
+            (Path(d) / "known_hosts").write_text("192.168.1.60 ssh-ed25519 AAAA\n", encoding="utf-8")
+            self.assertEqual(fc.main([]), 0)
+            self.assertNotIn("ssh-keygen -R", str(fc.say.call_args_list))
+            self.assertIn("In a terminal: ssh frame", str(fc.say.call_args_list))
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
+    def test_only_the_saved_key_counts_for_a_paired_headset(self):
+        """Read back from ssh with `ssh -G`."""
+        config = ("Host frame *\n  HostKeyAlias other\n  UserKnownHostsFile /dev/null\n  StrictHostKeyChecking no\n  VerifyHostKeyDNS yes\n  UpdateHostKeys yes\n"
+                  "  ControlPath /tmp/shared-%h\n  ControlMaster auto\n" + "  IgnoreUnknown KnownHostsCommand\n  KnownHostsCommand /bin/echo %H\n")
+        keys = [("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh")]
+        for port in (22, 2222):
+            with self.subTest(port=port), tempfile.TemporaryDirectory(prefix="with space ") as d, mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config", KEY=Path(d) / "key"):
+                fc.CONFIG.write_text(config, encoding="utf-8")
+                with mock.patch.object(fc.frame_host, "run_ssh", return_value=mock.Mock(returncode=0)) as run:
+                    fc.key_login_works("192.168.1.60", port, "steamos", keys)
+                args = next(call.args[0] for call in run.call_args_list if "BatchMode=yes" in call.args[0])
+                out = subprocess.run(["ssh", "-F", str(fc.CONFIG), "-G", *args[1:-1]], capture_output=True, text=True, check=True).stdout
+                said = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+                file = Path(said["userknownhostsfile"])
+                self.assertEqual(file.read_text(encoding="utf-8"), f"{said['hostkeyalias']} {' '.join(keys[0])}\n")
+                self.assertIn(said["stricthostkeychecking"], ("true", "yes"))
+                self.assertEqual((said["globalknownhostsfile"], said["verifyhostkeydns"], said.get("controlpath", "none"), said.get("knownhostscommand", "none")),
+                                 ("/dev/null", "false", "none", "none"))
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
+    def test_an_entry_written_by_hand_counts_as_set_up(self):
+        """However it's written. ssh -G answers "frame" for an entry without a HostName, and for no entry at all."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(fc, SSH_DIR=Path(d), CONFIG=Path(d) / "config"):
+            self.assertIsNone(fc.address_before())
+            more = Path(d) / "aliases"
+            more.write_text("Host frame\n  User someone\n", encoding="utf-8")
+            for config, expected in (("Host frame\n  User someone\n", "frame"), ("Host nas frame\n  User someone\n", "frame"), ('Host "frame"\n  User someone\n', "frame"),
+                                     ("Host=frame\n  User=someone\n", "frame"), (f"Include {more.as_posix()}\n", "frame"), ("Host fr*\n  Port 2299\n", "frame:2299"),
+                                     ("Host frame\n  HostName 192.168.1.50\n", "192.168.1.50"), ("Host frame\n  HostName fd00::50\n  Port 2222\n", "[fd00::50]:2222"),
+                                     ("Match originalhost frame\n  HostName 192.168.1.50\n", "192.168.1.50"), ("Host *\n  HostName 192.168.1.50\n", None),
+                                     ("Host other\n  User me\n", None), ("# Host frame\nHost frame-2\n  User me\n", None), ("Host *\n  HostName %h.lan\n", None),
+                                     (f"Host frame\n  User {getpass.getuser()}\n", "frame"), ("Host *\n  IdentityFile ~/.ssh/id_ed25519_frame\n  ControlPath ~/.ssh/%r@%C\n", None), ("Host *\n", None)):
+                with self.subTest(config=config):
+                    fc.CONFIG.write_text(config, encoding="utf-8")
+                    self.assertEqual(fc.address_before(), expected)
+            fc.write_config("192.168.1.60")
+            self.assertEqual(fc.address_before(), "192.168.1.60")
 
 
 if __name__ == "__main__":

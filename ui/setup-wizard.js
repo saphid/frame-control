@@ -84,10 +84,10 @@
   }
 
   // What setup in a terminal is given for an address, and the host and port that it reads from that
-  // (split_port in frame_connect.py). It takes no port after an IPv6 address.
+  // (split_port in frame_connect.py).
   function terminalTarget(host, port) {
-    const arg = host.includes(':') || port === 22 ? host : `${host}:${port}`;
-    const read = /^([^:]+):(\d+)$/.exec(arg);
+    const arg = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+    const read = /^\[(.+)\]:(\d+)$/.exec(arg) || /^([^:]+):(\d+)$/.exec(arg);
     return { arg, host: read ? read[1] : arg, port: read ? Number(read[2]) : 22 };
   }
 

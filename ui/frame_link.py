@@ -2037,7 +2037,8 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
         msg = "Saved the network's name"
     elif action == "setup":
         alias = frame_devices.check_alias(body.get("alias"))
-        host = frame_devices.check_host(body["host"]) if body.get("host") else None
+        import frame_setup
+        host = frame_setup.terminal_address(body["host"]) if body.get("host") else None
         link.reg.undismiss(alias)
         where = open_setup(alias, host)
         msg = f"Opened Set Up Connection for '{alias}' in {where}"

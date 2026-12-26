@@ -253,7 +253,7 @@ class SetupKeysAndConfigTests(unittest.TestCase):
             self.assertIn("# >>> steam-frame (frame) >>>", text1)
             self.assertIn("  HostName 192.168.1.40", text1)
             self.assertIn("  User steamos", text1)
-            self.assertNotIn("  Port 22", text1)
+            self.assertIn("  Port 22", text1)  # else a Port further down in the file would apply
             self.assertTrue(text1.endswith("Host work\n  HostName 10.1.2.3\n  User alice\n"))
 
             # Re-running updates in place with custom port & escapes IPv6 zone
@@ -1176,6 +1176,12 @@ class SetupServerEndpointsTests(unittest.TestCase):
             self.assertEqual(res["devkit_port"], closed_port)
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_terminal_is_given_the_port_the_wizard_shows(self):
+        for given, expected in (("192.168.1.50", "192.168.1.50"), ("192.168.1.50:22", "192.168.1.50:22"), ("192.168.1.50:2222", "192.168.1.50:2222"),
+                                ("fd00::60", "fd00::60"), ("[fd00::60]:22", "[fd00::60]:22"), ("[fd00::60]:2222", "[fd00::60]:2222")):
+            self.assertEqual(fs.terminal_address(given), expected)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_the_terminal_connects_to_what_its_question_shows(self):
         """The wizard shows an address and port before it opens a terminal. Whatever happens after that, setup
         there sends the password to them, going by what ssh itself makes of the command."""
@@ -1203,16 +1209,18 @@ class SetupServerEndpointsTests(unittest.TestCase):
                     mock.patch.multiple(fc, FRAME_ALIAS=fc.FRAME_ALIAS, BEGIN=fc.BEGIN, END=fc.END, SSH_DIR=Path(d), CONFIG=Path(d) / "config",
                                         KEY=Path(d) / "key", DEVKIT_KEY=Path(d) / "rsa", make_key=mock.Mock(), say=mock.Mock(), fetch_login=fetch_login,
                                         reachable=mock.Mock(return_value=True), key_login_works=mock.Mock(return_value=False),
+                                        hand_written=mock.Mock(return_value=None),
                                         register=mock.Mock(return_value=(False, "denied"))), \
                     mock.patch.object(fc.frame_host, "make_private", return_value=True):
                 (Path(d) / "config").write_text(config, encoding="utf-8")
                 for key in ("key.pub", "rsa.pub"):
                     (Path(d) / key).write_text("ssh-rsa AAAA me", encoding="utf-8")
-                with mock.patch.object(fc.subprocess, "run") as run:
+                with mock.patch.object(fc.subprocess, "run") as run, mock.patch("builtins.input", return_value="y") as asked:
                     run.return_value.returncode = 255
-                    self.assertEqual(fc.main(["--alias", "frame-7", target["arg"]]), 1)
+                    self.assertEqual(fc.main(["--alias", "frame-7", fs.terminal_address(target["arg"])]), 1)
+                self.assertIn(f" at {fc.shown(target['host'], target['port'])}?", asked.call_args.args[0])
                 args = run.call_args.args[0]
-                self.assertEqual((args[args.index("-p") + 1], args[args.index("-p") + 2].partition("@")[2]), (str(target["port"]), target["host"]))
+                self.assertEqual((args[args.index("-p") + 1], args[-2].partition("@")[2]), (str(target["port"]), target["host"]))
                 if shutil.which("ssh"):
                     says = subprocess.run(["ssh", "-F", str(Path(d) / "config"), "-G", *args[1:-1]], capture_output=True, text=True, check=True).stdout
                     self.assertTrue({f"hostname {target['host'].lower()}", f"port {target['port']}"} <= set(says.splitlines()), says[:300])
