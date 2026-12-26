@@ -32,6 +32,7 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import frame_devices
@@ -72,8 +73,8 @@ def disk_full(error):
 
 
 def _defaults():
-    return {"screenshots": False, "clips": False, "since": None, "sinceByKind": {}, "synced": {}, "paused": None,
-            "checked": None, "copied": 0, "copied_time": None, "error": None, "waiting": 0}
+    return {"screenshots": False, "clips": False, "since": None, "sinceByKind": {}, "synced": {},
+            "paused": None, "pauseId": None, "checked": None, "copied": 0, "copied_time": None, "error": None, "waiting": 0}
 
 
 def _finite_timestamp(value):
@@ -122,6 +123,7 @@ class AutoSync:
         s["copied"] = s["copied"] if isinstance(s["copied"], int) and not isinstance(s["copied"], bool) and s["copied"] >= 0 else 0
         s["waiting"] = s["waiting"] if isinstance(s["waiting"], int) and not isinstance(s["waiting"], bool) and s["waiting"] >= 0 else 0
         s["paused"] = s["paused"] if isinstance(s["paused"], str) and s["paused"] else None
+        s["pauseId"] = s["pauseId"] if s["paused"] and isinstance(s["pauseId"], str) else None
         s["error"] = s["error"] if isinstance(s["error"], str) and s["error"] else None
         raw_synced = s["synced"] if isinstance(s["synced"], dict) else {}
         clean_synced = {}
@@ -201,20 +203,29 @@ class AutoSync:
         """An unsaved pause belongs to its request or uninterrupted automatic start date."""
         if not self._pending_pause:
             return
-        kind, since, _ = self._pending_pause
-        if since is None:  # manual requests survive toggle changes but not cancellation
+        kind, since, _, _ = self._pending_pause
+        if not self._problem and self._s["paused"]:
+            self._pending_pause = None  # a peer already saved a pause, keep its identity on retry
+        elif since is None:  # manual requests survive toggle changes but not cancellation
             if self._manual_device is None:
                 self._pending_pause = None
         elif not self._problem and (not self._s[SWITCHES[kind]] or self._s["sinceByKind"][kind] != since):
             self._pending_pause = None
 
-    def _with_pause(self):
+    def _snapshot(self, resume=None):
+        if resume is not None:
+            # A peer can resume and run out of space again with the very same message.
+            # Older files have only the message. A switch edit preserves both fields.
+            if self._s["paused"] and any(self._s[k] != resume[k] for k in ("paused", "pauseId")):
+                raise frame_host.CantReplace("Copying paused again in another window. Check the free space and try again.")
+            error = self._s["error"]
+            return dict(self._s, paused=None, pauseId=None, error=None if error == resume["error"] else error)
         if self._pending_pause:
-            _, _, message = self._pending_pause
-            return dict(self._s, paused=message, error=message)
+            _, _, message, pause_id = self._pending_pause
+            return dict(self._s, paused=message, pauseId=pause_id, error=message)
         return self._s
 
-    def _save(self, changes=None):
+    def _save(self, changes=None, *, resume=None):
         if self._problem:
             return
         if changes is not None:
@@ -224,26 +235,30 @@ class AutoSync:
             # Stage independently. Only the final read and publication need to exclude other writers.
             with tempfile.TemporaryDirectory(dir=self.path.parent) as folder:
                 tmp = Path(folder) / self.path.with_suffix(".tmp").name
-                tmp_text = json.dumps(self._with_pause(), indent=1)
+                staged = self._snapshot(resume)
+                tmp_text = json.dumps(staged, indent=1)
                 tmp.write_text(tmp_text, encoding="utf-8")
                 with _WRITERS, frame_devices.file_lock(self.path.with_suffix(".lock")):
                     if self._refresh():
                         if self._problem:
+                            if resume is not None:
+                                raise frame_host.CantReplace("Can't read the copy settings. Check them and try again.")
                             return
                         # Replay only the local decision on top of the peer's history and choices.
                         if changes is not None:
                             self._apply_switches(changes)
-                        elif not self._pending_pause:
+                        elif resume is None and not self._pending_pause:
                             return
-                        tmp_text = json.dumps(self._with_pause(), indent=1)
+                        staged = self._snapshot(resume)
+                        tmp_text = json.dumps(staged, indent=1)
                         tmp.write_text(tmp_text, encoding="utf-8")
                     os.replace(tmp, self.path)
                     self._disk = (json.loads(tmp_text), None)
-                    self._s = self._with_pause()
+                    self._s = staged
                     self._pending_pause = None
                     self._pending_off.clear()
                     self._replacing_damage = False
-        except OSError:
+        except OSError as e:
             if self._replacing_damage:
                 self._problem = frame_host.DAMAGED
                 self._s["screenshots"] = self._s["clips"] = False
@@ -252,6 +267,8 @@ class AutoSync:
             elif self._pending_off:
                 # Even a later request to turn it back on must save successfully first.
                 self._apply_switches(dict.fromkeys(self._pending_off, False))
+            if resume is not None:
+                raise frame_host.CantReplace(f"Couldn't save the copy settings ({e.strerror or e}). Try again.") from e
 
     def enabled(self):
         with self._lock:
@@ -259,7 +276,7 @@ class AutoSync:
 
     def state(self):
         with self._lock:
-            s = self._with_pause()
+            s = self._snapshot()
             if self._pending_off:
                 kinds = " and ".join(sorted(self._pending_off))
                 s = {**s, "error": f"Couldn't save the change. Automatic copying of {kinds} is off here, but may continue "
@@ -282,32 +299,29 @@ class AutoSync:
         self._wake.set()
         return self.state()
 
+    def _resume(self):
+        # Only clear local retries and accept a new request after saving the unpause.
+        observed = self._s
+        self._ready()
+        self._save(resume=observed)
+        self._tries.clear()
+        self._failures.clear()
+        self._backoff = 0
+
     def copy_all(self, device=None):
         """Copy everything on the requested headset that isn't on this computer, once (also resumes)."""
         if device is None:
             device = self.device()
         with self._lock:
-            self._ready()
+            self._resume()
             self._request_id += 1
-            self._manual_device, self._s["paused"] = device, None
-            self._pending_pause = None
-            self._tries.clear()
-            self._failures.clear()
-            self._s["error"] = None
-            self._backoff = 0
-            self._save()
+            self._manual_device = device
         self._wake.set()
         return self.state()
 
     def resume(self):
         with self._lock:
-            self._ready()
-            self._s["paused"], self._s["error"] = None, None
-            self._pending_pause = None
-            self._tries.clear()
-            self._failures.clear()
-            self._backoff = 0
-            self._save()
+            self._resume()
         self._wake.set()
         return self.state()
 
@@ -354,7 +368,7 @@ class AutoSync:
             with self._lock:
                 current = device == self._manual_device if want_all else revision == self._revision
                 if current and request_id == self._request_id:
-                    self._pending_pause = (e.kind, None if want_all else since[e.kind], str(e))
+                    self._pending_pause = (e.kind, None if want_all else since[e.kind], str(e), uuid.uuid4().hex)
                     self._save()
             return INTERVAL
         except Exception as e:

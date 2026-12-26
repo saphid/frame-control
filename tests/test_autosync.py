@@ -672,6 +672,96 @@ class AutoSyncTest(unittest.TestCase):
                     sync.tick()
                     self.assertTrue(getattr(self.frame, kind)[0]["saved"])
 
+    def _during_unpause(self, sync, action, intervene):
+        import server
+        write = Path.write_text
+        staged = False
+
+        def stage(tmp, text, **kwargs):
+            nonlocal staged
+            result = write(tmp, text, **kwargs)
+            if not staged and tmp.name == sync.path.with_suffix(".tmp").name:
+                staged = True
+                intervene()
+            return result
+
+        with mock.patch.object(Path, "write_text", stage), mock.patch.object(server, "LOCAL", False), \
+                mock.patch.object(server, "autosync", sync), mock.patch.object(server, "_sync_device", sync.device):
+            return server.auto_sync({"action": action})
+
+    def test_unpause_preserves_a_late_disable_and_history(self):
+        for kind, item, error, other in (("shots", shot, "save_error", "clips"),
+                                        ("clips", clip, "export_error", "screenshots")):
+            for action in ("resume", "now"):
+                for retry in (False, True):
+                    with self.subTest(kind=kind, action=action, retry=retry):
+                        self.frame = FakeFrame()
+                        sync = self.make(self.dir / f"{kind}-{action}-{retry}.json")
+                        sync.update({"screenshots": True, "clips": True})
+                        peer = self.make(sync.path)
+                        peer._mark("frame-b", kind, ["earlier"])
+                        setattr(self.frame, kind, [item(1, NOW + 10)])
+                        full = OSError(errno.ENOSPC, "No space left on device")
+                        setattr(self.frame, error, full)
+                        if retry:
+                            with mock.patch.object(fa.os, "replace", side_effect=full):
+                                peer.update({other: False})
+                                sync.tick()
+                        sync.tick()
+                        self.assertTrue(self.make(sync.path).state()["paused"])
+                        setattr(self.frame, error, None)
+
+                        def disable():
+                            if retry:
+                                peer.tick()  # publish the previously unsaved disable
+                            else:
+                                peer.update({other: False})
+                                peer._mark("frame-b", kind, ["later"])
+
+                        result = self._during_unpause(sync, action, disable)
+                        for state in (result, self.make(sync.path).state()):
+                            self.assertFalse(state[other])
+                            self.assertEqual(state["sinceByKind"][kind], NOW)
+                            self.assertIsNone(state["paused"])
+                            self.assertIsNone(state["error"])
+                        sync.tick()
+                        sync.tick()
+                        self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+                        expected = {"earlier"} if retry else {"earlier", "later"}
+                        self.assertEqual(self.make(sync.path)._synced("frame-b", kind), expected)
+
+    def test_unpause_refuses_a_new_pause_even_with_the_same_message(self):
+        for action, unsaved in (("resume", False), ("now", False), ("resume", True), ("now", True)):
+            with self.subTest(action=action, unsaved=unsaved):
+                sync = self.make(self.dir / f"{action}-{unsaved}.json")
+                sync.update({"screenshots": True})
+                self.frame.shots = [shot(1, NOW + 10)]
+                self.frame.save_error = OSError(errno.ENOSPC, "No space left on device")
+                if unsaved:  # an unsaved local pause mustn't overwrite the new one on retry
+                    with mock.patch.object(fa.os, "replace", side_effect=self.frame.save_error):
+                        sync.tick()
+                else:
+                    sync.tick()
+                peer = self.make(sync.path)
+                pause = sync.state()["paused"]
+                self.assertTrue(pause)
+                self.assertEqual(peer.state()["paused"], None if unsaved else pause)
+
+                def pause_again():
+                    peer.resume()
+                    peer.tick()
+                    self.assertEqual(peer.state()["paused"], pause)
+
+                with self.assertRaisesRegex(fa.frame_host.CantReplace, "paused"):
+                    self._during_unpause(sync, action, pause_again)
+                saved = sync.path.read_bytes()
+                self.frame.save_error = None
+                sync.tick()
+                self.assertEqual(sync.path.read_bytes(), saved)
+                self.assertFalse(sync.state()["pending"])
+                self.assertEqual(self.make(sync.path).state()["paused"], pause)
+                self.assertFalse(self.frame.saved)
+
     def test_late_disk_failure_does_not_pause_a_replacement_request(self):
         self.frame.shots = [shot(1, NOW - 10)]
         self.sync.copy_all()
