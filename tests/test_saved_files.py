@@ -1561,6 +1561,121 @@ with open(sys.argv[1], 'a+') as lock:
             argv = launch.call_args.args[0]
             self.assertFalse(Path(argv[argv.index('session') + 1]).exists())
 
+    def _selected_copy(self, argv):
+        self.assertIn('StrictHostKeyChecking=yes', argv)
+        self.assertNotIn('StrictHostKeyChecking=accept-new', argv)
+        self.assertIn('HostKeyAlias=' + fd.host_key_alias(self.id), argv)
+        name = next(a.split('=', 1)[1] for a in argv if a.startswith('UserKnownHostsFile='))
+        saved = Path(name.strip('"').replace('%%', '%'))
+        self.assertNotEqual(saved, fd.known_hosts(self.id))
+        self.assertIn(KEY.encode(), saved.read_bytes())
+        return saved
+
+    def test_view_tunnels_keep_the_key_until_exit_even_when_retargeted(self):
+        import server
+        import frame_macview
+        import frame_pcview
+        for cls in (frame_macview.MacView, frame_pcview.PCView):
+            with self.subTest(view=cls.__name__), mock.patch.object(server, 'LINK', self.link):
+                fd.pin_key(self.id, *KEY.split())
+                view = cls(['ssh'], mock.Mock(), 'frame', open_tunnel=server.macview.open_tunnel)
+                view.retarget('frame', self.link.first_route(self.reg.get(self.id)))
+                view.prefer_usb = False
+                view.port = 47000
+                waiting, exited = threading.Event(), threading.Event()
+                proc = mock.Mock()
+                proc.poll.return_value = None
+
+                def wait():
+                    proc.reaper = threading.current_thread()
+                    waiting.set()
+                    exited.wait(5)
+
+                proc.wait.side_effect = wait
+                with mock.patch.object(subprocess, 'Popen', return_value=proc) as start, \
+                        mock.patch.object(view, '_probe', return_value=True), mock.patch.object(view, '_supervise'), \
+                        mock.patch.object(frame_macview.time, 'sleep'):
+                    with mock.patch.object(self.reg, 'pins_ready', return_value=False), self.assertRaisesRegex(frame_macview.MacViewError, 'recover'):
+                        view.ensure_tunnel()
+                    start.assert_not_called()
+                    view.ensure_tunnel()
+                try:
+                    self.assertIn(proc, server._live_tunnels)
+                    fd.known_hosts(self.id).write_text(OTHER)
+                    argv = start.call_args.args[0]
+                    self.assertIn('ControlPath=none', argv)
+                    saved = self._selected_copy(argv)
+                    view.retarget('another', [])
+                    proc.terminate.assert_called_once()
+                    self.assertTrue(saved.exists())
+                    self.assertTrue(waiting.wait(3))
+                finally:
+                    exited.set()
+                proc.reaper.join(3)
+                self.assertNotIn(proc, server._live_tunnels)
+                self.assertFalse(saved.exists())
+
+    def test_observation_owns_the_key_after_start_and_releases_it_on_failure(self):
+        import server
+        import frame_power
+        fd.pin_key(self.id, *KEY.split())
+        opts = self.link.first_route(self.reg.get(self.id))
+        power = frame_power.Observation()
+        ready, proceed = threading.Event(), threading.Event()
+        request = {'action': 'start', 'preset': 'minute'}
+
+        def collect(*args, **kwargs):
+            ready.set()
+            proceed.wait(5)
+            raise OSError('Stopped')
+
+        with mock.patch.multiple(server, LINK=self.link, FRAME='frame', SSH=['ssh', *opts], _power=power), \
+                mock.patch.object(frame_power.sampler, 'LOCK', self.dir / 'smoke'), \
+                mock.patch.object(frame_power.sampler, 'stream_report', side_effect=collect) as stream:
+            with mock.patch.object(self.reg, 'pins_ready', return_value=False), self.assertRaisesRegex(server.Failure, 'recover'):
+                server.power_action(request)
+            stream.assert_not_called()
+            with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError('No worker')), \
+                    mock.patch.object(power, 'start', wraps=power.start) as start, self.assertRaisesRegex(RuntimeError, 'No worker'):
+                server.power_action(request)
+            failed = next(a.split('=', 1)[1] for a in start.call_args.args[1] if a.startswith('UserKnownHostsFile='))
+            self.assertFalse(Path(failed.strip('"').replace('%%', '%')).exists())
+            state = server.power_action(request)
+            try:
+                self.assertTrue(ready.wait(3))
+                self.assertEqual(state['headset']['deviceId'], self.id)
+                fd.known_hosts(self.id).write_text(OTHER)
+                saved = self._selected_copy(stream.call_args.args[0])
+            finally:
+                proceed.set()
+                power.thread.join(3)
+            self.assertFalse(power.running)
+            self.assertFalse(saved.exists())
+
+    def test_keep_awake_and_panel_scripts_get_the_checked_route(self):
+        import server
+        import frame_agent
+        for name, args in [('keep-awake.sh', ['status']), ('panel-on-frame.sh', ['example.id'])]:
+            with self.subTest(script=name):
+                fd.pin_key(self.id, *KEY.split())
+                opts = self.link.first_route(self.reg.get(self.id))
+                opened = []
+
+                def run(argv, *, env, **kwargs):
+                    self.assertEqual(env['FRAME_ALIAS'], 'frame')
+                    fd.known_hosts(self.id).write_text(OTHER)
+                    opened.append(self._selected_copy(shlex.split(env['FRAME_SSH_OPTS'])))
+                    return subprocess.CompletedProcess(argv, 0, 'ok', '')
+
+                with mock.patch.multiple(server, LINK=self.link, FRAME='frame', SSH=['ssh', *opts]), \
+                        mock.patch.object(frame_agent.shutil, 'which', return_value='zsh'), \
+                        mock.patch.object(subprocess, 'run', side_effect=run) as launch:
+                    with mock.patch.object(self.reg, 'pins_ready', return_value=False), self.assertRaisesRegex(server.Failure, 'recover'):
+                        frame_agent.run_script(server, name, args)
+                    launch.assert_not_called()
+                    frame_agent.run_script(server, name, args)
+                    self.assertFalse(opened[0].exists())
+
     def test_direct_channels_wait_for_key_recovery(self):
         import server
         fd.pin_key(self.id, *KEY.split())
@@ -1583,6 +1698,10 @@ with open(sys.argv[1], 'a+') as lock:
         device = self.reg.get(self.id)
         for mode in ('master', 'one-shot', 'recording'):
             with self.subTest(mode=mode):
+                # Stage the replacement before mocking SSH. On Windows, pin_key
+                # runs whoami and icacls through the same subprocess module.
+                fd.pin_key(self.id, *OTHER.split())
+                replacement = fd.known_hosts(self.id).rename(self.dir / 'replacement')
                 fd.pin_key(self.id, *KEY.split())
                 opts = self.link.first_route(device)
                 self.link.control = mode == 'master'
@@ -1592,11 +1711,8 @@ with open(sys.argv[1], 'a+') as lock:
                     opened = []
 
                     def read_key(argv):
-                        self.assertIn('StrictHostKeyChecking=yes', argv)
-                        fd.pin_key(self.id, *OTHER.split())
-                        name = next(o.split('=', 1)[1] for o in argv if o.startswith('UserKnownHostsFile='))
-                        opened.append(Path(name.strip('"')))
-                        self.assertIn(KEY.encode(), opened[-1].read_bytes())
+                        replacement.replace(fd.known_hosts(self.id))
+                        opened.append(self._selected_copy(argv))
 
                     if mode == 'recording':
                         proc = server._record_channel('test', None)

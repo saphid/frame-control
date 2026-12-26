@@ -440,6 +440,9 @@ def ssh_target(host, ip):
         return host
 
 
+SSH_TMP_PREFIX = "frame-ssh-key-"  # followed by the owner PID for server.sweep_tmp
+
+
 class MissingPin(frame_devices.DeviceError):
     pass
 
@@ -476,7 +479,7 @@ def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False):
             folder = tempfile.mkdtemp(prefix="frame-session-")
             lifetime.callback(shutil.rmtree, folder, ignore_errors=True)
         else:
-            folder = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="frame-ssh-"))
+            folder = lifetime.enter_context(tempfile.TemporaryDirectory(prefix=f"{SSH_TMP_PREFIX}{os.getpid()}-"))
         copy_path = Path(folder) / "known_hosts"
         copy_path.write_bytes(saved)
     except OSError as exc:

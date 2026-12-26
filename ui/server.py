@@ -2346,7 +2346,8 @@ def _tmp_places():
     """Where each kind of staging folder goes, and its name before the server's PID."""
     tmp = Path(tempfile.gettempdir())
     return [(tmp, WEB_TMP_PREFIX), (tmp, ANDROID_BACKUP_TMP), (tmp, frame_titles.TMP_PREFIX), (tmp, frame_android.TMP_PREFIX),
-            (tmp, frame_agent.TMP_PREFIX), (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
+            (tmp, frame_agent.TMP_PREFIX), (tmp, frame_link.SSH_TMP_PREFIX),
+            (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
             (frame_host.cache_dir(), server_ssh.LOCAL_BIN_PREFIX)]
 
 
@@ -2703,12 +2704,37 @@ def steam_pipewire_action(body):
 
 # ---- Mac in the headset (frame_macview.py), PC in the headset (frame_pcview.py) ----
 
+def _open_view_tunnel(command, **kwargs):
+    """A tunnel may outlive its viewer or be replaced while it is still closing."""
+    try:
+        proc = server_ssh.open_channel(command, **kwargs)
+    except (Failure, OSError) as exc:
+        raise frame_macview.MacViewError(str(exc)) from exc
+
+    def reap():
+        try:
+            proc.wait()
+        finally:
+            server_ssh.release_channel(proc)
+
+    _live_tunnels.add(proc)
+    try:
+        threading.Thread(target=reap, daemon=True).start()
+    except (OSError, RuntimeError) as exc:
+        try:
+            proc.kill()
+        finally:
+            reap()
+        raise frame_macview.MacViewError(str(exc)) from exc
+    return proc
+
+
 # The tunnel gets its own connection: the shared master's options would win
 # over anything added after them.
 macview = frame_pcview.host_view(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"],
                                 lambda remote, stdin=None, timeout=30: ssh(remote, stdin=stdin.encode("utf-8") if stdin is not None else None,
                                                                            timeout=timeout, text=False).decode("utf-8", errors="replace"),
-                                FRAME, track=_live_tunnels.add)
+                                FRAME, track=_live_tunnels.add, open_tunnel=_open_view_tunnel)
 
 
 def macview_state(query=None):
@@ -2926,11 +2952,22 @@ def power_action(body):
     if action != 'start':
         raise Failure('Unknown observation action', 400)
     with _route_lock:
-        headset = {'alias': FRAME, 'deviceId': LINK.active_device()['id'] if LINK else None}
-        try:
-            return _power.start(body.get('preset'), tuple([*SSH, FRAME]), headset)
-        except ValueError as exc:
-            raise Failure(str(exc), 409) from exc
+        link, route = LINK, [*SSH, FRAME]
+    headset = {'alias': route[-1], 'deviceId': link.active_device()['id'] if link else None}
+    # The worker owns the checked key once started. Never wait for the key writer
+    # under the route lock, and don't miss a switch while preparing the observation.
+    with contextlib.ExitStack() as pending:
+        lifetime = pending.enter_context(contextlib.ExitStack())
+        command = server_ssh._checked_command(route, lifetime)
+        with _route_lock:
+            if link is not LINK or route != [*SSH, FRAME]:
+                raise Failure('The headset changed. Start the observation again.', 409)
+            try:
+                state = _power.start(body.get('preset'), command, headset, release=lifetime.close)
+            except ValueError as exc:
+                raise Failure(str(exc), 409) from exc
+            pending.pop_all()
+            return state
 
 
 POST = {

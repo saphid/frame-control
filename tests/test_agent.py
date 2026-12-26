@@ -107,18 +107,17 @@ class Approvals(unittest.TestCase):
             with self.assertRaises(ValueError):
                 agent.validate('send_file', {'path': bad_path})
 
-        fake = mock.Mock(FRAME='frame-2', LOCAL=False, HERE=Path(__file__).resolve().parent.parent / 'ui',
-                         SSH=['ssh', '-o', 'BatchMode=yes'])
-        with mock.patch.object(agent.shutil, 'which', return_value='/usr/bin/zsh'):
+        with mock.patch.multiple(server, FRAME='frame-2', LOCAL=False, LINK=None, SSH=['ssh', '-o', 'BatchMode=yes']), \
+                mock.patch.object(agent.shutil, 'which', return_value='/usr/bin/zsh'):
             with mock.patch.object(agent.subprocess, 'run',
                                    return_value=mock.Mock(returncode=0, stdout='ok', stderr='')) as run:
-                agent.run_script(fake, 'keep-awake.sh', ['status'])
+                agent.run_script(server, 'keep-awake.sh', ['status'])
             self.assertEqual(run.call_args.kwargs.get('encoding'), 'utf-8')
             self.assertEqual(run.call_args.kwargs.get('errors'), 'replace')
             for err in (subprocess.TimeoutExpired(['zsh'], 60), OSError('spawn failed')):
                 with mock.patch.object(agent.subprocess, 'run', side_effect=err):
                     with self.assertRaises(ValueError):
-                        agent.run_script(fake, 'keep-awake.sh', ['status'])
+                        agent.run_script(server, 'keep-awake.sh', ['status'])
 
 
 class Assistant(unittest.TestCase):
@@ -369,14 +368,14 @@ class ScriptsFollowTheHeadset(unittest.TestCase):
     @unittest.skipUnless(shutil.which('zsh'), 'needs zsh')
     def test_scripts_get_the_routed_alias_and_options(self):
         import shlex
-        fake = mock.Mock(FRAME='frame-2', LOCAL=False, HERE=Path(__file__).resolve().parent.parent / 'ui',
-                         SSH=['ssh', '-o', 'BatchMode=yes', '-o', 'HostName=192.0.2.2', '-o', 'HostKeyAlias=frame-control-ab'])
-        with mock.patch.object(agent.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='ok', stderr='')) as run:
-            agent.run_script(fake, 'keep-awake.sh', ['status'])
+        opts = ['-o', 'BatchMode=yes', '-o', 'HostName=192.0.2.2', '-o', 'HostKeyAlias=frame-control-ab']
+        with mock.patch.multiple(server, FRAME='frame-2', LOCAL=False, LINK=None, SSH=['ssh', *opts]), \
+                mock.patch.object(agent.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='ok', stderr='')) as run:
+            agent.run_script(server, 'keep-awake.sh', ['status'])
         env = run.call_args.kwargs['env']
         self.assertEqual(env['FRAME_ALIAS'], 'frame-2')
-        self.assertEqual(shlex.split(env['FRAME_SSH_OPTS']), fake.SSH[1:])
+        self.assertEqual(shlex.split(env['FRAME_SSH_OPTS']), opts)
         # and the script turns that back into the same argv
         out = subprocess.run(['zsh', '-c', 'ssh_opts=(${(Q)${(z)FRAME_SSH_OPTS:-}}); print -l -- $ssh_opts'],
                              env={**os.environ, 'FRAME_SSH_OPTS': env['FRAME_SSH_OPTS']}, capture_output=True, text=True)
-        self.assertEqual(out.stdout.splitlines(), fake.SSH[1:])
+        self.assertEqual(out.stdout.splitlines(), opts)

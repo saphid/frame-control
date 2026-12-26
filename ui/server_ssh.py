@@ -757,11 +757,14 @@ def _checked_command(command, lifetime, *, first_contact=False, session=False):
 
 
 @contextlib.contextmanager
-def helper_route():
+def helper_route(*, script=False):
     """Read the alias and options together, then release the route lock before reading the key."""
     with _get("_route_lock"):
-        android = _get("frame_android")
-        alias, command = android.FRAME, ["ssh", *android.SSH_OPTS]
+        if script:
+            alias, command = _get("FRAME"), list(_get("SSH"))
+        else:
+            android = _get("frame_android")
+            alias, command = android.FRAME, ["ssh", *android.SSH_OPTS]
     with contextlib.ExitStack() as lifetime:
         yield alias, _checked_command(command, lifetime)[1:]
 
@@ -957,8 +960,11 @@ def connection_route():
     link = _get("LINK")
     if link and link.thread and link.thread.is_alive():
         link.ensure(wait=5)
-    with _get("_route_lock"):
-        alias, opts = link.ssh_route() if link else (_get("FRAME"), list(_get("HOST_OPTS")))
+    if link:
+        alias, opts = link.ssh_route()  # releases its route lock before reconciling saved keys
+    else:
+        with _get("_route_lock"):
+            alias, opts = _get("FRAME"), list(_get("HOST_OPTS"))
     try:
         return _get("frame_link").safe_ssh_route(alias, opts)
     except ValueError as e:

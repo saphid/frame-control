@@ -162,11 +162,11 @@ def run_script(server, name, args):
     if not script.exists() or not shutil.which('zsh') or server.LOCAL:
         raise ValueError(name + ' requires a computer with zsh and the matching script installed')
     # The headset the server is routed to, not whatever `frame` means in ~/.ssh/config.
-    env = {**os.environ, 'FRAME_ALIAS': server.FRAME,
-           'FRAME_SSH_OPTS': shlex.join(server.SSH[1:])}
     try:
-        result = subprocess.run(['zsh', str(script), *args], capture_output=True, text=True,
-                                encoding='utf-8', errors='replace', timeout=60, env=env)
+        with server.server_ssh.helper_route(script=True) as (alias, opts):
+            env = {**os.environ, 'FRAME_ALIAS': alias, 'FRAME_SSH_OPTS': shlex.join(opts)}
+            result = subprocess.run(['zsh', str(script), *args], capture_output=True, text=True,
+                                    encoding='utf-8', errors='replace', timeout=60, env=env)
     except subprocess.TimeoutExpired:
         raise ValueError(name + ' timed out')
     except OSError as error:
