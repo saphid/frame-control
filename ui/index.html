@@ -540,9 +540,9 @@
   </section>
   <section class="panel" id="headsetPanel">
     <div class="shelf-head"><h2>Frame Control in VR</h2><span class="spacer"></span><button class="small" id="headsetRefresh">Refresh</button></div>
-    <p class="sub">Open a Frame Control panel in SteamVR's dashboard. The panel runs on the Frame through a loopback server and an opt-in user service.</p>
+    <p class="sub">Open a Frame Control panel in SteamVR's dashboard. The panel runs on the Frame through a loopback server and an opt-in user service. It needs Chromium on the Frame. If it isn't there, Frame Control installs it from Flathub first. That can download about 500 MB, use about 1.7 GB of storage and take several minutes.</p>
     <div id="headsetState" class="sub">Checking…</div>
-    <label class="popt"><input type="checkbox" id="headsetAck"> I want to install this local headset panel. Closing or removing it leaves SteamVR and my extensions running.</label>
+    <label class="popt"><input type="checkbox" id="headsetAck"> I want to install this local headset panel, and Chromium if the Frame doesn't have it. Closing or removing it leaves SteamVR and my extensions running.</label>
     <div class="row" style="margin-top:10px"><button class="small action" id="headsetInstall" disabled>Install &amp; open</button><button class="small" id="headsetUpdate" disabled>Update</button><button class="small" id="headsetOpen" disabled>Show in SteamVR</button><button class="small" id="headsetClose" disabled>Close</button><button class="small danger" id="headsetRemove" disabled>Remove</button></div>
     <p class="hint">Open SteamVR's dashboard to find Frame Control. Remove stops its user service and removes its app bundle; your extension folders and browser profile stay on the Frame.</p>
   </section>
@@ -1701,7 +1701,8 @@ for (const action of ['Install', 'Update', 'Open', 'Close', 'Remove']) {
     headsetBusy = true; headsetButtons();
     try {
       await runJob(`${action} Frame Control in VR`, 'headset-panel',
-        () => api('/api/headset', {action:verb, acknowledged:ack}, device));
+        () => api('/api/headset', {action:verb, acknowledged:ack}, device),
+        j => { if (j.stage && !j.done && began === headsetSwitches) $('headsetState').textContent = `${j.stage}…`; });
     } finally {
       if (began === headsetSwitches) await loadHeadsetPanel();
       headsetBusy = false; headsetButtons();

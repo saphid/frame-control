@@ -519,7 +519,19 @@ def headset_action(body):
         raise Failure("Choose install, update, open, close, or remove", 400)
     if action in ("install", "update", "remove") and body.get("acknowledged") is not True:
         raise Failure("Confirm the opt-in headset installation or removal", 400)
-    return start_job("Headset panel " + action, lambda: frame_headset.change(ssh, action))
+
+    def work(report):
+        def install_chromium():
+            report("Installing Chromium, which the panel needs. This can take several minutes")
+            try:
+                install_flatpak("org.chromium.Chromium")
+            except Failure as e:
+                if unreachable(str(e)):
+                    raise  # shown as the plain reason the Frame couldn't be reached
+                raise Failure(f"Couldn't install Chromium, which the panel needs. The panel wasn't changed. {e}") from e
+            report("Starting the panel")
+        return frame_headset.change(ssh, action, install_chromium)
+    return start_job("Headset panel " + action, work, progress=True)
 
 
 HELPER_MISSING = {"helper": "missing"}  # what HELPER_RUN prints when the cached copy isn't complete
@@ -1283,9 +1295,11 @@ def _flatpak_check_arm64(app):
     # Bound each remote-info probe on the headset so slow Flathub metadata never looks like an SSH timeout.
     cmd = (
         f"flatpak remote-add --user --if-not-exists flathub {shlex.quote(FLATHUB_REPO_URL)} && "
-        f"if timeout 15 flatpak remote-info --user --arch=aarch64 flathub {q} >/dev/null 2>&1; then "
+        f"if arm_error=$(LC_ALL=C timeout 15 flatpak remote-info --user --arch=aarch64 flathub {q} 2>&1 >/dev/null); then "
         "printf 'FRAME_FLATPAK_CHECK=aarch64\\n'; "
-        f"elif timeout 15 flatpak remote-info --user --arch=x86_64 flathub {q} >/dev/null 2>&1; then "
+        "elif [ \"$?\" -eq 1 ] && printf '%s\\n' \"$arm_error\" | "
+        "grep -Eq '^error: (Nothing matches .+ in remote |No remote refs found)' && "
+        f"timeout 15 flatpak remote-info --user --arch=x86_64 flathub {q} >/dev/null 2>&1; then "
         "printf 'FRAME_FLATPAK_CHECK=x86_64_only\\n'; "
         "else "
         "printf 'FRAME_FLATPAK_CHECK=unknown\\n'; "
@@ -1301,29 +1315,34 @@ def _flatpak_check_arm64(app):
     return "unknown"
 
 
+def install_flatpak(app):
+    """Install a Flathub app for the Frame's user, and count how it went."""
+    start = time.time()
+    try:
+        arch_status = _flatpak_check_arm64(app)
+        if arch_status == "x86_64_only":
+            raise Failure(flatpak_arm64_unsupported_message(app), 400)
+        try:
+            ssh(f"flatpak install --user -y --noninteractive flathub {shlex.quote(app)}", timeout=1800)
+        except Failure as install_err:
+            if (arch_status == "unknown"
+                    and app in FLATPAK_KNOWN_X86_64_ONLY
+                    and FLATPAK_NO_MATCH.search(str(install_err))):
+                raise Failure(flatpak_arm64_unsupported_message(app), 400) from None
+            raise
+    except Failure as e:
+        frame_telemetry.install_finished("flatpak", False, time.time() - start, e, flatpak_id=app)
+        raise
+    frame_telemetry.install_finished("flatpak", True, time.time() - start, flatpak_id=app)
+
+
 def flatpak(body):
     app, action = str(body.get("id", "")), body.get("action")
     if not FLATPAK_ID.fullmatch(app):
         raise Failure("bad Flatpak app ID", 400)
     if action == "install":
         def work():
-            start = time.time()
-            try:
-                arch_status = _flatpak_check_arm64(app)
-                if arch_status == "x86_64_only":
-                    raise Failure(flatpak_arm64_unsupported_message(app), 400)
-                try:
-                    ssh(f"flatpak install --user -y --noninteractive flathub {shlex.quote(app)}", timeout=1800)
-                except Failure as install_err:
-                    if (arch_status == "unknown"
-                            and app in FLATPAK_KNOWN_X86_64_ONLY
-                            and FLATPAK_NO_MATCH.search(str(install_err))):
-                        raise Failure(flatpak_arm64_unsupported_message(app), 400) from None
-                    raise
-            except Failure as e:
-                frame_telemetry.install_finished("flatpak", False, time.time() - start, e, flatpak_id=app)
-                raise
-            frame_telemetry.install_finished("flatpak", True, time.time() - start, flatpak_id=app)
+            install_flatpak(app)
             return {"message": f"Installed {app}"}
         return start_job(f"Install {app}", work)
     if action == "uninstall":

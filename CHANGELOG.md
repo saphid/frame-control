@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Frame Control in VR** installs Chromium, which the panel needs, when the Frame
+  doesn't have it. Before, **Install & open**, **Update** and **Show in SteamVR**
+  waited 45 seconds and then showed a Python traceback. It comes from Flathub, can
+  use about 1.7 GB of storage and takes several minutes the first time. If it can't be
+  installed, the app says why and a panel you already have stays as it was. Tested
+  with a simulated headset.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

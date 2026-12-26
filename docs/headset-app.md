@@ -6,6 +6,13 @@ the headset, independent of Decky's Quick Access Menu. The panel starts only
 after you opt in; its server binds to `127.0.0.1` and it uses a normal user
 service. Installation leaves the root filesystem and Steam client unchanged.
 
+**The panel needs Chromium on the Frame.** If it isn't there, **Install & open**,
+**Update** and **Show in SteamVR** first install it from Flathub for the Frame's
+user, without `sudo`. With the runtime it needs, that can download about 500 MB,
+use about 1.7 GB of storage and take several minutes. If it fails, the app says why and leaves the panel as it was. Chromium XR
+in `~/chromium-xr` or a system Chromium works too, and then nothing is installed.
+**Remove** keeps Chromium; you can uninstall it from **Apps → Linux apps**.
+
 [Android phone screen](phone-screen.md) mirrors an Android 11+ phone over
 trusted Wi-Fi with optional touch control. Pairing uses Wireless debugging
 and grants broad access to the phone. Prepare the tools before travelling.

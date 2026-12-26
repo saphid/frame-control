@@ -521,7 +521,8 @@ def _run_job(job, label, work, progress, cancel=None):
         else:
             fields = {"error": _get("unreachable")(str(e)) or str(e)}
             _get("frame_telemetry").diagnostic(f"job {label.split()[0]}", e)
-    except SourceError as e:  # already user-readable, and about a store, not the Frame
+    except (SourceError, _get("frame_panels").MissingPrerequisite) as e:
+        # Already user-readable, and about a store or something to install first, not a fault.
         fields = {"error": str(e)}
     except Exception as e:
         if cancel is not None and cancel.is_set():
