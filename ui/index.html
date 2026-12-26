@@ -1863,7 +1863,9 @@ const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/j
 async function api(path, body, device, statusId) {
   if (globalThis.frameStart?.waiting && !HEADSET_FREE.test(path)) await frameStart.ready;
   if (device === undefined) device = window.connDevice;
-  const gen = devGen, unnamed = body === undefined && !device && globalThis.frameStart?.wentOn;
+  // These two list reads use POST. Never replay an action such as Play or Show.
+  const list = (path === "/api/panels" || path === "/api/media") && body?.action === "list";
+  const gen = devGen, unnamed = (body === undefined || list) && !device && globalThis.frameStart?.wentOn;
   const checkGeneration = status => {
     if (gen !== devGen && !HEADSET_FREE.test(path)) {
       const err = new Error("Switched headsets");
@@ -1889,7 +1891,7 @@ async function api(path, body, device, statusId) {
   checkGeneration(r.status);
   // A read without a name, because the page went on without one: its answer may be another headset's, so ask again now.
   // What starts something isn't asked twice.
-  if (unnamed && window.connDevice && !HEADSET_FREE.test(path) && !/[?&](re)?start=1/.test(path)) return api(path);
+  if (unnamed && window.connDevice && !HEADSET_FREE.test(path) && !/[?&](re)?start=1/.test(path)) return api(path, list ? JSON.parse(opts.body) : undefined);
   if (!r.ok) {
     const err = new Error(data.error || `HTTP ${r.status}`);
     err.status = r.status;
@@ -3867,12 +3869,26 @@ function renderTelemetry(s) {
   if (showNotice) privacyNoticeShown = true;
   if (showNotice) api("/api/telemetry", { noticeShown: true }).catch(() => {});
 }
+let telemetryRevision = 0;
 async function loadTelemetry() {
-  try { renderTelemetry(await api("/api/telemetry")); } catch {}
+  const revision = telemetryRevision;
+  try {
+    const s = await api("/api/telemetry");
+    if (revision === telemetryRevision) renderTelemetry(s);
+  } catch {}
 }
 async function setTelemetry(change) {
-  try { renderTelemetry(await api("/api/telemetry", change)); }
-  catch (e) { toast(`Couldn't save: ${e.message}`, true); loadTelemetry(); }
+  const revision = ++telemetryRevision;
+  try {
+    const s = await api("/api/telemetry", change);
+    if (revision === telemetryRevision) {
+      telemetryRevision++;  // discard reads started while this save was in flight
+      renderTelemetry(s);
+    }
+  } catch (e) {
+    toast(`Couldn't save: ${e.message}`, true);
+    if (revision === telemetryRevision) loadTelemetry();
+  }
 }
 $("tUsage").onchange = e => setTelemetry({ usage: e.target.checked });
 $("tCompat").onchange = e => setTelemetry({ compat: e.target.checked });
@@ -3890,22 +3906,31 @@ const telemetryLoaded = new Promise(done => frameStart.then(() => done(loadTelem
 
 // ---- contact email: two separate opt-ins (ui/frame_contact.py, docs/privacy.md) ----
 const contact = { email: "", updates: false, followup: false };
-function renderContact(s) {
+let contactEdits = 0, contactRequest = 0;
+$("contactForm").oninput = () => { contactEdits++; };
+function renderContact(s, fillForm) {
   Object.assign(contact, s);
-  $("cEmail").value = s.email; $("cUpdates").checked = s.updates; $("cFollowup").checked = s.followup;
+  if (fillForm) {
+    $("cEmail").value = s.email; $("cUpdates").checked = s.updates; $("cFollowup").checked = s.followup;
+  }
   $("cRemove").hidden = !s.email;
   $("cStatus").textContent = s.waiting ? "Saved here; it's sent to the maintainer when Frame Control can reach PostHog."
     : s.email ? `Saved. ${s.email} may get ${[s.updates && "update notices", s.followup && "follow-up questions"].filter(Boolean).join(" and ")}. Remove it any time.`
     : "Sent privately to the Frame Control maintainer, never shared or published. Updates are occasional release notices; follow-up questions are mainly about problem reports you send.";
 }
 async function saveContact(change) {
+  const request = ++contactRequest, edits = contactEdits;
   const s = await api("/api/contact", change);
-  renderContact(s);
+  if (request === contactRequest) renderContact(s, edits === contactEdits && (!change.fromPrompt || !edits));
   return s;
 }
 async function loadContact() {
+  const request = ++contactRequest;
   await telemetryLoaded;
-  try { renderContact(await api("/api/contact")); } catch { return; }
+  try {
+    const s = await api("/api/contact");
+    if (request === contactRequest) renderContact(s, !contactEdits);
+  } catch { return; }
   checkContactPrompt();
 }
 // Settled once the one-off cards (end of this page) know whether one showed in this visit.

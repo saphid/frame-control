@@ -189,7 +189,9 @@
       ctrl.move = null; ctrl.rel = [0, 0]; ctrl.raf = 0; ctrl.retryAt = 0;
       ctrl.held.clear(); ctrl.keys.clear(); ctrl.pointers.clear(); ctrl.g = null;
       const desk = getDesk();
+      desk.request++; desk.why = "";
       desk.panels = []; desk.focus = null; desk.shown = null; desk.pick = ""; desk.loaded = false; desk.error = "";
+      if ($("panelPick")) $("panelPick").innerHTML = "";
       win.frameApp?.captureKeys?.(false);
       ctrlShow();
     }

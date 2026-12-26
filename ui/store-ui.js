@@ -1585,7 +1585,7 @@
       renderMetaApps();
     }
 
-    // What was read from another headset. Open dialogs, what somebody typed and a store search stay.
+    // Installed details have actions tied to this headset. Keep other drafts and store searches.
     function dropLists() {
       gm.owned = null; gm.byId = new Map();
       if (gm.src === "owned") gm.results = [];
@@ -1593,6 +1593,9 @@
       androidLoaded = false; latestTitleIds.clear();
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
+      installedPackage = null; installedImportedId = null;
+      if ($("installedDetail")?.open) $("installedDetail").close();
+      if ($("installedDetailBody")) $("installedDetailBody").innerHTML = "";
     }
 
     function clearOnSwitch() {
@@ -1604,9 +1607,7 @@
       gm.country = null; gm.dl = null; clearTimer(gm.poll);
       gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = "";
       gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 };
-      installedPackage = null; installedImportedId = null;
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
-      $("installedDetail")?.close();
       $("existingImportDlg")?.close();
       renderImportedShortcuts();
     }

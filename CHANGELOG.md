@@ -6,6 +6,10 @@
   in use. Before, if the headset changed in the same moment, the boxes could look
   unticked although sharing was on, or a change could be refused.
 
+- If the headset name arrives late, Frame Control clears the old app removal
+  buttons, desktop panel selection and media list. A slow reply in Privacy
+  no longer overwrites a saved choice or a contact email being edited.
+
 - **Status, running games, your Steam games, clips and other lists** never show another
   headset's answer, even if another window has just switched. Tested with
   simulated headsets.

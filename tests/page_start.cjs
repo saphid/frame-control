@@ -133,7 +133,7 @@ test('a headset named only after the page went on without: every list is dropped
     assert.equal(list.innerHTML.includes('Waiting for Frame B'), wait, title);
     p.on('B');
     p.c.connUI.onConnection({ ...state('B'), phase: 'connected' });
-    assert.deepEqual(seen, wait ? ['dropStoreLists', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
+    assert.deepEqual(seen, wait ? ['dropStoreLists', 'ctrlReset', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
     assert.equal(report.open, true);
     p.on('A');
     assert.equal(report.open, false, 'a switch closes it, as before');
@@ -285,4 +285,113 @@ test('an early drop is refused with a word, and leaves nothing on the page', () 
   assert.equal(zone.hidden, false, 'the next drag is counted from the start');
   listeners.drop(e);
   assert.deepEqual([zone.hidden, sent.length, said.length], [true, 1, 1]);
+});
+
+function latePage() {
+  const p = page();
+  p.begin();
+  p.timers.at(-1).fn();
+  return p;
+}
+
+test('late identification removes installed-app actions until the named headset supplies new details', () => {
+  const p = latePage();
+  p.els.installedDetail = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
+  p.els.installedDetailBody = {};
+  const store = StoreUI.mount({ $: id => p.els[id], window: p.c.window, bind: false, shared: { devGen: 0 } });
+  p.hooks.dropStoreLists = store.dropLists;
+  store.androidApps = [{ package: 'example.app', label: 'A' }];
+  store.openInstalledApp('example.app');
+  assert.match(p.els.installedDetailBody.innerHTML, /data-and="remove"/);
+  p.on('B');
+  assert.equal(p.els.installedDetail.open, false);
+  assert.equal(store.installedPackage, null);
+  assert.equal(p.els.installedDetailBody.innerHTML, '');
+  store.openInstalledApp('example.app');
+  assert.equal(p.els.installedDetail.open, false);
+  store.androidApps = [{ package: 'example.app', label: 'B' }];
+  store.openInstalledApp('example.app');
+  assert.match(p.els.installedDetailBody.innerHTML, /data-name="B"/);
+});
+
+test('late identification forgets the desktop window and picker before capture can target B', () => {
+  const p = latePage(), desk = { panels: [{ window: 10 }], pick: '0/10', focus: '0/10', shown: '0/10', loaded: true, request: 4 };
+  p.els.panelPick = { innerHTML: 'A', value: desk.pick };
+  const pad = InputPad.mount({ $: id => p.els[id], window: p.c.window, hooks: { getDesk: () => desk }, bind: false,
+    clearTimeout() {}, cancelAnimationFrame() {} });
+  p.hooks.ctrlReset = pad.ctrlReset;
+  p.on('B');
+  assert.deepEqual(desk.panels, []);
+  assert.deepEqual([desk.pick, desk.focus, desk.shown, desk.loaded], ['', null, null, false]);
+  assert.ok(desk.request > 4);
+  assert.equal(p.els.panelPick.innerHTML, '');
+});
+
+test('only safe list POSTs repeat with their original body on late identification', async () => {
+  const p = latePage(), requests = [];
+  p.c.fetch = async (url, opts) => {
+    const device = opts.headers['X-Frame-Device'] || 'A';
+    if (opts.body) requests.push([url, JSON.parse(opts.body), device]);
+    return { ok: true, json: async () => ({ device, devices: [], networks: [] }) };
+  };
+  const calls = [['/api/panels', 'list'], ['/api/media', 'list'], ['/api/panels', 'focus'], ['/api/media', 'play'], ['/api/android', 'list']];
+  const reads = calls.map(([path, action]) => p.c.api(path, { action }));
+  p.on('B');
+  assert.deepEqual((await Promise.all(reads)).map(r => r.device), ['B', 'B', 'A', 'A', 'A']);
+  assert.deepEqual(requests.slice(5), [['/api/panels', { action: 'list' }, 'B'], ['/api/media', { action: 'list' }, 'B']]);
+});
+
+test('already loaded media and panel names are cleared as soon as the headset is identified', () => {
+  const p = latePage();
+  p.els.mediaFile = { innerHTML: 'private.mp4' };
+  p.els.mediaState = { textContent: 'Playing private.mp4' };
+  p.els.panelList = { innerHTML: 'A' };
+  p.on('B');
+  assert.doesNotMatch(p.els.mediaFile.innerHTML + p.els.mediaState.textContent, /private/);
+  assert.match(p.els.panelList.innerHTML, /Waiting for Frame B/);
+});
+
+function privacyPage() {
+  const p = page();
+  p.on('A');
+  Object.assign(p.c, { $: id => p.els[id] ??= {}, flushPendingTabs() {}, setRepHint() {}, checkContactPrompt() {},
+    telemetryLoaded: Promise.resolve(), telemetryReady: false, toast() {} });
+  vm.runInContext(cut('const telemetry = ', 'const telemetryLoaded = ') +
+    cut('const contact = ', '// Settled once the one-off cards'), p.c);
+  return p;
+}
+
+test('a delayed privacy read cannot undo a saved diagnostics choice after a switch', async () => {
+  const p = privacyPage();
+  let release;
+  const fetch = p.c.fetch;
+  p.c.fetch = async (path, opts) => path !== '/api/telemetry' ? fetch(path, opts) : ({ ok: true, json: async () => opts.body ? { diagnostics: true, sent: [], id: 'user' }
+    : new Promise(done => { release = done; }) });
+  const loading = p.c.loadTelemetry();
+  await tick();
+  p.on('B');
+  await p.c.setTelemetry({ diagnostics: true });
+  assert.equal(p.els.tDiag.checked, true);
+  release({ diagnostics: false, sent: [], id: 'user' });
+  await loading;
+  assert.equal(p.els.tDiag.checked, true);
+});
+
+test('an initial contact read updates saved status but preserves an edited draft across a switch', async () => {
+  const p = privacyPage();
+  let release;
+  const fetch = p.c.fetch;
+  p.c.fetch = async (path, opts) => path !== '/api/contact' ? fetch(path, opts) :
+    ({ ok: true, json: () => new Promise(done => { release = done; }) });
+  const loading = p.c.loadContact();
+  await tick();
+  p.c.$('cEmail').value = 'draft@example.org';
+  p.c.$('cUpdates').checked = true;
+  p.c.$('contactForm').oninput?.();
+  p.on('B');
+  release({ email: 'saved@example.org', updates: false, followup: false });
+  await loading;
+  assert.equal(p.els.cEmail.value, 'draft@example.org');
+  assert.equal(p.els.cUpdates.checked, true);
+  assert.match(p.els.cStatus.textContent, /saved@example.org/);
 });

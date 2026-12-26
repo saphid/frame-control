@@ -272,7 +272,10 @@
     function dropLists(name) {
       markTabsDirty();
       if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
+      if (hooks.ctrlReset) hooks.ctrlReset();
       if (hooks.clearViewerState) hooks.clearViewerState();
+      if ($("mediaFile")) $("mediaFile").innerHTML = '<option value="">Refresh to load your media</option>';
+      if ($("mediaState")) $("mediaState").textContent = "Choose a file to begin.";
       // Lists have buttons (Remove, Launch…): clear them before anyone clicks one.
       ["games", "titleList", "andApps", "flatpaks", "shotGrid", "gmGrid", "panelList"].forEach(id => {
         if ($(id)) $(id).innerHTML = `<div class="wait">Waiting for ${esc(name)}</div>`;
@@ -1073,7 +1076,6 @@
         desktopBattery.latched = false;
         if ($("desktopBatteryStatus")) $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
         if (hooks.padReset) hooks.padReset();
-        if (hooks.ctrlReset) hooks.ctrlReset();
         clearTimer(shared.volTimer); shared.volTimer = null;
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
         win.frameCustomArtwork?.close();
@@ -1084,7 +1086,7 @@
         if ($("wiDlg")?.open && (!wi || (!wi.job && !wi.starting && !preserveQueuedWi))) $("wiDlg").close();
       } else if (link.device === null && devId && win.frameStart?.wentOn) {
         // Named only now, after the page went on without (frameStart in index.html): what it read may be another
-        // headset's. Dialogs, drafts and whatever else was typed stay, unlike at a switch.
+        // headset's. Preserve drafts, but discard actions that rely on the old lists.
         dropStatus();
         if (hooks.dropStoreLists) hooks.dropStoreLists();
         dropLists(s.device.name);
