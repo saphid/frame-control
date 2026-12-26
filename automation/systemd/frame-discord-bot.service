@@ -1,5 +1,5 @@
 [Unit]
-Description=Frame Control Discord bot: /ask, /report, release posts (saphid/frame-control)
+Description=Frame Control Discord bot: mentions, /ask, /report, release posts (saphid/frame-control)
 After=network-online.target
 
 [Service]
@@ -17,8 +17,9 @@ PrivateTmp=true
 # Not strict: the maintainer handoff runs the T3 CLI, which writes under ~/.t3.
 ProtectSystem=full
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-MemoryMax=384M
-TasksMax=32
+# Room for the T3 CLI, which starts and checks the owner's orders.
+MemoryMax=1G
+TasksMax=128
 
 [Install]
 WantedBy=default.target
