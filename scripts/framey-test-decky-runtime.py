@@ -80,6 +80,14 @@ def verify_primary_shutdown(observation):
             raise RuntimeError(f'{label}: {marker}')
 
 
+def shard(probes, spec):
+    """Every Nth probe, so shards 1/N to N/N together run each probe exactly once."""
+    index, total = map(int, spec.split('/'))
+    if not 1 <= index <= total:
+        raise ValueError('--shard is I/N, with I from 1 to N')
+    return probes[index-1::total]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--loader', type=Path, help='Optional cached, digest-verified native Decky 3.3.0 binary')
@@ -87,6 +95,9 @@ def main():
     parser.add_argument('--case', type=int, help='Run one official plugin case locally; CI runs all cases')
     parser.add_argument('--terminal-candidate', action='store_true',
                         help='Test-only adapted Terminal in an isolated container; requires --case 65')
+    parser.add_argument('--shard', default='1/1',
+                        help='Run part I of N, on its own runner. Probes never share one: some prove '
+                             'shutdown races that a busy CPU hides')
     args = parser.parse_args()
     if args.terminal_candidate and args.case != 65:
         parser.error('--terminal-candidate requires --case 65')
@@ -162,7 +173,7 @@ def main():
                    'tests/decky-runtime/terminal_lifecycle.py']
         inputs += [str(p.relative_to(ROOT)) for p in sorted(
             (ROOT/'tests/fixtures').glob('framey-terminal-python314-*/*')) if p.is_file()]
-    report = {'decky': RELEASE, 'architecture': platform.machine(), 'loaderSha256': digest,
+    report = {'decky': RELEASE, 'shard': args.shard, 'architecture': platform.machine(), 'loaderSha256': digest,
               'sourceSha256': {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
                                for name in inputs}, 'cases': []}
     try:
@@ -234,7 +245,7 @@ def main():
             if args.case is None or args.case == 130:
                 probes.append((130, None, '--reproduce-prefix-manager-101-unload-regression'))
                 probes.append((130, '1.0.2', '--reproduce-prefix-manager-102-unload-regression'))
-            for plugin_id, version, negative in probes:
+            for plugin_id, version, negative in shard(probes, args.shard):
                 name = 'framey-decky-'+uuid.uuid4().hex[:12]
                 command = ['docker', 'run', '--rm', '--name', name, '--network', 'none', '--read-only',
                     '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '128',
