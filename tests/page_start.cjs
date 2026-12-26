@@ -395,3 +395,78 @@ test('an initial contact read updates saved status but preserves an edited draft
   assert.equal(p.els.cUpdates.checked, true);
   assert.match(p.els.cStatus.textContent, /saved@example.org/);
 });
+
+test('a later opt-out commits after an earlier opt-in even across a switch', async () => {
+  const p = privacyPage(), writes = [];
+  let saved = false, resume;
+  const delayed = new Promise(done => { resume = done; });
+  p.c.api = async (_, change) => {
+    if (!change) return { devices: [], networks: [] };
+    writes.push(change.diagnostics);
+    if (change.diagnostics) await delayed;
+    saved = change.diagnostics;
+    return { diagnostics: saved, sent: [], id: 'user' };
+  };
+  const enable = p.c.setTelemetry({ diagnostics: true });
+  await tick();
+  p.on('B');
+  const disable = p.c.setTelemetry({ diagnostics: false });
+  await tick();
+  resume();
+  await Promise.all([enable, disable]);
+  assert.deepEqual(writes, [true, false]);
+  assert.equal(saved, false);
+  assert.equal(p.els.tDiag.checked, false);
+});
+
+const address = email => ({ email, updates: !!email, followup: false });
+test('removal commits after pending contact saves, including the prompt', async () => {
+  for (const fromPrompt of [false, true]) {
+    const p = privacyPage();
+    let saved, resume;
+    const delayed = new Promise(done => { resume = done; });
+    p.c.api = async (_, change) => {
+      if (change.email) await delayed;
+      saved = change;
+      return saved;
+    };
+    const add = p.c.saveContact({ ...address('new@example.org'), fromPrompt });
+    await tick();
+    const remove = p.c.saveContact(address(''));
+    await tick();
+    resume();
+    await Promise.all([add, remove]);
+    assert.equal(saved.email, '');
+    assert.equal(p.els.cEmail.value, '');
+    assert.equal(p.els.cRemove.hidden, true);
+  }
+});
+
+test('a report refreshes clean contact fields and keeps edits made during a save', async () => {
+  for (const dirty of [false, true]) {
+    const p = privacyPage(), $ = p.c.$;
+    Object.assign(p.c, { log() {}, bugDiagnostics: () => '' });
+    vm.runInContext(cut('$("bugForm").onsubmit =', 'if (window.frameApp && window.frameApp.onReportProblem)'), p.c);
+    $('bugForm').reportValidity = () => true;
+    const report = { email: 'report@example.org', updates: false, followup: true };
+    p.c.api = async (path, change) => path === '/api/report' ? {id: 1} : change || report;
+    $('cEmail').value = 'old@example.org';
+    $('cUpdates').checked = true;
+    $("cFollowup").checked = false;
+    $('contactForm').oninput();
+    const save = p.c.saveContact(address('old@example.org'));
+    if (dirty) {
+      $('cEmail').value = 'draft@example.org';
+      $('contactForm').oninput();
+    }
+    await save;
+    $('bugFollowup').checked = true;
+    $('bugContact').value = report.email;
+    await $('bugForm').onsubmit({preventDefault() {}});
+    await tick();
+    assert.equal($('cEmail').value, dirty ? 'draft@example.org' : report.email);
+    assert.equal($('cUpdates').checked, dirty);
+    assert.equal($('cFollowup').checked, !dirty);
+    assert.match($('cStatus').textContent, /report@example.org/);
+  }
+});

@@ -4,7 +4,9 @@
 
 - **Your privacy choices** and your contact email no longer depend on which headset is
   in use. Before, if the headset changed in the same moment, the boxes could look
-  unticked although sharing was on, or a change could be refused.
+  unticked although sharing was on, or a change could be refused. Saves and
+  removals now run in order, and a report updates your saved address without
+  replacing a draft.
 
 - If the headset name arrives late, Frame Control clears the old app removal
   buttons, desktop panel selection and media list. A slow reply in Privacy
