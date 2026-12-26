@@ -110,9 +110,10 @@ def _ssh(command, src=None, dst=None, timeout=1800):
         # src: bytes, or a file to stream (an archive can be larger than memory).
         feed = {'input': src} if isinstance(src, bytes) else {
             'stdin': src if src is not None else subprocess.DEVNULL}
-        result = frame_host.run_ssh(['ssh', *android.SSH_OPTS, android.FRAME, command], **feed,
-                                    stdout=dst if dst is not None else subprocess.PIPE,
-                                    stderr=subprocess.PIPE, timeout=timeout)
+        with android.ssh_route() as (alias, opts):
+            result = frame_host.run_ssh(['ssh', *opts, alias, command], **feed,
+                                        stdout=dst if dst is not None else subprocess.PIPE,
+                                        stderr=subprocess.PIPE, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise BackupError('the headset took too long to answer')
     except OSError as error:

@@ -746,14 +746,27 @@ def _retryable_windows_ssh(result):
     return bool(_WINDOWS_SSH_DROPPED.search(_get("strip_ansi")(text)))
 
 
-def _checked_command(command, lifetime, *, first_contact=False):
+def _checked_command(command, lifetime, *, first_contact=False, session=False):
     link = _get("LINK")
     if not link:
         return command
     try:
-        return frame_link.checked_ssh(link.reg, command, lifetime, first_contact=first_contact)
+        return frame_link.checked_ssh(link.reg, command, lifetime, first_contact=first_contact, session=session)
     except frame_devices.DeviceError as exc:
         raise Failure(str(exc)) from exc
+
+
+@contextlib.contextmanager
+def helper_route():
+    """Read the alias and options together, then release the route lock before reading the key."""
+    with _get("_route_lock"):
+        android = _get("frame_android")
+        alias, command = android.FRAME, ["ssh", *android.SSH_OPTS]
+    with contextlib.ExitStack() as lifetime:
+        yield alias, _checked_command(command, lifetime)[1:]
+
+
+frame_android.ssh_route = helper_route
 
 
 def _run_checked_ssh(command, **kwargs):
@@ -879,6 +892,14 @@ def terminal(argv):
 
 
 # ---- Headsets and device route helpers -------------------------------------
+
+def open_session(command):
+    with contextlib.ExitStack() as lifetime:
+        argv = _checked_command(command, lifetime, session=True)
+        where = _get("terminal")(argv)
+        lifetime.pop_all()  # the terminal child now owns the snapshot
+        return where
+
 
 def open_setup(alias, host=None):
     """Set Up Connection for `alias` in a terminal window, as the app's menu does."""

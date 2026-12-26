@@ -37,6 +37,7 @@ import queue
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -443,7 +444,7 @@ class MissingPin(frame_devices.DeviceError):
     pass
 
 
-def checked_ssh(reg, command, lifetime, *, first_contact=False):
+def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False):
     """Bind a managed command to one reconciled key until its caller closes lifetime.
     Only a synchronous first contact may hold the writer lock while ssh saves a new key.
     Long-running channels use a private file and may finish on a different thread.
@@ -470,11 +471,23 @@ def checked_ssh(reg, command, lifetime, *, first_contact=False):
                 saved = frame_devices.known_hosts(did).read_bytes()
             except OSError as exc:
                 raise MissingPin("Check the headset's saved key on the Devices tab before connecting.") from exc
-        folder = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="frame-ssh-"))
+        if session:
+            # A terminal can start after the launcher exits. Its child takes ownership on launch.
+            folder = tempfile.mkdtemp(prefix="frame-session-")
+            lifetime.callback(shutil.rmtree, folder, ignore_errors=True)
+        else:
+            folder = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="frame-ssh-"))
         copy_path = Path(folder) / "known_hosts"
         copy_path.write_bytes(saved)
     except OSError as exc:
         raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY) from exc
+    if session:
+        # Pass the path separately. Windows cmd cannot carry quotes embedded in an option.
+        index = command.index(option)
+        args = [*command[:index - 1], *command[index + 1:]]
+        args = ["StrictHostKeyChecking=yes" if a == "StrictHostKeyChecking=accept-new" else a for a in args]
+        return [sys.executable, "-I", "-B", "-X", "utf8", str(Path(frame_host.__file__).resolve()),
+                "session", str(copy_path), *args]
     snapshot = 'UserKnownHostsFile="%s"' % copy_path.as_posix().replace("%", "%%")
     options = {option: snapshot, "StrictHostKeyChecking=accept-new": "StrictHostKeyChecking=yes"}
     return [options.get(arg, arg) if i and command[i - 1] == "-o" else arg for i, arg in enumerate(command)]

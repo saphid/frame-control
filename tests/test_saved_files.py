@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1489,6 +1490,76 @@ with open(sys.argv[1], 'a+') as lock:
                 action()
                 self.assertEqual(set(checks), {'locked'})
         self.assertEqual(fd.Registry(self.path).recorded_keys('frame'), [fd.fingerprint(KEY.split()[1])])
+
+    def test_android_and_transfer_helpers_keep_the_selected_key(self):
+        import frame_android as android
+        import frame_android_data
+        import frame_backup
+        import frame_titles
+        import server
+        upload = str(self.dir / 'upload')
+        Path(upload).write_bytes(b'payload')
+        opened = []
+
+        def dispatch(argv, **kwargs):
+            fd.pin_key(self.id, *OTHER.split())  # a peer changes the live file before the child reads it
+            if argv[0] == 'rsync':
+                argv = shlex.split(argv[argv.index('-e') + 1])
+            self.assertIn('StrictHostKeyChecking=yes', argv)
+            self.assertIn('HostKeyAlias=' + fd.host_key_alias(self.id), argv)
+            path = Path(next(a.split('=', 1)[1].strip('"') for a in argv if a.startswith('UserKnownHostsFile=')))
+            opened.append(path)
+            self.assertIn(KEY.encode(), path.read_bytes())
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        for name, call in [('library', lambda: android.ssh('test')), ('backup', lambda: frame_backup._ssh('test')),
+                           ('data', lambda: frame_android_data._stream('test')),
+                           ('scp', lambda: android._copy(upload, 'dest')), ('rsync', lambda: android._copy(upload, 'dest')),
+                           ('tree', lambda: frame_titles._copy_tree(str(self.dir), 'dest'))]:
+            with self.subTest(helper=name):
+                fd.pin_key(self.id, *KEY.split())
+                opts = self.link.first_route(self.reg.get(self.id))
+                with mock.patch.multiple(android, FRAME='frame', SSH_OPTS=opts), mock.patch.object(server, 'LINK', self.link), \
+                        mock.patch.object(frame_host, 'run_ssh', side_effect=dispatch) as run, \
+                        mock.patch.object(android.shutil, 'which', return_value='rsync' if name in ('rsync', 'tree') else None), \
+                        mock.patch.object(frame_titles, 'ssh'):
+                    call()
+                    run.assert_called_once()
+                    self.assertFalse(opened[-1].exists())
+                    with mock.patch.object(self.reg, 'pins_ready', return_value=False), self.assertRaisesRegex(server.Failure, 'recover'):
+                        call()
+                    run.assert_called_once()
+
+    def test_terminal_reads_the_selected_key_after_the_launcher_returns(self):
+        import server
+        with mock.patch.object(server, 'LINK', self.link), mock.patch.object(server, 'terminal', return_value='Terminal') as launch:
+            for what, program in [('terminal', 'ssh'), ('sftp', 'sftp'), ('reboot', 'ssh')]:
+                with self.subTest(what=what):
+                    fd.pin_key(self.id, *KEY.split())
+                    server.open_thing({'what': what})
+                    argv = launch.call_args.args[0]
+                    fd.pin_key(self.id, *OTHER.split())
+                    opened = []
+
+                    def run(command):
+                        self.assertEqual(command[0], program)
+                        self.assertIn('StrictHostKeyChecking=yes', command)
+                        self.assertNotIn('StrictHostKeyChecking=accept-new', command)
+                        self.assertIn('HostKeyAlias=' + fd.host_key_alias(self.id), command)
+                        name = next(o.split('=', 1)[1] for o in command if o.startswith('UserKnownHostsFile='))
+                        opened.append(Path(name.strip('"')))
+                        self.assertIn(KEY.encode(), opened[-1].read_bytes())
+                        return 0
+
+                    with mock.patch.object(subprocess, 'call', run), self.assertRaises(SystemExit) as exit_:
+                        frame_host.main(argv[argv.index('session'):])
+                    self.assertEqual(exit_.exception.code, 0)
+                    self.assertFalse(opened[0].parent.exists())
+            launch.side_effect = server.Failure('No terminal')
+            with self.assertRaisesRegex(server.Failure, 'No terminal'):
+                server.open_thing({'what': 'terminal'})
+            argv = launch.call_args.args[0]
+            self.assertFalse(Path(argv[argv.index('session') + 1]).exists())
 
     def test_direct_channels_wait_for_key_recovery(self):
         import server

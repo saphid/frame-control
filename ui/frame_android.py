@@ -11,6 +11,7 @@ Python stdlib only. CLI: python3 ui/frame_android.py
   install-obb PKG OBB [OBB ...] | backup-data PKG ARCHIVE | restore-data PKG ARCHIVE
   refresh-art PKG|--all | patch SRC DST [--add NAME=PATH ...] | list | launch PKG | stop PKG | remove PKG | probe PKG
 """
+import contextlib
 import base64, gzip, json, os, re, shlex, shutil, struct, subprocess, sys, threading, time, zlib
 
 import frame_apk
@@ -44,6 +45,11 @@ LEPTON_API = 30
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
 
 
+def ssh_route():
+    """Standalone CLI. The server supplies a checked route for the life of each command."""
+    return contextlib.nullcontext((FRAME, SSH_OPTS))
+
+
 def _valid_pkg(pkg):
     return isinstance(pkg, str) and bool(PKG_RE.fullmatch(pkg))
 
@@ -73,8 +79,9 @@ def ssh(cmd, input=None, timeout=120):
         # one that worked, into a UnicodeDecodeError.
         text = ({'text': True, 'encoding': 'utf-8', 'errors': 'replace'}
                 if isinstance(input, str) or input is None else {})
-        p = frame_host.run_ssh(['ssh', *SSH_OPTS, FRAME, cmd], capture_output=True, **feed,
-                               timeout=timeout, **text)
+        with ssh_route() as (alias, opts):
+            p = frame_host.run_ssh(['ssh', *opts, alias, cmd], capture_output=True, **feed,
+                                   timeout=timeout, **text)
     except subprocess.TimeoutExpired:
         raise frame_host.link_failure(FrameError(f'timed out talking to {FRAME}'))
     except OSError as e:
@@ -324,14 +331,15 @@ def _copy(src, dest, executable=False, timeout=600):
     except OSError:
         pass  # rsync or scp says what's wrong with the file
     rsync = None if frame_host.WINDOWS else shutil.which('rsync')  # see server.push_file
-    if rsync:
-        cmd = ['rsync', '-a', *(['--chmod=u+x'] if executable else []),
-               '-e', shlex.join(['ssh', *SSH_OPTS]), src, f'{FRAME}:{dest}']
-    else:
-        cmd = ['scp', *SSH_OPTS, src, f'{FRAME}:{dest}']
     try:
-        frame_host.run_ssh(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                           encoding='utf-8', errors='replace', timeout=timeout)
+        with ssh_route() as (alias, opts):
+            if rsync:
+                cmd = ['rsync', '-a', *(['--chmod=u+x'] if executable else []),
+                       '-e', shlex.join(['ssh', *opts]), src, f'{alias}:{dest}']
+            else:
+                cmd = ['scp', *opts, src, f'{alias}:{dest}']
+            frame_host.run_ssh(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                               encoding='utf-8', errors='replace', timeout=timeout)
     except subprocess.TimeoutExpired:
         raise FrameError(f'copying {name} to the Frame timed out')
     except subprocess.CalledProcessError as e:

@@ -568,11 +568,11 @@ def _stage(title, files, meta, report):
     temporary = ext + '/frame-data/.stage-app-' + os.urandom(8).hex()
     final = ext + '/frame-data/' + digest
     script = helper.publish_script(package, ext, temporary, final, digest)
-    ssh = ['ssh', *frame_android.SSH_OPTS, frame_android.FRAME]
     command = shlex.join(['podman', 'exec', '-i', container, '/system/bin/sh', '-c', script])
     report('Copying and verifying game data on the Frame', None)
-    helper.send_archive(ssh, command, files, [('frame-data.json', manifest), ('frame-data.sha256', ''.join(
-        f'{h}  {n}\n' for n, _, _, h in files).encode())])
+    with frame_android.ssh_route() as (alias, opts):
+        helper.send_archive(['ssh', *opts, alias], command, files, [('frame-data.json', manifest), ('frame-data.sha256', ''.join(
+            f'{h}  {n}\n' for n, _, _, h in files).encode())])
     report('Adding the ready game to Steam', None)
     frame_android.ssh(shlex.join(['podman', 'exec', container, '/system/bin/sh', '-c',
                                  'am start -n ' + package + '/com.nxnative.MenuActivity']), timeout=30)

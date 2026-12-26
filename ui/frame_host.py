@@ -635,7 +635,23 @@ def open_rdp(alias, host=None):
     raise MissingRdpClient("No RDP client found: install Remmina or FreeRDP")
 
 
+def _session(path, program, *args):
+    """The terminal owns this single-use known_hosts file until its SSH client exits."""
+    pin = Path(path)
+    if (program not in ("ssh", "sftp") or pin.name != "known_hosts" or not pin.parent.name.startswith("frame-session-")
+            or not pin.is_file()):
+        sys.exit("This terminal session is unavailable. Open a new one from Frame Control.")
+    option = 'UserKnownHostsFile="%s"' % pin.as_posix().replace("%", "%%")
+    try:
+        return subprocess.call([program, "-o", option, *args])
+    finally:
+        pin.unlink(missing_ok=True)
+        pin.parent.rmdir()
+
+
 def main(argv):
+    if len(argv) >= 4 and argv[0] == "session":
+        sys.exit(_session(*argv[1:]))
     if len(argv) >= 3 and argv[0] == "terminal" and argv[1] == "--":
         try:
             print(f"Opened {open_terminal(argv[2:])}")
