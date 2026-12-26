@@ -1885,6 +1885,8 @@ def titles(body):
         path = str(body.get("path") or "")
         if "\x00" in path or not os.path.isabs(path) or not os.path.exists(path):
             raise Failure("inspect needs the absolute path of a .zip, folder or program", 400)
+        if "selection" in body:
+            _validate_local_file(body, allow_title=True)
         return stage_title(path, name=body.get("name") or None)
     if action in ("install", "discard"):
         token = str(body.get("token") or "")

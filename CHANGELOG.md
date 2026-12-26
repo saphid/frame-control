@@ -6,9 +6,10 @@
   often while the headset is away and resumes when it reconnects. You can
   cancel after reloading the app. If a file changes or moves while waiting or
   copying, the app keeps the previous copy and asks you to choose the file
-  again. If you drop several files, the app names any it skips and sends the
-  others. **Open** tells you which program or file is missing and what to do
-  next. Tested with simulated connections and missing programs.
+  again. You can select thousands of files at once. The app names any it skips
+  and sends the others. Game ZIPs with names that start with a dot can still
+  be added to your library. **Open** tells you which program or file is missing
+  and what to do next. Tested with simulated connections and missing programs.
 
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app

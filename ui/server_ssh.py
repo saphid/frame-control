@@ -740,6 +740,7 @@ def openssh_failure(tool, result, text=True):
                 else f"{tool} exited {result.returncode}")
     failure = Failure(strip(stderr or stdout).strip() or fallback)
     failure.stdout = stdout
+    failure.had_output = bool(stdout)
     if fh.ssh_link_failed(result.returncode, strip(stderr), stdout):
         fh.link_failure(failure)
     return failure
@@ -1164,6 +1165,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
         emit(0, 0, force=True)
         chunks = _pipe_reader(proc.stdout)
+        had_output = False
         buf = ""
         while True:
             if cancel and cancel.is_set():
@@ -1182,6 +1184,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
                 continue
             if not chunk:
                 break
+            had_output = True
             buf += chunk.decode("utf-8", errors="replace")
             parts = re.split(r"[\r\n]+", buf)
             buf = parts.pop()
@@ -1218,7 +1221,9 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
             raise JobCancelled()
         if proc.returncode != 0:
             _get("_cleanup_remote_part")(remote_part_q)
-            raise _get("openssh_failure")("rsync", sub.CompletedProcess(argv, proc.returncode, "", stderr_text))
+            failure = _get("openssh_failure")("rsync", sub.CompletedProcess(argv, proc.returncode, "", stderr_text))
+            failure.had_output = had_output  # progress was streamed, not collected in stdout
+            raise failure
     finally:
         if stop_hook is not None and cancel is not None:
             cancel.clear_hook(stop_hook)
@@ -1349,7 +1354,8 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 _get("_cleanup_remote_part")(remote_part_q)
                 raise Failure(f"Copying {name} timed out")
             result = sub.CompletedProcess(argv, proc.returncode, "", stderr_text)
-            if attempt == 0 and _get("_retryable_windows_ssh")(result):
+            # Desktop selections retry only confirmed connection failures in transfer_local.
+            if selected is None and attempt == 0 and _get("_retryable_windows_ssh")(result):
                 if link:
                     link.lost(_get("strip_ansi")(stderr_text or "The connection dropped"), route_gen)
                     _get("ensure_master")()
@@ -1478,15 +1484,16 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     return _get("_push_file_ssh_stream")(path, *args, selected=selected)
 
 
-def _local_file_info(body):
-    """Validate a desktop-selected local file before starting a direct SSH copy."""
+def _local_file_info(body, *, allow_title=False):
+    """Validate the desktop selection. Only title inspection accepts hidden game files."""
     if _get("os").environ.get("FRAME_CONTROL_APP") != "1":
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
     raw = body.get("path")
     if not isinstance(raw, str) or "\x00" in raw:
         raise Failure("Choose a file on this computer", 400)
     path = Path(raw)
-    if not path.is_absolute() or not path.name or path.name.startswith("."):
+    title = allow_title and path.name.lower().endswith((".zip", ".exe"))
+    if not path.is_absolute() or not path.name or (path.name.startswith(".") and not title):
         raise Failure("Choose a regular file with a visible name", 400)
     if any(ord(c) < 32 or ord(c) == 127 for c in path.name):
         raise Failure("Choose a file whose name has no control characters", 400)
@@ -1496,11 +1503,13 @@ def _local_file_info(body):
         raise Failure("That file is no longer available on this computer", 400) from None
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
         raise Failure("Choose a nonempty regular file", 400)
+    if "selection" in body and body["selection"] != _selection(info):
+        raise Failure("The file changed while waiting. Choose it again.", 409)
     return path, info
 
 
-def _validate_local_file(body):
-    return _local_file_info(body)[0]
+def _validate_local_file(body, *, allow_title=False):
+    return _local_file_info(body, allow_title=allow_title)[0]
 
 
 def _prepare_download(file):
@@ -1508,7 +1517,7 @@ def _prepare_download(file):
         return None
     if not isinstance(file, dict) or not isinstance(file.get("modified"), int):
         raise Failure("Choose the files again.", 400)
-    _, info = _local_file_info(file)
+    _, info = _local_file_info(file, allow_title=True)
     # The desktop File API gives modification times rounded to milliseconds.
     if info.st_size != file.get("size") or abs(info.st_mtime_ns // 1_000_000 - file["modified"]) > 1:
         raise Failure("The file changed. Choose it again.", 409)
@@ -1522,7 +1531,7 @@ _COPY_CONNECT_FAILURE = re.compile(
     r"No route to host|Network is unreachable|Connection refused|Unknown error)|"
     r"banner exchange: Connection to UNKNOWN port -1: Connection refused|"
     r"Connection timed out during banner exchange|"
-    r"kex_exchange_identification: read: Connection reset by peer)\r?$", re.M)
+    r"kex_exchange_identification: (?:read: Connection reset by peer|Connection closed by remote host))\r?$", re.M)
 
 
 def _configured_copy_route(link):
@@ -1583,8 +1592,6 @@ def transfer_local(body):
         raise Failure("Replace must be true or false", 400)
     source, original = _local_file_info(body)
     selected = _selection(original)
-    if body.get("selection", selected) != selected:
-        raise Failure("The file changed while waiting. Choose it again.", 409)
     path = Download(source, replace, selected)
     link = _get("LINK")
     generation = link.gen if link else None
@@ -1609,7 +1616,8 @@ def transfer_local(body):
                 # Only a failed connection, before the remote rename. After that point
                 # a missing reply could mean the file was already saved.
                 # Remote output also means the command ran, even if stderr looks like SSH.
-                if cancel._publishing or getattr(error, "stdout", "") or not getattr(error, "frame_link_failed", False):
+                if (cancel._publishing or getattr(error, "had_output", False)
+                        or not getattr(error, "frame_link_failed", False)):
                     raise
                 if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
                     if not _configured_copy_route(link):

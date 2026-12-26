@@ -2465,6 +2465,22 @@ async function recoverTransfers() {
     await runTransferJob(started.label, `transfer:${started.job}`, () => started);
   }
 }
+async function prepareDownloads(files, dev) {
+  if (!files.some(Boolean)) return { selections: files };
+  const body = { action: "prepare", files };
+  // Match api()'s JSON encoding and the server's 1 MiB request limit, including escaped paths.
+  if (new TextEncoder().encode(JSON.stringify(body)).byteLength > 1024 ** 2) {
+    if (files.length === 1) return { selections: [{ error: "Choose a shorter file path." }] };
+    const mid = Math.floor(files.length / 2);
+    const [left, right] = await Promise.all([
+      prepareDownloads(files.slice(0, mid), dev), prepareDownloads(files.slice(mid), dev),
+    ]);
+    return { selections: left.selections.concat(right.selections) };
+  }
+  const { selections } = await api("/api/transfer", body, dev);
+  if (!Array.isArray(selections) || selections.length !== files.length) throw new Error("Choose the files again.");
+  return { selections };
+}
 let fileSendQueue = recoverTransfers().catch(e => toast(e.message, true));
 function sendFiles(files, dirs = new Set()) {
   $("fileInput").value = "";
@@ -2478,9 +2494,7 @@ function sendFiles(files, dirs = new Set()) {
     if (!paths[i] || dirs.has(i) || !f.size || ANDROID_EXT.test(f.name)) return null;
     return { path: paths[i], size: f.size, modified: f.lastModified };
   });
-  const prepared = downloads.some(Boolean)
-    ? api("/api/transfer", { action: "prepare", files: downloads }, dev).catch(error => ({ error }))
-    : { selections: [] };
+  const prepared = prepareDownloads(downloads, dev).catch(error => ({ error }));
   const run = fileSendQueue.then(async () => {
     const { selections, error } = await prepared;
     if (error) throw error;
@@ -2644,10 +2658,10 @@ function sideload(file, path, isDir = false, replace = false, selection) {
   return run;
 }
 async function sideloadOne(file, path, isDir = false, dev = window.connDevice, replace = false, selection) {
-  const canPush = !isDir && file.size > 0;
+  const canPush = !isDir && file.size > 0 && !(path && file.name.startsWith("."));
   log(`Reading ${file.name}…`);
   let r;
-  try { r = path ? await api("/api/titles", { action: "inspect", path }) : await upload(file, "title", dev); }
+  try { r = path ? await api("/api/titles", { action: "inspect", path, selection }, dev) : await upload(file, "title", dev); }
   catch (e) {
     log(`${file.name}: ${e.message}`, "e");
     if (canPush && confirm(`${file.name}: ${e.message}\n\nCopy it to ~/Downloads instead?`))

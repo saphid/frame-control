@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -154,7 +155,10 @@ class FakeRsyncProc:
             self._gate.set()
 
 
+_IDENTIFICATION_CLOSED = ("kex_exchange_identification: Connection closed by remote host\r\n"
+                          "Connection closed by 192.0.2.1 port 22")
 _HANDSHAKE_ERRORS = (
+    _IDENTIFICATION_CLOSED,
     "Connection timed out during banner exchange",
     "kex_exchange_identification: read: Connection reset by peer",
 )
@@ -175,7 +179,11 @@ class LargeTransfer(unittest.TestCase):
             with self.subTest(reason):
                 self.check_copy_recovery(reason, [0, 1])
 
-    def check_copy_recovery(self, reason, expected_attempts):
+    @unittest.skipUnless(Path("/dev/fd").exists(), "rsync needs an inherited source descriptor")
+    def test_rsync_identification_close_waits_quietly_then_saves_once(self):
+        self.check_copy_recovery(_IDENTIFICATION_CLOSED, [0, 1], rsync=True)
+
+    def check_copy_recovery(self, reason, expected_attempts, rsync=False):
         waits, attempts = [], []
         link = mock.Mock(gen=3)
         link.routed_device = {"addresses": [{"host": "192.0.2.1"}]}
@@ -190,16 +198,25 @@ class LargeTransfer(unittest.TestCase):
 
         def launch(argv, **kw):
             attempts.append(len(waits))
+            if rsync:
+                self.assertEqual(argv[0], "rsync")
+                failed = len(attempts) < len(expected_attempts)
+                trailer = "\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\n"
+                return FakeRsyncProc(argv, [], returncode=255 if failed else 0, stderr=kw["stderr"],
+                                     stderr_text=reason + trailer if failed else "")
             if len(attempts) < len(expected_attempts):
                 return FakeStreamProc(argv, returncode=255, fail_on_write=True, stderr=kw["stderr"],
                                       stderr_text=reason + "\r\n")
             return FakeStreamProc(argv)
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
-                mock.patch.object(server.frame_host, "WINDOWS", True), \
-                mock.patch.multiple(server, LINK=link, FRAME="test-copy"), \
+                mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
+                mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
                 mock.patch.object(server.subprocess, "Popen", side_effect=launch), \
-                mock.patch.object(server, "ssh", return_value="sample.bin\n") as publish, \
+                mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw:
+                                  "yes" if "command -v rsync" in cmd else "sample.bin\n") as commands, \
                 mock.patch.object(server._CancelHandle, "wait", side_effect=wait), \
                 mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
             source = Path(tmp) / "sample.bin"
@@ -209,8 +226,40 @@ class LargeTransfer(unittest.TestCase):
         self.assertIsNone(result["error"])
         self.assertEqual(result["message"], "Sent to ~/Downloads/sample.bin")
         self.assertEqual(attempts, expected_attempts)
-        publish.assert_called_once()
+        self.assertEqual(sum("before_send" in c.kwargs for c in commands.call_args_list), 1)
         diagnostic.assert_not_called()
+
+    def test_desktop_copy_does_not_replay_a_started_session(self):
+        for rsync in (False, True):
+            if rsync and not Path("/dev/fd").exists():
+                continue
+
+            def launch(argv, **kw):
+                if rsync:
+                    self.assertEqual(argv[0], "rsync")
+                    # Actual progress rules out a pre-command failure, regardless of stderr.
+                    return FakeRsyncProc(argv, [b"\r  4  50%\r"], returncode=255, stderr=kw["stderr"],
+                                         stderr_text=_IDENTIFICATION_CLOSED)
+                return FakeStreamProc(argv, returncode=255, stderr=kw["stderr"],
+                                      stderr_text="client_loop: send disconnect: Connection reset")
+
+            with self.subTest(rsync=rsync), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                    mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
+                    mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                    mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                    mock.patch.object(server, "ssh", return_value="yes") as commands, \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=AssertionError("unexpected retry")), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send, \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"original")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn("connection to the Frame dropped", _wait_job(job)["error"])
+                send.assert_called_once()
+                self.assertFalse(any("before_send" in c.kwargs for c in commands.call_args_list))
+                diagnostic.assert_called_once()
 
     def test_handshake_failure_during_rsync_probe_waits_before_sending(self):
         for reason in _HANDSHAKE_ERRORS:
@@ -303,6 +352,31 @@ class LargeTransfer(unittest.TestCase):
                     send.assert_not_called()
                     self.assertIn("changed", result["error"])
                     self.assertFalse(any("size mismatch" in c.args[0] for c in commands.call_args_list))
+
+    def test_dot_prefixed_title_can_be_inspected_but_never_copied_to_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "LINK", None), mock.patch.object(server, "push_file") as send:
+            path = Path(tmp) / ".NET Demo.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("start.sh", "#!/bin/sh\necho demo\n")
+            info = path.stat()
+            file = {"path": str(path), "size": info.st_size, "modified": info.st_mtime_ns // 1_000_000}
+            selection, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+            self.assertIsInstance(selection, str)
+            inspect = {"action": "inspect", "path": str(path), "selection": selection}
+            staged = server.titles(inspect)
+            try:
+                self.assertEqual(staged["plan"]["source"], path.name)
+            finally:
+                server.titles({"action": "discard", "token": staged["token"]})
+            with self.assertRaisesRegex(server.Failure, "visible name"):
+                server.transfer_local(dict(inspect, action="copy-local"))
+            replacement = path.with_name("replacement.zip")
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+            with self.assertRaisesRegex(server.Failure, "changed"):
+                server.titles(inspect)
+            send.assert_not_called()
 
     def test_mixed_drop_keeps_valid_selections_around_a_hidden_file(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
@@ -432,6 +506,8 @@ class LargeTransfer(unittest.TestCase):
             ("remote", "Permission denied", "Permission denied"),
             ("auth", "user@sample-a: Permission denied (publickey).", "didn't accept"),
             ("auth", "Host key verification failed.", "identity has changed"),
+            ("session", "Connection closed by 192.0.2.1 port 22", "connection to the Frame dropped"),
+            ("session", "Connection to 192.0.2.1 closed by remote host.", "connection to the Frame dropped"),
             ("saving", "ssh: connect to host 192.0.2.1 port 22: Connection timed out", "isn't answering"),
             ("saving", "ssh: Could not resolve hostname sample-a.local: No such host is known.", "Can't find"),
         ]
