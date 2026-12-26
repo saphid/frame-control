@@ -319,17 +319,17 @@ function browseApps(p, runJob) {
   const els = p.els;
   els.appDetail = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
   els.detailBody = {}; els.detailInstall = {};
-  let details, list;
+  let details; const lists = [];
   const store = StoreUI.mount({ $: id => els[id], window: p.c.window, bind: false, shared: { devGen: 0 }, runJob,
     api: (url, body) => {
       if (url.startsWith('/api/sources/details?')) return new Promise(done => { details = done; });
-      if (url === '/api/android' && !body) return new Promise(done => { list = done; });
+      if (url === '/api/android' && !body) return new Promise(done => lists.push(done));
       return p.c.api(url, body);
     } });
   p.hooks.dropStoreLists = store.dropLists;
   store.sourceState.apps = [{ name: 'Player', offers: [offer] }];
   store.gm.storeDraft = 'portal';
-  return { store, details: () => details({}), list: () => list({ apps: [] }) };
+  return { store, details: () => details({}), lists, list: () => lists.at(-1)({ apps: [] }) };
 }
 
 for (const phase of ['connecting', 'connected']) for (const action of ['View installed app', 'Open in Steam', 'Add game data']) {
@@ -353,6 +353,72 @@ for (const phase of ['connecting', 'connected']) for (const action of ['View ins
     assert.equal(p.els.detailInstall.textContent, 'Install on the Frame');
   });
 }
+
+for (const id of ['A', 'B']) test(`late name ${id} keeps one install pending until fresh inventory arrives`, async () => {
+  const p = latePage(); let finish, progress, starts = 0;
+  const { store, details, lists } = browseApps(p, (label, key, start, report) => {
+    starts++; progress = report; return new Promise(done => { finish = done; });
+  });
+  const open = async () => { const opening = store.openStoreApp(0); details(); await opening; };
+  await open(); const job = store.installStoreApp(); progress({ stage: 'Downloading', percent: 31 });
+  p.on(id);
+  const before = store.loadAndroid(); lists[0]({ apps: [] }); await before;
+  await open(); const button = p.els.detailInstall;
+  assert.equal(button.textContent, 'Downloading 31%'); assert.equal(button.disabled, true);
+  progress({ stage: 'Installing' }); assert.match(button.textContent, /Installing/);
+  void store.installStoreApp(); assert.equal(starts, 1);
+  finish({ package: 'org.player', game_data: true }); await tick();
+  assert.equal(lists.length, 2); assert.equal(button.disabled, true);
+  void store.installStoreApp(); assert.equal(starts, 1);
+  lists[1]({ apps: id === 'A' ? [{ package: 'org.player' }] : [] }); await job; await tick();
+  assert.equal(button.textContent, id === 'A' ? 'View installed app' : 'Install on the Frame');
+  assert.equal(button.disabled, false); assert.equal(store.sourceState.jobs.size, 0);
+});
+
+test('a missed post-install read retries the inventory, never the download', async () => {
+  const p = latePage(); let finish, starts = 0;
+  const { store, details, lists } = browseApps(p, () => { starts++; return new Promise(done => { finish = done; }); });
+  const opening = store.openStoreApp(0); details(); await opening;
+  const job = store.installStoreApp(); p.on('A'); finish({ package: 'org.player' }); await tick();
+  const newer = store.loadAndroid(); lists[0]({ apps: [] }); await job;
+  lists[1](Promise.reject(new Error('Offline'))); await newer;
+  const again = store.openStoreApp(0); details(); await again;
+  assert.equal(p.els.detailInstall.textContent, 'Check installed apps');
+  const retry = store.installStoreApp(); assert.equal(starts, 1);
+  lists[2]({ apps: [{ package: 'org.player' }] }); await retry;
+  assert.equal(p.els.detailInstall.textContent, 'View installed app');
+});
+
+function metaPage(confirm) {
+  const p = latePage(), posts = [], prompts = []; let click;
+  const box = { addEventListener(type, fn) { click = fn; } };
+  const store = StoreUI.mount({ $: id => id === 'metaApps' ? box : null, window: p.c.window,
+    confirm: text => { prompts.push(text); confirm?.(p, store); return true; },
+    runJob: (label, key, start) => start(), api: async (url, body) => { posts.push([url, body, p.c.window.connDevice]); return { message: 'Ran' }; } });
+  p.hooks.dropStoreLists = store.dropLists; p.hooks.clearStoreOnSwitch = store.clearOnSwitch;
+  store.metaLib.connected = true; store.metaLib.apps = [{ package: 'org.player', title: 'Player', id: '1' }];
+  const populate = () => { store.androidApps = [{ package: 'org.player' }]; store.renderMetaApps(); };
+  const testAgain = () => click({ target: { closest: () => ({ dataset: { metaTest: 'org.player' } }) } });
+  return { p, posts, prompts, store, box, populate, testAgain };
+}
+
+for (const named of [false, true]) test(`Meta tests require fresh inventory after ${named ? 'switching' : 'late identification'}`, async () => {
+  const { p, posts, prompts, store, box, populate, testAgain } = metaPage();
+  if (named) p.on('A');
+  store.metaLib.results.set('org.player', 'Old result'); populate();
+  assert.match(box.innerHTML, /data-meta-test/); p.on('B');
+  assert.doesNotMatch(box.innerHTML, /data-meta-test|On the Frame|Old result/);
+  await testAgain(); assert.equal(prompts.length, 0); assert.deepEqual(posts, []);
+  populate(); await testAgain(); assert.match(prompts[0], /Frame B/);
+  assert.deepEqual(posts, [['/api/meta', { action: 'test', package: 'org.player' }, 'B']]);
+  assert.match(box.innerHTML, /Ran/);
+});
+
+test('a switch during Meta confirmation invalidates even a package also installed on B', async () => {
+  const { p, populate, testAgain, posts, prompts } = metaPage(p => { p.on('B'); populate(); });
+  p.on('A'); populate(); await testAgain();
+  assert.equal(prompts.length, 1); assert.deepEqual(posts, []);
+});
 
 test('a delayed install cancellation cannot remove the same offer’s job on the newly named headset', async () => {
   const p = latePage(); let finish;

@@ -13,7 +13,10 @@
 - If the headset name arrives late, Frame Control clears the old app removal
   buttons, imported shortcuts, artwork dialog, desktop panel selection and
   media list. It closes Browse apps details so the old headset’s install and
-  launch buttons can’t act on the new one. Phone pairing, session cancellation
+  launch buttons can’t act on the new one. An install in progress stays visible
+  when you reopen the listing. Meta’s Test again waits for the new headset’s
+  installed apps and names the headset before restarting an app.
+  Phone pairing, session cancellation
   and travel mode wait for a fresh check. Steam details keep your search and
   show fresh library actions once the headset answers. A status refresh keeps
   Install and Play disabled while Steam is answering. Reconnecting to the same

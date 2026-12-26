@@ -938,6 +938,13 @@
       const o = currentOffer();
       if (!o || !$("detailInstall")) return;
       const job = sourceState.jobs.get(`${o.source}:${o.id}`), blocked = o.verdict?.tone === "blocked", pageUrl = sourcePage(o.page), b = $("detailInstall");
+      if (job?.checking && job.done) {
+        b.disabled = false; b.textContent = "Check installed apps";
+        if ($("detailProgress")) $("detailProgress").hidden = true;
+        if ($("detailInstallNote")) $("detailInstallNote").textContent = "Installation finished. Check this headset before installing again.";
+        $("detailOffers")?.querySelectorAll("input").forEach(input => input.disabled = false);
+        return;
+      }
       if (!job && o.package && androidApps.some(app => app.package === o.package)) {
         b.disabled = false; b.textContent = "View installed app";
         if ($("detailProgress")) $("detailProgress").hidden = true;
@@ -988,8 +995,12 @@
     async function installStoreApp() {
       const gen = shared.devGen, o = currentOffer(); if (!o) return;
       const key = `${o.source}:${o.id}`, existing = sourceState.jobs.get(key);
-      // A late first name clears the jobs without changing devGen. A new job can reuse the same offer key.
+      // A different job can reuse this offer key without changing devGen.
       const current = job => gen === shared.devGen && sourceState.jobs.get(key) === job;
+      if (existing?.checking) {
+        if (!existing.done) return;
+        existing.done = false; updateInstall(); await loadAndroid(); return;
+      }
       if (!existing && o.package && androidApps.some(app => app.package === o.package)) {
         $("appDetail")?.close(); openInstalledApp(o.package); return;
       }
@@ -1011,6 +1022,15 @@
         updateInstall();
       });
       if (!current(jobState)) return;
+      if (jobState.retired) {
+        // The install began before we knew the target. Only a fresh list can say what's here.
+        if (result) {
+          Object.assign(jobState, { checking: true, stage: "Checking installed apps", percent: null });
+          updateInstall();
+          await loadAndroid();
+        } else { sourceState.jobs.delete(key); updateInstall(); }
+        return;
+      }
       if (result === null) { sourceState.jobs.delete(key); updateInstall(); return; }
       Object.assign(jobState, { done: true, result, error: result ? null : jobState.error || "We couldn't finish the installation. Try again." });
       updateInstall();
@@ -1466,6 +1486,8 @@
           const result = await api("/api/android");
           if (seq !== androidSeq || gen !== shared.devGen) return;
           androidApps = Array.isArray(result.apps) ? result.apps : [];
+          // Only a current read that started after the install may retire its progress.
+          for (const [key, job] of sourceState.jobs) if (job.checking) sourceState.jobs.delete(key);
           androidLoaded = true;
           if (impSeq === importedSeq) {
             if (Array.isArray(result.imported)) importedApps = result.imported;
@@ -1490,7 +1512,11 @@
             else $("installedDetail").close();
           }
         } catch (e) {
-          if (seq !== androidSeq || gen !== shared.devGen || e.stale) return;
+          if (seq !== androidSeq || gen !== shared.devGen) return;
+          for (const job of sourceState.jobs.values()) {
+            if (job.checking) { job.done = true; updateInstall(); }
+          }
+          if (e.stale) return;
           if (dirty) {
             dirty.android = true;
             if (impSeq === importedSeq) dirty.imported = true;
@@ -1622,7 +1648,12 @@
 
     // Installed details have actions tied to this headset. Keep other drafts and store searches.
     function dropLists() {
-      sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
+      // Keep progress and block duplicate installs, but never inherit a completed action.
+      for (const [key, job] of sourceState.jobs) {
+        if (job.done) sourceState.jobs.delete(key);
+        else job.retired = true;
+      }
+      sourceState.detail = null; sourceState.detailRequest++;
       if ($("appDetail")?.open) $("appDetail").close();
       if ($("detailBody")) $("detailBody").innerHTML = "";
       gm.owned = null; gm.byId = new Map(); gm.dl = null; clearTimer(gm.poll);
@@ -1630,6 +1661,7 @@
       updateSteamOwnership();
       if (gm.src === "owned") gm.results = [];
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
+      metaLib.results.clear(); renderMetaApps();
       renderImportedShortcuts();
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       if ($("existingImportDlg")?.open) $("existingImportDlg").close();
@@ -1642,6 +1674,7 @@
     }
 
     function clearOnSwitch() {
+      sourceState.jobs.clear();
       dropLists();
       gm.loading = false; gm.error = ""; gm.seq++; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
       $("steamDetail")?.close();
@@ -2127,11 +2160,18 @@
           if (!b) return;
           const bar = $("metaProgress");
           if (b.dataset.metaTest) {
-            const pkg = b.dataset.metaTest, key = "meta:" + (metaLib.apps.find(a => a.package === pkg) || {}).id;
-            if (!confirmFn("Test it now?\n\nIt opens in the headset for about 30 seconds and records whether it stays up.")) return;
+            const pkg = b.dataset.metaTest, app = metaLib.apps.find(a => a.package === pkg);
+            const device = win.connDevice, gen = shared.devGen, inventory = androidApps;
+            const sameTarget = () => device === win.connDevice && gen === shared.devGen && metaLib.connected && metaLib.apps.includes(app);
+            const ready = () => sameTarget() && inventory === androidApps && inventory.some(a => a.package === pkg) && b.isConnected !== false;
+            if (!app || !ready() || installing.has("meta:" + app.id)) return;
+            if (!confirmFn(`Test ${app.title} on ${win.connName || "this Frame"}?\n\nThis restarts the app and records whether it stays open for about 30 seconds.`) || !ready()) return;
             b.disabled = true;
-            const r = await runJob(`Test ${pkg}`, key, () => api("/api/meta", { action: "test", package: pkg }));
-            if (r && r.message) metaLib.results.set(pkg, r.message);
+            const r = await runJob(`Test ${pkg}`, "meta:" + app.id, () => {
+              if (!ready()) throw new Error("Check the installed app on the current headset first.");
+              return api("/api/meta", { action: "test", package: pkg }, device);
+            });
+            if (sameTarget() && r?.message) metaLib.results.set(pkg, r.message);
             renderMetaApps(); loadReports();
             return;
           }
