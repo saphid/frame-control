@@ -881,10 +881,12 @@ const ui = CaptureUI.mount({{
   bind: false,
   startPolling: false,
 }});
-for (const state of [{{error: 'Could not copy clip'}}, {{paused: 'Disk full'}}, {{}}]) {{
+for (const state of [{{error: 'Could not copy clip'}}, {{paused: 'Disk full'}},
+                     {{paused: 'Disk full', error: "Couldn't save the change"}}, {{}}]) {{
   ui.renderAutoSync(state);
   assert.equal($('syncResume').hidden, !(state.error || state.paused));
-  if (state.error) assert.match($('syncStatus').textContent, /Could not copy clip/);
+  if (state.error) assert.ok($('syncStatus').textContent.includes(state.error));
+  if (state.paused) assert.ok($('syncStatus').textContent.includes(state.paused));
 }}
 ui.destroy();
 """

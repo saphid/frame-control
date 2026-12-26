@@ -666,7 +666,7 @@
       if ($("syncResume")) $("syncResume").hidden = !(s.paused || s.error);
       const on = s.screenshots || s.clips, lines = [];
       if (s.paused) lines.push(s.paused);
-      else if (s.error) lines.push(`Last problem: ${s.error}`);
+      if (s.error && s.error !== s.paused) lines.push(`Last problem: ${s.error}`);
       if (s.running || s.pending) lines.push("Copying…");
       if (s.copied_time) lines.push(`Last copied ${s.copied} file${s.copied === 1 ? "" : "s"} on ${syncWhen(s.copied_time)}.`);
       if (on && s.checked) lines.push(`Last checked ${syncWhen(s.checked)}.`);

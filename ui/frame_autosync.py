@@ -92,6 +92,7 @@ class AutoSync:
         self.clock, self.space = clock, space
         self._lock = threading.RLock()
         self._wake = threading.Event()
+        self._pending_off = set()  # a failed disable still applies here until it can be saved
         self._revision = 0  # automatic passes retire when their settings change
         self._all = False  # Copy everything now, waiting for the next pass
         self._running = False
@@ -157,6 +158,8 @@ class AutoSync:
         copied, self._s = self._s["synced"], self._load(current)
         if self._problem:
             self._all = False
+        elif self._pending_off:
+            self._apply_switches(dict.fromkeys(self._pending_off, False))
         for device, per in copied.items():
             for kind, ids in per.items():
                 known = self._s["synced"].setdefault(device, {}).setdefault(kind, [])
@@ -203,13 +206,16 @@ class AutoSync:
                         tmp.write_text(tmp_text, encoding="utf-8")
                     os.replace(tmp, self.path)
                     self._disk = (json.loads(tmp_text), None)
+                    self._pending_off.clear()
                     self._replacing_damage = False
         except OSError:
             if self._replacing_damage:
                 self._problem = frame_host.DAMAGED
                 self._s["screenshots"] = self._s["clips"] = self._all = False
                 self._revision += 1
-            # Otherwise the settings still apply until the app restarts.
+            elif self._pending_off:
+                # Even a later request to turn it back on must save successfully first.
+                self._apply_switches(dict.fromkeys(self._pending_off, False))
 
     def enabled(self):
         with self._lock:
@@ -218,6 +224,10 @@ class AutoSync:
     def state(self):
         with self._lock:
             s = self._s
+            if self._pending_off:
+                kinds = " and ".join(sorted(self._pending_off))
+                s = {**s, "error": f"Couldn't save the change. Automatic copying of {kinds} is off here, but may continue "
+                                   "in other windows or after a restart. Keep this window open to retry."}
             return {"problem": self._problem} | {k: s[k] for k in ("screenshots", "clips", "since", "paused", "checked", "copied",
                                       "copied_time", "error", "waiting")} | {
                 "pending": self._all, "running": self._running,
@@ -229,6 +239,7 @@ class AutoSync:
         if not isinstance(changes, dict):
             changes = {}
         with self._lock:
+            self._pending_off.update(k for k in ("screenshots", "clips") if k in changes and not changes[k])
             self._ready()
             self._save(changes)
         self._wake.set()
@@ -272,6 +283,10 @@ class AutoSync:
             self._refresh()
             if self._problem:
                 return INTERVAL
+            if self._pending_off:
+                self._save(dict.fromkeys(self._pending_off, False))
+                if self._problem:
+                    return INTERVAL
             want_all = self._all
             shots = self._s["screenshots"] or want_all
             clips = self._s["clips"] or want_all

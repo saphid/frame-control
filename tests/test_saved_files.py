@@ -632,6 +632,42 @@ class SavedFiles(unittest.TestCase):
                 self.assertIs(json.loads(path.read_bytes())['screenshots'], False)
                 copied.assert_not_called()
 
+    def test_unsaved_off_survives_a_peer_history_update_and_retries(self):
+        for key in ('screenshots', 'clips'):
+            with self.subTest(key=key):
+                path = self.dir / (key + '.json')
+                items, copied = [], mock.Mock()
+
+                def window(now):
+                    return frame_autosync.AutoSync(lambda _: {'shots': items}, copied, lambda _: {'clips': items}, copied,
+                                                   lambda: 'frame', lambda: False, path=path,
+                                                   clock=lambda: now, space=lambda _: 10**12)
+
+                first = window(100)
+                first.update({key: True})
+                peer = window(105)
+                with mock.patch.object(os, 'replace', side_effect=PermissionError(13, 'Denied')):
+                    result = first.update({key: False})
+                self.assertFalse(result[key])
+                self.assertIn("Couldn't save", result['error'])
+                self.assertTrue(json.loads(path.read_bytes())[key])
+                peer.tick()
+                items.append({'id': 'new', 'time': 120, 'kind': 'clip', 'idle': 90})
+                with mock.patch.object(os, 'replace', side_effect=PermissionError(13, 'Denied')):
+                    first.tick()
+                    self.assertFalse(first.enabled())
+                    self.assertTrue(first.state()['error'])
+                first.tick()
+                peer.tick()
+                copied.assert_not_called()
+                self.assertIsNone(first.state()['error'])
+                saved = json.loads(path.read_bytes())
+                self.assertFalse(saved[key])
+                self.assertEqual(saved['checked'], 105)
+                first.update({key: True})
+                first.tick()
+                copied.assert_called_once()
+
     def test_running_copy_worker_checks_switch_types(self):
         path = self.dir / 'auto-sync.json'
         copied = mock.Mock()
