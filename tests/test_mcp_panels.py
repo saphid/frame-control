@@ -59,7 +59,7 @@ class PanelTools(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(panels, 'run', side_effect=vrcmd))
         self.remote = self.stack.enter_context(mock.patch.object(server, 'ssh', side_effect=ssh))
         self.httpd = server.LoopbackServer(('127.0.0.1', 0), server.Handler)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.thread.start()
         self.client = mcp.Client('http://127.0.0.1:%d' % self.httpd.server_port, server.UI_KEY)
 

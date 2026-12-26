@@ -26,7 +26,8 @@ RELEASE_JOBS = {
     "build (macos-15-intel, dist:mac:x64, app/dist/*.dmg app/dist/*.zip)",
     "build (macos-latest, dist, app/dist/*.dmg app/dist/*.zip)",
 }
-DECKY_JOBS = {"decky-runtime (ubuntu-latest)", "decky-runtime (ubuntu-24.04-arm)"}
+DECKY_JOBS = {f"decky-runtime ({runner}, {part}/4)"
+              for runner in ("ubuntu-latest", "ubuntu-24.04-arm") for part in range(1, 5)}
 OWNERSHIP_JOBS = {"owned-watchdog (ubuntu-latest)", "owned-watchdog (ubuntu-24.04-arm)"}
 SAMPLE_RUNTIME_JOBS = {"sample-runtime (ubuntu-latest)", "sample-runtime (ubuntu-24.04-arm)"}
 SAMPLE_BROWSER_JOBS = {"sample-browser"}
