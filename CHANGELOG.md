@@ -54,9 +54,25 @@
   against a simulated Steam client. The fix hasn't been tried on a headset, and
   tracking in a moving vehicle is still unverified.
 
+## 0.4.80
+
+None of these has been tried on a real Frame yet.
+
 - **Phone notifications**: Turn on works on a Frame that has never had KDE
   Connect. It used to fail every time with "KDE Connect isn't on the Frame yet"
   unless you had already used Frame Control's keyboard or trackpad.
+
+- **Desktop & return to VR** in Tools → Backup & recovery shows the running
+  session and the next login separately, and explains how to get back to VR.
+  In supported Game Mode sessions, **Preview desktop once** opens the SteamOS
+  desktop for up to three minutes. The headset closes it even if the computer
+  disconnects. It can't undo changes you make inside the desktop.
+
+- **Import existing apps**: a failed scan now points to **Rescan** instead of
+  still saying "Scanning", and **Import selected** stays in view in more small
+  windows.
+
+## 0.4.78
 
 - **Phone notifications**: KDE Connect on the Frame no longer crashes when
   the phone drops off Wi-Fi, or clears a notification, while that
@@ -66,6 +82,10 @@
   phone never gets the Frame's pointer, clipboard or files, not even for a
   moment. If KDE Connect stops anyway, phone notifications start it again
   within seconds.
+
+## 0.4.77 and earlier
+
+Notes for recent versions are in [docs/releases](docs/releases).
 
 - **Wireless display** in Frame Control in VR can receive video and stereo
   audio directly on the headset. After approving a sender, you can enable
