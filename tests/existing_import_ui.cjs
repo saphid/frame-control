@@ -433,7 +433,7 @@ const moon = {
 const moonPlan = {
   id: moon.id, name: moon.name, can_delete: true, token: 'a'.repeat(64),
   files: [{ path: '~/Games/Moon <Lander>', folder: true, size: 2147483648, count: 41, names: ['data', 'moon.sh'], more: 3 }],
-  flatpak: null, shortcut: 'Moon Lander', data: [{ path: '~/.local/share/Steam/steamapps/compatdata/3200000201', size: 1048576 }], data_always: false,
+  flatpak: null, shortcut: 'Moon Lander', data: [{ path: '~/.local/share/Steam/steamapps/compatdata/3200000201', size: 1048576 }],
 };
 const pressing = f => (imp, id = moon.id) => f.listeners['body-click']({ target: {
   dataset: imp === 'cancel' ? { impDeleteCancel: id } : { imp, impId: id, name: moon.name },
@@ -451,7 +451,7 @@ function moonSetup(answer) {
 }
 
 test('deleting an imported app shows what goes, then sends the token and the saves choice', async () => {
-  const { f, storeUI, calls, press, body } = moonSetup(b => b.action === 'delete-preview' ? moonPlan : { message: 'Deleted Moon Lander from the Frame.' });
+  const { f, storeUI, calls, press, body } = moonSetup(b => b.action === 'delete-preview' ? moonPlan : { removed: moon, message: 'Deleted Moon Lander from the Frame.' });
   assert.match(body(), /Delete from Frame…/);
   await press('delete-preview');
   assert.match(body(), /~\/Games\/Moon &lt;Lander&gt;<\/code> · 2\.0 GB · 41 files/);
@@ -481,13 +481,32 @@ test('an app that cannot be deleted says why and offers no delete button', async
 });
 
 test('a failed deletion keeps the app and asks to look again', async () => {
-  const { f, storeUI, press, body } = moonSetup(b => { if (b.action === 'delete') throw new Error('changed'); return moonPlan; });
-  f.context.act = async (_label, work) => { try { return await work(); } catch { return undefined; } };
+  const { storeUI, press, body } = moonSetup(b => {
+    if (b.action === 'delete') throw new Error('Connection lost');
+    if (b.action === 'refresh') return { items: [{ ...moon, status: 'stale', status_label: 'Target missing', launch_supported: false }] };
+    return moonPlan;
+  });
   await press('delete-preview');
   await press('delete');
   assert.equal(storeUI.importedApps.length, 1);
-  assert.match(body(), /Delete from Frame…/);
+  assert.match(body(), /Target missing/);
+  assert.match(body(), /may already be gone/);
   assert.doesNotMatch(body(), /data-imp="delete"/);
+  await press('cancel');
+  assert.match(body(), /Remove reference…/);
+});
+
+test('a rejected delete preserves the reason even if the refresh fails', async () => {
+  const { storeUI, press, body } = moonSetup(b => {
+    if (b.action === 'delete-preview') return moonPlan;
+    if (b.action === 'delete') throw Object.assign(new Error('Nothing was deleted. Look again.'), { status: 409 });
+    throw new Error('offline');
+  });
+  await press('delete-preview');
+  await press('delete');
+  assert.equal(storeUI.importedApps.length, 1);
+  assert.match(body(), /Nothing was deleted/);
+  assert.doesNotMatch(body(), /may already be gone/);
 });
 
 test('a preview that arrives after switching headsets or apps is dropped', async () => {

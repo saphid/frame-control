@@ -4284,6 +4284,10 @@ sys.exit(p.returncode)
                 self.assertEqual(before_tree, snapshot_tree(hs["home"]))
 
                 # 9. Delete from Frame: refused while Steam is closed, then a real deletion of an app without a shortcut.
+                shortcuts = run_probe_against_headset(hs)['vdf_shortcuts']['111111']
+                hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row for row in shortcuts if row['appid'] < 3200000107]))
+                before_tree = snapshot_tree(hs['home'])
+
                 def details(name, ready):
                     page.click(f'[data-imp-card] [aria-label="More for {name}"]')
                     page.wait_for("document.getElementById('installedDetail').open")

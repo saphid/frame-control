@@ -402,6 +402,8 @@ MAX_VDF_ENTRIES = 2000
 MAX_SCRIPT_BYTES = 16384
 MAX_DESKTOP_FILES = 200
 MAX_DESKTOP_BYTES = 65536
+inventory_errors = []
+desktop_dependencies = []
 
 
 def _read_text(path, limit=65536):
@@ -526,7 +528,7 @@ def _parse_vdf(data):
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
             out[key] = val
-        return out
+        raise ValueError('truncated shortcuts.vdf')
 
     return read_map(0)
 
@@ -567,27 +569,37 @@ def _read_vdf_accounts():
     accounts = []
     by_account = {}
     errors = {}
-    if not os.path.isdir(USERDATA) or os.path.islink(USERDATA):
-        return accounts, by_account, errors
     try:
+        if os.path.islink(USERDATA):
+            raise OSError('linked Steam userdata folder')
         entries = sorted(os.listdir(USERDATA))
-    except OSError:
+    except FileNotFoundError:
+        return accounts, by_account, errors
+    except OSError as exc:
+        errors['userdata'] = str(exc)
         return accounts, by_account, errors
     for acct in entries:
         if not ACCT_RE.fullmatch(acct):
             continue
         acct_dir = os.path.join(USERDATA, acct)
         if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+            errors[acct] = 'cannot verify the account folder'
             continue
         accounts.append(acct)
         vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
-        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
-            continue
-        if not _inside_home(vdf_path):
-            errors[acct] = "shortcuts.vdf resolves outside home directory"
+        if os.path.realpath(vdf_path) != vdf_path:
+            errors[acct] = 'linked shortcuts.vdf path'
             continue
         try:
             st = os.stat(vdf_path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors[acct] = str(exc)
+            continue
+        try:
+            if not os.path.isfile(vdf_path):
+                raise ValueError('not a shortcuts.vdf file')
             if st.st_size > MAX_VDF_BYTES:
                 errors[acct] = "shortcuts.vdf exceeds 8 MiB safety limit"
                 continue
@@ -600,11 +612,13 @@ def _read_vdf_accounts():
                     shortcuts_map = v
                     break
             items = []
-            if isinstance(shortcuts_map, dict):
-                for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
-                    norm = _normalize_vdf_shortcut(entry)
-                    if norm is not None:
-                        items.append(norm)
+            if not isinstance(shortcuts_map, dict):
+                raise ValueError('missing shortcuts table')
+            for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
+                norm = _normalize_vdf_shortcut(entry)
+                if norm is None:
+                    raise ValueError('invalid shortcut entry')
+                items.append(norm)
             by_account[acct] = items
         except (OSError, ValueError) as exc:
             errors[acct] = str(exc)
@@ -703,7 +717,9 @@ def _cef_probe():
                   source: "cef"
                 };
               }));
-              return { steam_id: rawSid, running_appids: running, shortcuts };
+              return { steam_id: rawSid, running_appids: running, shortcuts,
+                       incomplete: !Array.isArray(globalThis.appStore?.allApps) ||
+                         !Array.isArray(globalThis.SteamUIStore?.RunningApps) || shortcuts.some(sc => !sc.exe) };
             })()"""
             send_frame(0x1, json.dumps({
                 "id": 1, "method": "Runtime.evaluate",
@@ -751,6 +767,7 @@ def _cef_probe():
                         return {
                             "running": True,
                             "active_account": acct,
+                            "incomplete": val.get('incomplete', True),
                             "running_appids": val.get("running_appids") or [],
                             "shortcuts": val.get("shortcuts") or [],
                         }
@@ -800,11 +817,14 @@ def _apk_meta(apk_path):
 def _scan_android_dirs():
     managed = []
     unmanaged = []
-    if not os.path.isdir(ANDROID_DIR) or os.path.islink(ANDROID_DIR):
-        return managed, unmanaged
     try:
+        if os.path.islink(ANDROID_DIR):
+            raise OSError('linked Android directory')
         names = sorted(os.listdir(ANDROID_DIR))
+    except FileNotFoundError:
+        return managed, unmanaged
     except OSError:
+        inventory_errors.append('Android folders')
         return managed, unmanaged
     for name in names:
         if name.startswith("."):
@@ -1296,22 +1316,30 @@ def _resolve_exec_check(raw_exe, start_dir=""):
 
 def _scan_desktop_entries():
     out = []
-    if not os.path.isdir(DESKTOP_DIR) or os.path.islink(DESKTOP_DIR):
-        return out
     try:
+        if os.path.islink(DESKTOP_DIR):
+            raise OSError('linked desktop folder')
         files = sorted(f for f in os.listdir(DESKTOP_DIR) if f.endswith(".desktop"))
-    except OSError:
+    except FileNotFoundError:
         return out
+    except OSError:
+        inventory_errors.append('desktop entries')
+        return out
+    if len(files) > MAX_DESKTOP_FILES:
+        inventory_errors.append('desktop entries (too many files)')
     for fn in files[:MAX_DESKTOP_FILES]:
         full = os.path.join(DESKTOP_DIR, fn)
         is_link = os.path.islink(full)
         if not os.path.isfile(full):
+            inventory_errors.append('desktop entry ' + fn)
             continue
         if not _inside_home(full):
+            inventory_errors.append('desktop entry ' + fn)
             out.append({"file": fn, "name": fn[:-8], "escapes_home": True, "is_symlink": is_link})
             continue
-        raw = _read_text(full, MAX_DESKTOP_BYTES)
-        if not raw:
+        raw = _read_text(full, MAX_DESKTOP_BYTES + 1)
+        if raw is None or len(raw) > MAX_DESKTOP_BYTES:
+            inventory_errors.append('desktop entry ' + fn)
             continue
         in_section = False
         fields = {}
@@ -1327,6 +1355,11 @@ def _scan_desktop_entries():
                 fields.setdefault(k.strip(), v.strip())
         if fields.get("Type") != "Application":
             continue
+        for line in raw.splitlines():
+            key, sep, value = line.strip().partition('=')
+            if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak'):
+                desktop_dependencies.append({'file': fn, 'name': fields.get('Name') or fn,
+                                             'exec': value, 'resolved_exe': _resolve_exec_check(value)['resolved']})
         if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
             continue
         exec_line = fields.get("Exec", "")
@@ -1369,7 +1402,7 @@ def _inspect_shortcuts(cef, vdf_by_account):
     return inspected
 
 
-def main():
+def collect_inventory():
     cef = _cef_probe()
     accounts, vdf_by_account, vdf_errors = _read_vdf_accounts()
     managed_android, unmanaged_android = _scan_android_dirs()
@@ -1377,9 +1410,13 @@ def main():
     devkit = _scan_devkit()
     flatpaks = _scan_flatpaks()
     desktop_entries = _scan_desktop_entries()
-    running_containers = _run_ro(["podman", "ps", "--format", "{{.Names}}"], timeout=3).split()
+    try:
+        running_containers = subprocess.check_output(["podman", "ps", "--format", "{{.Names}}"],
+                                                     text=True, stderr=subprocess.DEVNULL, timeout=3).split()
+    except (OSError, subprocess.SubprocessError):
+        running_containers = None
     shortcut_checks = _inspect_shortcuts(cef, vdf_by_account)
-    print(json.dumps({
+    inventory = {
         "headset_id": _headset_id(),
         "home": HOME,
         "home_aliases": list(HOME_ALIASES),
@@ -1393,17 +1430,20 @@ def main():
         "devkit": devkit,
         "flatpaks": flatpaks,
         "desktop_entries": desktop_entries,
-        "running_containers": running_containers,
+        "desktop_dependencies": desktop_dependencies,
+        "inventory_errors": inventory_errors,
+        "containers_checked": running_containers is not None,
+        "running_containers": running_containers or [],
         "shortcut_checks": shortcut_checks,
-    }))
-
-
-main()
+    }
+    inventory['inventory_token'] = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+    return inventory
 '''
 
 
-def _build_probe_script():
-    return frame_android._apk_parser_script() + "\n" + REMOTE_PROBE_BODY
+def _build_probe_script(*, run=True):
+    source = frame_android._apk_parser_script() + "\n" + REMOTE_PROBE_BODY
+    return source + ('\nprint(json.dumps(collect_inventory()))\n' if run else '')
 
 
 def probe_headset_id(timeout=10):

@@ -3,6 +3,7 @@
 The real scripts run against a synthetic Frame in a temporary folder.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import json
 import os
 import subprocess
 import sys
@@ -17,7 +18,6 @@ sys.path.insert(0, str(ROOT / "ui"))
 import frame_android  # noqa: E402
 import frame_existing  # noqa: E402
 import frame_existing_delete  # noqa: E402
-import frame_titles  # noqa: E402
 import server  # noqa: E402
 from test_frame_existing import build_shortcuts_vdf, make_synthetic_headset, snapshot_tree  # noqa: E402
 
@@ -41,6 +41,9 @@ class DeleteImportedAppTests(unittest.TestCase):
         self.shortcuts_removed = []
         self.shortcut_error = None
         self.before_delete = None
+        self.lose_reply = False
+        self.mounts = root / 'mountinfo'
+        self.mounts.write_text('1 0 8:1 / / rw - ext4 /dev/test rw\n')
 
         self.game = self.home / "Games/Moon Lander"
         self.write("Games/Moon Lander/moon.sh", "#!/bin/sh\necho moon\n")
@@ -90,19 +93,22 @@ class DeleteImportedAppTests(unittest.TestCase):
             cmd = [sys.executable, "-"]
             self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(self.rows))
             input = input.replace('"/etc/machine-id"', repr(str(self.hs["etc"] / "machine-id")))
+            input = input.replace('"/proc/self/mountinfo"', repr(str(self.mounts)))
             input = input.replace("cef = _cef_probe()", f"cef = {({**self.steam, 'shortcuts': self.rows})!r}")
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.hs['bin']}{os.pathsep}{os.environ['PATH']}"}
         r = subprocess.run(cmd, shell=isinstance(cmd, str), input=input, env=env, cwd="/", capture_output=True,
                            text=True, timeout=60)
         if r.returncode:
             raise frame_android.FrameError(r.stderr)
+        if self.lose_reply and '"delete": true' in input:
+            raise frame_android.FrameError('Connection closed')
         return r.stdout
 
     def shortcut_tool(self, *args, **_kwargs):
         if self.shortcut_error:
             raise frame_android.FrameError(self.shortcut_error)
         self.shortcuts_removed.append(args)
-        return "{}"
+        return '{"removed":true}'
 
     def act(self, action, **body):
         return server.imported_action({"action": action, **body})
@@ -157,7 +163,11 @@ class DeleteImportedAppTests(unittest.TestCase):
         # Nothing outside the game's folder changed.
         self.assertEqual(snapshot_tree(self.home),
                          {k: v for k, v in before.items() if not k.startswith("Games/Moon Lander/")})
-        self.assertEqual(self.shortcuts_removed, [("remove", str(GAME))])
+        (action, payload), = self.shortcuts_removed
+        self.assertEqual(action, 'remove-imported')
+        expected = json.loads(payload)
+        self.assertEqual((expected['steam_account'], expected['appid'], expected['exe']),
+                         (ACCOUNT, GAME, self.rows[0]['exe']))
         self.assertEqual(self.saved(), [])
 
     def test_delete_takes_saves_only_when_asked(self):
@@ -214,6 +224,7 @@ class DeleteImportedAppTests(unittest.TestCase):
         self.assertEqual([f["path"] for f in plan["files"]], ["~/Games/Deep"])
 
     def test_flatpaks(self):
+        (self.home / '.local/share/applications/firefox-dup.desktop').unlink()
         saves = self.write(".var/app/org.mozilla.firefox/profile", "bookmarks")
         item_id = self.add("Firefox")
         plan = self.act("delete-preview", id=item_id)
@@ -224,14 +235,135 @@ class DeleteImportedAppTests(unittest.TestCase):
                       self.hs["log"].read_text(encoding="utf-8"))
         self.assertTrue(saves.exists())
 
-    def test_devkit_games_go_through_steams_own_tool(self):
-        item_id = self.add("Valve Client Build")
-        plan = self.act("delete-preview", id=item_id)
-        self.assertEqual([f["path"] for f in plan["files"]], ["~/devkit-game/ValveClientBuild"])
-        self.assertTrue(plan["data_always"])
-        with mock.patch.object(frame_titles, "remove") as remove:
-            self.act("delete", id=item_id, token=plan["token"])
-        remove.assert_called_once_with("ValveClientBuild")
+    def test_devkit_never_dispatches_id_only_or_library_wide_removal(self):
+        self.rows.append({**self.shortcut(3200000500, 'Other', self.home / 'devkit-game/Other/game'),
+                          'devkit_gameid': 'Other'})
+        self.assert_refused('Valve Client Build', 'Devkit')
+
+    def mount_at(self, path):
+        with self.mounts.open('a') as mounts:
+            mounts.write('2 1 8:1 /Documents ' + str(path).replace(' ', r'\040') + ' rw - ext4 /dev/test rw\n')
+
+    def test_mounted_root_is_not_a_game(self):
+        self.mount_at(self.game)
+        self.assert_refused('Moon Lander', 'mount')
+
+    def test_bind_mount_added_before_dispatch_survives(self):
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        self.before_delete = lambda: self.mount_at(self.game / 'data')
+        with self.assertRaisesRegex(server.Failure, 'changed'):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.assertTrue((self.game / 'data/levels.bin').exists())
+
+    def test_linked_executable_and_start_in_are_not_ownership(self):
+        program = self.game / 'moon.sh'
+        program.unlink()
+        program.symlink_to(self.write('Documents/Projects/launch.sh', 'launch'))
+        self.write('Documents/Projects/notes.txt', 'keep')
+        self.assert_refused('Moon Lander', 'link')
+        alias = self.home / 'Games/Alias'
+        alias.symlink_to(self.game)
+        self.rows.append(self.shortcut(3200000511, 'Alias', self.write('Games/Moon Lander/play', 'play'), start_dir=alias))
+        self.assert_refused('Alias', 'link')
+
+    def test_linked_desktop_program_parent_is_not_owned(self):
+        folder = self.home / 'Apps/LocalTool'
+        folder.rename(self.home / 'Apps/Other')
+        folder.symlink_to(self.home / 'Apps/Other')
+        self.assert_refused('Local Native Tool', 'link')
+
+    def test_start_in_does_not_claim_a_collection(self):
+        program = self.write('Downloads/Windows Games/Moon/Game.exe', 'moon')
+        self.write('Downloads/Windows Games/Other/Game.exe', 'other')
+        self.rows[0] = self.shortcut(GAME, 'Moon', program, start_dir=program.parents[1])
+        self.assert_refused('Moon', 'folder')
+
+    def test_recursive_changes_and_replacements_invalidate_confirmation(self):
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/pfx/save', 'mine')
+        item_id = self.add('Moon Lander')
+        for change in (lambda: self.write('Games/Moon Lander/data/mod', 'new'),
+                       lambda: self.write('Games/replacement', 'different').replace(self.game / 'moon.sh'),
+                       lambda: save.write_text('changed')):
+            plan = self.act('delete-preview', id=item_id)
+            change()
+            with self.assertRaisesRegex(server.Failure, 'changed'):
+                self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+            self.assertTrue(save.exists())
+            self.assertTrue((self.game / 'moon.sh').exists())
+
+    def test_final_inventory_includes_late_files_and_saves(self):
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/pfx/save', 'mine')
+        item_id = self.add('Moon Lander')
+        for change in (lambda: self.write('Games/Moon Lander/notes', 'keep'), lambda: save.write_text('updated')):
+            plan = self.act('delete-preview', id=item_id)
+            self.before_delete = change
+            with self.assertRaisesRegex(server.Failure, 'changed'):
+                self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+            self.assertTrue(save.exists())
+            self.assertTrue((self.game / 'notes').exists())
+
+    def test_dependent_desktop_entries_protect_program_and_flatpak(self):
+        entry = '[Desktop Entry]\nType=Application\nName=Reader\nExec={} document\n'
+        self.write('.local/share/applications/reader.desktop', entry.format(self.home / 'Apps/LocalTool/tool'))
+        self.assert_refused('Local Native Tool', 'Reader also uses')
+        self.write('.local/share/applications/firefox-dup.desktop', entry.format('flatpak run org.mozilla.firefox'))
+        self.assert_refused('Firefox', 'Reader also uses')
+
+    def test_incomplete_account_inventory_blocks_deletion(self):
+        config = self.home / '.local/share/Steam/userdata/222222/config'
+        config.mkdir(parents=True)
+        rows = [self.rows[0]] + [self.shortcut(3200010000 + index, str(index), '/bin/tool') for index in range(2000)]
+        (config / 'shortcuts.vdf').write_bytes(build_shortcuts_vdf(rows))
+        self.assert_refused('Moon Lander', 'shortcuts.vdf')
+
+    def test_explicit_compat_path_and_other_lepton_instances_protect_saves(self):
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/pfx/save', 'shared')
+        item_id = self.add('Moon Lander')
+        self.rows[2]['launch_options'] = f'STEAM_COMPAT_DATA_PATH="{save.parents[1]}" %command%'
+        self.assertEqual(self.act('delete-preview', id=item_id)['data'], [])
+        self.rows[2]['launch_options'] = ''
+        (self.hs['ext_and_dir'] / 'instance.id').write_text(str(GAME))
+        plan = self.act('delete-preview', id=item_id)
+        self.assertEqual(plan['data'], [])
+        self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertEqual(save.read_text(), 'shared')
+
+    def test_browser_app_selector_does_not_own_browser(self):
+        browser = self.write('Apps/Chrome/chrome', 'browser')
+        self.rows.append(self.shortcut(3200000503, 'Calendar', browser, '--profile-directory=Default --app-id=abcd'))
+        self.assert_refused('Calendar', 'opens something')
+
+    def test_unlinked_android_checks_live_instance_even_at_dispatch(self):
+        self.write('Applications/Android/org.unlinked.reader/instance.id', '2800001009')
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800001009/save', 'live')
+        scan = self.act('scan')
+        item_id = next(row['id'] for row in scan['candidates'] if row.get('package') == 'org.unlinked.reader')
+        self.act('import', scan_token=scan['scan_token'], ids=[item_id])
+        plan = self.act('delete-preview', id=item_id)
+        podman = self.hs['bin'] / 'podman'
+        self.before_delete = lambda: podman.write_text('#!/bin/sh\necho lepton-steamlaunch-2800001009\n')
+        with self.assertRaises(server.Failure):
+            self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertIn('running', self.act('delete-preview', id=item_id)['reason'])
+        self.assertTrue(save.exists())
+
+    def test_open_descriptor_outside_working_directory_blocks_delete(self):
+        with (self.game / 'data/levels.bin').open('ab') as writer:
+            child = subprocess.Popen(['sleep', '60'], cwd=self.home, pass_fds=[writer.fileno()])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.assert_refused('Moon Lander', 'in use')
+
+    def test_lost_reply_does_not_claim_failure_or_remove_shortcut(self):
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        self.lose_reply = True
+        with self.assertRaisesRegex(server.Failure, 'may already be gone.*Refresh'):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.assertFalse(self.game.exists())
+        self.assertEqual(self.shortcuts_removed, [])
+        self.assertIn('Moon Lander', self.saved())
 
     def test_a_desktop_entry_goes_with_its_program(self):
         item_id = self.add("Local Native Tool")
@@ -274,15 +406,16 @@ class DeleteImportedAppTests(unittest.TestCase):
             with self.subTest(options):
                 self.rows = [self.shortcut(3200000600 + n, f"Mario {n}", launcher, options=options)]
                 self.assert_refused(f"Mario {n}", "opens something through retro")
-        self.rows = [self.shortcut(3200000610, "Fine", launcher, options="MANGOHUD=1 %command% -windowed -w 1920")]
-        self.assertTrue(self.act("delete-preview", id=self.add("Fine"))["can_delete"])
+        self.rows = [self.shortcut(3200000610, "Retro", launcher, options="MANGOHUD=1 %command% -windowed -w 1920")]
+        self.assertTrue(self.act("delete-preview", id=self.add("Retro"))["can_delete"])
 
     def test_refuses_a_desktop_entry_that_opens_something_through_another_program(self):
         entry = "[Desktop Entry]\nType=Application\nName={}\nExec={}\n"
         tool = self.home / "Apps/LocalTool/tool"
         self.write(".local/share/applications/mario.desktop", entry.format("Mario", f"{tool} {self.home}/roms/mario.sfc"))
         self.assert_refused("Mario", "opens something through another program")
-        self.write(".local/share/applications/local-tool.desktop", entry.format("Local Native Tool", f"{tool} --new %U"))
+        (self.home / '.local/share/applications/mario.desktop').unlink()
+        self.write(".local/share/applications/local-tool.desktop", entry.format("Local Native Tool", f"{tool} %U"))
         self.assertTrue(self.act("delete-preview", id=self.add("Local Native Tool"))["can_delete"])
 
     def test_refuses_a_website_or_second_shortcut_of_a_flatpak(self):
@@ -368,9 +501,32 @@ class DeleteImportedAppTests(unittest.TestCase):
         item_id = self.add("Moon Lander")
         plan = self.act("delete-preview", id=item_id)
         self.shortcut_error = "Steam went away"
-        res = self.act("delete", id=item_id, token=plan["token"])
-        self.assertIn("Remove it in Steam", res["message"])
-        self.assertEqual(self.saved(), [])
+        with self.assertRaisesRegex(server.Failure, 'original Steam account.*Remove reference'):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.assertFalse(self.game.exists())
+        self.assertEqual(self.saved(), ['Moon Lander'])
+
+    def test_pending_artwork_protects_files_shortcut_and_reference(self):
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        path = f'.local/share/frame-control/imported-artwork/{item_id}/grid.original'
+        self.before_delete = lambda: self.write(path, 'old cover')
+        with self.assertRaisesRegex(server.Failure, 'Reset custom artwork'):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.assertIn('artwork', self.act('delete-preview', id=item_id)['reason'])
+        self.assertEqual((self.home / path).read_text(), 'old cover')
+        self.assertTrue(self.game.exists())
+        self.assertEqual(self.shortcuts_removed, [])
+        self.assertEqual(self.saved(), ['Moon Lander'])
+
+    def test_another_account_at_dispatch_cancels_before_file_removal(self):
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        self.before_delete = lambda: self.steam.update(active_account='222222')
+        with self.assertRaisesRegex(server.Failure, 'changed'):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.assertTrue(self.game.exists())
+        self.assertEqual(self.shortcuts_removed, [])
 
     def test_waits_for_an_install(self):
         item_id = self.add("Moon Lander")

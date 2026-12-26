@@ -44,23 +44,39 @@ deletes nothing until you confirm:
 
 - The app's folder, with its size and what is in it. An AppImage goes as a single
   file, and a Flatpak is uninstalled.
-- Its Steam shortcut. Steam must be running and signed in on the Frame.
-- Its saves and app data, only if you tick the box. Saves inside the app's own
-  folder always go with it, and so do the saves of Devkit games, because Steam's
-  own tool deletes them.
+- Its Steam shortcut, if any. Stay signed in to the original Steam account.
+  Frame Control checks the account and launcher again in Steam before removing
+  the shortcut. It doesn't clear Steam artwork or edit collections.
+- Only the listed external saves and app data, and only if you tick the box.
+  Shared or unverified data folders stay put. **Saves inside the app folder
+  go with it.** Copy anything you want to keep out of that folder first.
 
 You can't undo it. Frame Control won't delete an app, and says why, when:
 
-- Its files are in a folder that can hold other things, such as `~/Games` or
-  `~/Downloads`, or outside the home folder, such as on a memory card.
+- Its files are outside the home folder, reached through a link, on a mount,
+  or in a folder that might contain other apps. A Steam **Start In** folder
+  alone doesn't establish which files belong to the app. For ordinary programs,
+  look for a dedicated app folder under `Games`, `Apps`, `Applications` or
+  `SideQuestApps`, named for the app or its desktop entry.
 - Another shortcut, desktop entry or app installed with Frame Control uses the
   same files.
 - The shortcut opens something through another program, such as a game started by
   Heroic or RetroArch, or a website in a browser. Deleting would remove that program.
-- It's a system Flatpak, or an Android app inside a shared Lepton environment.
+- It's a system Flatpak, an Android app inside a shared Lepton environment,
+  or a Devkit game. Steam's Devkit removal tool can affect other games.
+- Frame Control couldn't check the launchers for all accounts, or the files
+  are in use. Close the app and any programs using its files, then try again.
 - It's running, belongs to a different Steam account, or its status isn't
   **Ready to open** or **Reference only**.
-- Anything about it changed after you looked. Look again, then delete.
+- The launcher list or the files changed after you looked. Review the new list
+  before confirming again.
+
+**If the connection drops or deletion stops partway through**, some files may
+already be gone. Frame Control refreshes the app's status and keeps the reference
+if it can't confirm removal. Reconnect and choose **Refresh status** if necessary.
+Check the listed folders on the Frame and the shortcut in its original Steam account.
+If the app is gone, remove any leftover shortcut for that app in Steam and choose
+**Remove reference…**. If files remain, check them before trying again.
 
 ## What is discovered
 

@@ -1089,7 +1089,7 @@
       const cancel = `<button type="button" data-imp-delete-cancel="${id}" ${off}>${plan && !plan.can_delete ? "Back" : "Cancel"}</button>`;
       const box = body => `<section class="imported-delete" id="importedDelete" role="status"><h3>Delete from the Frame</h3>${body}</section>`;
       if (!plan) return box(`<p>Checking which files belong to this app…</p>`);
-      if (!plan.can_delete) return box(`<p>Can't delete this app from here. ${esc(plan.reason)}</p><div class="detail-actions">${cancel}</div>`);
+      if (!plan.can_delete) return box(`<p>${plan.recovery ? "" : "Can't delete this app from here. "}${esc(plan.reason)}</p><div class="detail-actions">${cancel}</div>`);
       const gone = plan.files.map(f => `<li><code>${esc(f.path)}</code> · ${questSize(f.size)}${f.folder
         ? ` · ${f.count} file${f.count === 1 ? "" : "s"}<br><small>Everything in this folder: ${f.names.map(esc).join(", ")}${f.more ? ` and ${f.more} more` : ""}</small>` : ""}</li>`);
       if (plan.flatpak) gone.push(`<li>The app <code>${esc(plan.flatpak)}</code></li>`);
@@ -1097,9 +1097,7 @@
       const data = plan.data.length
         ? `<label class="imported-delete-data"><input type="checkbox" id="importedDeleteData" ${off}><span>Also delete saves and app data (${questSize(plan.data.reduce((sum, d) => sum + d.size, 0))})<br><small>${plan.data.map(d => esc(d.path)).join("<br>")}</small></span></label>`
         : "";
-      const saves = plan.data_always
-        ? "Its saves go too, because Steam deletes them with the app."
-        : plan.files.some(f => f.folder) ? "Any saves inside the folder go too." : "";
+      const saves = plan.files.some(f => f.folder) ? "Any saves inside the folder go too." : "";
       return box(`<p>This deletes:</p><ul>${gone.join("")}</ul>${data}
         <p class="hint">${saves} You can't undo this.</p>
         <div class="detail-actions"><button type="button" class="danger" data-imp="delete" data-imp-id="${id}" data-name="${esc(item.name || item.id)}" ${off}>${pending ? "Deleting…" : "Delete from Frame"}</button>${cancel}</div>`);
@@ -1380,10 +1378,11 @@
       }
     }
 
-    async function refreshImportedApps(openId = null) {
+    async function refreshImportedApps(openId = null, quiet = false) {
       const gen = shared.devGen;
-      const res = await act("Refresh imported apps", () => api("/api/imported", { action: "refresh" }));
-      if (!res || gen !== shared.devGen) return;
+      const refresh = () => api("/api/imported", { action: "refresh" });
+      const res = quiet ? await refresh().catch(() => null) : await act("Refresh imported apps", refresh);
+      if (!Array.isArray(res?.items) || gen !== shared.devGen) return;
       importedSeq++;
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
@@ -1933,10 +1932,25 @@
                 const plan = await api("/api/imported", { action, id }).catch(e => ({ can_delete: false, reason: e.message }));
                 if (actionGeneration === shared.devGen && importedDelete?.id === id) importedDelete = { id, plan };
               } else if (action === "remove" || action === "delete") {
-                const res = await (deletion
-                  ? act(`Delete ${name}`, () => api("/api/imported", deletion), impBtn)
-                  : act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn));
-                // A failed deletion may have changed the Frame: make the user look again.
+                let res;
+                if (deletion) {
+                  try {
+                    res = await api("/api/imported", deletion);
+                    if (res?.removed?.id !== id) throw new Error("Missing deletion result");
+                  } catch (error) {
+                    if (actionGeneration !== shared.devGen) return;
+                    const reason = error.status && !/^HTTP \d+$/.test(error.message) ? error.message
+                      : "Couldn't confirm deletion. Files may already be gone. Refresh status and check the files and Steam shortcut on the Frame before trying again.";
+                    log(reason, "e"); toast(reason, true);
+                    if (importedDelete?.id === id) importedDelete = { id, plan: { can_delete: false, recovery: true, reason } };
+                    await refreshImportedApps(null, true);
+                    return;
+                  }
+                  if (actionGeneration !== shared.devGen) return;
+                  log(res.message, "ok"); toast(res.message);
+                } else {
+                  res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn);
+                }
                 if (actionGeneration === shared.devGen) importedDelete = null;
                 if (res && actionGeneration === shared.devGen) {
                   importedSeq++;
