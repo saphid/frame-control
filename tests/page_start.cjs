@@ -709,3 +709,71 @@ test('fresh Installed status restores Steam detail actions without an owned-list
   assert.match(els.steamDetailActions.innerHTML, /data-launch="7"/);
   assert.match(els.steamDetailActions.innerHTML, /data-mod="7"/);
 });
+
+for (const next of ['A', 'B']) test(`a pending phone privacy choice follows headset A only across a route change to ${next}`, async () => {
+  const p = page(), { connUI, window } = p.c;
+  p.on('A');
+  const els = {}, writes = [], off = { enabled: false, privacy: 'full' };
+  let reply;
+  const card = window.framePhoneCard = require('../ui/phone-ui.js').mount({
+    document: { getElementById: id => els[id] ??= { addEventListener(type, fn) { this[type] = fn; } }, querySelectorAll: () => [] },
+    location: { hash: '#phone' }, online: () => true, setTimer: () => 1, clearTimer() {},
+    api: async (_, body) => { if (body.action !== 'status') writes.push(body); return reply || off; },
+  });
+  await card.refresh();
+  els.phonePrivacy.value = 'app'; els.phonePrivacy.change();
+  let finish;
+  reply = new Promise(done => { finish = done; });
+  const stale = card.refresh();
+  connUI.onConnection({ ...state(next), route_generation: 2 });
+  assert.equal(els.phoneToggle.disabled, true);
+  reply = null;
+  await card.refresh();
+  finish({ enabled: true, privacy: 'full' }); await stale;
+  await els.phoneToggle.click();
+  assert.deepEqual(writes, [{ action: 'enable', privacy: next === 'A' ? 'app' : 'full' }]);
+});
+
+for (const installed of [true, false]) test(`a status refresh keeps pending Steam ${installed ? 'Play' : 'Install'} disabled`, async () => {
+  const p = page(), { connUI, window } = p.c, { els } = p;
+  p.on('A');
+  const actions = els.steamDetailActions = {};
+  els.steamDetail = { open: true }; els.steamDetailBody = {};
+  const store = window.frameStoreUI = StoreUI.mount({ $: id => els[id], window, shared: connUI.shared, bind: false,
+    api: async () => ({ game: { description: 'Details' } }) });
+  const game = { id: 7, name: 'Puzzle', installed };
+  Object.assign(store.gm, { country: 'AU', owned: [game], byId: new Map([[7, game]]) });
+  await store.openSteamDetail(7);
+  // act() sets the button's disabled property, which also changes its serialized HTML.
+  const buttons = store.gameButtons(7, game.name, false, true);
+  actions.innerHTML = buttons.replace('<button ', '<button disabled="" ');
+  p.c.api = async () => ({ games: installed ? [{ appid: '7', name: game.name }] : [] });
+  await connUI.refresh();
+  assert.match(actions.innerHTML, /disabled/);
+  store.gm.byId.set(7, { ...game, installed: !installed });
+  await connUI.refresh();
+  assert.match(actions.innerHTML, installed ? /data-gm="install"/ : /data-launch="7"/);
+});
+
+for (const installed of [true, false]) test(`late Steam details keep the pending ${installed ? 'Play' : 'Install'} button until completion`, async () => {
+  const game = { id: 7, name: 'Puzzle', installed };
+  const selector = installed ? '[data-launch]' : '[data-gm="install"]';
+  let button, reply;
+  const els = { steamDetail: { open: true }, steamDetailBody: {
+    set innerHTML(html) {
+      const current = button = { dataset: installed ? { launch: '7' } : { id: '7' }, disabled: false, replaceWith(old) { button = old; } };
+      els.steamDetailActions = { querySelector: query => query === selector ? current : null };
+      this.html = html;
+    },
+  } };
+  const store = StoreUI.mount({ $: id => els[id], bind: false, api: () => new Promise(done => { reply = done; }) });
+  Object.assign(store.gm, { country: 'AU', owned: [game], byId: new Map([[7, game]]) });
+  const result = store.openSteamDetail(7);
+  const pending = button; pending.disabled = true;
+  reply({ game: { description: 'New details', categories: ['VR Only'] } }); await result;
+  assert.match(els.steamDetailBody.html, /New details/);
+  assert.doesNotMatch(els.steamDetailBody.html, /data-mod=/);
+  assert.equal(button.disabled, true);
+  pending.disabled = false;
+  assert.equal(button.disabled, false);
+});

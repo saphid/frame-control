@@ -271,9 +271,9 @@
       win.frameControlCenter?.reset();
     }
 
-    function invalidateStatus() {
+    function invalidateStatus(keepDraft = true) {
       shared.devGen++;
-      dropStatus();
+      dropStatus(keepDraft);
     }
 
     // What was read from another headset, all but its status. It's read again once this one, `name`, is connected.
@@ -1089,7 +1089,7 @@
       if (link.device !== null && devId !== link.device) {
         closeTrust();
         log(`Now using ${s.device.name}`, "ok");
-        invalidateStatus();
+        invalidateStatus(false);  // Only a different headset discards the pending privacy choice.
         if ($("desktopBatteryAlert")) $("desktopBatteryAlert").checked = false;
         // Keep the cooldown across switches, but a new headset can start its own charge episode.
         desktopBattery.latched = false;

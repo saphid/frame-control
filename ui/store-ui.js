@@ -422,6 +422,8 @@
       loading: false, error: "", detail: null, detailSeq: 0,
     };
     let gmTimer = null;
+    // Compare what we rendered. act() temporarily disables buttons in the live DOM.
+    let detailButtons = "";
     let steamHls = null, steamMediaSeq = 0, steamHlsLoad = null;
 
     async function loadOwned() {
@@ -468,7 +470,10 @@
       const actions = $("steamDetailActions");
       if (actions) {
         const buttons = gameButtons(g.id, g.name, g.free === true, true);
-        if (actions.innerHTML !== buttons) actions.innerHTML = buttons;
+        if (buttons !== detailButtons) {
+          actions.innerHTML = buttons;
+          detailButtons = buttons;
+        }
       }
     }
 
@@ -744,6 +749,8 @@
         ? g.review_summaries.map(r => `${r.label} ${r.rating} · ${r.description}`).join("\n")
         : g.review_summary || "Steam user reviews unavailable.";
       if ($("steamDetailBody")) {
+        const previous = $("steamDetailActions");
+        detailButtons = gameButtons(g.id, g.name, g.free === true, true);
         $("steamDetailBody").innerHTML = `<h1 id="steamDetailTitle">${esc(g.name)}</h1>
           <div class="steam-detail-top"><div>${steamMediaViewer(g)}</div>
           <div><div class="steam-result-meta"><span>${steamType(g)}</span><span class="${FCLASS[g.frame] ?? FCLASS[0]}" title="${g.frame ? "Valve’s Steam Frame compatibility rating" : "Frame compatibility has not been confirmed"}">${FLABEL[g.frame] ?? FLABEL[0]}</span><span id="steamDetailOwnership">${ownershipText(own)}</span></div>
@@ -751,12 +758,22 @@
           <p>${esc(storeText(g.description || "No description available from Steam. Open its Steam page for more information."))}</p>
           ${base ? `<p>DLC requires the base game${base.name ? `: ${esc(base.name)}` : ""}. Check Steam for requirements.</p>` : g.type === "dlc" ? "<p>This is additional content. Check Steam for the required base game.</p>" : ""}
           <p class="sub">${g.frame === 0 || g.frame == null ? "Frame compatibility has not been confirmed. Unknown does not mean supported." : "Compatibility is Valve’s Steam Frame rating."}</p>
-          <div class="row" id="steamDetailActions">${gameButtons(g.id, g.name, g.free === true, true)}</div><p role="status">${esc(note)}</p></div></div>
+          <div class="row" id="steamDetailActions">${detailButtons}</div><p role="status">${esc(note)}</p></div></div>
           ${g.tags?.length ? `<p class="sub">Popular user tags from Steam</p><div class="steam-tags">${g.tags.map(t => `<span class="store-badge">${esc(t)}</span>`).join("")}</div>` : '<p class="sub">User tags unavailable from Steam.</p>'}
           <details class="steam-about"><summary>About this game</summary><p>${esc(g.about || "Full description unavailable from Steam. Open its Steam page for more information.")}</p></details>
           <dl><dt>DLC</dt><dd>${Number.isInteger(g.dlc_count) ? `${g.dlc_count} downloadable content items listed by Steam` : "Count unavailable from Steam"}</dd><dt>VR / features</dt><dd>${esc(g.categories?.join(" · ") || "Unavailable from Steam")}</dd><dt>Developer</dt><dd>${esc(g.developers?.join(", ") || "Unavailable")}</dd><dt>Publisher</dt><dd>${esc(g.publishers?.join(", ") || "Unavailable")}</dd><dt>Release date</dt><dd>${esc(g.release || "Unavailable")}</dd><dt>Genres</dt><dd>${esc(g.genres?.join(", ") || "Unavailable")}</dd>${g.metascore ? `<dt>Metacritic</dt><dd>${esc(g.metascore)}</dd>` : ""}</dl>
           <details><summary>PC / VR system requirements from Steam</summary><div class="steam-requirements">${esc(g.requirements?.minimum || "Minimum requirements unavailable from Steam.")}</div>${g.requirements?.recommended ? `<div class="steam-requirements">${esc(g.requirements.recommended)}</div>` : ""}<p class="sub">PC requirements describe the Steam release; use the separate Frame rating for headset compatibility.</p></details>
           <p class="sub">Purchases happen on Steam in your browser or headset. Install downloads an owned title to the Frame with Steam’s default options; answer license prompts in the headset. After a purchase, use Refresh library.</p>`;
+        // Public details can arrive after a click and change adjacent controls
+        // (e.g. VR mod). Keep the button that act() will re-enable on completion.
+        for (const selector of ['[data-launch]', '[data-gm="install"]']) {
+          const pending = previous?.querySelector?.(selector);
+          if (!pending?.disabled) continue;
+          const fresh = $("steamDetailActions")?.querySelector(selector);
+          if (fresh && (fresh.dataset.launch || fresh.dataset.id) === (pending.dataset.launch || pending.dataset.id)) {
+            fresh.replaceWith(pending);
+          }
+        }
       }
       selectSteamMedia(gm.mediaIndex || 0);
     }
