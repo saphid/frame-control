@@ -113,6 +113,7 @@ except (OSError, subprocess.TimeoutExpired): registered = False
 print(json.dumps({'arch':platform.machine(),'variant':release.get('VARIANT_ID'),
     'os':release.get('VERSION_ID'),'build':release.get('BUILD_ID'),
     'managed':unit.is_file() and receipt.get('managedBy') == 'Frame Control',
+    'panelFilesExist':unit.exists() or (base/'receipt.json').exists() or (base/'bundle').exists(),
     'version':receipt.get('version'),'running':active,'overlayRegistered':registered,
     'window':state.get('window') if active else None,
     'extensionsFolder':str(home/'.local/share/frame-control/extensions')}))
@@ -297,6 +298,9 @@ def ensure_browser(ssh, install_chromium):
     """Install Chromium if the panel's service would find no browser. True if it was installed."""
     if has_browser(ssh):
         return False
+    if install_chromium is None:
+        raise MissingPrerequisite('The panel needs Chromium on the Frame. Install it from Apps → Linux apps → Chromium, '
+                                  'then try again.', 'chromium')
     install_chromium()
     if not has_browser(ssh):
         raise MissingPrerequisite("Chromium was installed, but the panel can't find it on the Frame. Check it's in Apps → "
@@ -311,11 +315,12 @@ def change(ssh, action, install_chromium=None):
     current = status(ssh)
     if action in ('install', 'update', 'open') and (current.get('arch') != 'aarch64' or current.get('variant') != 'vr'):
         raise ValueError('This feature needs a Steam Frame running Frame OS')
+    if action == 'install' and current.get('panelFilesExist'):
+        raise ValueError('Headset panel files already exist; no existing installation was changed')
     data = bundle() if action in ('install', 'update') else None
     # Show only brings a panel that's already open to the front: that one has its browser.
     already_open = action == 'open' and current.get('running') and current.get('overlayRegistered')
-    # APPLY refuses to install over a panel, or to update or open a missing one: don't download Chromium for that.
-    will_start = action in ('install', 'update', 'open') and bool(current.get('managed')) == (action != 'install')
+    will_start = action == 'install' or (action in ('update', 'open') and current.get('managed'))
     added = will_start and not already_open and ensure_browser(ssh, install_chromium)
     digest = hashlib.sha256(data or b'').hexdigest()
     token = secrets.token_hex(12)

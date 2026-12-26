@@ -1295,9 +1295,11 @@ def _flatpak_check_arm64(app):
     # Bound each remote-info probe on the headset so slow Flathub metadata never looks like an SSH timeout.
     cmd = (
         f"flatpak remote-add --user --if-not-exists flathub {shlex.quote(FLATHUB_REPO_URL)} && "
-        f"if timeout 15 flatpak remote-info --user --arch=aarch64 flathub {q} >/dev/null 2>&1; then "
+        f"if arm_error=$(LC_ALL=C timeout 15 flatpak remote-info --user --arch=aarch64 flathub {q} 2>&1 >/dev/null); then "
         "printf 'FRAME_FLATPAK_CHECK=aarch64\\n'; "
-        f"elif timeout 15 flatpak remote-info --user --arch=x86_64 flathub {q} >/dev/null 2>&1; then "
+        "elif [ \"$?\" -eq 1 ] && printf '%s\\n' \"$arm_error\" | "
+        "grep -Eq '^error: (Nothing matches .+ in remote |No remote refs found)' && "
+        f"timeout 15 flatpak remote-info --user --arch=x86_64 flathub {q} >/dev/null 2>&1; then "
         "printf 'FRAME_FLATPAK_CHECK=x86_64_only\\n'; "
         "else "
         "printf 'FRAME_FLATPAK_CHECK=unknown\\n'; "

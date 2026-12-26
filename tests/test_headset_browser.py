@@ -35,7 +35,20 @@ class HeadsetBrowser(unittest.TestCase):
         self.tool('tools/python3', f'exec "{sys.executable}" "$@"')
         self.tool('tools/systemctl', 'echo "$*" >> "$HOME/systemctl.log"; [ -e "$HOME/open" ]')
         self.tool('tools/vrcmd', f'[ ! -e "$HOME/open" ] || echo "{OVERLAY}"')
-        self.tool('tools/flatpak', '[ "$*" = "info org.chromium.Chromium" ] && [ -e "$HOME/flatpak-chromium" ]')
+        self.tool('tools/timeout', 'shift; exec "$@"')
+        self.tool('tools/flatpak', '''
+case "$1" in
+    list)
+        [ "$*" = "list --app --columns=application" ] || exit 2
+        if [ -e "$HOME/flatpak-chromium" ]; then echo org.chromium.Chromium; fi ;;
+    remote-add) exit 0 ;;
+    remote-info)
+        if [ "$3" = --arch=aarch64 ] && [ -e "$HOME/arm-error" ]; then
+            cat "$HOME/arm-error" >&2
+            exit 1
+        fi ;;
+    *) exit 2 ;;
+esac''')
         (self.home / 'os-release').write_text('VARIANT_ID=vr\n')
 
     def tool(self, name, script):
@@ -66,7 +79,8 @@ class HeadsetBrowser(unittest.TestCase):
     def ssh(self, command, *, stdin=None, text=True, timeout=30):
         self.calls.append(command)
         if command.startswith('flatpak remote-add'):
-            return 'FRAME_FLATPAK_CHECK=aarch64\n'
+            return subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True, check=True,
+                                  timeout=timeout, env={'HOME': str(self.home), 'PATH': f'{self.tools}:{os.defpath}'}).stdout
         if command == INSTALL:
             self.flathub()
             return 'Installation complete.\n'
@@ -78,7 +92,8 @@ class HeadsetBrowser(unittest.TestCase):
             script = script.replace(real, str(self.home / stand_in))
         result = subprocess.run(['/bin/sh', '-c', command], input=script, capture_output=True, text=True,
                                 timeout=timeout, env={**os.environ, 'HOME': str(self.home), 'PATH': str(self.tools)})
-        self.assertEqual(result.returncode, 0, result.stderr)
+        if result.returncode:
+            raise server.Failure(result.stderr.strip())
         return result.stdout
 
     def files(self):
@@ -144,14 +159,59 @@ class HeadsetBrowser(unittest.TestCase):
         job, _, _, _ = self.run_job('install')
         self.assertEqual(job['error'], server.unreachable('ssh: connect to host frame port 22: Connection timed out'))
 
-    def test_chromium_is_not_downloaded_for_a_start_that_will_be_refused(self):
-        for action in ('update', 'open', 'install'):  # nothing to update or open; then already installed
-            if action == 'install':
-                self.add_installation()
+    def test_chromium_is_not_downloaded_for_a_missing_panel(self):
+        for action in ('update', 'open'):
             with self.subTest(action=action), patch.object(frame_headset, 'bundle', return_value=b'bundle'):
                 self.calls.clear()
                 frame_headset.change(self.ssh, action, self.fail)
                 self.assertNotIn(READS[1], self.calls)
+
+    def test_install_refuses_even_one_existing_panel_path_before_checking_chromium(self):
+        base = self.home / '.local/share/frame-control/headset'
+        unit = self.home / '.config/systemd/user/frame-control-headset.service'
+        for path in (base / 'bundle', base / 'receipt.json', unit, None):
+            with self.subTest(path=path):
+                if path is None:
+                    self.add_installation()
+                elif path.name == 'bundle':
+                    path.mkdir(parents=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                self.calls.clear()
+                job, _, _, _ = self.run_job('install')
+                if path is not None:
+                    path.rmdir() if path.is_dir() else path.unlink()
+                self.assertEqual(self.calls, READS[:1])
+                self.assertIn('Headset panel files already exist', job['error'])
+
+    def test_failed_browser_lookup_never_starts_an_install(self):
+        self.add_installation()
+        self.add_browser('flatpak')
+        self.tool('tools/flatpak', 'echo "Cannot read installation" >&2; exit 1')
+        job, _, _, _ = self.run_job('open')
+        self.assertEqual(self.calls, READS)
+        self.assertIn('Chromium', job['error'])
+        self.assertNotIn('Traceback', job['error'])
+
+    def test_transient_arm_lookup_does_not_rule_out_chromium(self):
+        self.add_installation()
+        (self.home / 'arm-error').write_text('error: Unable to load summary from remote flathub\n')
+        job, _, _, _ = self.run_job('open')
+        self.assertIsNone(job['error'])
+        self.assertIn(INSTALL, self.calls)
+
+    def test_confirmed_missing_arm_ref_still_blocks_install(self):
+        (self.home / 'arm-error').write_text('error: Nothing matches org.chromium.Chromium in remote flathub\n')
+        job, _, _, _ = self.run_job('install')
+        self.assertIn('no ARM64', job['error'])
+        self.assertNotIn(INSTALL, self.calls)
+
+    def test_exercise_without_installer_reports_missing_chromium(self):
+        with patch.object(frame_headset, 'bundle', return_value=b'bundle'):
+            with self.assertRaisesRegex(frame_headset.MissingPrerequisite, 'Chromium'):
+                frame_headset.change(self.ssh, 'install')
+        self.assertEqual(self.calls, READS)
 
     def test_each_browser_the_service_can_use_is_enough(self):
         runtime = (frame_headset.ROOT / 'ui/frame_headset_runtime.py').read_text(encoding='utf-8')
