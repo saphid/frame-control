@@ -2063,7 +2063,9 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
         alias = frame_devices.check_alias(body.get("alias"))
         import frame_setup
         host = frame_setup.terminal_address(body["host"]) if body.get("host") else None
-        link.reg.undismiss(alias)
+        if why := reg.cant_change():
+            raise frame_devices.DeviceError(why)
+        # One that was removed here before is listed again once it's set up (frame_connect.listed_again).
         where = open_setup(alias, host)
         msg = f"Opened Set Up Connection for '{alias}' in {where}"
     elif action == "retry":

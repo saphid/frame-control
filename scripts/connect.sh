@@ -181,8 +181,27 @@ find_block() {
 
 # Checks each step itself, since set -e is off here.
 write_config_locked() {
-  local at why new="$CONFIG.frame-control.$$"
+  local original present=0
+  original=$(mktemp "$CONFIG.frame-control.XXXXXXXX") || return 1
+  {
+    if [[ -e "$CONFIG" || -L "$CONFIG" ]]; then
+      present=1
+      cat "$CONFIG" > "$original" || { print -u2 "!! Writing $CONFIG failed. It's as it was."; return 1; }
+    fi
+    write_snapshot "$CONFIG" "$original" "$present"
+  } always {
+    rm -f "$original"
+  }
+}
+
+# find_block and managed_block read the same bytes we copy into the proposed config.
+write_snapshot() {
+  local live=$1 CONFIG=$2 present=$3 at why new="$1.frame-control.$$"
   at=$(find_block) || return 1
+  if [[ "$(managed_block)" != "$block_before" ]]; then
+    print -u2 "The SSH config changed during setup. Run this again."
+    return 3
+  fi
   local first=${at% *} last=${at#* }
   local block="$BEGIN_MARK
 Host $FRAME_ALIAS
@@ -204,13 +223,18 @@ $END_MARK"
         { (( first == 1 )) || head -n $(( first - 1 )) "$CONFIG"; } && tail -n +$(( last + 1 )) "$CONFIG"
       elif [[ -e "$CONFIG" ]]; then cat "$CONFIG"
       fi
-  } > "$new" && chmod 600 "$new" || { rm -f "$new"; print -u2 "!! Writing $CONFIG failed. It's as it was."; return 1; }
+  } > "$new" && chmod 600 "$new" || { rm -f "$new"; print -u2 "!! Writing $live failed. It's as it was."; return 1; }
   if ! why=$(ssh -F "$new" -G "$FRAME_ALIAS" 2>&1 >/dev/null); then
     rm -f "$new"
-    print -u2 "!! ssh can't read $CONFIG with the new entry, so it's as it was: ${${why%%$'\n'*}##*$new(:|) line <->: }"
+    print -u2 "!! ssh can't read $live with the new entry, so it's as it was: ${${why%%$'\n'*}##*$new(:|) line <->: }"
     return 1
   fi
-  mv -f "$new" "$CONFIG" || { rm -f "$new"; print -u2 "!! Writing $CONFIG failed. It's as it was."; return 1; }
+  if { (( present )) && ! cmp -s "$CONFIG" "$live"; } || { (( ! present )) && [[ -e "$live" || -L "$live" ]]; }; then
+    rm -f "$new"
+    print -u2 "The SSH config changed during setup. Run this again."
+    return 3
+  fi
+  mv -f "$new" "$live" || { rm -f "$new"; print -u2 "!! Writing $live failed. It's as it was."; return 1; }
 }
 
 # ssh's options for whom it may log in to, by its own rules: trust a first-seen host key (as ssh-copy-id's prompt

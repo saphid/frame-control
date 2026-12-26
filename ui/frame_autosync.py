@@ -138,7 +138,11 @@ class AutoSync:
         """Before a change that the user makes. Raises frame_host.CantReplace if the file can't be read."""
         if self._problem:
             self._look_again()
-        self._keep_copy()
+        if self._problem:
+            frame_host.before_saving(self.path, self._problem)
+            self._dropped = False
+        else:
+            self._keep_copy()
         self._problem = None
 
     def _look_again(self):
@@ -252,6 +256,10 @@ class AutoSync:
             if self._problem not in (None, frame_host.DAMAGED):
                 self._look_again()
                 self._save()  # if that still can't be done, nothing is copied
+            elif not self._problem and (self.enabled() or self._all) and (problem := frame_host.load_saved(self.path)[1]):
+                self._problem = problem
+                self._s["screenshots"] = self._s["clips"] = False
+                self._revision += 1
             elif self._dropped and self.enabled():
                 self._save()  # likewise: what's copied has to be remembered
             if self._problem:

@@ -720,7 +720,7 @@ def _read_lines(path, strict=False):
                     out.append(row)
             return out
     except OSError as e:
-        if strict and not isinstance(e, FileNotFoundError):
+        if strict and (not isinstance(e, FileNotFoundError) or os.path.lexists(path)):
             raise
         return []
 

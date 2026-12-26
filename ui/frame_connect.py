@@ -476,7 +476,10 @@ def paired_headset(configured):
 def new_to_the_app():
     """Whether Frame Control has never had a headset under this alias."""
     registry = frame_devices.Registry()
-    return not registry.by_alias(FRAME_ALIAS) and not registry.cant_change() and not registry.left_over() and not registry.may_have_had(FRAME_ALIAS)
+    try:
+        return not registry.by_alias(FRAME_ALIAS) and not registry.cant_change() and not registry.left_over() and not registry.may_have_had(FRAME_ALIAS)
+    except OSError:
+        return False
 
 
 def listed_again():

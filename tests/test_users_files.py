@@ -160,6 +160,14 @@ class SshConfig(unittest.TestCase):
             self.assertEqual(config.read_bytes().count(b"steam-frame (Frame-Upstairs) >>>"), 1)
 
     @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+    def test_connect_sh_keeps_an_edit_during_validation(self):
+        with folder() as config:
+            config.write_bytes(HOST)
+            r, _ = self.connect_sh(config, alias="aurora", ssh="""if [ "$1" = -F ]; then echo 'Host other' >> "$HOME/.ssh/config"; fi""")
+            self.assertEqual(config.read_bytes(), HOST + b"Host other\n")
+            self.assertNotEqual(r.returncode, 0)
+
+    @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
     def test_connect_sh_when_something_fails_meanwhile(self):
         block = "\n".join(fc.config_block("192.0.2.10")).encode() + b"\n"
         for what, before, tools, says in (("a full disk", HOST + block + HOST, {"head": "exit 1"}, "It's as it was"), ("at the end", block + HOST, {"tail": "exit 1"}, "It's as it was"),

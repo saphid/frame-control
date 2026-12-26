@@ -150,6 +150,20 @@ class SavedFiles(unittest.TestCase):
         for level in tm.LEVELS:
             self.assertTrue(tm.capture("x", {}, level=level))
 
+    @unittest.skipIf(os.name == "nt", "needs a symlink")
+    def test_pending_deletion_when_the_outbox_target_is_away(self):
+        self.queue()
+        target = self.dir / "mounted"
+        tm.OUTBOX.rename(self.dir / "away")
+        tm.OUTBOX.symlink_to(target)
+        self.assertTrue(tm.update_settings({"diagnostics": False})["undeleted"])
+        with self.assertRaises(frame_host.CantReplace):
+            tm.update_settings({"diagnostics": True})
+        (self.dir / "away").rename(target)
+        tm.flush()
+        self.assertFalse(tm.enabled("diagnostics"))
+        self.assertNotIn("diagnostics", [e["properties"]["level"] for c in self.post.call_args_list for e in c.args[0]])
+
     def test_an_outbox_that_cant_be_read_isnt_empty(self):
         """Whichever read it is: an event whose level is off is never sent, and none that's waiting is lost."""
         self.queue()
@@ -515,6 +529,32 @@ class SavedFiles(unittest.TestCase):
             self.assertTrue(tm._held)
         self.assertFalse(tm._held)
 
+    def test_recovering_copy_settings_uses_the_read_that_succeeded(self):
+        path = self.dir / "auto-sync.json"
+        saved = {"screenshots": True, "synced": {"d": {"shots": ["one"]}}}
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        read = frame_host.load_saved
+        with mock.patch.object(frame_host, "load_saved", side_effect=[(None, "busy"), (None, "busy"), read(path), read(path), read(path)]):
+            sync = frame_autosync.AutoSync(*[mock.Mock()] * 6, path=path)
+            with self.assertRaises(frame_host.CantReplace):
+                sync.update({"clips": True})
+        self.assertEqual(json.loads(path.read_bytes()), saved)
+        sync.update({"clips": True})
+        self.assertTrue(sync.enabled())
+        self.assertEqual(json.loads(path.read_bytes())["synced"], saved["synced"])
+
+    def test_copy_settings_checked_before_each_pass(self):
+        path = self.dir / "auto-sync.json"
+        sync = frame_autosync.AutoSync(*[mock.Mock(return_value=[])] * 4, lambda: "device", lambda: False, path=path)
+        sync.update({"screenshots": True})
+        path.write_bytes(b"{")
+        with mock.patch.object(sync, "_pass", return_value=(0, 0, True)) as transfer:
+            sync.tick()
+            transfer.assert_not_called()
+        self.assertFalse(sync.enabled())
+        self.assertEqual(sync.state()["problem"], frame_host.DAMAGED)
+        self.assertEqual(path.read_bytes(), b"{")
+
     def test_copying_new_screenshots(self):
         path = self.dir / "auto-sync.json"
 
@@ -869,6 +909,100 @@ class ListOfHeadsets(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before)
         self.link.watch_config()
         self.assertTrue(fs.activate_pairing("t", self.link, contextlib.nullcontext())["ok"])
+
+    def test_recovery_keeps_each_headsets_own_record(self):
+        ours = fd.fingerprint(KEY.split()[1])
+        self.reg.record_identity(self.id, [ours])
+        fd.pin_key("previous", *OTHER.split())
+        self.assertEqual(self.reg.recorded_keys("frame"), [ours])
+
+    def test_recovery_with_two_unassigned_headsets_needs_confirmation(self):
+        fs.write_managed_config("polar", "192.0.2.2")
+        fd.pin_key(self.id, *KEY.split())
+        fd.pin_key("previous", *OTHER.split())
+        self.path.write_bytes(b"{")
+        (self.dir / "known_hosts").write_text(f"192.0.2.1 {OTHER}\n", encoding="utf-8")
+        reg = fd.Registry(path=self.path, config=self.config)
+        self.assertEqual(reg.recorded_keys("frame"), [])
+        reg.sync_from_config()
+        self.assertFalse(fd.pinned(reg.by_alias("frame")["id"]))
+        self.assertEqual(reg.recorded_keys("frame"), [])
+
+    @locked
+    def test_recovery_waits_until_both_sources_can_be_read(self):
+        fd.pin_key(self.id, *KEY.split())
+        for path in (fd.pin_dir(), self.config):
+            with self.subTest(path=path):
+                self.path.write_bytes(b"{")
+                reg = fd.Registry(path=self.path, config=self.config)
+                mode = path.stat().st_mode
+                path.chmod(0)
+                try:
+                    self.assertTrue(reg.may_have_had("frame"))
+                    self.assertEqual(reg.recorded_keys("frame"), [])
+                    self.assertFalse(fs.frame_connect.new_to_the_app())
+                    reg.record_network({"id": "home"})
+                    self.assertIsNone(reg.sync_from_config())
+                    self.assertEqual(self.path.read_bytes(), b"{")
+                finally:
+                    path.chmod(mode)
+                reg.sync_from_config()
+                self.assertTrue(fd.identity_established(reg.by_alias("frame")))
+
+    def test_recovered_headset_still_needs_confirmation_after_a_move(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.path.write_bytes(b"{")
+        reg = fd.Registry(path=self.path, config=self.config)
+        reg.sync_from_config()
+        device = reg.by_alias("frame")
+        self.assertTrue(fd.identity_established(device))
+        self.assertFalse(fd.pinned(device["id"]))
+        (self.dir / "known_hosts").write_text(f"192.0.2.51 {OTHER}\n", encoding="utf-8")
+        fs.write_managed_config("frame", "192.0.2.51")
+        reg.sync_from_config()
+        self.assertFalse(fd.pinned(device["id"]))
+
+    def test_replacing_a_key_when_space_runs_out(self):
+        fd.pin_key(self.id, *KEY.split())
+        path = fd.known_hosts(self.id)
+        before = path.read_bytes()
+        kind, blob = OTHER.split()
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        self.link.scans[self.id] = dict(at=frame_link.now(), fingerprint=fd.fingerprint(blob), type=kind,
+                                       blob=blob, port=22, user="deck", host="192.0.2.1", matches=False)
+        replace, mkstemp = os.replace, tempfile.mkstemp
+        failure = OSError(errno.ENOSPC, "Disk full")
+
+        def save(source, target):
+            if target == self.path:
+                prepare.side_effect = failure
+                raise failure
+            return replace(source, target)
+
+        with mock.patch.object(tempfile, "mkstemp", wraps=mkstemp) as prepare, mock.patch.object(os, "replace", save), self.assertRaises(OSError):
+            self.act("identity-trust", fingerprint=fd.fingerprint(blob))
+        self.assertEqual(self.reg.recorded_keys("frame"), [fd.fingerprint(KEY.split()[1])])
+        self.assertEqual(path.read_bytes(), before)
+
+    @locked
+    def test_replacing_a_key_requires_a_readable_original(self):
+        fd.pin_key(self.id, *KEY.split())
+        path = fd.known_hosts(self.id)
+        before = path.read_bytes()
+        path.chmod(0)
+        try:
+            with self.assertRaises(OSError), fd.restoring_pin(self.id):
+                fd.pin_key(self.id, *OTHER.split())
+        finally:
+            path.chmod(0o600)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_opening_the_terminal_keeps_a_dismissed_headset_removed(self):
+        self.reg.add_device("polar")
+        self.reg.remove_device(self.id)
+        self.act("setup", alias="frame")
+        self.reg.sync_from_config()
+        self.assertIsNone(self.reg.by_alias("frame"))
 
     def test_after_damage_without_a_lost_key_a_headset_is_new(self):
         """No key is saved, or only one of a headset that's still listed."""
