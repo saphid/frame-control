@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Show Server Log** keeps recent diagnostics without carrying the entire log
+  from one desktop session to the next. When the server starts and its log is
+  over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your
