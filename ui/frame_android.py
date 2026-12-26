@@ -11,7 +11,7 @@ Python stdlib only. CLI: python3 ui/frame_android.py
   install-obb PKG OBB [OBB ...] | backup-data PKG ARCHIVE | restore-data PKG ARCHIVE
   refresh-art PKG|--all | patch SRC DST [--add NAME=PATH ...] | list | launch PKG | stop PKG | remove PKG | probe PKG
 """
-import base64, gzip, json, os, re, shlex, shutil, struct, subprocess, sys, threading, time, zlib
+import base64, gzip, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys, threading, time, zlib
 
 import frame_apk
 import frame_artwork
@@ -29,6 +29,15 @@ APPS_DIR = 'Applications/Android'          # relative to the Frame's $HOME
 COMPAT = '.local/share/Steam/steamapps/compatdata'
 SHADERS = '.local/share/Steam/steamapps/shadercache'
 LAUNCHER = os.path.join(ROOT, 'frame', 'android', 'lepton-app.sh')
+# Byte length and SHA-256 of the stock launch.sh shipped through 0.4.83.
+LEGACY_LAUNCHER = (3490, '91a18dea7b10f1130c60061e3823342c7c6615034d4c8d589de2558bbd16aa3c')
+# Only known complete replacements may update an existing installation. Refresh
+# these pins when changing lepton-app.sh. Unknown bundles still support listing.
+LAUNCHER_UPGRADES = {
+    '71e6eb72ac5a5bba3dafa7426d3cb3c0b22a63c2a725b3ba29279fdd614cedc5',  # registration guard
+    '4127dd0c58f90f3b82279dbb9f2dc45507f57131e43921268801ea3fe06c4f59',  # batch 3
+    'ede470f36a5d652536b41ba5ac465582ed9f44ee1a78ee363dfb3c16ee138ca9',  # #1061
+}
 SHORTCUTS = os.path.join(ROOT, 'frame', 'android', 'steam_shortcuts.py')
 # OpenXR API layer that lets OpenXR 1.1 apps run on SteamVR's 1.0-only Android
 # runtime (frame/openxr-compat, docs/vr-apks.md). Injected into VR APKs.
@@ -1536,6 +1545,27 @@ def running_instances(strict=False):
     return found
 
 
+def refresh_launchers(apps):
+    """Best effort, only while the caller holds the intended headset or from the CLI."""
+    import frame_android_data
+    targets = [(m['package'], m['instance']) for m in apps
+               if m.get('shortcut') and not m.get('running') and 'lepton_api' not in m]
+    if not targets:
+        return
+    try:
+        with open(LAUNCHER, 'rb') as f:
+            launcher = f.read()
+        if hashlib.sha256(launcher).hexdigest() not in LAUNCHER_UPGRADES:
+            return
+        remote = frame_android_data.REMOTE
+        helper = remote.with_name('refresh-launcher.py').read_text(encoding='utf-8')
+        script = (f'TARGETS = {targets!r}\nLEGACY = {LEGACY_LAUNCHER!r}\nLAUNCHER = {launcher!r}\n'
+                  + helper + '\n' + remote.read_text(encoding='utf-8'))
+        ssh('python3 - refresh-launchers', input=script, timeout=15)
+    except (FrameError, OSError):
+        pass  # A failed repair must not hide the library.
+
+
 def _metadata_records(*, private_data, package=None):
     """The library supports links. Private data requires a non-linked installation at every level."""
     import frame_android_data
@@ -1752,6 +1782,7 @@ def main():
             r = (backup_data if cmd == 'backup-data' else restore_data)(*args)
         elif cmd == 'list':
             r = list_apps()
+            refresh_launchers(r)
             if any(a['art_missing'] for a in r):
                 print('Some apps have no Steam artwork: python3 ui/frame_android.py refresh-art --all', file=sys.stderr)
         elif cmd in ('launch', 'stop', 'probe'):

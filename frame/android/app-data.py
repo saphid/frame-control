@@ -259,6 +259,9 @@ def apply_metadata(path, member):
 
 
 def main():
+    if sys.argv[1:] == ['refresh-launchers']:
+        refresh_launchers()  # supplied with this request only
+        return
     action, package, instance_arg = sys.argv[1:]
     if action == 'metadata':
         if package and not PKG_RE.fullmatch(package):
