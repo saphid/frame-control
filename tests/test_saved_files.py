@@ -1081,6 +1081,17 @@ class ListOfHeadsets(unittest.TestCase):
             self.assertFalse(self.reg.pins_ready())
             view = frame_link.devices_view(self.link)['devices'][0]
             self.assertEqual((view['pinned'], view['keys']), (False, []))
+            with mock.patch.object(self.link, 'scan_route', return_value=[]), \
+                    mock.patch.object(self.link, '_scan_one', return_value=((*OTHER.split(), fd.fingerprint(OTHER.split()[1])), '')), \
+                    self.assertRaisesRegex(fd.DeviceError, 'recover'):
+                self.link.scan_identity(self.id)
+            with mock.patch('frame_discovery.discover_devkit', return_value=[]), \
+                    mock.patch.object(frame_link, 'probe', return_value={'state': 'timeout', 'detail': ''}), \
+                    mock.patch.object(frame_link.frame_network, 'local_ip', return_value=None), \
+                    mock.patch.object(frame_link.frame_network, 'neighbour_cache', return_value=[]), \
+                    mock.patch.object(frame_link.frame_network, 'local_scan_candidates', return_value=[]), \
+                    self.assertRaisesRegex(fd.DeviceError, 'recover'):
+                frame_link.mdns_find(self.link, self.id)
             fc = fs.frame_connect
             with mock.patch.multiple(fc, FRAME_ALIAS='frame', CONFIG=self.config), mock.patch.object(fc, 'say') as say, \
                     mock.patch.object(fc, 'pick_host') as find, self.assertRaises(SystemExit) as stopped:
@@ -1205,6 +1216,43 @@ class ListOfHeadsets(unittest.TestCase):
             self.trust_other_key()
             self.assertEqual(fd.pinned_entries(self.id)[0][1], OTHER.split()[1])
 
+    def test_a_no_link_install_never_opens_the_active_key_for_writing(self):
+        pin = fd.known_hosts(self.id)
+        real_open = os.open
+
+        def check(path, flags, *args, **kwargs):
+            if Path(path) == pin:
+                self.assertFalse(flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR))
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(fd, '_link_pin', return_value=False), mock.patch.object(os, 'open', check):
+            self.trust_other_key()
+            before = pin.read_bytes()
+            with fd._prepared_pin(['another save']) as tmp, self.assertRaises(FileExistsError):
+                fd._install_new_pin(Path(tmp), pin)
+            self.assertEqual(pin.read_bytes(), before)
+
+    def test_a_later_edit_before_the_final_key_stamp_survives_recovery(self):
+        pin = fd.known_hosts(self.id)
+        replace = os.replace
+        for links in (True, False):
+            for delete in (True, False):
+                with self.subTest(links=links, delete=delete):
+                    fd.pin_key(self.id, *KEY.split())
+                    self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+
+                    def interrupted(source, target):
+                        if target == self.reg._pin_journal and pin.exists() and OTHER.encode() in pin.read_bytes():
+                            pin.unlink() if delete else pin.write_bytes(b'')
+                            raise PermissionError('Interrupted')
+                        return replace(source, target)
+
+                    fallback = contextlib.nullcontext() if links else mock.patch.object(fd, '_link_pin', return_value=False)
+                    with fallback, mock.patch.object(os, 'replace', interrupted), self.assertRaises(PermissionError):
+                        self.trust_other_key()
+                    self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
+                    self.assertEqual(None if not pin.exists() else pin.read_bytes(), None if delete else b'')
+
     def test_a_failed_restore_keeps_the_original_and_stops_using_the_new_key(self):
         fd.pin_key(self.id, *KEY.split())
         self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
@@ -1221,6 +1269,8 @@ class ListOfHeadsets(unittest.TestCase):
             self.trust_other_key()
         self.assertFalse(pin.exists())
         self.assertEqual([p.read_bytes() for p in pin.parent.iterdir()], [before])
+        self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
+        self.assertEqual(pin.read_bytes(), before)
         self.assertIn('StrictHostKeyChecking=yes', self.link.first_route(self.reg.get(self.id)))
 
     def test_failed_address_import_removes_only_its_own_key(self):

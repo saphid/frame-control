@@ -1772,6 +1772,8 @@ class Link:
         first, then the rest in order. -> {"type", "fingerprint", "host", "saved", "recorded",
         "matches", "recorded_match"}; the key is kept (SCAN_TTL) for trust_identity, which pins
         exactly it."""
+        if not self.reg.pins_ready():
+            raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
         device = self.reg.get(device_id)
         if not device["addresses"]:
             raise frame_devices.DeviceError("This headset has no addresses to ask")
@@ -1788,7 +1790,7 @@ class Link:
         for host in hosts:
             key, err_text = self._scan_one(device, host, route)
             if key:
-                saved = frame_devices.pinned_keys(device_id)
+                saved = self.reg.keys_for_comparison(device_id)
                 recorded = [f for f in device.get("identity") or [] if isinstance(f, str)]
                 scan = {"type": key[0], "blob": key[1], "fingerprint": key[2], "host": host,
                         "port": device["port"], "user": device["user"], "at": now()}
@@ -2170,6 +2172,8 @@ def mdns_find(link, device_id=None):
     is skipped once an IPv4 address shows this headset's saved key.
     """
     device = link.reg.get(device_id) if device_id else link.active_device()
+    if not link.reg.pins_ready():
+        raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
     known = {a["host"].rstrip(".").lower() for a in device.get("addresses") or []}
     import frame_discovery
     try:
@@ -2206,7 +2210,7 @@ def mdns_find(link, device_id=None):
     # One that didn't answer is scanned again: it may have only just woken.
     answered = {r["ip"] for r in rows if r and r["state"] == "answered"}
     candidates = [ip for ip in candidates if ip not in answered]
-    saved = frame_devices.pinned_keys(device["id"]) if device.get("id") else []
+    saved = link.reg.keys_for_comparison(device["id"]) if device.get("id") else []
     # A random SSH service on the subnet is not a Frame. With no existing pin,
     # use explicit IP entry; do not offer unverified scan results for pairing.
     # The scan finds IPv4 addresses, so a headset that only answered over IPv6 is still scanned for.

@@ -39,6 +39,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -48,6 +49,7 @@ import frame_host
 import frame_network
 
 VERSION = 1
+PIN_RECOVERY = "Restore access to the saved headset keys and the list of headsets so Frame Control can recover them. Then try again."
 # Everything here can end up in ssh arguments or ~/.ssh/config, so nothing that
 # could start an option, add a line, or carry a directive.
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -564,7 +566,7 @@ def seed_pin(device_id, hosts, port=22, sources=None, known=None, *, seeded=None
                 if journal:
                     journal(target, _pin_stamp(Path(tmp))[:-1])
                 try:
-                    candidate = _install_new_pin(Path(tmp), target, journal)
+                    candidate = _install_new_pin(Path(tmp), target)
                 except FileExistsError:
                     return pinned(device_id)
                 if seeded is not None:
@@ -686,33 +688,33 @@ def _link_pin(source, target):
         return False
 
 
-def _install_new_pin(tmp, target, journal=None, old=None):
-    """Install only at an absent path, including on volumes without hard links."""
+def _rename_new_pin(tmp, target):
+    """Publish a complete file without replacing a concurrent save on a volume without hard links."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    source, dest = os.fsencode(tmp), os.fsencode(target)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        at_fdcwd, no_replace = -100, 1
+        result = libc.renameat2(at_fdcwd, source, at_fdcwd, dest, no_replace)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 4
+        result = libc.renamex_np(source, dest, rename_excl)
+    else:
+        raise OSError(errno.ENOTSUP, "Can't install the saved key atomically on this volume")
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
+def _install_new_pin(tmp, target):
+    """Never open the live key for writing, even on volumes without hard links."""
     candidate = _pin_stamp(tmp)
     if frame_host.WINDOWS:  # rename on Windows never replaces an existing name
         os.rename(tmp, target)
     elif _link_pin(tmp, target):
         tmp.unlink()
     else:
-        data = tmp.read_bytes()
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        identity = os.fstat(descriptor)
-        try:
-            with os.fdopen(descriptor, "wb") as out:
-                # This volume needs a copy. Record its own inode before writing
-                # any keys, and keep writing through the exclusive descriptor.
-                if journal:
-                    journal(target, _stamp_of(identity)[:5], old, _pin_stamp(old) if old else None,
-                            hashlib.sha256(data).hexdigest())
-                out.write(data)
-                out.flush()
-                identity = os.fstat(out.fileno())
-            tmp.unlink()
-        except BaseException:
-            if os.path.samestat(identity, target.lstat()):
-                target.unlink()
-            raise
-        candidate = _stamp_of(identity)
+        _rename_new_pin(tmp, target)
     return _published_pin(target, candidate)
 
 
@@ -742,6 +744,8 @@ def replacing_pin(device_id, keys, *, journal=None):
         moved = False
         if before is not None and not _link_pin(path, original):
             # Move the original, including a relative symlink, within its directory.
+            if journal:
+                journal(path, _pin_stamp(Path(tmp))[:-1], original, before[0], "moving")
             os.rename(path, original)
             moved = True
         installed = None
@@ -750,7 +754,7 @@ def replacing_pin(device_id, keys, *, journal=None):
                 raise DeviceError("The saved SSH key changed. Check its key again.")
             if moved or before is None:
                 try:
-                    installed = _install_new_pin(Path(tmp), path, journal, original if moved else None)
+                    installed = _install_new_pin(Path(tmp), path)
                 except FileExistsError:
                     raise DeviceError("The saved SSH key changed. Check its key again.") from None
             else:
@@ -768,7 +772,11 @@ def replacing_pin(device_id, keys, *, journal=None):
                     try:
                         os.replace(original, path)
                     except OSError:
-                        # Leave the original for recovery, never the new key in use.
+                        # Record our own deletion before removing the candidate. If
+                        # this also fails, the existing journal still blocks use.
+                        if journal:
+                            journal(path, installed or _pin_stamp(Path(tmp))[:-1], original,
+                                    _pin_stamp(original), "restoring")
                         if installed is not None and _pin_stamp(path) == installed:
                             path.unlink()
                         raise
@@ -986,15 +994,15 @@ class Registry:
                 raise DeviceError(why)
             self._unsaved = self._unsaved or bool(why)
 
-    def _note_pin(self, path, stamp, old=None, previous=None, digest=None):
+    def _note_pin(self, path, stamp, old=None, previous=None, phase=None):
         """Publish intent before touching either name, then record the exact installed file.
         Renaming or linking changes ctime, so only the second stamp includes it. Keep all
         earlier seeds in the same transaction until the registry publishes its token."""
         if not self._pending_pins:
             self.data["pin_commit"] = secrets.token_hex(16)
         self._pending_pins[path.name] = (path.name, stamp, old.name if old else None, previous)
-        if digest:
-            self._pending_pins[path.name] += (digest,)
+        if phase:
+            self._pending_pins[path.name] += (phase,)
         token, entries = self.data["pin_commit"], list(self._pending_pins.values())
         tmp = self._pin_journal.with_suffix(".pins.tmp")
         try:
@@ -1009,18 +1017,6 @@ class Registry:
             with contextlib.suppress(OSError):
                 self._pin_journal.unlink()
 
-    def _empty_copy(self, token, did, current):
-        """A no-link copy can be interrupted while publishing its exclusive open.
-        Only use a pending record as proof of that empty file's identity."""
-        if not current or current[5]:
-            return False
-        try:
-            pending, entries = json.loads(self._pin_journal.with_suffix(".pins.tmp").read_bytes())
-            return pending == token and any(name == did and tuple(stamp) == current[:5]
-                                            for name, stamp, *_ in entries)
-        except (FileNotFoundError, ValueError, TypeError, RecursionError):
-            return False
-
     def _finish_pins(self):
         """Under the registry lock. Only undo the exact files this save installed, never a later edit."""
         if _pin_stamp(self._pin_journal) is None:
@@ -1034,22 +1030,29 @@ class Registry:
         try:
             token, entries = json.loads(raw)
             if token != self.data.get("pin_commit"):
-                for did, stamp, old, previous, *copy_digest in entries:
+                for did, stamp, old, previous, *phase in entries:
                     if not NAME_RE.fullmatch(did) or (old and not re.fullmatch(r"\.seed-[a-z0-9_]+\.old", old)):
                         raise ValueError
                     path = known_hosts(did)
                     current = _pin_stamp(path)
                     if len(stamp) not in (5, 7, 8) or (old and len(previous) not in (7, 8)):
                         raise ValueError
-                    # A crash between moving the old key and installing the new
-                    # one can leave the name absent. A later deletion must stay.
-                    moving = old and len(stamp) != 8 and current is None
-                    if not moving and (not current or current[:len(stamp)] != tuple(stamp)) and not (
-                            len(stamp) == 7 and self._empty_copy(token, did, current)):
+                    if current is None:
+                        # The staged file disappears at installation. Once it has
+                        # gone, only a recorded rollback can explain a missing key.
+                        if not old:
+                            continue
+                        if phase == ["moving"]:
+                            stage = _pin_stamp(path.with_name(old[:-4]))
+                            if not stage or stage[:-1] != tuple(stamp):
+                                continue
+                        elif phase != ["restoring"]:
+                            continue
+                    elif current[:len(stamp)] != tuple(stamp):
                         continue
-                    if len(stamp) == 5 and current and current[5]:
-                        if [hashlib.sha256(path.read_bytes()).hexdigest()] != copy_digest:
-                            continue  # another writer changed the copy before confirmation
+                    elif len(stamp) == 5 and [hashlib.sha256(path.read_bytes()).hexdigest()] != phase:
+                        # Old interrupted copy. Neither trust a prefix nor overwrite an ambiguous edit.
+                        raise OSError("Can't recover an incomplete saved headset key")
                     if old:
                         original = path.with_name(old)
                         saved = _pin_stamp(original)
@@ -1072,6 +1075,14 @@ class Registry:
                 return True
             except OSError:
                 return False
+
+    def keys_for_comparison(self, device_id):
+        """Check again under the writer lock after a slow lookup."""
+        try:
+            with self._changing(asked=False):
+                return pinned_keys(device_id)
+        except OSError as exc:
+            raise DeviceError(PIN_RECOVERY) from exc
 
     def _replace(self):
         """-> why devices.json wasn't written, or None."""
