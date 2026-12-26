@@ -819,6 +819,16 @@ def _apk_meta(apk_path):
         return None
 
 
+def _launcher_instance(folder):
+    path = os.path.join(folder, 'instance.id')
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    text = _read_text(path, 64) or ''
+    if re.fullmatch(r'[0-9]{1,10}\n?', text) and 0 < int(text) < 1 << 32:
+        return int(text)
+    return None
+
+
 def _scan_android_dirs():
     managed = []
     unmanaged = []
@@ -853,6 +863,7 @@ def _scan_android_dirs():
                         meta = raw
             except ValueError:
                 meta = None
+        inst = _launcher_instance(full) if not escapes and not is_link else None
         if meta is not None:
             sc = meta.get("shortcut")
             managed.append({
@@ -860,14 +871,13 @@ def _scan_android_dirs():
                 "package": meta["package"],
                 "label": str(meta.get("label") or meta["package"]),
                 "instance": int(meta["instance"]),
+                "launcher_instance": inst,
                 "shortcut": int(sc) if isinstance(sc, int) and sc > 0 else None,
                 "path": full,
             })
             continue
         apk_candidates = _list_apk_entries(full) if (not is_link and not escapes) else []
         apk_info = _apk_meta(apk_candidates[0]) if len(apk_candidates) == 1 else None
-        inst_text = (_read_text(os.path.join(full, "instance.id"), 64) or "").strip() if not escapes else ""
-        inst = int(inst_text) if inst_text.isascii() and inst_text.isdigit() and int(inst_text) > 0 else None
         unmanaged.append({
             "folder": name,
             "path": full,
@@ -1197,25 +1207,28 @@ def _inspect_apk_dir(folder):
     apks = _list_apk_entries(folder)
     apk_count = len(apks)
     apk_info = _apk_meta(apks[0]) if apk_count == 1 else None
-    inst_text = (_read_text(os.path.join(folder, "instance.id"), 64) or "").strip()
-    inst = int(inst_text) if inst_text.isascii() and inst_text.isdigit() and int(inst_text) > 0 else None
+    inst = _launcher_instance(folder)
     flat_marker = os.path.exists(os.path.join(folder, "lepton-show-flatscreen"))
     return apk_info, apk_count, inst, flat_marker, apks
 
 
 def _resolve_exec_check(raw_exe, start_dir=""):
+    if '\x00' in start_dir:
+        inventory_errors.append('launcher working folder')
+        start_dir = ''
+    expanded_start_dir = os.path.join(HOME, os.path.expanduser(start_dir)) if start_dir else ""
+    resolved_start_dir = os.path.realpath(expanded_start_dir) if expanded_start_dir else ""
     token = _parse_exec_token(raw_exe, start_dir)
     if not token:
         return {
             "token": "",
             "exists": False,
             "resolved": "",
-            "resolved_start_dir": "",
+            "resolved_start_dir": resolved_start_dir,
             "escapes_home": False,
             "script_hint": None,
         }
     expanded = os.path.expanduser(token)
-    expanded_start_dir = os.path.expanduser(start_dir) if start_dir else ""
     if "/" not in expanded:
         found = shutil.which(expanded)
         found_file = bool(found and os.path.isfile(found))
@@ -1229,7 +1242,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
             "token": expanded,
             "exists": found_file,
             "resolved": real_found,
-            "resolved_start_dir": "",
+            "resolved_start_dir": resolved_start_dir,
             "display_resolved": _display_path(real_found) if real_found else "",
             "escapes_home": False,
             "script_hint": None,
@@ -1237,12 +1250,6 @@ def _resolve_exec_check(raw_exe, start_dir=""):
     candidate = expanded if os.path.isabs(expanded) else os.path.join(expanded_start_dir or HOME, expanded)
     exists = os.path.isfile(candidate)
     resolved = ""
-    resolved_start_dir = ""
-    if expanded_start_dir and os.path.isdir(expanded_start_dir):
-        try:
-            resolved_start_dir = os.path.realpath(expanded_start_dir)
-        except OSError:
-            resolved_start_dir = ""
     is_link = os.path.islink(candidate)
     escapes = False
     if exists or os.path.exists(candidate):
@@ -1330,7 +1337,9 @@ def _argument_paths(command, start_dir):
     except ValueError:
         inventory_errors.append('launcher arguments')
         return []
-    if len(words) > 256:
+    opaque = any(re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', word)
+                 or word.lower().split('=', 1)[0] in ('--command', '-command', '--eval') for word in words)
+    if len(words) > 256 or opaque:
         inventory_errors.append('launcher arguments')
         return []
     base = os.path.join(HOME, os.path.expanduser(start_dir))
@@ -1350,8 +1359,8 @@ def _argument_paths(command, start_dir):
     return sorted(paths)
 
 
-def _desktop_files():
-    pending, files = [DESKTOP_DIR], []
+def _desktop_files(root):
+    pending, files = [root], []
     remaining = MAX_DESKTOP_ENTRIES
     while pending:
         folder = pending.pop()
@@ -1363,32 +1372,32 @@ def _desktop_files():
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(entry.path)
                 elif entry.name.endswith('.desktop'):
-                    files.append(os.path.relpath(entry.path, DESKTOP_DIR))
+                    files.append(os.path.relpath(entry.path, root))
                 elif entry.is_symlink() and entry.is_dir():
                     raise OSError('linked desktop subfolder')
     return sorted(files, key=lambda name: ('/' in name, name))
 
 
-def _scan_desktop_entries():
+def _scan_desktop_entries(root=DESKTOP_DIR):
     out = []
     try:
-        os.lstat(DESKTOP_DIR)
+        os.lstat(root)
     except FileNotFoundError:
         return out
     except OSError:
         inventory_errors.append('desktop entries')
         return out
     try:
-        if os.path.realpath(DESKTOP_DIR) != DESKTOP_DIR:
+        if os.path.realpath(root) != root:
             raise OSError('linked desktop folder')
-        files = _desktop_files()
+        files = _desktop_files(root)
     except OSError:
         inventory_errors.append('desktop entries')
         return out
     if len(files) > MAX_DESKTOP_FILES:
         inventory_errors.append('desktop entries (too many files)')
     for fn in files[:MAX_DESKTOP_FILES]:
-        full = os.path.join(DESKTOP_DIR, fn)
+        full = os.path.join(root, fn)
         is_link = os.path.islink(full)
         if not os.path.isfile(full):
             inventory_errors.append('desktop entry ' + fn)
@@ -1418,10 +1427,12 @@ def _scan_desktop_entries():
         for line in raw.splitlines():
             key, sep, value = line.strip().partition('=')
             if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak', 'Icon'):
-                desktop_dependencies.append({'file': fn, 'name': fields.get('Name') or fn,
+                desktop_dependencies.append({'file': fn if root == DESKTOP_DIR else full, 'name': fields.get('Name') or fn,
                                              'exec': value, 'resolved_exe': _resolve_exec_check(value)['resolved'],
                                              'paths': _argument_paths(value, fields.get('Path', ''))})
-        if '/' in fn or fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
+        if root != DESKTOP_DIR or '/' in fn:
+            continue
+        if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
             continue
         exec_line = fields.get("Exec", "")
         if "steam://" in exec_line:
@@ -1476,6 +1487,8 @@ def collect_inventory():
     devkit = _scan_devkit()
     flatpaks = _scan_flatpaks()
     desktop_entries = _scan_desktop_entries()
+    _scan_desktop_entries(os.path.join(HOME, 'Desktop'))
+    _scan_desktop_entries(os.path.join(HOME, '.config', 'autostart'))
     try:
         running_containers = subprocess.check_output(["podman", "ps", "--format", "{{.Names}}"],
                                                      text=True, stderr=subprocess.DEVNULL, timeout=3).split()

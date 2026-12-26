@@ -5,6 +5,7 @@ The real scripts run against a synthetic Frame in a temporary folder.
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,9 @@ class DeleteImportedAppTests(unittest.TestCase):
         self.lose_reply = False
         self.mounts = root / 'mountinfo'
         self.mounts.write_text('1 0 8:1 / / rw - ext4 /dev/test rw\n')
+        self.proc = root / 'proc'
+        self.proc.mkdir()
+        self.track_process(os.getpid())
 
         self.game = self.home / "Games/Moon Lander"
         self.write("Games/Moon Lander/moon.sh", "#!/bin/sh\necho moon\n")
@@ -74,11 +78,15 @@ class DeleteImportedAppTests(unittest.TestCase):
         frame_existing.clear_scans()
         self.addCleanup(frame_existing.clear_scans)
 
+    def track_process(self, pid):
+        (self.proc / str(pid)).symlink_to(f'/proc/{pid}')
+
     def write(self, rel, text):
         path = self.home / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-        path.chmod(0o755)
+        if text.startswith('#!'):
+            path.chmod(0o755)
         return path
 
     def shortcut(self, appid, name, exe, options="", start_dir=None):
@@ -94,6 +102,7 @@ class DeleteImportedAppTests(unittest.TestCase):
             self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(self.rows))
             input = input.replace('"/etc/machine-id"', repr(str(self.hs["etc"] / "machine-id")))
             input = input.replace('"/proc/self/mountinfo"', repr(str(self.mounts)))
+            input = input.replace("PROC = '/proc'", f'PROC = {str(self.proc)!r}')
             input = input.replace("cef = _cef_probe()", f"cef = {({**self.steam, 'shortcuts': self.rows})!r}")
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.hs['bin']}{os.pathsep}{os.environ['PATH']}"}
         r = subprocess.run(cmd, shell=isinstance(cmd, str), input=input, env=env, cwd="/", capture_output=True,
@@ -386,6 +395,7 @@ sys.stdin.read()
         with subprocess.Popen([sys.executable, '-c', program], cwd=self.home, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True,
                               env={**os.environ, 'LEVEL': str(self.game / 'data/levels.bin')}) as child:
+            self.track_process(child.pid)
             self.assertEqual(child.stdout.readline().strip(), 'ready')
             self.check_blocked(item_id, 'in use')
 
@@ -396,6 +406,158 @@ sys.stdin.read()
         with self.assertRaisesRegex(server.Failure, 'changed'):
             self.act('delete', id=item_id, token=plan['token'])
         self.assertTrue((self.game / 'data/levels.bin').exists())
+
+    def check_new_dependency(self, change, reason, name='Moon Lander'):
+        item_id = self.add(name)
+        plan = self.act('delete-preview', id=item_id)
+        self.assertTrue(plan['can_delete'], plan)
+        self.before_delete = change
+        with self.assertRaises(server.Failure):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.check_blocked(item_id, reason)
+        self.assertIn(name, self.saved())
+        self.act('remove', id=item_id)
+        self.assertNotIn(name, self.saved())
+        self.assertFalse(self.shortcuts_removed)
+
+    def test_exclusive_bind_source(self):
+        alias = self.home / 'Games/Editor/data'
+        alias.mkdir(parents=True)
+        self.rows.append(self.shortcut(3200000999, 'Editor', '/usr/bin/cat', f'"{alias}/levels.bin"'))
+
+        def bind():
+            source = str(self.game / 'data').replace(' ', r'\040')
+            with self.mounts.open('a') as mounts:
+                mounts.write(f'2 1 8:1 {source} {alias} rw - ext4 /dev/test rw\n')
+
+        self.check_new_dependency(bind, 'mount')
+        self.assertTrue((self.game / 'data/levels.bin').exists())
+
+    def test_exclusive_android_shortcut_requires_live_apk(self):
+        folder = self.hs['ext_and_dir']
+        item_id = self.add('Quest Media Player')
+        plan = self.act('delete-preview', id=item_id)
+        folder.rename(self.home / 'saved-app')
+        self.write(folder / 'run-lepton.sh', '#!/bin/sh\necho replacement\n')
+        notes = self.write(folder / 'notes', 'personal')
+        self.check_blocked(item_id, 'package')
+        with self.assertRaises(server.Failure):
+            self.act('delete', id=item_id, token=plan['token'])
+        self.assertEqual(notes.read_text(), 'personal')
+
+    def check_withheld(self, item_id, save):
+        plan = self.act('delete-preview', id=item_id)
+        self.assertTrue(plan['can_delete'], plan)
+        self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertTrue(save.is_file(), plan['data'])
+        self.assertEqual(plan['data'], [])
+
+    def test_exclusive_android_instance_drift(self):
+        item_id = self.add('Quest Media Player')
+        (self.hs['ext_and_dir'] / 'instance.id').write_text('3200000999')
+        save = self.write('.local/share/Steam/steamapps/compatdata/3200000999/pfx/drive_c/game/save', 'keep')
+        self.check_withheld(item_id, save)
+
+    def test_exclusive_android_instance_is_not_a_proton_prefix(self):
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800002222/pfx/drive_c/game/save', 'keep')
+        self.check_withheld(self.add('Quest Media Player'), save)
+
+    def test_exclusive_managed_launcher_conflicts_with_metadata(self):
+        folder = self.home / 'Applications/Android/org.fc.managed'
+        shutil.copyfile(ROOT / 'frame/android/lepton-app.sh', folder / 'launch.sh')
+        (folder / 'instance.id').write_text(str(GAME))
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/internal/data/media/0/Documents/work', 'keep')
+        self.check_withheld(self.add('Moon Lander'), save)
+
+    def test_exclusive_unreadable_managed_instance(self):
+        (self.home / 'Applications/Android/org.fc.managed/instance.id').unlink()
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/pfx/save', 'keep')
+        self.check_withheld(self.add('Moon Lander'), save)
+
+    def test_exclusive_relocated_prefix(self):
+        save = self.write(f'.local/share/Steam/steamapps/compatdata/{GAME}/pfx/save', 'shared')
+        other = self.home / 'OtherLibrary/compatdata/3200000999'
+        other.mkdir(parents=True)
+        self.rows.append(self.shortcut(3200000999, 'Editor', self.write('Games/Editor/editor', 'editor')))
+        (other / 'pfx').symlink_to(save.parent)
+        alias = save.parents[2] / '3200000999'
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        self.before_delete = lambda: alias.symlink_to(other)
+        with self.assertRaises(server.Failure):
+            self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.before_delete = None
+        self.check_withheld(item_id, alias / 'pfx/save')
+
+    def test_exclusive_nested_executable(self):
+        def add_reader():
+            bookmarks = self.write('Games/Moon Lander/Reader/bookmarks', 'personal')
+            shutil.copy('/usr/bin/cat', bookmarks.parent / 'reader')
+
+        self.check_new_dependency(add_reader, 'another app')
+        self.assertTrue((self.game / 'Reader/bookmarks').exists())
+
+    def test_exclusive_shell_command(self):
+        viewer = self.shortcut(3200000999, 'Viewer', '/bin/sh', '''-c 'cat "Moon Lander/data/levels.bin"' ''',
+                               start_dir=self.game.parent)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'launcher arguments')
+
+    def test_exclusive_bare_command_working_directory(self):
+        alias = self.home / 'Levels'
+        self.rows.append(self.shortcut(3200000999, 'Viewer', 'ls', start_dir=alias))
+        self.check_new_dependency(lambda: alias.symlink_to(self.game / 'data'), 'Viewer in Steam also uses')
+
+    def test_exclusive_working_directory_link_inside_app(self):
+        alias = self.game / 'levels'
+        alias.symlink_to(self.home / 'Games/Keep Me')
+        viewer = self.shortcut(3200000999, 'Viewer', 'ls', start_dir=alias)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Viewer in Steam also uses')
+
+    def check_extra_launcher(self, root):
+        entry = self.home / root / 'local-tool.desktop'
+        body = f'[Desktop Entry]\nType=Application\nName=Reader\nExec={self.home}/Apps/LocalTool/tool document\n'
+        self.check_new_dependency(lambda: self.write(entry, body), 'Reader also uses', 'Local Native Tool')
+
+    def test_exclusive_desktop_launcher(self):
+        self.check_extra_launcher('Desktop')
+
+    def test_exclusive_login_launcher(self):
+        self.check_extra_launcher('.config/autostart')
+
+    def test_exclusive_devkit_target(self):
+        editor = self.game / 'moon.sh'
+        folder = self.home / 'devkit-game/Editor'
+        folder.mkdir()
+        self.write('devkit-game/Editor-framecontrol.json', '{"name":"Editor","target":"editor"}')
+        self.write('devkit-game/Editor-settings.json', '{"compat_tool":"native"}')
+        self.write('devkit-game/Editor-argv.json', '["editor"]')
+        self.check_new_dependency(lambda: (folder / 'editor').symlink_to(editor), 'Editor')
+        self.assertTrue(editor.exists())
+
+    def test_exclusive_uninspectable_writer(self):
+        item_id = self.add('Moon Lander')
+        plan = self.act('delete-preview', id=item_id)
+        program = '''import ctypes, os, sys
+with open(os.environ['LEVEL'], 'ab') as stream:
+    assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+    print('ready', flush=True)
+    sys.stdin.read()
+'''
+        level = self.game / 'data/levels.bin'
+        with subprocess.Popen([sys.executable, '-c', program], cwd=self.home, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env={**os.environ, 'LEVEL': str(level)}) as child:
+            self.assertEqual(child.stdout.readline().strip(), 'ready')
+            try:
+                os.listdir(f'/proc/{child.pid}/fd')
+            except PermissionError:
+                pass
+            else:
+                self.skipTest('privileged process can inspect the writer')
+            self.before_delete = lambda: self.track_process(child.pid)
+            with self.assertRaisesRegex(server.Failure, 'running programs'):
+                self.act('delete', id=item_id, token=plan['token'])
+            self.check_blocked(item_id, 'running programs')
+            self.assertTrue(level.exists())
 
     def test_linked_executable_and_start_in_are_not_ownership(self):
         program = self.game / 'moon.sh'
@@ -492,6 +654,7 @@ sys.stdin.read()
     def test_open_descriptor_outside_working_directory_blocks_delete(self):
         with (self.game / 'data/levels.bin').open('ab') as writer:
             child = subprocess.Popen(['sleep', '60'], cwd=self.home, pass_fds=[writer.fileno()])
+        self.track_process(child.pid)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
         self.assert_refused('Moon Lander', 'in use')
@@ -572,6 +735,7 @@ sys.stdin.read()
 
     def test_refuses_while_the_app_is_in_use(self):
         program = subprocess.Popen(["sleep", "60"], cwd=self.game)
+        self.track_process(program.pid)
         self.addCleanup(program.wait)
         self.addCleanup(program.kill)
         self.assert_refused("Moon Lander", r"in use on the Frame \(sleep\)")

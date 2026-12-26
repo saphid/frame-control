@@ -113,8 +113,8 @@ class _Frame:
         return frame_existing._shortcut_resolved_exe_path(
             shortcut, self.check(shortcut), home=self.home, home_aliases=self.aliases)
 
-    def start_dir(self, shortcut):
-        return self.check(shortcut).get("resolved_start_dir") or frame_existing._normalize_probe_path(
+    def declared_start_dir(self, shortcut):
+        return frame_existing._normalize_probe_path(
             frame_existing._normalize_shortcut_start_dir(shortcut.get("start_dir")),
             home=self.home, home_aliases=self.aliases)
 
@@ -130,7 +130,8 @@ class _Frame:
             if sc is own:
                 continue
             options = sc['exe'] + ' ' + sc['launch_options']
-            if (uses(self.exe(sc)) or uses(self.start_dir(sc)) or any(uses(arg) for arg in sc['argument_paths'])
+            if (uses(self.exe(sc)) or uses(self.declared_start_dir(sc)) or uses(self.check(sc).get('resolved_start_dir'))
+                    or any(uses(arg) for arg in sc['argument_paths'])
                     or path in options or self.show(path) in options):
                 raise ConflictError(f"{sc['name']} in Steam also uses {self.show(path)}, "
                                     "so Frame Control won't delete it.")
@@ -141,8 +142,10 @@ class _Frame:
                     or path in entry['exec'] or self.show(path) in entry['exec']):
                 raise ConflictError(f"{entry.get('name')} also uses {self.show(path)}, "
                                     "so Frame Control won't delete it.")
-        installed = self.rows("managed_android") + [d for d in self.rows("devkit") if d.get("frame_control")]
-        for app in installed:
+        for app in self.rows('devkit'):
+            if uses(app.get('target_resolved')):
+                raise ConflictError(f"{app['name']} in Devkit also uses {self.show(path)}.")
+        for app in self.rows('managed_android') + self.rows('devkit'):
             if uses(app.get("path")) or _inside(path, app.get("path")):
                 raise ConflictError(f"{self.show(path)} belongs to an app Frame Control installed. "
                                     "Remove that app instead.")
@@ -180,12 +183,20 @@ def _program_target(frame, check, own=None, desktop=None):
                         "Frame Control can't verify this app's folder. Delete it on the Frame instead.")
 
 
-def _data_paths(frame, own, instance, folder):
+def _data_paths(frame, own, instance, folder, item):
     """Where Steam and Lepton keep this app's saves, unless another app shares the same ID."""
+    android = item['kind'] in ('android_shortcut', 'android_unlinked')
+    if android and (not instance or str(instance) != item.get('compat_id')):
+        return []
+    appid = instance if android else (own or {}).get('appid')
+    if not appid or not FIRST_SHORTCUT_ID <= appid < 1 << 32 or not frame.probe.get('containers_checked'):
+        return []
     taken = {sc["appid"] for sc in frame.shortcuts if sc is not own}
     taken.update(int(app['compat_id']) for app in frame.rows('lepton_compat'))
     taken.update(game.get('shortcut') for game in frame.rows('devkit'))
     for app in frame.rows("managed_android"):
+        if not app.get('launcher_instance') or app['launcher_instance'] != app.get('instance'):
+            return []
         taken |= {app.get("instance"), app.get("shortcut")}
     for app in frame.rows('unmanaged_android'):
         if app.get('path') != folder:
@@ -193,22 +204,20 @@ def _data_paths(frame, own, instance, folder):
     for shortcut in frame.shortcuts:
         if shortcut is not own:
             taken.add((frame.check(shortcut).get('script_hint') or {}).get('instance'))
-    ids = {appid for appid in (own and own['appid'], instance)
-           if appid and FIRST_SHORTCUT_ID <= appid < 1 << 32 and appid not in taken}
+    if appid in taken or f'lepton-steamlaunch-{appid}' in frame.probe['running_containers']:
+        return []
     paths = []
-    for appid in sorted(ids):
-        if not frame.probe.get('containers_checked') or f'lepton-steamlaunch-{appid}' in frame.probe['running_containers']:
+    kinds = ('compatdata',) if android else ('compatdata', 'shadercache')
+    for kind in kinds:
+        path = f'{frame.home}/{STEAM_APPS}/{kind}/{appid}'
+        try:
+            frame.refuse_if_shared(path, own)
+        except ConflictError:
             continue
-        for kind in ('compatdata', 'shadercache'):
-            path = f'{frame.home}/{STEAM_APPS}/{kind}/{appid}'
-            try:
-                frame.refuse_if_shared(path, own)
-            except ConflictError:
-                continue
-            if any(f'{kind}/{appid}' in sc['launch_options'] or 'STEAM_COMPAT_DATA_PATH' in sc['launch_options']
-                   for sc in frame.shortcuts if sc is not own):
-                continue
-            paths.append(path)
+        if any(f'{kind}/{appid}' in sc['launch_options'] or 'STEAM_COMPAT_DATA_PATH' in sc['launch_options']
+               for sc in frame.shortcuts if sc is not own):
+            continue
+        paths.append(path)
     return paths
 
 
@@ -284,7 +293,11 @@ def _find(item, frame):
         found["files"] = [_program_target(frame, check, desktop=entry), {"path": desktop_path, "type": "file"}]
     elif own:
         found["files"] = [_program_target(frame, frame.check(own), own)]
-        instance = (frame.check(own).get("script_hint") or {}).get("instance")
+        hint = frame.check(own).get('script_hint') or {}
+        if kind == 'android_shortcut' and (not item.get('package') or hint.get('apk_count') != 1
+                                           or (hint.get('apk') or {}).get('package') != item['package']):
+            raise ConflictError("Can't verify the imported Android package. Check its APK on the Frame.")
+        instance = hint.get('instance')
     else:
         raise ConflictError(f"Frame Control can't confirm which files belong to {name}.")
     if instance or kind in ('android_unlinked', 'android_shortcut'):
@@ -295,7 +308,7 @@ def _find(item, frame):
         if f'lepton-steamlaunch-{instance}' in running or (not instance and any(
                 container.startswith('lepton-steamlaunch-') for container in running)):
             raise ConflictError(f'{name} is running. Close it on the Frame first.')
-    found["data"] = _data_paths(frame, own, instance, found['files'][0]['path'])
+    found["data"] = _data_paths(frame, own, instance, found['files'][0]['path'], item)
     return found
 
 
@@ -307,14 +320,33 @@ import fcntl, stat
 ANDROID_DATA = ('internal/data', 'data', 'var/lib/waydroid/data', 'android/data')
 ANDROID_PACKAGE_DIRS = {base + suffix for base in ANDROID_DATA for suffix in ('/app', '/data')}
 PROFILE_SCAN_LIMIT = 50000
+PROC = '/proc'
 
 
 def mounts():
+    def decode(field):
+        return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), field)
+
+    entries = []
     with open("/proc/self/mountinfo", encoding='utf-8', errors='surrogateescape') as table:
-        paths = [re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), line.split(' ')[4]) for line in table]
-    if '/' not in paths:
+        for line in table:
+            fields = line.split(' ')
+            entries.append((fields[2], decode(fields[3]), decode(fields[4])))
+    if not any(point == '/' for _, _, point in entries):
         raise OSError('Cannot check mounts')
-    return [path for path in paths if path.startswith(HOME + '/')]
+    backing = max((entry for entry in entries if _path_within(HOME, entry[2])), key=lambda entry: len(entry[2]))
+    device, root, point = backing
+    home_root = os.path.normpath(os.path.join(root, os.path.relpath(HOME, point)))
+    paths = {dest for _, _, dest in entries if dest.startswith(HOME + '/')}
+    for entry in entries:
+        source_device, source, dest = entry
+        if source_device != device or entry == backing:
+            continue
+        if _path_within(source, home_root):
+            paths.add(os.path.normpath(os.path.join(HOME, os.path.relpath(source, home_root))))
+        elif _path_within(home_root, source) and not _path_within(HOME, dest):
+            paths.add(HOME)
+    return paths
 
 
 def identity(info):
@@ -342,6 +374,8 @@ def shared_data(paths, mounted):
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(entry.path)
                         elif entry.is_symlink():
+                            if os.path.dirname(entry.path) == root:
+                                raise OSError('relocated profile')
                             dest = os.path.realpath(entry.path)
                             for target in targets:
                                 if not entry.path.startswith(target + '/') and _path_within(dest, target):
@@ -379,6 +413,8 @@ def look(want, mounted, manifest, *, data=False):
                 raise OSError('cannot verify exclusive ownership of Android data')
         if not data and current != path and current != out['program']:
             name = os.path.basename(current).lower()
+            if stat.S_ISREG(info.st_mode) and info.st_mode & 0o111:
+                raise OSError('it may contain another app')
             if (name.endswith(('.appimage', '.desktop', '.flatpak', '.flatpakref', '.exe', '.app', '.appdir'))
                     or name in ('apprun', 'meta.json') or ('/' in relative and name in ('launch.sh', 'run-lepton.sh'))):
                 raise OSError('it may contain another app')
@@ -401,6 +437,15 @@ def look(want, mounted, manifest, *, data=False):
 
     try:
         visit(path, root)
+        if out['package'] and sum(name.lower().endswith('.apk') for name in manifest) != 1:
+            raise OSError('cannot verify the imported Android package')
+        if prefix:
+            android = bool(JOB['files'] and JOB['files'][0].get('package'))
+            lepton = any(base in manifest and stat.S_ISDIR(manifest[base][2]) for base in ANDROID_DATA)
+            proton = 'pfx' in manifest and stat.S_ISDIR(manifest['pfx'][2])
+            matches = lepton and 'pfx' not in manifest if android else proton and not lepton
+            if not matches:
+                raise OSError('cannot verify this save folder belongs to the app')
     except OSError as exc:
         return dict(out, problem=str(exc))
     out['inventory'] = hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
@@ -411,33 +456,31 @@ def users(paths):
     if not paths:
         return None
     home = os.fsencode(HOME + '/')
-    for pid in filter(str.isdigit, os.listdir('/proc')):
+    for pid in filter(str.isdigit, os.listdir(PROC)):
         if int(pid) == os.getpid():
             continue
-        base = '/proc/' + pid
-        links = ['exe', 'cwd']
+        base = os.path.join(PROC, pid)
         try:
-            links.extend('fd/' + fd for fd in os.listdir(base + '/fd'))
-        except OSError:
-            pass
-        used = []
-        for link in links:
-            try:
-                used.append(os.readlink(base + '/' + link))
-            except OSError:
-                pass
-        try:
+            with open(base + '/status', 'rb') as status:
+                fields = dict(line.split(b':', 1) for line in status if b':' in line)
+            if str(os.getuid()).encode() not in fields[b'Uid'].split() or fields[b'State'].strip().startswith(b'Z'):
+                continue
+            used = [os.readlink(base + '/exe'), os.readlink(base + '/cwd')]
+            for fd in os.listdir(base + '/fd'):
+                try:
+                    used.append(os.readlink(base + '/fd/' + fd))
+                except FileNotFoundError:
+                    continue
             with open(base + '/cmdline', 'rb') as cmd:
                 used.extend(cmd.read(65536).decode('utf-8', 'replace').split('\0'))
-        except OSError:
-            pass
-        try:
             with open(base + '/maps', 'rb') as mappings:
                 for line in mappings:
                     if home in line:
                         used.append(os.fsdecode(line[line.index(b'/'):-1]).replace(r'\012', '\n'))
-        except OSError:
-            pass
+        except (FileNotFoundError, ProcessLookupError):
+            if not os.path.exists(base):
+                continue
+            raise
         if any(value == path or value.startswith(path + '/') for value in used for path in paths):
             return (_read_text(base + '/comm') or 'a program').strip()
     return None
@@ -502,7 +545,10 @@ def execute():
         if any(not now or now.get('problem') or now['inventory'] != want['inventory']
                for now, want in zip(seen, targets)):
             return {'error': 'The files on the Frame have changed.'}
-    in_use = users([item['path'] for item in seen if item])
+    try:
+        in_use = users([item['path'] for item in seen if item and not item.get('problem')])
+    except (OSError, KeyError):
+        return {'error': "Can't check all running programs. Close them on the Frame or use Remove reference."}
     if app:
         active = subprocess.check_output(['flatpak', 'ps', '--columns=application'], text=True, timeout=10)
         if app in active.split():
