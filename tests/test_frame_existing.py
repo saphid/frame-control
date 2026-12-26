@@ -4023,6 +4023,9 @@ class RealServerAndBrowserE2ETest(unittest.TestCase):
             # Write a fake `ssh` executable that runs remote commands locally in the synthetic Frame $HOME
             # while redirecting /etc/machine-id inside probe scripts to the synthetic etc/machine-id.
             ssh_shim = shim_dir / "ssh"
+            system_bin = repr(str(hs["bin"].resolve()) + "/").encode()
+            proc = hs["root"] / "proc"
+            proc.mkdir()
             ssh_shim.write_text(f"""#!{sys.executable}
 import os, subprocess, sys, time
 args = sys.argv[1:]
@@ -4055,6 +4058,8 @@ if b'"/etc/machine-id"' in stdin_data:
     stdin_data = stdin_data.replace(b'"/etc/machine-id"', {repr(str(hs["etc"] / "machine-id")).encode()!r})
 if b'cef = _cef_probe()' in stdin_data:
     stdin_data = stdin_data.replace(b'cef = _cef_probe()', b'cef = {{"running": False}}')
+stdin_data = stdin_data.replace(b'SYSTEM_PROGRAM_ROOTS = (', b'SYSTEM_PROGRAM_ROOTS = (' + {system_bin!r} + b', ')
+stdin_data = stdin_data.replace(b"PROC = '/proc'", b'PROC = ' + {repr(str(proc)).encode()!r})
 env = dict(os.environ)
 env['HOME'] = {str(hs["home"])!r}
 env['PATH'] = {str(hs["bin"])!r} + os.pathsep + env.get('PATH', '')
@@ -4085,6 +4090,7 @@ sys.exit(p.returncode)
             chrome = None
             page = None
             try:
+                (proc / str(srv.pid)).symlink_to(f"/proc/{srv.pid}")
                 # Wait for ui/server.py
                 srv_deadline = time.monotonic() + SLOW
                 while time.monotonic() < srv_deadline:
@@ -4288,12 +4294,12 @@ sys.exit(p.returncode)
                 hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row for row in shortcuts if row['appid'] < 3200000107]))
                 before_tree = snapshot_tree(hs['home'])
 
-                def details(name, ready):
+                def details(name, expected):
                     page.click(f'[data-imp-card] [aria-label="More for {name}"]')
                     page.wait_for("document.getElementById('installedDetail').open")
                     page.click('#installedDetailBody [data-imp="delete-preview"]')
-                    page.wait_for(f"document.querySelector('#importedDelete')?.textContent.includes({json.dumps(ready)}) "
-                                  "&& !document.querySelector('#importedDelete button').disabled")
+                    page.wait_for("document.querySelector('#importedDelete button')?.disabled === false")
+                    self.assertIn(expected, page.eval("document.querySelector('#importedDelete').textContent"))
 
                 details("Quest Media Player", "Start Steam on the Frame")
                 self.assertIsNone(page.eval("document.querySelector('#importedDelete [data-imp=\"delete\"]')"))
