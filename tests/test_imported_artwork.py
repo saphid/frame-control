@@ -217,6 +217,140 @@ class ImportedArtwork(unittest.TestCase):
         self.assertFalse((self.grid / f'{APP}_logo.png').exists())
         self.assertEqual(snapshot_tree(self.art), saved)
 
+    def test_first_upload_rejects_repurposed_launcher(self):
+        self.remove(headset=self.hid)
+        exe = self.hs['heroic']
+        row = {'appid': APP, 'name': 'First game', 'exe': f'"{exe}"', 'start_dir': f'"{exe.parent}"',
+               'launch_options': 'heroic://launch/legendary/FirstGame'}
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
+        self.refresh_probe()
+        report = frame_existing.scan()
+        self.id = next(c['id'] for c in report['candidates'] if c['name'] == row['name'])
+        self.select_reference(frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0])
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], [])
+        row.update(name='Second game', launch_options='heroic://launch/legendary/SecondGame')
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
+        self.refresh_probe()
+        frame_android.ssh.reset_mock()
+        with self.assertRaisesRegex(server.Failure, 'shortcut changed'):
+            self.upload('grid', JPG)
+        frame_android.ssh.assert_not_called()
+        self.assertEqual(self.cover.read_bytes(), PNG)
+        self.assertFalse(self.cover.with_suffix('.jpg').exists())
+        server.imported_action(dict(action='remove', id=self.id, headset=self.hid, import_ref=self.ref))
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def test_legacy_picker_binds_first_verified_view(self):
+        store = frame_existing._load_store()
+        item = next(iter(store['targets'].values()))['items'][0]
+        del item['artwork_signature']
+        del item['import_ref']
+        frame_existing._save_store(store)
+        self.select_reference(frame_existing.saved_items_for(headset_id=self.hid)[0])
+        with self.assertRaisesRegex(server.Failure, 'Open artwork'):
+            self.upload('grid', JPG)
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], [])
+        self.assertFalse(self.art.exists())
+        row = next(s for s in self.probe['vdf_shortcuts']['111111'] if s['appid'] == APP)
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([{**row, 'launch_options': '--changed'}]))
+        self.refresh_probe()
+        with self.assertRaisesRegex(server.Failure, 'shortcut changed'):
+            self.upload('grid', JPG)
+        self.assertEqual(self.cover.read_bytes(), PNG)
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
+        self.refresh_probe()
+        self.upload('grid', JPG)
+        self.reset('grid')
+        self.assertEqual(self.cover.read_bytes(), PNG)
+
+    def test_wrapper_replacement_allows_forget_without_restoring(self):
+        from test_frame_existing import make_test_apk
+        self.upload('grid', JPG)
+        saved = snapshot_tree(self.art)
+        folder = self.hs['ext_and_dir']
+        (folder / 'player.apk').write_bytes(make_test_apk('org.external.different'))
+        launcher = folder / 'run-lepton.sh'
+        launcher.rename(folder / 'start.sh')
+        launcher.write_text('#!/bin/sh\nexec ./start.sh\n')
+        launcher.chmod(0o755)
+        self.refresh_probe()
+        item = frame_existing.list_imported(force_probe=True)['items'][0]
+        self.assertNotEqual(item['status'], 'ready')
+        self.assertTrue(item['can_forget'])
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        self.remove(headset=self.hid, forget_only=True)
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertEqual(self.cover.with_suffix('.jpg').read_bytes(), JPG)
+
+    def test_archived_icon_preserves_logo_without_pinning_it(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.icon = str(logo)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        self.upload('icon', OTHER_PNG)
+        self.save_icon(self.icon)
+        server.custom_artwork_post(self.stop_before_setter('icon', PNG))
+        self.icon = self.old_icon
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        self.reset('logo')
+        self.assertFalse(logo.exists())
+        self.upload('logo', OTHER_PNG)
+        self.remove(headset=self.hid)
+        self.assertFalse(logo.exists())
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+        archive, = self.art.glob('kept-*/icon.original')
+        self.assertEqual(json.loads(archive.read_bytes()), str(logo))
+        copy, = archive.parent.glob('*.png')
+        self.assertEqual(copy.read_bytes(), PNG)
+        self.assertEqual(self.icon, self.old_icon)
+
+    @contextlib.contextmanager
+    def partial_details(self, icons):
+        folder = self.hs['ext_and_dir']
+        details = {'strShortcutExe': f'"{folder}/run-lepton.sh"', 'strShortcutStartDir': f'"{folder}"'}
+        evaluate = self.evaluate
+
+        def live(js, timeout=None):
+            if 'strShortcutIcon' not in js:
+                return evaluate(js, timeout)
+            program = """
+            const loginStore = {accountID:111111}, cached = DETAILS, icons = ICONS;
+            const appStore = {allApps:Object.keys(icons).map(id=>({appid:+id,app_type:1073741824}))};
+            const appDetailsStore = {GetAppDetails: () => cached};
+            const SteamClient = {Apps:{RegisterForAppDetails(id,cb) {
+              cb({...cached,strShortcutIcon:icons[id]}); return {unregister(){}};
+            }}};
+            EXPR.then(value => console.log(JSON.stringify(value)));
+            """.replace('DETAILS', json.dumps(details)).replace('ICONS', json.dumps(icons)).replace('EXPR', js)
+            result = subprocess.run(['node'], input=program, text=True, capture_output=True, check=True)
+            return json.loads(result.stdout)
+
+        with patch.object(self, 'evaluate', side_effect=live):
+            yield
+
+    def test_partial_details_protect_unsaved_primary_icon(self):
+        self.save_icon(self.old_icon)
+        self.refresh_probe()
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        for icon in (str(logo), None):
+            with self.subTest(icon=icon), self.partial_details({APP: icon}), self.assertRaisesRegex(server.Failure, 'icon'):
+                self.remove(headset=self.hid)
+            self.assertEqual(logo.read_bytes(), PNG)
+            self.assertTrue((self.art / 'logo.original').exists())
+
+    def test_partial_details_can_verify_unrelated_sibling(self):
+        self.upload('logo')
+        self.save_other_shortcut_icon(self.old_icon)
+        with self.partial_details({APP: '', 3200000103: self.old_icon}):
+            self.remove(headset=self.hid)
+        self.assertFalse((self.grid / f'{APP}_logo.png').exists())
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
     def test_uncached_shortcut_details_protect_live_icon(self):
         self.upload('logo')
         logo = self.grid / f'{APP}_logo.png'
@@ -669,7 +803,9 @@ class ImportedArtwork(unittest.TestCase):
             self.upload("icon", PNG + b"second")
             self.reset("icon")
         self.assertEqual(self.icon, original)
-        self.assertFalse(self.art.exists())
+        # Steam never confirmed the live path. Retire the journal, but
+        # don't unlink an image that could still be selected there.
+        self.assertCountEqual([p.read_bytes() for p in self.art.iterdir()], [PNG, PNG + b"second"])
 
     def remove(self, **options):
         self.probe["artwork_ids"] = [self.id]
@@ -927,7 +1063,8 @@ class ImportedArtwork(unittest.TestCase):
             self.remove(headset=self.hid)
         self.assertEqual(len(attempts), 3)
         self.assertEqual(self.icon, original)
-        self.assertFalse(self.art.exists())
+        self.assertEqual(list(self.art.iterdir()), [managed])
+        self.assertEqual(managed.read_bytes(), PNG)
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
 
     def reject_repeat_cover(self):
@@ -1029,7 +1166,7 @@ class ImportedArtwork(unittest.TestCase):
             self.refresh_probe()
             server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertEqual(len(attempts), 3)
-        self.assertFalse(self.art.exists())
+        self.assertEqual([p.read_bytes() for p in self.art.iterdir()], [PNG])
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
 
     def edit_in_steam_after_rejected_empty_cover(self):

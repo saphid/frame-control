@@ -95,9 +95,9 @@ class Artwork:
             sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
-          async function details(id) {{
+          async function details(id, field) {{
             const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
-            if (cached) return cached;
+            if (cached && (!field || typeof cached[field] === 'string')) return cached;
             if (typeof SteamClient === 'undefined' || typeof SteamClient.Apps?.RegisterForAppDetails !== 'function')
               return null;
             return new Promise(ok => {{
@@ -152,10 +152,14 @@ class Artwork:
             self.check_package(executable)
         return steam.evaluate("(async () => {" + self.guard + expression + "})()", timeout=timeout)
 
-    def icon(self, required=True):
+    def live_icon(self):
         # Some clients expose the path live. icon_data on the overview is
         # image data, not the path needed by SetShortcutIcon.
-        path = self.checked("return typeof d.strShortcutIcon === 'string' ? d.strShortcutIcon : null;")
+        return self.checked("return typeof d.strShortcutIcon === 'string' ? d.strShortcutIcon : "
+                            "(await details(id, 'strShortcutIcon'))?.strShortcutIcon ?? null;")
+
+    def icon(self, required=True):
+        path = self.live_icon()
         if isinstance(path, str):
             return path
         rows = [s for s in _read_vdf_accounts(include_icon=True)[1].get(self.account, []) if s["appid"] == self.appid]
@@ -216,36 +220,68 @@ class Artwork:
                 write(record, json.dumps(state).encode())
         return state
 
-    def referenced_icons(self):
-        # Steam may still be saving a shortcut. Check both the saved paths
-        # across accounts and the paths the live client can already see.
-        others = self.checked("""
-          return Promise.all(appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
-            .map(async a => [a.appid, (await details(a.appid))?.strShortcutIcon ?? null]));
-        """)
-        _, accounts, errors = _read_vdf_accounts(include_icon=True)
-        if errors or self.account not in accounts or any(icon is None for _, icon in others):
-            return None
-        icons = [row["icon"] for rows in accounts.values() for row in rows]
-        icons.extend(icon for _, icon in others)
-        # A saved original is a path, including after Keep or a reimport.
+    @staticmethod
+    def icon_path(icon):
+        if not isinstance(icon, str) or "\ufffd" in icon:
+            sys.exit("Can't read a shortcut icon path. Check the icons in Steam and try again.")
+        return Path(icon.strip().strip('"')).expanduser().resolve() if icon else None
+
+    @staticmethod
+    def preserve_archived_icon(archive, path):
+        # Keep the original path record and just the first image. Later
+        # artwork at the same grid path doesn't belong to this archive.
+        saved = next(archive.glob("icon-*" + path.suffix), None)
+        if saved:
+            if saved.stem != "icon-" + digest(read(saved, steam.MAX_ART)):
+                sys.exit("Check the archived icon on the Frame and try again.")
+        elif present(path):
+            image = read(path, steam.MAX_ART)
+            write(archive / ("icon-" + digest(image) + path.suffix), image)
+
+    def saved_icons(self, grid_paths):
+        paths = set()
         for folder in self.root.parent.iterdir():
             if not re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", folder.name):
                 continue
             archives = [p for p in safe(folder).iterdir() if p.name.startswith("kept-")]
             for source in [folder, *archives]:
                 original = safe(source) / "icon.original"
-                if present(original):
-                    icons.append(json.loads(read(original, steam.MAX_ART)))
-        icons.append(self.icon())
-        if any(not isinstance(icon, str) or "\ufffd" in icon for icon in icons):
-            sys.exit("Can't read a shortcut icon path. Check the icons in Steam and try again.")
-        return {Path(icon.strip().strip('"')).expanduser().resolve() for icon in icons if icon}
+                if not present(original):
+                    continue
+                path = self.icon_path(json.loads(read(original, steam.MAX_ART)))
+                # Active originals must remain restorable by path. Only
+                # archived copies can be detached from a retiring grid file.
+                if source != folder and path in grid_paths:
+                    self.preserve_archived_icon(source, path)
+                elif path:
+                    paths.add(path)
+        return paths
+
+    def referenced_icons(self, grid_paths=()):
+        paths = self.saved_icons(grid_paths)
+        # Steam may still be saving a shortcut. Check both the saved paths
+        # across accounts and the paths the live client can already see.
+        others = self.checked("""
+          return Promise.all(appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
+            .map(async a => [a.appid, (await details(a.appid, 'strShortcutIcon'))?.strShortcutIcon ?? null]));
+        """)
+        _, accounts, errors = _read_vdf_accounts(include_icon=True)
+        if errors or self.account not in accounts or any(icon is None for _, icon in others):
+            return None
+        icons = [row["icon"] for rows in accounts.values() for row in rows]
+        icons.extend(icon for _, icon in others)
+        # A saved VDF can lag behind the user's live icon selection.
+        primary = self.live_icon()
+        if primary is None:
+            return None
+        icons.append(primary)
+        paths.update(path for icon in icons if (path := self.icon_path(icon)))
+        return paths
 
     def protect_icons(self, paths):
         if not paths:
             return
-        icons = self.referenced_icons()
+        icons = self.referenced_icons(paths)
         if icons is None:
             sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
         if paths.intersection(icons):

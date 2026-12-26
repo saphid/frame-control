@@ -297,6 +297,9 @@ def _normalize_saved_item(raw):
     import_ref = raw.get("import_ref")
     if not isinstance(import_ref, str) or not re.fullmatch(r"[0-9a-f]{32}", import_ref):
         import_ref = "legacy"
+    signature = raw.get("artwork_signature")
+    if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature):
+        signature = None
     variant = raw.get("artwork_variant")
     if not isinstance(variant, str) or not re.fullmatch(r"[0-9a-f]{64}", variant):
         variant = None
@@ -321,6 +324,7 @@ def _normalize_saved_item(raw):
         "version": _clean_text(raw.get("version"), 64),
         "vr": vr,
         "launcher": launcher,
+        **({"artwork_signature": signature} if signature else {}),
         **({"artwork_variant": variant} if variant else {}),
         "steam_account": steam_account,
         "location": location,
@@ -1875,7 +1879,8 @@ def _candidate_identity_matches(scanned_cand, live_cand):
         return False
     for key in (
         "kind", "category", "package", "flatpak_id", "devkit_id",
-        "compat_id", "desktop_file", "android_folder", "steam_account", "location", "artwork_variant",
+        "compat_id", "desktop_file", "android_folder", "steam_account", "location",
+        "artwork_signature", "artwork_variant",
     ):
         if scanned_cand.get(key) != live_cand.get(key):
             return False
@@ -2209,7 +2214,10 @@ def analyze_probe(probe, saved_items=(), device_id=None):
         # never by following a changed launcher on an existing reference.
         shortcut = by_appid.get(cand["launcher"].get("appid"))
         if shortcut:
+            # Bind even the first picker upload to the scanned game. Two
+            # games may use the same executable with different arguments.
             signature = _artwork_signature(shortcut, cand)
+            cand["artwork_signature"] = signature
             item_id = cand["id"]
             prior = probe.get("artwork_launchers", {}).get(item_id)
             if (prior and prior != signature) or f"{item_id}.{signature}" in probe.get("artwork_ids", ()):
@@ -3082,6 +3090,12 @@ def _revalidate_steam_shortcut_identity(
                 "Shortcut changed",
                 _SHORTCUT_TARGET_CHANGED_DETAIL,
             )
+        if item.get("package") and not script_hint:
+            return (
+                "ambiguous",
+                "Android app unverified",
+                "Can't verify the saved Android package. Check the launcher and refresh the app list.",
+            )
         if script_hint:
             apk_count = script_hint.get("apk_count", 0)
             if apk_count > 1:
@@ -3498,8 +3512,9 @@ def reconcile_items(saved_items, probe):
             signature = probe.get("artwork_launchers", {}).get(artwork_key)
             # Reset can leave just a kept archive, without a launcher marker.
             current = _artwork_signature(shortcut, item) if shortcut else None
+            bindings = (signature, item.get("artwork_signature"), item.get("artwork_variant"))
             if (status in ("missing", "stale", "unsupported", "already_managed", "ambiguous")
-                    or not shortcut or any(old and old != current for old in (signature, item.get("artwork_variant")))):
+                    or not shortcut or any(old and old != current for old in bindings)):
                 item["can_forget"] = True
         reconciled.append(item)
 
@@ -3776,8 +3791,10 @@ def _run_artwork(item, headset, shortcut, check, action, slot=None, image=None, 
     if not appid or not account or not headset:
         raise ConflictError("Sign in to Steam and refresh this app's status first.")
     signature = _artwork_signature(shortcut, item)
-    if item.get("artwork_variant", signature) != signature:
-        raise ConflictError("The Steam shortcut changed. Refresh this app's status first.")
+    if any(old and old != signature for old in (item.get("artwork_signature"), item.get("artwork_variant"))):
+        raise ConflictError("The Steam shortcut changed. Remove this reference and import the app again.")
+    if not item.get("artwork_signature") and action == "set":
+        raise ConflictError("Open artwork again to check this shortcut first.")
     job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
            "launcher": _artwork_launcher(shortcut), "signature": signature,
            "target": launcher.get("target") or check.get("resolved"), "executable": check.get("token") or "",
@@ -3801,6 +3818,20 @@ steam = types.ModuleType("steam_shortcuts")
         return json.loads(frame_android.ssh("python3 -", input=script, timeout=180))
     except ValueError as exc:
         raise FrameError("Couldn't read Steam artwork. Open artwork again.") from exc
+
+
+def _bind_legacy_artwork(item, headset, signature):
+    # Pin older imports after their first verified picker view. Another
+    # request may have removed or rebound this reference during the probe.
+    with _store_lock:
+        store = _load_store()
+        bucket = store["targets"].get(target_key_for(headset_id=headset), {})
+        saved = next((i for i in bucket.get("items", []) if i["id"] == item["id"]), None)
+        if (not saved or saved["import_ref"] != item["import_ref"]
+                or saved.get("artwork_signature", signature) != signature):
+            raise ConflictError("This imported app changed. Refresh the list and open its details again.")
+        saved["artwork_signature"] = signature
+        _save_store(store)
 
 
 def _artwork(target, action, slot=None, image=None, probe=None, keep_revision=None):
@@ -3836,6 +3867,8 @@ def _artwork(target, action, slot=None, image=None, probe=None, keep_revision=No
     if not shortcut or (account, appid) in duplicates or (item["status"] != "ready" and not missing_launcher):
         raise ConflictError("The Steam shortcut changed or is missing. Refresh this app's status first.")
     result = _run_artwork(item, headset, shortcut, check, action, slot, image, keep_revision)
+    if action == "status" and not item.get("artwork_signature"):
+        _bind_legacy_artwork(item, headset, _artwork_signature(shortcut, item))
     if action in ("image", "remove"):
         return result
     slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]

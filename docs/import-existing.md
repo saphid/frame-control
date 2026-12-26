@@ -42,6 +42,8 @@ Open the imported app's details and choose **Custom artwork…**. You can
 preview or replace its cover, banner, background, logo and icon. Sign in to
 the Steam account that owns the shortcut and choose **Refresh status** if
 needed. An import without a Steam shortcut has no library artwork to edit.
+If you change which game a shortcut opens, remove the old reference and
+import the new game before choosing artwork, even for the first upload.
 
 **Reset to Auto** restores what was there before the first upload for that
 slot, including a picture you chose yourself or an empty slot. **Remove
@@ -58,7 +60,9 @@ now points to a different executable.
 If any Steam shortcut uses a cover, logo, banner or background as its icon,
 Frame Control stops before changing that file. Choose a separate icon for
 that shortcut in Steam, let Steam save it and try again. Frame Control keeps
-icon files that another shortcut or a saved original still needs.
+icon files that another shortcut or a saved original still needs. If Steam
+can't confirm which icons are in use, Frame Control leaves the files in
+place. Let Steam finish saving the shortcuts and try again.
 
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.
@@ -70,7 +74,9 @@ If a save was interrupted, wait for Steam to finish and reopen **Custom
 artwork…**. If Frame Control still can't confirm the change and you want
 the picture now in Steam, choose **Keep current artwork…** for that slot.
 This leaves Steam untouched and archives the original in a `kept-` folder
-on the Frame. The next upload will use the current picture as its original.
+on the Frame. If the archived icon points to a library image, Frame Control
+saves a separate copy before replacing or removing that image. The next
+upload will use the current picture as its original.
 If someone edits the picture or starts another upload, reopen the picker
 and check the artwork again before confirming.
 
