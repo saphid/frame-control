@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Media player** on your computer now offers **Install DeoVR Classic…** for
+  online VR video. Confirm the headset name to ask Steam to install the free
+  player there. You don't need it to play your own files.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

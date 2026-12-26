@@ -218,9 +218,12 @@ hook for stream/workspace work; it doesn't capture or manage a Mac/PC stream.
 
 ## Optional separate app
 
-You can independently install **DeoVR Video Player** (free Steam app 837380)
-if you prefer its VR180/360 features. Earlier tests on SteamOS 0.3.0,
-build `20260922.6101926` (2026-09-25), verified its OpenVR initialization and
-8K H.265 streamed VR180 decoding under Proton. Frame Control's media features
-neither install nor launch it, and do not depend on it. Its behaviour and
-file-naming conventions are not evidence about our player.
+For online VR video, open **Tools → Media player** on your computer and choose
+**Install DeoVR Classic…**. Check the headset name before confirming. This asks
+[Steam on that headset](steam-games.md) to install [DeoVR Classic](https://store.steampowered.com/app/837380/)
+(free app 837380). Answer any license prompts there, then open the app from
+your Steam library. Frame Control doesn't launch it or send it your files.
+
+Earlier tests on SteamOS 0.3.0, build `20260922.6101926` (2026-09-25), verified
+OpenVR initialization and 8K H.265 streamed VR180 decoding under Proton. That
+doesn't establish support for current versions or any particular site.

@@ -810,6 +810,13 @@
 
     <section class="panel" id="media">
       <div class="shelf-head"><h2>Media player</h2><span class="count">Preview</span></div>
+      <div class="row desk-only">
+        <div style="flex:1 1 240px"><strong>Online VR video</strong>
+          <div class="sub">DeoVR Classic is a separate, free Steam app. Open it from your Steam library after installation.
+            Some sites may not play on the Frame.</div></div>
+        <button class="small" id="mediaInstallDeoVR">Install DeoVR Classic…</button>
+      </div>
+      <h3 class="desk-only">Your files</h3>
       <p class="sub">Watch your own films and stereo photos on a big screen in the headset.</p>
       <div class="row"><button class="small" id="mediaChoose">Send media…</button>
         <button class="small" id="mediaRefresh">Refresh</button></div>
@@ -2358,6 +2365,16 @@ async function refreshMedia(selectId) {
   $("mediaState").textContent = p.error || `${p.state}${p.file ? ": " + p.file : ""}`;
   return data;
 }
+$("mediaInstallDeoVR").onclick = () => {
+  const device = window.connDevice, gen = devGen;
+  const stillSelected = () => gen === devGen && device === window.connDevice &&
+    (!$("devSel").value || $("devSel").value === device);
+  if (!device || device === "none" || !stillSelected()) return toast("Connect to the headset you want to use first.", true);
+  if (!confirm(`Install DeoVR Classic on ${window.connName || device} through Steam?\n\nCheck the headset for any license prompts.`)) return;
+  if (!stillSelected()) return toast("The headset changed. Choose Install again.", true);
+  return act("Install DeoVR Classic", () => api("/api/steam", {action: "install", appid: 837380}, device),
+    $("mediaInstallDeoVR"));
+};
 $("mediaChoose").onclick = () => $("mediaInput").click();
 $("mediaInput").onchange = async () => {
   const file = $("mediaInput").files[0];

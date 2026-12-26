@@ -25,6 +25,12 @@ class MediaUI(unittest.TestCase):
     def test_current_failure_survives_an_older_success(self):
         self.check_order('current_failure')
 
+    def test_optional_player_asks_before_sending_one_steam_install(self):
+        self.check_order('player_install')
+
+    def test_optional_player_requires_the_same_selected_headset(self):
+        self.check_order('player_target')
+
     def test_stop_refresh_survives_an_older_playing_snapshot(self):
         self.check_order('stop_refresh')
 
