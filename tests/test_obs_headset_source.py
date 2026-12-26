@@ -90,6 +90,38 @@ class ObsSourceTests(unittest.TestCase):
                     self.assertEqual(inputs, ['/dev/video99'])
                     self.assertEqual(maps, ['0:v:0'])
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the remote command runs on SteamOS')
+    def test_recovery_guard_checks_steam_session_before_capture(self):
+        with tempfile.TemporaryDirectory() as home:
+            steam = Path(home) / '.steam'
+            config = steam / 'steam/config'
+            config.mkdir(parents=True)
+            (steam / 'steam.pid').write_text(str(os.getpid()))
+            login = config / 'loginusers.vdf'
+            login.write_text('private test account')
+
+            def run(expected):
+                command = obs.recovery_guard(expected) + 'echo captured'
+                return subprocess.run(['bash', '-c', command], env={**os.environ, 'HOME': home},
+                                      text=True, capture_output=True)
+
+            initial = run('start')
+            stamp = initial.stderr.split()[-1]
+            self.assertRegex(stamp, '^[0-9a-f]{64}$')
+            self.assertNotIn('private test account', initial.stderr)
+            self.assertEqual(run(stamp).stdout, 'captured\n')
+            login.rename(config / 'old')
+            login.write_text('another account')
+            for missing in (False, True):
+                if missing:
+                    login.unlink()
+                refused = run(stamp)
+                self.assertEqual(refused.returncode, 6)
+                self.assertIn('session changed', refused.stderr)
+                self.assertEqual(refused.stdout, '')
+            with self.assertRaises(ValueError):
+                obs.recovery_guard('start; echo injected')
+
     def test_remote_command_encoding_and_transport_settings(self):
         with_audio = obs.remote_command()
         self.assertIn('-filter_threads 2', with_audio)
@@ -262,6 +294,32 @@ class ObsSourceTests(unittest.TestCase):
         self.assertIn('udp://127.0.0.1:15120', err)
         self.assertNotIn('not encrypted', err)
         self.assertIn('Frame Control OBS stream is ready', err)
+        self.assertNotIn('last media', err)
+
+    def test_recovery_reports_udp_packet_time(self):
+        with mock.patch.object(obs, 'time', wraps=time) as clock:
+            clock.time_ns.return_value = 1800000000123456789
+            code, _udp, _popen, err = self._run_main(['--recovery-session', 'start'])
+        self.assertEqual(code, 0)
+        self.assertIn('Frame Control OBS last media 1800000000123\n', err)
+
+    def test_recovery_reports_only_advancing_srt_frames_even_on_failure(self):
+        for frames in (b'', b'frame=3\nframe=17\nframe=17\n'):
+            proc = mock.Mock()
+            proc.stdout = io.BytesIO(frames)
+            proc.wait.return_value = proc.poll.return_value = 1
+            with self.subTest(frames=frames), \
+                 mock.patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'ab' * 32 + b'\n'))), \
+                 mock.patch('sys.stderr', io.StringIO()) as errors, \
+                 mock.patch.object(obs.subprocess, 'Popen', return_value=proc), \
+                 mock.patch.object(obs, 'time', wraps=time) as clock:
+                clock.time_ns.side_effect = [1800000000000000000, 1800000000456789000]
+                with self.assertRaisesRegex(RuntimeError, 'Encrypted SRT stopped'):
+                    obs.main(['--srt', '--receiver', '10.1.2.3', '--recovery-session', 'start'])
+                if frames:
+                    self.assertIn('Frame Control OBS last media 1800000000456\n', errors.getvalue())
+                else:
+                    self.assertNotIn('last media', errors.getvalue())
 
     def test_lan_receiver_gets_the_stream_with_an_unencrypted_warning(self):
         code, udp, _popen, err = self._run_main(['--frame', 'fake-frame', '--receiver', '192.168.1.20'])

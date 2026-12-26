@@ -189,6 +189,30 @@ def build_ssh_command(frame, command, ssh_options=(), ssh_port=None):
             *route_args, frame, 'bash', '-lc', shlex.quote(command)]
 
 
+def recovery_guard(expected):
+    """Check the same Steam login before starting either encoder on a retry."""
+    if expected != 'start' and not re.fullmatch('[0-9a-f]{64}', expected):
+        raise ValueError('Invalid OBS recovery session')
+    # Compare file generations, never read login credentials or return account
+    # IDs. A Steam restart or even a login file rewrite requires a new Start.
+    return f"""
+session=
+if pid=$(cat "$HOME/.steam/steam.pid" 2>/dev/null) && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+   kill -0 "$pid" 2>/dev/null &&
+   stamp=$(stat -Lc '%d:%i:%z' "$HOME/.steam/steam.pid" "$HOME/.steam/steam/config/loginusers.vdf" 2>/dev/null) &&
+   read -r boot < /proc/sys/kernel/random/boot_id; then
+    session=$(printf '%s' "$UID:$boot:$pid:$stamp" | sha256sum)
+    session=${{session%% *}}
+fi
+if [[ {expected} == start ]]; then
+    echo "Frame Control OBS session $session" >&2
+elif [[ $session != {expected} ]]; then
+    echo 'Frame Control OBS session changed' >&2
+    exit 6
+fi
+"""
+
+
 def remote_command(height=720, fps=30, audio=True, srt_target=None):
     if height not in (720, 1080) or fps not in (30, 60):
         raise ValueError('height must be 720 or 1080; fps must be 30 or 60')
@@ -374,6 +398,7 @@ class StreamWatchdog:
         self.stall = STREAM_STALL if stall is None else stall
         self.condition = threading.Condition()
         self.last_packet = time.monotonic()
+        self.last_media_ms = None
         self.ready = False
         self.closed = False
         self.reason = ''
@@ -384,6 +409,8 @@ class StreamWatchdog:
         with self.condition:
             self.ready = True
             self.last_packet = time.monotonic()
+            # The desktop compares this with Date.now() across processes.
+            self.last_media_ms = time.time_ns() // 1_000_000
             self.condition.notify()
 
     def close(self):
@@ -492,6 +519,7 @@ def main(argv=None):
                         help='verified SSH route option (allowlisted keys only)')
     parser.add_argument('--ssh-port', type=int, default=None, help='verified SSH port for the Frame connection')
     parser.add_argument('--control-stdin', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--recovery-session', help=argparse.SUPPRESS)
     parser.add_argument('--preview-stdout', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
@@ -514,6 +542,8 @@ def main(argv=None):
             parser.error('invalid SRT passphrase on stdin')
     command = remote_command(args.height, args.fps, not args.no_audio, target if args.srt else None)
     try:
+        if args.recovery_session is not None:
+            command = recovery_guard(args.recovery_session) + command
         ssh = build_ssh_command(args.frame, command, args.ssh_option, args.ssh_port)
     except ValueError as exc:
         parser.error(str(exc))
@@ -572,6 +602,8 @@ def main(argv=None):
                         proc.stdout.close()
                     except OSError:
                         pass
+                if args.recovery_session and watchdog is not None and watchdog.last_media_ms is not None:
+                    print(f'Frame Control OBS last media {watchdog.last_media_ms}', file=sys.stderr, flush=True)
 
 
 class _Sender:
