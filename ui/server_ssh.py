@@ -1109,19 +1109,28 @@ for number in itertools.count():
 '''
 
 
-def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit):
+def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source=None):
     remote_final = f"{dest_dir}/{name}" if dest_dir else name
     remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
     policy = "replace" if replace else "keep"
+
+    def before_save():
+        if source:
+            source.check()
+        if cancel:
+            cancel.begin_publication()
+
     try:
         if cancel:
             cancel.check()
+        if source:
+            source.check()  # after reading, then again after ssh waits for a connection
         output = _get("ssh")(
             f"test -f {remote_part_q} && ! test -L {remote_part_q} "
             f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60,
-            before_send=cancel.begin_publication if cancel else None)
+            before_send=before_save)
     except BaseException:
         _get("_cleanup_remote_part")(remote_part_q)
         raise
@@ -1132,7 +1141,7 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
     return f"Sent to ~/Downloads/{actual}" if dest_dir == "Downloads" else f"Sent {actual} to ~/{dest_dir}/"
 
 
-def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, source_fd=None):
+def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, source=None):
     sub = _get("subprocess")
     tm = _get("time")
     tunnels = _get("_live_tunnels")
@@ -1148,7 +1157,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     proc = None
     stop_hook = None
     try:
-        inherit = {"pass_fds": (source_fd,)} if source_fd is not None else {}
+        inherit = {"pass_fds": (source.fd,)} if source else {}
         proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors, **inherit)
         tunnels.add(proc)
         if cancel:
@@ -1226,7 +1235,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
             errors.close()
         except OSError:
             pass
-    return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
+    return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source)
 
 
 def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, selected=None):
@@ -1258,7 +1267,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         )
         argv = [*_get("SSH"), alias, remote_cmd]
         deadline = tm.monotonic() + timeout
-        src = _open_source(path, selected)
+        src, source = _open_source(path, selected)
         errors = _get("tempfile").TemporaryFile()
         proc = None
         stop_hook = None
@@ -1332,7 +1341,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             errors.seek(0)
             stderr_text = errors.read().decode("utf-8", errors="replace")
             if proc.returncode == 0:
-                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
+                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source)
             if cancel and cancel.is_set():
                 _get("_cleanup_remote_part")(remote_part_q)
                 raise JobCancelled()
@@ -1387,15 +1396,39 @@ def _selection(info):
     return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
 
+@dataclass(frozen=True)
+class _CopySource:
+    path: Path
+    fd: int
+    original: os.stat_result
+
+    def check(self):
+        current = os.fstat(self.fd)
+        if _selection(current) == _selection(self.original):
+            return
+        # A rename can change ctime without touching the open file. If the
+        # name still points to it, ctime can reveal a write that restored mtime.
+        if current.st_size == self.original.st_size and current.st_mtime_ns == self.original.st_mtime_ns:
+            try:
+                if not os.path.samestat(self.path.stat(), current):
+                    return
+            except FileNotFoundError:
+                return
+        raise Failure("The file changed while copying. Choose it again.", 409)
+
+
 def _open_source(path, selected):
     try:
         src = open(path, "rb")
     except OSError:
         raise Failure(f"{path.name} is no longer available on this computer", 400) from None
     try:
-        if selected is not None and _selection(os.fstat(src.fileno())) != selected:
+        if selected is None:
+            return src, None
+        info = os.fstat(src.fileno())
+        if _selection(info) != selected:
             raise Failure("The file changed while waiting. Choose it again.", 409)
-        return src
+        return src, _CopySource(path, src.fileno(), info)
     except BaseException:
         src.close()
         raise
@@ -1436,15 +1469,15 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
             return _get("_push_file_rsync")(path, *args)
         # rsync -L follows the inherited descriptor, never a later occupant of
         # the selected path. Where /dev/fd can't do that, stream over SSH.
-        with _open_source(path, selected) as src:
-            fd = src.fileno()
-            pinned = Path(f"/dev/fd/{fd}")
+        src, source = _open_source(path, selected)
+        with src:
+            pinned = Path(f"/dev/fd/{source.fd}")
             try:
-                available = os.path.samestat(pinned.stat(), os.fstat(fd))
+                available = os.path.samestat(pinned.stat(), source.original)
             except OSError:
                 available = False
             if available:
-                return _get("_push_file_rsync")(pinned, *args, source_fd=fd)
+                return _get("_push_file_rsync")(pinned, *args, source=source)
     return _get("_push_file_ssh_stream")(path, *args, selected=selected)
 
 
@@ -1483,6 +1516,18 @@ def _prepare_download(file):
     if info.st_size != file.get("size") or abs(info.st_mtime_ns // 1_000_000 - file["modified"]) > 1:
         raise Failure(f"{path.name} changed. Choose it again.", 409)
     return _selection(info)
+
+
+def _configured_copy_route(link):
+    # Link pins the route throughout a job. Its retry timer disappears during
+    # probes and can also be set for the implicit alias on a fresh install.
+    device = link.routed_device if link else None
+    if not device or device.get("none"):
+        return False
+    if not device.get("transient"):
+        return bool(device.get("addresses"))
+    return bool((_get("FRAME_FROM_ENV") and link.override == device["alias"]) or device.get("proxied") or
+                device.get("frozen_host") not in (None, device["alias"]))
 
 
 def _wait_for_copy_retry(link, generation, error, attempt, cancel):
@@ -1552,9 +1597,8 @@ def transfer_local(body):
                 if cancel._publishing or not getattr(error, "frame_link_failed", False):
                     raise
                 if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
-                    state = link.snapshot() if link else {}
-                    if not state.get("retry_at") or (state.get("error") or {}).get("stage") != "find":
-                        raise
+                    if not _configured_copy_route(link):
+                        raise Failure("Run Set Up Connection to add a headset, then choose the file again.", 400) from None
                 elif not (re.search(r"^ssh: connect to host .+ port [0-9]+: ", str(error), re.M)
                           and unreachable(str(error))):
                     raise

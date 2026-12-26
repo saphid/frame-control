@@ -277,35 +277,69 @@ class LargeTransfer(unittest.TestCase):
                                        "selection": batch["selections"][1]})
             send.assert_not_called()
 
-    def test_only_scheduled_name_resolution_failures_wait(self):
-        for scheduled in (True, False):
+    def check_name_lookup(self, route):
+        fl = server.frame_link
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(fl.frame_network, "current_network", return_value={"gateway": "192.0.2.1"}), \
+                mock.patch.object(fl, "probe_address", return_value={"state": "unresolved", "detail": "offline"}), \
+                mock.patch.object(fl, "ssh_g", return_value=("sample-a.local" if route == "ssh" else "sample-a",
+                                                             22, None, False)):
+            reg = fl.frame_devices.Registry(Path(tmp) / "devices.json")
+            if route == "saved":
+                reg.add_device("sample-a", hosts=["sample-a.local"])
+            link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *args: None,
+                           explain=server.unreachable)
+            link.bare = lambda alias: fl.Link.bare("sample-a")
+            link.connect(["start"])
+            self.assertEqual(link.snapshot()["error"]["stage"], "find")
+            self.assertTrue(link.snapshot()["retry_at"])  # even for an unconfigured default
+            host = "sample-a" if route == "empty" else "sample-a.local"
             failure = server.openssh_failure("ssh", subprocess.CompletedProcess(
-                ["ssh"], 255, "", "ssh: Could not resolve hostname sample-a.local: No such host is known."))
-            link = mock.Mock(gen=3)
-            link.snapshot.return_value = {"phase": "failed", "retry_at": 123 if scheduled else None,
-                                          "error": {"stage": "find"}}
+                ["ssh"], 255, "", f"ssh: Could not resolve hostname {host}: No such host is known."))
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"payload")
 
             def reconnect(seconds):
-                link.snapshot.return_value = {"phase": "connected", "status_id": "new"}
+                link.publish(phase="connected", status_id="new")
 
-            with self.subTest(scheduled=scheduled), tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
-                    mock.patch.object(server, "LINK", link), \
+            def check_copy():
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+                if route == "empty":
+                    self.assertIn("Set Up Connection", result["error"])
+                    send.assert_called_once()
+                    device = reg.add_device("sample-b", hosts=["192.0.2.2"])
+                    switched = fl.devices_action(link, {"action": "use", "id": device["id"]}, None,
+                                                 busy=lambda: server._work[0])
+                    self.assertEqual(switched["active"], device["id"])
+                else:
+                    self.assertEqual(result["message"], "sent", result)
+                    self.assertEqual(send.call_count, 2)
+                    diagnostic.assert_not_called()
+
+            def attempt(device):
+                self.assertIsNone(link.snapshot()["retry_at"])
+                check_copy()  # SSH resolution failed while Link.connect was probing again
+                return True
+
+            with mock.patch.object(server, "LINK", link), mock.patch.object(server, "ensure_master"), \
                     mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect), \
                     mock.patch.object(server, "push_file", side_effect=[failure, "sent"]) as send, \
                     mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
-                source = Path(tmp) / "sample.bin"
-                source.write_bytes(b"payload")
-                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
-                result = _wait_job(job)
-                if scheduled:
-                    self.assertEqual(result["message"], "sent")
-                    self.assertEqual(send.call_count, 2)
-                    diagnostic.assert_not_called()
+                if route == "saved":
+                    with mock.patch.object(link, "attempt", attempt):
+                        link.connect(["retry"])
                 else:
-                    self.assertIn("Can't find", result["error"])
-                    send.assert_called_once()
-                    diagnostic.assert_called_once()
+                    check_copy()
+
+    def test_saved_name_waits_during_another_probe(self):
+        self.check_name_lookup("saved")
+
+    def test_configured_ssh_name_waits_after_failed_probe(self):
+        self.check_name_lookup("ssh")
+
+    def test_implicit_default_does_not_hold_the_headset_switch(self):
+        self.check_name_lookup("empty")
 
     def test_copy_rechecks_file_and_headset_before_retry(self):
         for change in ("file", "headset"):
@@ -333,12 +367,13 @@ class LargeTransfer(unittest.TestCase):
                 push.assert_called_once()
 
     def test_copy_reports_real_errors_and_never_replays_publication(self):
-        for reason in ("No space left on device", "Permission denied", "publication"):
+        publication = {"ssh: connect to host 192.0.2.1 port 22: Connection timed out": "isn't answering",
+                       "ssh: Could not resolve hostname sample-a.local: No such host is known.": "Can't find"}
+        for reason in ("No space left on device", "Permission denied", *publication):
             def fail(path, *, report, cancel):
-                if reason == "publication":
+                if reason in publication:
                     cancel.begin_publication()
-                    raise server.frame_host.link_failure(server.Failure(
-                        "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+                    raise server.frame_host.link_failure(server.Failure(reason))
                 raise server.Failure(reason)
 
             with self.subTest(reason), tempfile.TemporaryDirectory() as tmp, \
@@ -350,7 +385,7 @@ class LargeTransfer(unittest.TestCase):
                 source.write_bytes(b"payload")
                 job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
                 result = _wait_job(job)
-                self.assertIn(reason if reason != "publication" else "isn't answering", result["error"])
+                self.assertIn(publication.get(reason, reason), result["error"])
                 push.assert_called_once()
                 diagnostic.assert_called_once()
 

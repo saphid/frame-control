@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -102,6 +103,75 @@ class TransferCollisions(unittest.TestCase):
         self.assertIsNone(done['error'], done)
         self.assertNotEqual(source.read_bytes(), chosen)
         self.assertEqual(self.original.read_bytes(), chosen)
+
+    def check_in_place_edit(self, rsync, restore_time=False):
+        source = self.sources[0]
+        source.write_bytes(b'original')
+        self.original.write_bytes(b'previous')
+        launch, ssh = server.subprocess.Popen, server.ssh
+        probes, transfers = [], []
+
+        def reconnect(cmd, **kwargs):
+            if 'command -v rsync' in cmd:
+                probes.append(cmd)
+                if len(probes) == 1:
+                    raise server.frame_host.link_failure(server.Failure(
+                        'ssh: connect to host 192.0.2.1 port 22: Connection timed out'))
+                return 'yes' if rsync else ''
+            return ssh(cmd, **kwargs)
+
+        def edit(argv, **kwargs):
+            if argv[0] == 'rsync' or 'cat > "$part"' in argv[-1]:
+                transfers.append(argv[0])
+                before = source.stat()
+                if restore_time:
+                    time.sleep(0.02)  # let the filesystem clock advance before the write
+                source.write_bytes(b'modified')
+                if restore_time:
+                    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    os.utime(source, (100, 100))
+            return launch(argv, **kwargs)
+
+        with patch.object(server.shutil, 'which', return_value='rsync'), \
+                patch.object(server, '_rsync_supports_progress2', return_value=True), \
+                patch.object(server._CancelHandle, 'wait'), patch.object(server, 'ssh', reconnect), \
+                patch.object(server.subprocess, 'Popen', side_effect=edit):
+            job = server.transfer_local({'action': 'copy-local', 'path': str(source), 'replace': True})['job']
+            done = _wait_job(job)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(transfers, ['rsync' if rsync else 'sh'])
+        self.assertEqual(self.original.read_bytes(), b'previous')
+        self.assertEqual(list(self.downloads.iterdir()), [self.original])
+        self.assertIn('changed', done['error'])
+
+    def test_resumed_stream_discards_in_place_edit(self):
+        self.check_in_place_edit(False)
+
+    def test_resumed_stream_detects_edit_even_if_modification_time_is_restored(self):
+        self.check_in_place_edit(False, restore_time=True)
+
+    @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
+    def test_resumed_rsync_discards_in_place_edit(self):
+        if not server._rsync_supports_progress2(shutil.which('rsync')):
+            self.skipTest('rsync lacks progress2')
+        self.check_in_place_edit(True)
+
+    def test_edit_during_reconnect_before_save_discards_the_part(self):
+        source = self.sources[0]
+        source.write_bytes(b'previous')
+
+        def reconnect():
+            if list(self.downloads.glob('*.part')):
+                source.write_bytes(b'modified')
+                os.utime(source, (100, 100))
+
+        with patch.object(server, 'ensure_master', side_effect=reconnect):
+            job = server.transfer_local({'action': 'copy-local', 'path': str(source), 'replace': True})['job']
+            done = _wait_job(job)
+        self.assertIn('changed', done['error'])
+        self.assertEqual(self.original.read_bytes(), b'original')
+        self.assertEqual(list(self.downloads.iterdir()), [self.original])
 
     def test_cancel_while_reconnecting_before_publication(self):
         for replace in (False, True):
