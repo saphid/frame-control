@@ -415,6 +415,54 @@ class MonitorTests(unittest.TestCase):
         self.windows.send.assert_not_called()
         ws.close.assert_called()
 
+    def test_rejected_shift_cannot_turn_shift_enter_into_enter(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all', 'display:9'), {})
+        session.produce = lambda: None
+        # Only the first Shift down lands while focus is on the other display.
+        self.windows.user.MonitorFromWindow.side_effect = [4, 9, 9, 9, 9]
+        chord = [dict(t='k', e='down', code='ShiftLeft', mods=['shift']),
+                 dict(t='k', e='down', code='Enter', mods=['shift']),
+                 dict(t='k', e='up', code='Enter', mods=['shift']),
+                 dict(t='k', e='up', code='ShiftLeft', mods=[])]
+        # Releasing Shift while still holding Enter must not resurrect the
+        # rejected Enter as a bare repeat. A fresh chord should work.
+        ws.receive.side_effect = [chord[0], chord[1], chord[3], dict(chord[1], repeat=True, mods=[]),
+                                  dict(chord[2], mods=[]), *chord, ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        ws.send.assert_any_call(dict(t='focus-screen'))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(160, 0, 0)), mock.call(key=(13, 0, 0)),
+            mock.call(key=(13, 0, 2)), mock.call(key=(160, 0, 2))])
+
+    def test_modifier_checks_use_held_keys_and_never_block_release(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all'))
+        target.handle(dict(t='k', e='down', code='ControlRight', mods=['ctrl']))
+        target.handle(dict(t='k', e='down', code='Enter', mods=['ctrl', 'alt']))
+        target.handle(dict(t='k', e='up', code='ControlRight', mods=['alt']))
+        target.handle(dict(t='k', e='down', code='MetaLeft', mods=['meta']))
+        target.release()
+        target.handle(dict(t='k', e='down', code='Enter', mods=['meta']))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(163, 0, 1)), mock.call(key=(163, 0, 3)),
+            mock.call(key=(91, 0, 1)), mock.call(key=(91, 0, 3))])
+
+    def test_fresh_right_hand_modifiers_allow_a_held_chord(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all'))
+        target.handle(dict(t='k', e='down', code='ControlRight', mods=['ctrl']))
+        target.handle(dict(t='k', e='down', code='ShiftRight', mods=['ctrl', 'shift']))
+        enter = dict(t='k', e='down', code='Enter', mods=['shift', 'ctrl'])
+        target.handle(enter)
+        target.handle(dict(enter, repeat=True))
+        target.handle(dict(enter, e='up'))
+        target.release()
+        self.assertEqual(self.windows.send.call_args_list[:5], [
+            mock.call(key=(163, 0, 1)), mock.call(key=(161, 0, 0)), mock.call(key=(13, 0, 0)),
+            mock.call(key=(13, 0, 0)), mock.call(key=(13, 0, 2))])
+        self.assertCountEqual(self.windows.send.call_args_list[5:], [
+            mock.call(key=(163, 0, 3)), mock.call(key=(161, 0, 2))])
+
     def test_window_shortcut_is_one_focus_checked_action(self):
         ws = mock.Mock()
         session = agent.Session(self.host, ws, 'resume', self.host.source('display:all'), {})

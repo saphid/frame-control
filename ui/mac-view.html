@@ -153,6 +153,10 @@ const monitors = document.getElementById("monitors");
 const canSwitch = host === "windows" && src === "display:all";
 let monitor = "", switching = false, waitingForPicture = canSwitch;
 const pressedKeys = new Set(), pressedPointers = new Map();
+const modifierCodes = {
+  shift: ["ShiftLeft", "ShiftRight"], ctrl: ["ControlLeft", "ControlRight"],
+  alt: ["AltLeft", "AltRight"], meta: ["MetaLeft", "MetaRight"],
+};
 function forgetPresses() {
   pressedKeys.clear();
   pressedPointers.clear();
@@ -634,12 +638,18 @@ function onKey(e, down) {
     if (down) showHud(hud.hidden);
     return e.preventDefault();
   }
+  const m = { t: "k", e: down ? "down" : "up", code: e.code, key: e.key, mods: mods(e) };
   if (canSwitch) {
     if (waitingForPicture || ((!down || e.repeat) && !pressedKeys.has(e.code))) return e.preventDefault();
-    if (down) pressedKeys.add(e.code);
-    else pressedKeys.delete(e.code);
+    // Modifier flags can outlive a connection. A modifier's own keydown
+    // already includes its flag, even before we record that press.
+    if (down) {
+      const held = mod => modifierCodes[mod].some(code => code === e.code || pressedKeys.has(code));
+      if (!m.mods.every(held)) return e.preventDefault();
+      pressedKeys.add(e.code);
+    } else pressedKeys.delete(e.code);
+    if (e.repeat) m.repeat = true;
   }
-  const m = { t: "k", e: down ? "down" : "up", code: e.code, key: e.key, mods: mods(e) };
   send(down ? stamp(m, e) : m);
   e.preventDefault();
 }

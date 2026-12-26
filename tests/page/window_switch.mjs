@@ -124,10 +124,50 @@ await test('held input cannot continue on the fallback screen', async () => {
   assert.deepEqual(sent, []);
   key(true); key(true, true); key(false); click(80); up();
   assert.deepEqual(sent.map(m => m.e), ['down', 'down', 'up', 'down', 'up']);
+  assert.equal(sent[1].repeat, true);
   key(true); click(80); handlers.blur();
   sent.length = 0;
   key(true, true); key(false); up();
   assert.deepEqual(sent, []);
+});
+
+const press = (code, down, flags = {}) => handlers[down ? 'keydown' : 'keyup']({
+  target: c, code, key: code, preventDefault() {}, ...flags,
+});
+const shift = {shiftKey: true};
+function finishShiftEnter() {
+  press('Enter', true, shift);
+  press('Enter', false, shift);
+  press('ShiftLeft', false);
+}
+
+for (const before of ['first picture', 'fallback']) {
+  await test(`Shift held across ${before} cannot turn Shift+Enter into Enter`, async () => {
+    if (before === 'first picture') await reconnect();
+    press('ShiftLeft', true, shift);
+    if (before === 'fallback') await reconnect();
+    draw(1600, 900);
+    sent.length = 0;
+    finishShiftEnter();
+    assert.deepEqual(sent, []);
+    press('ShiftLeft', true, shift);
+    finishShiftEnter();
+    assert.deepEqual(sent.map(m => [m.code, m.e, m.mods]), [
+      ['ShiftLeft', 'down', ['shift']], ['Enter', 'down', ['shift']],
+      ['Enter', 'up', ['shift']], ['ShiftLeft', 'up', []],
+    ]);
+  });
+}
+
+await test('each reported modifier is required on down, never on release', () => {
+  sent.length = 0;
+  press('ControlRight', true, {ctrlKey: true});
+  press('Enter', true, {ctrlKey: true, altKey: true});
+  press('Enter', false, {ctrlKey: true, altKey: true});
+  press('ControlRight', false, {altKey: true});
+  press('Enter', true, {metaKey: true});
+  press('Enter', false, {metaKey: true});
+  assert.deepEqual(sent.map(m => [m.code, m.e]), [['ControlRight', 'down'], ['ControlRight', 'up']]);
 });
 
 await test('no partial Alt+Tab across the first picture', async () => {

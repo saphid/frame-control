@@ -334,6 +334,8 @@ class Windows:
 
 
 class WindowsInput:
+    MODIFIERS = {'shift': (160, 161), 'ctrl': (162, 163), 'alt': (164, 165), 'meta': (91, 92)}
+
     def __init__(self, host, source):
         self.host, self.source = host, source
         self.buttons, self.keys = set(), set()
@@ -422,6 +424,18 @@ class WindowsInput:
             vk = special.get(code, 0)
             if re.fullmatch(r'Key[A-Z]', code) or re.fullmatch(r'Digit[0-9]', code):
                 vk = ord(code[-1])
+            if down and 'monitors' in self.source:
+                # Focus may have rejected a press that the viewer sent. Only
+                # injected keys count, plus the modifier being pressed now.
+                if m.get('repeat') and vk and vk not in self.keys:
+                    return
+                mods = m.get('mods', [])
+                if not isinstance(mods, list):
+                    return
+                for mod in mods:
+                    pair = self.MODIFIERS.get(mod, ()) if isinstance(mod, str) else ()
+                    if vk not in pair and self.keys.isdisjoint(pair):
+                        return
             if vk:
                 if 'monitors' in self.source and not down and vk not in self.keys:
                     return  # its press was blocked or belonged to the previous screen
