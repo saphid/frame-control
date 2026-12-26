@@ -815,10 +815,11 @@ PANEL_DISPLAY = re.compile(r"^:[0-9]{1,2}$")
 TOUCH_BUTTONS = ("left", "right", "middle")
 
 
-def panels():
-    """The headset's app panels (window, display, name, size) and which has focus."""
+def panels(fixed=None):
+    """The headset's app panels (window, display, name, size) and which has focus. `fixed`: see fixed_to_headset."""
     try:
-        data = json.loads(_get("ssh")("python3 - panels", stdin=(_get("HERE") / "frame_touch.py").read_text(encoding="utf-8"), timeout=20))
+        data = json.loads(_get("ssh")("python3 - panels", stdin=(_get("HERE") / "frame_touch.py").read_text(encoding="utf-8"), timeout=20,
+                                      **(fixed or {})))
     except ValueError:
         raise Failure("Unexpected response from Frame", 502) from None
     if not isinstance(data, dict):
@@ -833,13 +834,13 @@ def panel_target(q):
     return window, display
 
 
-def panel_capture(query):
+def panel_capture(query, fixed=None):
     """One frame of a panel's own window, as PNG (its pixels, without the room around it)."""
     window, display = _get("panel_target")(parse_qs(query))
     return _get("ssh")(
         f"DISPLAY={display} timeout 10 ffmpeg -hide_banner -loglevel error -nostdin -f x11grab "
         f"-window_id {window} -i {display} -frames:v 1 -f image2pipe -c:v png -",
-        timeout=20, text=False,
+        timeout=20, text=False, **(fixed or {}),
     )
 
 

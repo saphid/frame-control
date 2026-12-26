@@ -189,7 +189,9 @@
       ctrl.move = null; ctrl.rel = [0, 0]; ctrl.raf = 0; ctrl.retryAt = 0;
       ctrl.held.clear(); ctrl.keys.clear(); ctrl.pointers.clear(); ctrl.g = null;
       const desk = getDesk();
+      desk.request++; desk.why = "";
       desk.panels = []; desk.focus = null; desk.shown = null; desk.pick = ""; desk.loaded = false; desk.error = "";
+      if ($("panelPick")) $("panelPick").innerHTML = "";
       win.frameApp?.captureKeys?.(false);
       ctrlShow();
     }
@@ -463,10 +465,12 @@
     }
 
     async function padStart() {
-      clientPreferences.set("padUsed", "1");
       const gen = shared.devGen;
       padShow({ state: "starting" });
-      const status = await api("/api/input?start=1").catch(e => ({ state: "error", message: e.message }));
+      const status = await api("/api/input?start=1").then(s => {
+        clientPreferences.set("padUsed", "1");  // it starts by itself next time, once a start has been accepted
+        return s;
+      }, e => ({ state: "error", message: e.message }));
       if (gen === shared.devGen) padShow(status);
     }
 

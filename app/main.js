@@ -46,6 +46,7 @@ let url = null;
 let win = null;
 let tray = null;
 let quitting = false;
+let closeForQuit = false;
 let python = null;
 
 // Apps launched from Finder get PATH=/usr/bin:/bin:/usr/sbin:/sbin, which misses
@@ -222,9 +223,26 @@ function serverDied(why) {
 // Restarts that overlap share one: two could each start a server, and the one
 // that lost the lock would leave the app pointing at nothing.
 let restarting = null;
+async function waitForPrivacySaves(restartingServer = false) {
+  const child = server;
+  if (!child || !url || !win || win.webContents.isCrashed()) return;
+  // Don't strand recovery if the child dies while a reply is outstanding.
+  let gone;
+  const exited = new Promise(resolve => { gone = resolve; child.once("exit", gone); });
+  try {
+    await Promise.race([exited, win.webContents.executeJavaScript(`window.waitForPrivacySaves?.(${restartingServer})`)]);
+  } catch {
+    // A closed or reloaded page has no surviving queue.
+  } finally {
+    child.removeListener("exit", gone);
+  }
+}
+
 function restartServer() {
   if (!restarting) {
     restarting = (async () => {
+      if (server && url) await waitForPrivacySaves(true);
+      if (quitting) return;
       const old = server;
       server = null;
       url = null;
@@ -642,10 +660,10 @@ async function rollBack({ confirmed = false } = {}) {
   try {
     const start = await updater.prepare(target, how, (done, total) => { if (total) setUpdate({ progress: done / total }); },
                                         update.current, { rollback: true, cache: rollbackCache });
+    await waitForPrivacySaves();
     health.skip(update.current);
     setRollback({ status: "ready" });
     start();
-    quitting = true;
     app.quit();
   } catch (e) {
     setRollback({ status: "error", error: e.message });
@@ -697,9 +715,9 @@ async function installUpdate() {
   try {
     const start = await updater.prepare(update.latest, update.how,
       (done, total) => { if (total) setUpdate({ progress: done / total }); }, update.current, { cache: rollbackCache });
+    await waitForPrivacySaves();
     setUpdate({ status: "ready", progress: 1 });
     start();
-    quitting = true;
     app.quit();
   } catch (e) {
     setUpdate({ status: "error", error: e.message });
@@ -812,7 +830,15 @@ function createWindow(showOnReady = !process.argv.includes("--hidden") || !tray)
   win.once("ready-to-show", () => { if (showOnReady) win.show(); });
   win.on("close", (event) => {
     saveBounds();
-    if (!quitting && tray && loginItem.enabled()) { event.preventDefault(); win.hide(); }
+    if (!closeForQuit && tray && loginItem.enabled()) { event.preventDefault(); win.hide(); }
+  });
+  win.webContents.on("will-prevent-unload", () => {
+    // A pending privacy save vetoed Quit. Close should hide to the tray again.
+    const installing = closeForQuit && (update.status === "ready" || update.rollback.status === "ready");
+    closeForQuit = false;
+    showWindow();
+    // A last click between the drain and Quit must not strand a running installer.
+    if (installing) waitForPrivacySaves().then(() => { if (!quitting) app.quit(); });
   });
   if (CHROME_CSS) win.webContents.on("did-finish-load", () => win.webContents.insertCSS(CHROME_CSS));
   // External links open in the default browser; the app never navigates away.
@@ -948,11 +974,17 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => app.quit());
   let obsQuitWaiting = false;
   let obsQuitReady = false;
-  app.on("before-quit", (event) => {
+  app.on("before-quit", () => { closeForQuit = true; });
+  // Only will-quit means every window has accepted the close. Until then a
+  // renderer can still need the server to finish its pending saves.
+  app.on("will-quit", (event) => {
     quitting = true;
-    health.quitCleanly();
-    stopServer();
-    if (!obsSource.child || obsQuitReady) { stopObs(); return; }
+    if (!obsSource.child || obsQuitReady) {
+      if (!obsQuitReady) stopObs();  // cancel a start that has not spawned its helper yet
+      health.quitCleanly();
+      stopServer();
+      return;
+    }
     event.preventDefault();
     if (obsQuitWaiting) return;
     obsQuitWaiting = true;

@@ -167,7 +167,7 @@
 
     let refreshing = null, pollTimer = null;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
-    let comfortRevision = 0, comfortChanging = 0;
+    let comfortRevision = 0, comfortChanging = 0, comfortEpoch = 0;
     let comfortGeneration = null;
     let comfortTimer = null;
     let retryInterval = null;
@@ -229,7 +229,11 @@
         reloadAll();
       }
       // The headset answered after not answering (or for the first time in this visit).
-      if (ok && was !== true && hooks.onOnline) hooks.onOnline();
+      if (ok && was !== true) {
+        hooks.onOnline?.();
+        win.framePhoneCard?.refresh();
+        win.frameTravelCard?.show();
+      }
     }
 
     function reloadAll() {
@@ -252,16 +256,56 @@
       schedule();
     }
 
-    function invalidateStatus() {
-      shared.devGen++;
+    function dropStatus(keepDraft = false) {
+      win.framePhoneCard?.reset(keepDraft);
+      win.frameTravelCard?.reset();
+      resetComfort(keepDraft);
+      hooks.dropMod?.();
+      win.frameCustomArtwork?.close();
       shared.state = null;
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
       shared.online = null;
       if (refreshing) finishRefresh();
-      resetComfort();
       desktopBattery.invalidate();
       win.frameControlCenter?.reset();
+    }
+
+    function invalidateStatus(keepDraft = true) {
+      shared.devGen++;
+      dropStatus(keepDraft);
+    }
+
+    // What was read from another headset, all but its status. It's read again once this one, `name`, is connected.
+    function dropLists(name) {
+      markTabsDirty();
+      if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
+      if (hooks.ctrlReset) hooks.ctrlReset();
+      if (hooks.clearViewerState) hooks.clearViewerState();
+      if ($("mediaFile")) $("mediaFile").innerHTML = '<option value="">Refresh to load your media</option>';
+      if ($("mediaState")) $("mediaState").textContent = "Choose a file to begin.";
+      // Lists have buttons (Remove, Launch…): clear them before anyone clicks one.
+      ["games", "titleList", "andApps", "flatpaks", "shotGrid", "gmGrid", "panelList"].forEach(id => {
+        if ($(id)) $(id).innerHTML = `<div class="wait">Waiting for ${esc(name)}</div>`;
+      });
+      const disp = hooks.getDisp ? hooks.getDisp() : null;
+      if (disp) { disp.list = []; disp.port = null; disp.seq++; }
+      if ($("dispSel")) { $("dispSel").innerHTML = "<option>Loading…</option>"; $("dispSel").disabled = true; }
+      if ($("dispCtl")) $("dispCtl").hidden = true;
+      if (hooks.resetShots) hooks.resetShots();
+      if (hooks.resetClips) hooks.resetClips();
+      if (hooks.forgetHeadsetTools) hooks.forgetHeadsetTools();
+      renderHome();
+      shared.titlesSeq++;
+      shared.runningSeq++;
+      if ($("storageResult")) $("storageResult").textContent = "Headset changed. Open Game storage or Refresh to read this headset.";
+      shared.runningGames = [];
+      if ($("nowRunning")) $("nowRunning").hidden = true;
+      if ($("runningList")) $("runningList").innerHTML = "";
+      if ($("battChip")) $("battChip").hidden = true;
+      closeDevPop();
+      link.readTool = true;  // the open tool, once
+      link.reload = true;    // and every page
     }
 
     function pairedDevice(id, generation) {
@@ -301,6 +345,7 @@
           shared.stateReceivedAt = Date.now();
           shared.stateRead = { valid: true, error: null };
           renderStatus(shared.state);
+          win.frameStoreUI?.updateSteamOwnership?.();
           setConn(true, shared.state.hostname);
           setOnline(true);
           if (verify && link.s?.phase === 'connected' && route.attempt === link.s.attempt) {
@@ -410,6 +455,7 @@
     }
 
     async function changeComfort(label, body, button) {
+      if (button.disabled || (body.action === "cancel" && !comfortActive)) return;
       // A status request already in flight describes the state before this action.
       const revision = ++comfortRevision, generation = shared.devGen;
       comfortChanging++;
@@ -419,7 +465,11 @@
           renderComfort(result);
           scheduleComfortPoll();
         }
-      } finally { comfortChanging--; }
+      } finally {
+        comfortChanging--;
+        // act() releases its button even when the old headset answered after a reset.
+        if (revision !== comfortRevision) button.disabled = body.action === "cancel" ? !comfortActive : comfortActive;
+      }
     }
 
     function comfortViewOpen() {
@@ -462,7 +512,7 @@
         if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
       } else if (!comfortBusy && !comfortChanging) {
         comfortBusy = true;
-        const revision = comfortRevision, generation = shared.devGen;
+        const revision = comfortRevision, generation = shared.devGen, epoch = comfortEpoch;
         try {
           const result = await api("/api/comfort", { action: "status" });
           if (revision === comfortRevision && generation === shared.devGen) renderComfort(result);
@@ -472,14 +522,18 @@
             if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
           }
         } finally {
-          if (generation === shared.devGen) comfortBusy = false;
+          if (epoch === comfortEpoch) comfortBusy = false;
         }
-        if (generation !== shared.devGen) return;
+        if (epoch !== comfortEpoch || generation !== shared.devGen) return;
       }
       scheduleComfortPoll();
     }
 
-    function resetComfort() {
+    function resetComfort(keepDraft = false) {
+      comfortRevision++;
+      comfortEpoch++;
+      // Disabled fields describe a running session. Only editable fields are drafts.
+      const preserve = keepDraft && !comfortActive;
       if (comfortTimer) { clearTimer(comfortTimer); comfortTimer = null; }
       comfortBusy = false;
       comfortActive = false;
@@ -490,6 +544,7 @@
         const el = $(id);
         if (!el) continue;
         el.disabled = false;
+        if (preserve) continue;
         if (el.type === "checkbox") el.checked = el.defaultChecked; else el.value = el.defaultValue;
       }
       if ($("sessionStart")) $("sessionStart").disabled = false;
@@ -1034,46 +1089,25 @@
       if (link.device !== null && devId !== link.device) {
         closeTrust();
         log(`Now using ${s.device.name}`, "ok");
-        invalidateStatus();
+        invalidateStatus(false);  // Only a different headset discards the pending privacy choice.
         if ($("desktopBatteryAlert")) $("desktopBatteryAlert").checked = false;
         // Keep the cooldown across switches, but a new headset can start its own charge episode.
         desktopBattery.latched = false;
         if ($("desktopBatteryStatus")) $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
-        markTabsDirty();
         if (hooks.padReset) hooks.padReset();
-        if (hooks.ctrlReset) hooks.ctrlReset();
-        if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
         clearTimer(shared.volTimer); shared.volTimer = null;
-        if (hooks.clearViewerState) hooks.clearViewerState();
-        // Lists and their buttons (Remove, Launch…) were the other headset's: clear them
-        // before anyone clicks one, until the new headset's arrive.
-        ["games", "titleList", "andApps", "flatpaks", "shotGrid", "gmGrid", "panelList"].forEach(id => {
-          if ($(id)) $(id).innerHTML = `<div class="wait">Waiting for ${esc(s.device.name)}</div>`;
-        });
-        const disp = hooks.getDisp ? hooks.getDisp() : null;
-        if (disp) { disp.list = []; disp.port = null; disp.seq++; }
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
-        win.frameCustomArtwork?.close();
-        if (hooks.resetShots) hooks.resetShots();
-        if (hooks.resetClips) hooks.resetClips();
-        if (hooks.forgetHeadsetTools) hooks.forgetHeadsetTools();
-        link.readTool = true;  // once, when the new headset is connected
-        renderHome();
-        shared.titlesSeq++;
-        shared.runningSeq++;
-        if ($("storageResult")) $("storageResult").textContent = "Headset changed. Open Game storage or Refresh to read this headset.";
-        shared.runningGames = [];
-        if ($("nowRunning")) $("nowRunning").hidden = true;
-        if ($("runningList")) $("runningList").innerHTML = "";
+        dropLists(s.device.name);
         ["titleDlg", "apkAltDlg", "pwDlg", "repDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
         const wi = hooks.getWi ? hooks.getWi() : null;
         const preserveQueuedWi = wi && wi.open && wi.waitConnect && (!prev?.device || prev.device.id === "none" || !!prev.device.transient);
         if ($("wiDlg")?.open && (!wi || (!wi.job && !wi.starting && !preserveQueuedWi))) $("wiDlg").close();
-        if ($("dispSel")) { $("dispSel").innerHTML = "<option>Loading…</option>"; $("dispSel").disabled = true; }
-        if ($("dispCtl")) $("dispCtl").hidden = true;
-        link.reload = true;     // everything on the page was the other headset's
-        if ($("battChip")) $("battChip").hidden = true;
-        closeDevPop();
+      } else if (link.device === null && devId && win.frameStart?.wentOn) {
+        // Named only now, after the page went on without (frameStart in index.html): what it read may be another
+        // headset's. Preserve drafts, but discard actions that rely on the old lists.
+        dropStatus(true);
+        if (hooks.dropStoreLists) hooks.dropStoreLists();
+        dropLists(s.device.name);
       } else if (routeChanged || (refreshing && changed && win.frameSetupWizard?.state?.open)) {
         if (routeChanged) closeTrust();
         invalidateStatus();
@@ -1113,6 +1147,7 @@
       const problem = s.phase === "failed" && s.error ? (s.error.hostkey ? "hostkey" : s.error.auth || "") : "";
       if (problem !== link.problem) { link.problem = problem; renderDevices(); }
       if (page === "devices") renderTests();
+      if (devId && hooks.startPage) hooks.startPage();  // the page now knows its headset: requests it held go to it
     }
 
     async function watchConnection() {

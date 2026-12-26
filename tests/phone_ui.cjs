@@ -126,3 +126,26 @@ test('buttons send the action and the phone', async () => {
   await els.phoneToggle.handlers.click();
   assert.deepEqual(calls.at(-1), ['/api/phone', { action: 'disable' }]);
 });
+
+test('reset discards the pairing list and late answers until the new headset replies', async () => {
+  const { els, env, card, calls } = fakePage();
+  env.hash = '#phone';
+  env.reply = { enabled: true, phones: [{ name: 'Old', id: 'same', reachable: true }] };
+  await card.refresh();
+  assert.match(els.phonePhones.innerHTML, /Old/);
+  let finish;
+  env.reply = new Promise(done => { finish = done; });
+  const pending = card.refresh();
+  card.reset();
+  finish({ enabled: true, phones: [{ name: 'Old', id: 'same', reachable: true }] });
+  await pending;
+  assert.equal(card.state(), null);
+  assert.equal(els.phonePhones.innerHTML, '');
+  assert.equal(els.phoneToggle.disabled, true);
+  await els.phonePhones.handlers.click({ target: { closest: () => ({ dataset: { phoneAction: 'unpair', device: 'same' } }) } });
+  assert.equal(calls.length, 2);
+  env.reply = { enabled: true, phones: [{ name: 'New', id: 'same', reachable: true }] };
+  await card.refresh();
+  assert.match(els.phonePhones.innerHTML, /New/);
+  assert.equal(els.phoneToggle.disabled, false);
+});

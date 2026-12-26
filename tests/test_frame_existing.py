@@ -4025,6 +4025,8 @@ class RealServerAndBrowserE2ETest(unittest.TestCase):
             ssh_shim.write_text(f"""#!{sys.executable}
 import os, subprocess, sys, time
 args = sys.argv[1:]
+if args[0] == '-G':  # or the app looks up the name itself, and may find a real headset
+    sys.exit(print('hostname 127.0.0.1\\nport {dummy_ssh_port}'))
 is_master = False
 i = 0
 while i < len(args):
@@ -4334,6 +4336,8 @@ sys.exit(p.returncode)
             ssh_shim.write_text(f"""#!{sys.executable}
 import json, os, subprocess, sys, time
 args = sys.argv[1:]
+if args[0] == '-G':  # or the app looks up the name itself, and may find a real headset
+    sys.exit(print('hostname 127.0.0.1\\nport', {port_b} if args[1] == 'frame-b' else {port_a}))
 is_master = False
 target_port = None
 i = 0

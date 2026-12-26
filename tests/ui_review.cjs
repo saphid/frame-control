@@ -127,7 +127,7 @@ for (const lateFailure of [false,true]) test(`headset switch removes old panel a
 
 test('only a preview matching current diagnostics consent can be sent or copied',async()=>{
   const els=new Map(),$=id=>{if(!els.has(id))els.set(id,{checked:false,value:'',textContent:'',children:[]});return els.get(id);};let pending=[],sent;
-  const c={$ ,api:(path,body)=>path==='/api/report/preview'?new Promise(resolve=>pending.push({body,resolve})):Promise.resolve({}),log(){},renderContact(){}};vm.createContext(c);
+  const c={$ ,api:(path,body)=>path==='/api/report/preview'?new Promise(resolve=>pending.push({body,resolve})):Promise.resolve({}),log(){},window:{},queueContactWrite:fn=>fn(),refreshContact:async()=>{}};vm.createContext(c);
   vm.runInContext(pick(html,'const bug = {','function openBugReport()'),c);
   vm.runInContext(pick(html,'$("bugForm").onsubmit =','if (window.frameApp && window.frameApp.onReportProblem)'),c);
   $('bugForm').reportValidity=()=>true;$('bugDiag').checked=true;$('bugLogs').checked=true;

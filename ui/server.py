@@ -165,6 +165,7 @@ from server_ssh import (  # noqa: E402
     ensure_master,
     error_body,
     fetch_file,
+    fixed_to_headset,
     install_queue,
     job_status,
     open_setup,
@@ -367,18 +368,26 @@ def _read_status(*, basic=False, **options):
                                   timeout=20, **options))
 
 
-def _public_status(sample):
+def _public_status(sample, device=None):
+    """What the page and MCP clients get. `device`: the headset that answered, if known (for problem reports)."""
     osr = sample.get("os")
     if isinstance(osr, dict):
         # The headset's hash is for usage statistics only; the page and MCP clients don't get it.
         frame_telemetry.frame_seen(osr.get("build"), osr.get("version"), osr.pop("headset", None),
                                    len(LINK.reg.devices()) if LINK else None)
-        frame_report.frame.update(build=osr.get("build"), version=osr.get("version"))
+        if device or not LINK:  # on a computer, an answer from nobody knows which headset says nothing about any
+            frame_report.frame[device] = {"build": osr.get("build"), "version": osr.get("version")}
     return sample
 
 
 def status(query):
-    return _public_status(_read_status(basic=query.get("detail") == ["basic"]))
+    def route():
+        with LINK.route_lock:
+            return LINK.gen, LINK.routed_device and LINK.routed_device["id"]
+    asked = route() if LINK else None
+    sample = _read_status(basic=query.get("detail") == ["basic"])
+    # Switched while it was being read: nobody knows which headset answered.
+    return _public_status(sample, asked[1] if asked and asked == route() else None)
 
 
 def attempt_status(device_id, status_id):
@@ -397,7 +406,7 @@ def attempt_status(device_id, status_id):
         return {"stale": True}
     if link is not LINK or link.status_route(device_id, status_id) != route:
         return {"stale": True}
-    return {"status_id": status_id, "sample": _public_status(sample)}
+    return {"status_id": status_id, "sample": _public_status(sample, device_id)}
 
 
 def decky(body):
@@ -678,10 +687,10 @@ def shot_local_path(shot_id, device_id=None):
     return SHOTS_DIR / f"headset-{headset}" / m[1] / m[2] / m[3]
 
 
-def list_shots():
+def list_shots(target=None):
     shots = []
-    device_id = agent_target()["id"]
-    for line in ssh(LIST_SHOTS, timeout=20).splitlines():
+    device_id, fixed = target or (agent_target()["id"], {})
+    for line in ssh(LIST_SHOTS, timeout=20, **fixed).splitlines():
         rel, _, rest = line.partition("\t")
         parts = rel.split("/")  # account/760/remote/appid/screenshots/file
         size, _, mtime = rest.partition("\t")
@@ -706,7 +715,7 @@ def list_shots():
     return {"shots": shots, "folder": str(SHOTS_DIR)}
 
 
-def shot_image(query):
+def shot_image(query, fixed=None):
     q = parse_qs(query)
     shot_id = (q.get("id") or [""])[0]
     full = shot_path(shot_id)
@@ -717,7 +726,7 @@ def shot_image(query):
     else:
         remote = f"cat {full}"
     ctype = "image/png" if shot_id.endswith(".png") else "image/jpeg"
-    return ssh(remote, timeout=30, text=False), ctype
+    return ssh(remote, timeout=30, text=False, **(fixed or {})), ctype
 
 
 def save_shots(body):
@@ -958,12 +967,11 @@ def _clips_frame(args, timeout):
     return steam_frame(*args, timeout=timeout, script="frame_clips.py")
 
 
-def list_clips():
+def list_clips(meant=None):
     _clips_here()
     try:
-        device = agent_target()["id"]
-        with working(device):
-            return frame_clips.list_clips(_clips_frame, device_id=device)
+        with reading(meant), working():
+            return frame_clips.list_clips(_clips_frame, device_id=agent_target()["id"])
     except frame_clips.ClipError as e:
         raise Failure(str(e), e.status)
 
@@ -3049,6 +3057,13 @@ def action_of(body):
     return a if isinstance(a, str) and re.fullmatch(r"[a-z]{1,20}", a) else ""
 
 
+def index_page():
+    """The page. A server that can switch headsets marks it, and the page then waits until it knows which one it's on
+    (frameStart in index.html). It never waits on the headset itself, or on a phone."""
+    page = (HERE / "index.html").read_bytes()
+    return page.replace(b"<body>", b"<body data-starting>", 1) if LINK else page
+
+
 class ClientGone(Exception):
     """The page went away (a reload, the app quitting) before its reply was written:
     nobody to answer, and nothing went wrong here."""
@@ -3140,7 +3155,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 frame_update_health.note_page()  # this start reached the page (update_health)
-                self.send_bytes((HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+                self.send_bytes(index_page(), "text/html; charset=utf-8")
             elif path == "/headset":
                 # Dedicated, large-control UI for the opt-in SteamVR panel.
                 self.send_bytes((HERE / "headset.html").read_bytes(), "text/html; charset=utf-8")
@@ -3373,7 +3388,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/meta":
                 self.send_json(meta_status(url.query))
             elif path == "/api/titles":
-                with working():
+                with working(self.headers.get("X-Frame-Device")):
                     ensure_master()
                     titles_list = frame_titles.list_titles()
                     backfill_art(titles=titles_list)
@@ -3383,7 +3398,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/licenses":
                 self.send_json({"notices": licenses()})
             elif path == "/api/panels":
-                self.send_json(panels())
+                self.send_json(panels(fixed_to_headset(self.headers.get("X-Frame-Device"))[1]))
             elif path in ("/api/touch", "/api/input"):
                 agent = _touch  # both controls use gamescope; KDE Connect starts only for Unicode
                 if parse_qs(url.query).get("start") == ["1"]:
@@ -3404,7 +3419,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/queue":
                 self.send_json(install_queue())
             elif path == "/api/android/displays":
-                self.send_json(android_displays())
+                with reading(self.headers.get("X-Frame-Device")):
+                    answer = android_displays()
+                self.send_json(answer)
             elif path == "/api/android/reports":
                 self.send_json({"reports": frame_catalog.recent_reports(),
                                 "shared": frame_catalog.compat_db.shared()})
@@ -3422,18 +3439,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(frame_contact.state())
             elif path == "/api/computer/state":
                 try:
-                    state_data = json.loads(ssh("python3 -", stdin=(HERE / "frame_computer.py").read_text(encoding="utf-8"), timeout=20))
+                    with reading(self.headers.get("X-Frame-Device")):
+                        state_data = json.loads(ssh("python3 -", stdin=(HERE / "frame_computer.py").read_text(encoding="utf-8"), timeout=20))
                 except ValueError:
                     raise Failure("Unexpected response from Frame", 502) from None
                 if not isinstance(state_data, dict):
                     raise Failure("Unexpected response from Frame", 502)
                 self.send_json(state_data)
             elif path == "/api/status":
-                attempt = self.headers.get("X-Frame-Attempt")
-                if attempt is None:
-                    self.send_json(status(parse_qs(url.query)))
-                else:
-                    self.send_json(attempt_status(self.headers.get("X-Frame-Device"), attempt))
+                meant, attempt = self.headers.get("X-Frame-Device"), self.headers.get("X-Frame-Attempt")
+                with reading(meant if attempt is None else None):  # attempt_status() checks its own
+                    answer = status(parse_qs(url.query)) if attempt is None else attempt_status(meant, attempt)
+                self.send_json(answer)
             elif path == "/api/audio-routes":
                 with working(self.headers.get("X-Frame-Device")):
                     probe = (HERE / "frame_audio_routes.py").read_text(encoding="utf-8")
@@ -3448,9 +3465,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise Failure("Unexpected response from Frame", 502)
                     self.send_json(storage_data)
             elif path == "/api/running":
-                self.send_json(running_games())
+                with reading(self.headers.get("X-Frame-Device")):
+                    answer = running_games()
+                self.send_json(answer)
             elif path == "/api/steam/owned":
-                self.send_json(steam_frame("owned"))
+                with reading(self.headers.get("X-Frame-Device")):
+                    answer = steam_frame("owned")
+                self.send_json(answer)
             elif path == "/api/steam/search":
                 self.send_json(steam_search(url.query))
             elif path == "/api/steam/browse":
@@ -3460,27 +3481,31 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/webinstall/job":
                 self.send_json(webinstall_job(url.query))
             elif path == "/api/shots":
-                self.send_json(list_shots())
+                self.send_json(list_shots(fixed_to_headset(self.headers.get("X-Frame-Device"))))
             elif path == "/api/shots/image":
-                self.send_bytes(*shot_image(url.query))
+                fixed = fixed_to_headset(self.headers.get("X-Frame-Device"))[1]
+                self.send_bytes(*shot_image(url.query, fixed))
             elif path == "/api/record":
                 if not HEADSET_RUNTIME:
                     _clips_here()
                 self.send_json((headset_recorder if HEADSET_RUNTIME else recorder).status())
             elif path == "/api/clips":
-                self.send_json(list_clips())
+                self.send_json(list_clips(self.headers.get("X-Frame-Device")))
             elif path == "/api/autosync":
                 _clips_here()
                 self.send_json(autosync.state())
             elif path == "/api/stream":
-                self.stream_video(url.query)
-            elif path == "/api/screenshot" and parse_qs(url.query).get("view") == ["panel"]:
-                self.send_bytes(panel_capture(url.query), "image/png", headers=[("X-Capture-Source", "panel")])
-            elif path == "/api/screenshot" and parse_qs(url.query).get("view") == ["headset"]:
-                self.send_bytes(headset_view(), "image/png", headers=[("X-Capture-Source", "steamvr")])
+                self.stream_video(url.query, self.headers.get("X-Frame-Device"))
             elif path == "/api/screenshot":
-                self.send_bytes(ssh(SCREENSHOT, timeout=20, text=False), "image/png",
-                                headers=[("X-Capture-Source", "gamescope")])
+                view, meant = parse_qs(url.query).get("view"), self.headers.get("X-Frame-Device")
+                if view == ["headset"]:
+                    with working(meant):  # several steps on the headset, which count as work anyway
+                        data, source = headset_view(), "steamvr"
+                elif view == ["panel"]:
+                    data, source = panel_capture(url.query, fixed_to_headset(meant)[1]), "panel"
+                else:
+                    data, source = ssh(SCREENSHOT, timeout=20, text=False, **fixed_to_headset(meant)[1]), "gamescope"
+                self.send_bytes(data, "image/png", headers=[("X-Capture-Source", source)])
             else:
                 self.send_json({"error": "not found"}, 404)
         except ClientGone:
@@ -3599,16 +3624,18 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # the page went away
 
-    def stream_video(self, query):
-        """Raw H.264 of the headset view until the page disconnects (see stream_command)."""
+    def stream_video(self, query, meant=None):
+        """Raw H.264 of the headset view until the page disconnects (see stream_command). `meant`:
+        the headset the page is showing. The stream stays on that one, and neither starting nor
+        watching it holds up a switch (fixed_to_headset)."""
         global _stream_proc
         remote = stream_command(query)
-        ensure_master()
+        _, fixed = fixed_to_headset(meant)
         # stderr goes to a file: nothing reads it while streaming, and a full
         # pipe would stall ffmpeg. It's only read if the stream fails to start.
         errors = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen([*SSH, FRAME, remote], stdin=subprocess.PIPE,
+            proc = subprocess.Popen([*fixed["route"], remote], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=errors)
         except BaseException:
             errors.close()

@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+- **Your privacy choices** and your contact email no longer depend on which headset is
+  in use. Before, if the headset changed in the same moment, the boxes could look
+  unticked although sharing was on, or a change could be refused. Saves and
+  removals now run in order, and a report updates your saved address without
+  replacing a draft. The page warns before reloading while changes are pending.
+  If a save stops Quit, the desktop app stays connected until you can quit again.
+  Restart Server, updates and rollbacks wait for pending saves too.
+
+- If the headset name arrives late, Frame Control clears the old app removal
+  buttons, imported shortcuts, artwork dialog, desktop panel selection and
+  media list. It closes Browse apps details so the old headset’s install and
+  launch buttons can’t act on the new one. An install in progress stays visible
+  when you reopen the listing. After installation, listings without a package
+  name can find the installed app too. If the list is incomplete, you can
+  check again without downloading the app twice.
+  Meta’s Test again waits for the new headset’s
+  installed apps and names the headset before restarting an app.
+  Phone pairing, session cancellation
+  and travel mode wait for a fresh check. Steam details keep your search and
+  show fresh library actions once the headset answers. A status refresh keeps
+  Install and Play disabled while Steam is answering. Reconnecting to the same
+  headset keeps your unsaved phone notification choice, including App name only.
+  Reopen VR mod to check the game again. A slow reply in Privacy
+  no longer overwrites a saved choice or a contact email being edited.
+
+- **Status, running games, your Steam games, clips and other lists** never show another
+  headset's answer, even if another window has just switched. Tested with
+  simulated headsets.
+
+- The **keyboard and trackpad** no longer start by themselves next time if turning
+  them on was refused, for example because another window had just switched headsets.
+
+- **Report a problem** no longer gives the SteamOS version of the headset you used
+  before. It gives the one you're on, or says it isn't known yet.
+
+- **Opening or reloading the page**: it now waits until it knows which headset
+  it's on, usually a fraction of a second, and only then asks a headset for
+  anything. If another window switched headsets in that moment, a button could
+  act on the wrong one. That was the gap **Live view**, **Decky** and the **VR
+  panel** still had right after loading. If it takes longer, the page says it's
+  loading, and after a few seconds it goes on without waiting. Tested with
+  simulated headsets.
+
+- **Live view and screenshots** only show the headset the page is on. If another
+  window had just switched headsets, a picture could come from the other one. Now
+  it's refused. Live isn't covered while it shares the picture of a running OBS
+  stream. Tested with simulated headsets.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

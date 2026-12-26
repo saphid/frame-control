@@ -252,8 +252,20 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 # install's clean-up) to the other headset.
 _work_lock = threading.Lock()
 _work = [0]
-NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue",
+NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/telemetry", "/api/telemetry/event", "/api/contact", "/api/contact/prompt", "/api/queue",
                     "/api/job/cancel", "/api/setup/discover", "/api/setup/pair-devkit"}
+
+
+def _still_on(meant, read=False):
+    """Refuses unless the app is on headset `meant`, if given. Call it with _work_lock held: a switch needs that too.
+    Saving a headset that was only an ssh alias gives it a new id. Pages hear of that once running work has ended, and
+    until then may still `read` it by its old id. A change waits for the new one: the saved address may be another."""
+    link = _get("LINK")
+    if link and meant:
+        device = link.active_device()
+        old = f"alias-{device.get('alias')}"
+        if meant != device["id"] and not (read and meant == old == (link.state["device"] or {}).get("id")):
+            raise Failure("Frame Control switched headsets; try again on this one", 409)
 
 
 @contextlib.contextmanager
@@ -263,10 +275,8 @@ def working(meant=None):
     can't slip in between)."""
     work_lock = _get("_work_lock")
     work = _get("_work")
-    link = _get("LINK")
     with work_lock:
-        if link and meant and meant != link.active_device()["id"]:
-            raise Failure("Frame Control switched headsets; try again on this one", 409)
+        _still_on(meant)
         work[0] += 1
     try:
         yield
@@ -283,13 +293,26 @@ def reading(meant=None):
 
     def route():
         with _get("_work_lock"):
-            return link.active_device()["id"], link.gen
-    before = route() if link and meant else None
-    if before and before[0] != meant:
-        raise Failure("Frame Control switched headsets; try again on this one", 409)
+            _still_on(meant, read=True)
+            return link and link.gen
+    before = route()
     yield
-    if before and route() != before:  # also there and back
+    if meant and route() != before:  # also there and back
         raise Failure("Frame Control switched headsets; try again on this one", 409)
+
+
+def fixed_to_headset(meant=None):
+    """For reading a picture, or a list one is chosen from: the headset the page shows (`meant`, refused if it's
+    another), and what makes ssh() keep to it. Both are settled at one moment, so whatever comes back is that
+    headset's, even after a switch. It never counts as work, not even for a moment, so it can't make a switch
+    be refused, however slow the headset is."""
+    with _get("_work_lock"):
+        _still_on(meant, read=True)  # refuse at once, not after waiting for a connection to the other headset
+    _get("ensure_master")()
+    with _get("_work_lock"):
+        _still_on(meant, read=True)
+        link = _get("LINK")
+        return agent_target()["id"], {"route": [*_get("SSH"), _get("FRAME")], "route_gen": link.gen if link else None}
 
 
 def busy_thread(fn, *args):
@@ -768,13 +791,15 @@ def _run_retryable_ssh(command, **kwargs):
     return fh.run_ssh(command(), **kwargs)
 
 
-def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None):
+def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, route_gen=None, retry=False, before_send=None):
     # Long-lived helper delivery/cleanup owns an immutable command prefix. It
     # must not reconnect through the currently selected headset after a switch.
+    # `route_gen`: which of the connector's routes that prefix was, so it can be told if it broke.
     fh = _get("frame_host")
     sub = _get("subprocess")
     link = _get("LINK")
-    route_gen = link.gen if link and route is None else None
+    if route is None:
+        route_gen = link.gen if link else None
     alias = route[-1] if route is not None else _get("FRAME")
     try:
         if route is None:
@@ -799,10 +824,10 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
     if r.returncode != 0:
         err = (r.stderr or r.stdout) if text else (r.stderr or r.stdout).decode(errors="replace")
         if r.returncode == 255 and _get("repair_ssh_config")(err):
-            return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, retry=retry)
+            return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, route_gen=route_gen, retry=retry)
         stderr = (r.stderr if text else (r.stderr or b"").decode(errors="replace")) or ""
         stdout = (r.stdout if text else (r.stdout or b"").decode(errors="replace")) or ""
-        if fh.ssh_failed_exit(r.returncode) and link and route is None and (
+        if fh.ssh_failed_exit(r.returncode) and link and route_gen is not None and (
                 _get("unreachable")(err) or fh.ssh_link_failed(r.returncode, _get("strip_ansi")(stderr), stdout)):
             link.lost(err, route_gen)  # ssh itself failed: the connector reconnects
         raise _get("openssh_failure")("ssh", r, text)
@@ -865,8 +890,10 @@ def devices_post(body):
     fl = _get("frame_link")
     work = _get("_work")
     try:
-        # Under the work lock: nothing can start on the old headset while it switches.
-        with _get("_work_lock"):
+        # Under the work lock: nothing can start on the old headset while it switches. Reading a headset's key changes
+        # nothing and may take long, so nothing waits for that.
+        reads = isinstance(body, dict) and body.get("action") == "identity-scan"
+        with contextlib.nullcontext() if reads else _get("_work_lock"):
             return fl.devices_action(link, body, _get("open_setup"), lambda: work[0])
     except fd.DeviceError as e:
         raise Failure(str(e), 400)
