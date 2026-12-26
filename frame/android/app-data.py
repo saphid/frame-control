@@ -60,47 +60,6 @@ def installed_metadata(directory, package, expected=None):
     return text
 
 
-def refresh_launcher(package, legacy, launcher):
-    """Replace a known stock script, never the Steam entry. Retry busy apps on a later listing."""
-    import fcntl
-    import hashlib
-    import uuid
-
-    if not PKG_RE.fullmatch(package):
-        return
-    with app_directory((Path.home(), 'Applications', 'Android', package)) as directory:
-        def current():
-            return os.stat('launch.sh', dir_fd=directory, follow_symlinks=False)
-
-        size, digest = legacy
-        old = current()
-        if (not stat.S_ISREG(old.st_mode) or old.st_size != size or old.st_nlink != 1
-                or old.st_uid != os.getuid() or old.st_mode & 0o700 != 0o700
-                or not stat.S_ISREG(os.stat('app.apk', dir_fd=directory, follow_symlinks=False).st_mode)):
-            return
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        meta = json.loads(installed_metadata(directory, package))
-        shortcut = meta.get('shortcut')
-        if (type(shortcut) is not int or not 0 < shortcut <= 0xffffffff
-                or os.stat('shortcut.id', dir_fd=directory, follow_symlinks=False).st_size > 10
-                or read_file(directory, 'shortcut.id') != str(shortcut).encode('ascii')
-                or hashlib.sha256(read_file(directory, 'launch.sh')).hexdigest() != digest):
-            return
-        temp = '.launch-' + uuid.uuid4().hex
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(fd, 'wb') as out:
-                out.write(launcher)
-                os.fchmod(fd, old.st_mode & 0o777)
-            latest = current()
-            if os.path.samestat(old, latest) and old.st_ctime_ns == latest.st_ctime_ns:
-                os.replace(temp, 'launch.sh', src_dir_fd=directory, dst_dir_fd=directory)
-                return
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temp, dir_fd=directory)
-
-
 def metadata_records(private, package):
     records = []
     try:
@@ -115,9 +74,6 @@ def metadata_records(private, package):
                             text = installed_metadata(directory, folder)
                         else:
                             text = read_file(directory, 'meta.json', private=False).decode('utf-8')
-                            refresh = globals().get('LAUNCHER_REFRESH')
-                            if refresh:
-                                refresh_launcher(folder, *refresh)
                 except (OSError, ValueError, RecursionError):
                     pass
                 records.append((folder, text))
@@ -303,6 +259,9 @@ def apply_metadata(path, member):
 
 
 def main():
+    if sys.argv[1:] == ['refresh-launchers']:
+        refresh_launchers()  # supplied with this request only
+        return
     action, package, instance_arg = sys.argv[1:]
     if action == 'metadata':
         if package and not PKG_RE.fullmatch(package):

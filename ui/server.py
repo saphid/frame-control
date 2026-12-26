@@ -3338,6 +3338,8 @@ class Handler(BaseHTTPRequestHandler):
                     ensure_master()
                     apps = frame_android.list_apps()
                     backfill_art(apps=apps)
+                    if LOCAL or (LINK and meant):  # working() validated the requested device
+                        frame_android.refresh_launchers(apps)
                     imported_error = None
                     try:
                         imported_data = frame_existing.list_imported(device_id=_active_device_id())
