@@ -1388,9 +1388,21 @@ def _scan_desktop_entries():
 
 def _inspect_shortcuts(cef, vdf_by_account):
     inspected = {}
-    all_rows = list(cef.get("shortcuts") or [])
-    for rows in vdf_by_account.values():
-        all_rows.extend(rows)
+    # Inspect the launcher that _collect_live_shortcuts will actually use.
+    # CEF and the active account's VDF can each supply different fields.
+    account = cef.get("active_account")
+    if not account and len(vdf_by_account) == 1:
+        account = next(iter(vdf_by_account))
+    saved = {row["appid"]: row for row in vdf_by_account.get(account, [])}
+    all_rows = [row for rows in vdf_by_account.values() for row in rows]
+    for row in cef.get("shortcuts") or []:
+        other = saved.get(row.get("appid"))
+        if other:
+            live_exe = _normalize_shortcut_exe(row.get("exe"))
+            saved_exe = _normalize_shortcut_exe(other.get("exe"))
+            if not live_exe or not saved_exe or live_exe == saved_exe:
+                row = {key: row.get(key) or other.get(key) for key in ("exe", "start_dir", "launch_options")}
+        all_rows.append(row)
     for row in all_rows:
         exe = row.get("exe") or ""
         sdir = _normalize_shortcut_start_dir(row.get("start_dir"))
