@@ -163,17 +163,16 @@ class Artwork:
         """
 
     def check_package(self, executable):
+        resolved = os.path.realpath(executable)
         if self.android_folder:
             folder = safe(Path(ANDROID_DIR) / self.android_folder)
-            apks = _list_apk_entries(folder, strict=True)
-            if not apks and self.android_folder == self.package and folder.is_dir():
-                # Import also accepts a package-named folder without an APK.
-                return
-        else:
-            folders = {Path(executable).resolve().parent}
-            if self.start_dir and _inside_home(self.start_dir) and os.path.isdir(self.start_dir):
-                folders.add(Path(self.start_dir).resolve())
-            apks = [path for folder in folders for path in _list_apk_entries(folder, strict=True)]
+            if not folder.is_dir() or _android_app_root(resolved) != str(folder):
+                sys.exit("The Android app changed. Refresh this app's status first.")
+        apks = [path for directory in _launcher_folders(resolved, self.start_dir)
+                for path in _list_apk_entries(directory, strict=True)]
+        if not apks and self.android_folder and self.android_folder == self.package:
+            # Import also accepts a package-named folder without an APK.
+            return
         if not self.package:
             if apks:
                 sys.exit("The Android app changed. Refresh this app's status first.")
@@ -357,7 +356,7 @@ class Artwork:
         write(record, json.dumps(state).encode())
         return True
 
-    def saved_icons(self, grid_paths):
+    def saved_icons(self, grid_paths=()):
         paths = set()
         for folder in self.root.parent.iterdir():
             if not re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", folder.name):
@@ -392,7 +391,7 @@ class Artwork:
           });
     """
 
-    def referenced_icons(self, grid_paths=(), live=None):
+    def steam_icons(self, live):
         # Steam may still be saving a shortcut. Check both the saved paths
         # across accounts and the paths the live client can already see.
         if live is None:
@@ -403,10 +402,21 @@ class Artwork:
             return None
         icons = [row["icon"] for rows in accounts.values() for row in rows]
         icons.extend(icon for _, icon in live)
-        paths = {path for icon in icons if (path := self.icon_path(icon))}
-        if not paths.intersection(grid_paths):
-            paths.update(self.saved_icons(grid_paths))
-        return paths
+        return {path for icon in icons if (path := self.icon_path(icon))}
+
+    def referenced_icons(self, grid_paths=(), live=None):
+        saved = self.saved_icons()
+        if saved.intersection(grid_paths):
+            # Leave backups alone if Steam already uses the image.
+            paths = self.steam_icons(live)
+            if paths is None or paths.intersection(grid_paths):
+                return paths
+            saved = self.saved_icons(grid_paths)
+        # An icon can be selected while its backup and journal sync. Read
+        # VDF and live paths last. Prepared setters keep watching their
+        # supplied live rows through dispatch.
+        paths = self.steam_icons(live)
+        return None if paths is None else paths | saved
 
     def protect_icons(self, paths, live=None):
         if not paths:

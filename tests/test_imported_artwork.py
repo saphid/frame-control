@@ -337,31 +337,52 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(item['package'], 'org.external.different')
 
     def test_unmanaged_folder_first_apk_allows_forget(self):
-        self.check_folder_apk(appears=True)
+        self.check_folder_apk('add')
 
     def test_unmanaged_folder_last_apk_allows_forget(self):
-        self.check_folder_apk(appears=False)
+        self.check_folder_apk('remove')
 
     def test_unmanaged_folder_split_launcher_first_apk_allows_forget(self):
-        self.check_folder_apk(appears=True, split=True)
+        self.check_folder_apk('add', split=True)
 
     def test_package_named_folder_still_verifies_without_apk(self):
-        self.check_folder_apk(appears=False, named=True)
+        self.check_folder_apk('remove', named=True)
 
-    def check_folder_apk(self, appears, named=False, split=False):
+    def test_nested_start_first_apk_allows_forget(self):
+        self.check_folder_apk('add', nested='start')
+
+    def test_nested_launcher_first_apk_allows_forget(self):
+        self.check_folder_apk('add', nested='launcher')
+
+    def test_nested_launcher_last_apk_allows_forget(self):
+        self.check_folder_apk('remove', nested='launcher')
+
+    def test_nested_shared_directory_replaced_apk_allows_forget(self):
+        self.check_folder_apk('replace', nested='both')
+
+    def test_nested_plain_launcher_conflicting_root_apk_blocks_import(self):
+        self.check_folder_apk('conflict', nested='both')
+
+    def test_nested_invalid_apk_blocks_package_name_fallback(self):
+        self.check_folder_apk('invalid', nested='start', named=True)
+
+    def check_folder_apk(self, change, *, named=False, split=False, nested=None):
         from test_frame_existing import make_test_apk
         self.remove(headset=self.hid)
         package = 'org.external.player'
         folder = self.hs['home'] / 'Applications/Android' / (package if named else 'Player')
         folder.mkdir()
-        launcher = folder / 'launch.sh'
-        command = 'exec "$@"' if split else 'exec lepton waitforexitandrun -- "$PWD/player.apk"'
+        content = folder / 'content' if nested else folder
+        content.mkdir(exist_ok=True)
+        launcher = (content if nested in ('launcher', 'both') else folder) / 'launch.sh'
+        start = content if nested in ('start', 'both') else folder
+        command = 'exec "$@"' if split or change == 'conflict' else 'exec lepton waitforexitandrun -- "$PWD/player.apk"'
         launcher.write_text(f'#!/bin/sh\n{command}\n')
         launcher.chmod(0o755)
-        apk = folder / 'player.apk'
-        if not appears:
+        apk = content / 'player.apk'
+        if change != 'add':
             apk.write_bytes(make_test_apk(package))
-        row = dict(appid=APP, name='Player', exe=f'"{launcher}"', start_dir=f'"{folder}"')
+        row = dict(appid=APP, name='Player', exe=f'"{launcher}"', start_dir=f'"{start}"')
         self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
         cef = [dict(row, start_dir='', launch_options='./run-lepton.sh')] if split else []
         self.refresh_probe(cef)
@@ -369,17 +390,26 @@ class ImportedArtwork(unittest.TestCase):
         self.id = next(c['id'] for c in report['candidates'] if c['launcher'].get('appid') == APP)
         item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
         self.assertEqual(item['android_folder'], folder.name)
-        self.assertEqual(item.get('package'), None if appears else package)
+        self.assertEqual(item.get('package'), None if change == 'add' else package)
         self.select_reference(item)
         self.upload('grid', JPG)
         saved = snapshot_tree(self.art.parent / self.id)
-        if appears:
-            apk.write_bytes(make_test_apk(package))
-        else:
+        if change == 'conflict':
+            (folder / 'second.apk').write_bytes(make_test_apk('org.external.changed'))
+        elif change == 'invalid':
+            apk.write_bytes(b'incomplete')
+        elif change == 'remove':
             apk.unlink()
+        else:
+            apk.write_bytes(make_test_apk('org.external.changed'))
+        if nested:
+            # The client still has the old probe when the Frame receives the edit.
+            with self.assertRaisesRegex(server.Failure, 'Android app'):
+                self.upload('logo', OTHER_PNG)
+            self.assertFalse((self.grid / f'{APP}_logo.png').exists())
         self.refresh_probe(cef)
         current = frame_existing.list_imported(force_probe=True)['items'][0]
-        if named:
+        if named and change == 'remove':
             self.assertEqual(current['status'], 'ready')
             self.remove(headset=self.hid)
             self.assertEqual(self.cover.read_bytes(), PNG)
@@ -393,8 +423,13 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(snapshot_tree(self.art.parent / self.id), saved)
         self.assertEqual(self.cover.with_suffix('.jpg').read_bytes(), JPG)
         report = frame_existing.scan()
-        item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
-        self.assertEqual(item.get('package'), package if appears else None)
+        if change in ('conflict', 'invalid'):
+            self.assertNotIn(self.id, [c['id'] for c in report['candidates']])
+            reason = '2 APK' if change == 'conflict' else 'could not be verified'
+            self.assertTrue(any(reason in row['reason'] for row in report['skipped']))
+        else:
+            item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
+            self.assertEqual(item.get('package'), None if change == 'remove' else 'org.external.changed')
 
     def test_unknown_package_needs_review_when_apk_appears(self):
         self.upload('grid', JPG)
@@ -463,6 +498,10 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def live(js, timeout=None):
+            if 'SteamClient.Apps.SetShortcutIcon(' in js:
+                evaluate(js, timeout)
+                icons[APP] = self.icon
+                return
             if 'return liveIcons;' not in js and 'return typeof d.strShortcutIcon' not in js:
                 return evaluate(js, timeout)
             program = """
@@ -611,6 +650,60 @@ class ImportedArtwork(unittest.TestCase):
         self.remove(headset=self.hid)
         self.assertEqual(icon.read_bytes(), OTHER_PNG)
         self.assertEqual(self.icon, self.old_icon)
+
+    def test_saved_icon_selected_during_backup_sync_blocks_reset(self):
+        self.check_backup_sync(remove=False, saved=True)
+
+    def test_saved_icon_selected_during_backup_sync_blocks_remove(self):
+        self.check_backup_sync(remove=True, saved=True)
+
+    def test_live_sibling_selected_during_backup_sync_blocks_reset(self):
+        self.check_backup_sync(remove=False, saved=False)
+
+    def test_live_sibling_selected_during_backup_sync_blocks_remove(self):
+        self.check_backup_sync(remove=True, saved=False)
+
+    def check_backup_sync(self, remove, saved):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.icon = str(logo)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        self.upload('icon', OTHER_PNG)
+        self.save_icon(self.icon)
+        self.refresh_probe()
+        logo.with_suffix('.jpg').write_bytes(JPG)
+        icons = {APP: self.icon, 3200000103: '', 3200000105: ''}
+        sync = os.fsync
+        selected = False
+
+        def select(fd):
+            nonlocal selected
+            sync(fd)
+            if not selected:
+                selected = True
+                if saved:
+                    self.save_icon(str(logo))
+                else:
+                    icons[3200000103] = str(logo)
+
+        def change():
+            if remove:
+                self.remove(headset=self.hid)
+            else:
+                self.reset('logo')
+
+        with self.partial_details(icons), patch('os.fsync', side_effect=select), self.assertRaisesRegex(server.Failure, 'icon'):
+            change()
+        self.assertTrue(selected)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.save_icon(self.icon)
+        change()
+        self.assertFalse(logo.exists())
+        self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
 
     def test_icon_selected_during_journal_sync_blocks_clear(self):
         self.upload('logo')

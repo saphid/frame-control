@@ -802,6 +802,25 @@ def _cef_probe():
 '''
 
 REMOTE_APK = r'''
+def _android_app_root(resolved):
+    if resolved.startswith(ANDROID_DIR + os.sep):
+        folder, sep, _ = resolved[len(ANDROID_DIR) + 1:].partition(os.sep)
+        if sep:
+            return os.path.join(ANDROID_DIR, folder)
+
+
+def _launcher_folders(resolved, start_dir):
+    # A shortcut can keep its APK beside the launcher, in Start In, or
+    # at the top of the Android app folder. Count each directory once.
+    folders = [os.path.dirname(resolved)]
+    if start_dir and os.path.isdir(start_dir) and _inside_home(start_dir):
+        folders.append(os.path.realpath(start_dir))
+    root = _android_app_root(resolved)
+    if root:
+        folders.append(root)
+    return tuple(dict.fromkeys(folders))
+
+
 def _list_apk_entries(folder, *, strict=False):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
@@ -1222,19 +1241,16 @@ def _inspect_apk_dir(folder):
 
 
 def _launcher_apks(resolved, start_dir, *, lepton=False):
-    # Inspect the same distinct folders as the Frame-side artwork guard.
     # Only script contents can prove a legacy launcher is still Lepton.
     parent = os.path.dirname(resolved)
-    apk, count, instance, flat = _inspect_apk_dir(parent)
-    if start_dir and os.path.isdir(start_dir) and _inside_home(start_dir):
-        start = os.path.realpath(start_dir)
-        if start != parent:
-            other, extra, other_instance, other_flat = _inspect_apk_dir(start)
-            if extra or not count:
-                instance = instance or other_instance
-                flat = flat or other_flat
-            count += extra
-            apk = (apk or other) if count == 1 else None
+    apk, count, instance, flat = None, 0, None, False
+    for folder in _launcher_folders(resolved, start_dir):
+        other, extra, other_instance, other_flat = _inspect_apk_dir(folder)
+        if extra or not count:
+            instance = instance or other_instance
+            flat = flat or other_flat
+        count += extra
+        apk = (apk or other) if count == 1 else None
     return {
         "lepton": lepton,
         "parent": parent,
@@ -1412,7 +1428,7 @@ def _inspect_shortcuts(cef, vdf_by_account):
         check = inspected[key]
         if not check["resolved"] or check["escapes_home"] or check["script_hint"]:
             continue
-        if _LEPTON_HINT_RE.search(exe):
+        if _android_app_root(check["resolved"]) or _LEPTON_HINT_RE.search(exe):
             check["script_hint"] = _launcher_apks(check["resolved"], os.path.expanduser(sdir))
         elif _LEPTON_HINT_RE.search(row.get("launch_options") or "") and "options_hint" not in check:
             # A plain shortcut may share this executable and start directory.
@@ -1761,7 +1777,7 @@ def _shortcut_matches_devkit(sc, check, d, *, home=None, home_aliases=()):
     return _shortcut_in_dir(sc, check, d.get("path"), home=home, home_aliases=home_aliases)
 
 
-def _validate_unmanaged_android_folder(u, managed_android_pkgs, *, expected_package=None):
+def _validate_unmanaged_android_folder(u, managed_android_pkgs, *, launcher_hint=None, expected_package=None):
     """Validate an unmanaged ~/Applications/Android/<folder> entry.
 
     Returns (state, status_label, detail, pkg, apk) where state is
@@ -1776,14 +1792,19 @@ def _validate_unmanaged_android_folder(u, managed_android_pkgs, *, expected_pack
             None,
             None,
         )
-    apk = u.get("apk") if isinstance(u.get("apk"), dict) else None
+    # The shortcut probe includes the app root in its total. Reject
+    # conflicting reads if the root changed since directory discovery.
+    evidence = launcher_hint if isinstance(launcher_hint, dict) else u
+    apk = evidence.get("apk") if isinstance(evidence.get("apk"), dict) else None
+    apk_count = evidence.get("apk_count", 0)
+    if u.get("apk_count") and (apk_count < u["apk_count"] or (apk_count == 1 and apk != u.get("apk"))):
+        return ("ambiguous", "App identity changed", "The APK changed during the scan. Refresh and try again.", None, None)
     apk_pkg = (
         apk.get("package")
         if apk and isinstance(apk.get("package"), str) and frame_android.PKG_RE.fullmatch(apk["package"])
         else None
     )
     folder_is_pkg = bool(frame_android.PKG_RE.fullmatch(folder))
-    apk_count = u.get("apk_count", 0)
     if apk_count > 1:
         return (
             "ambiguous",
@@ -2327,7 +2348,9 @@ def analyze_probe(probe, saved_items=(), device_id=None):
         folder = u.get("folder") or ""
         if not folder or _has_control_chars(folder):
             continue
-        state, _, reason, pkg, apk = _validate_unmanaged_android_folder(u, managed_android_pkgs)
+        linked = matched_unmanaged_folders.get(folder, [])
+        hint = linked[0][1].get("script_hint") if len(linked) == 1 else None
+        state, _, reason, pkg, apk = _validate_unmanaged_android_folder(u, managed_android_pkgs, launcher_hint=hint)
         if state != "ok":
             skipped.append({
                 "name": (apk or {}).get("label") or folder,
@@ -2338,7 +2361,6 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                 "location": u.get("display_path") or "",
             })
             continue
-        linked = matched_unmanaged_folders.get(folder, [])
         if len(linked) > 1:
             skipped.append({
                 "name": (apk or {}).get("label") or folder,
@@ -2363,17 +2385,6 @@ def analyze_probe(probe, saved_items=(), device_id=None):
                     "category": "android",
                     "status": "stale",
                     "reason": "Steam shortcut points to a launcher file that no longer exists.",
-                    "location": u.get("display_path") or "",
-                })
-                continue
-            script_hint = check.get("script_hint") if isinstance(check.get("script_hint"), dict) else None
-            if script_hint and script_hint.get("apk_count", 0) > 1:
-                skipped.append({
-                    "name": sc["name"] or (apk or {}).get("label") or folder,
-                    "source_label": "Android / Lepton shortcut",
-                    "category": "android",
-                    "status": "ambiguous",
-                    "reason": f"Launcher folder contains {script_hint['apk_count']} APK files; package identity is ambiguous.",
                     "location": u.get("display_path") or "",
                 })
                 continue
@@ -3062,14 +3073,8 @@ def _revalidate_steam_shortcut_identity(
                         "Shortcut changed",
                         _SHORTCUT_TARGET_UNVERIFIED_DETAIL,
                     )
-            if script_hint and script_hint.get("apk_count", 0) > 1:
-                return (
-                    "ambiguous",
-                    "Ambiguous Android app",
-                    f"Launcher folder contains {script_hint['apk_count']} APK files; package identity is ambiguous.",
-                )
             state, label, detail, live_package, _ = _validate_unmanaged_android_folder(
-                u, managed_pkgs, expected_package=item.get("package"),
+                u, managed_pkgs, launcher_hint=script_hint, expected_package=item.get("package"),
             )
             if state != "ok":
                 return (state, label, detail)
