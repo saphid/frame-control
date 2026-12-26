@@ -2973,11 +2973,8 @@ async function loadReports() {
       <span class="vbadge v-${RCLASS[k] || "no"}">${esc(RLABEL[k] || k || "")}</span></div>`;
   }).join("") : `<div class="sub">No reports yet.</div>`;
 }
-const reportDrafts = new Map();
+const reportDrafts = new Set();
 let reportEditor = null;
-function reportKey(device, app) {
-  return JSON.stringify([device, app.package || "", app.version || ""]);
-}
 function reportFields() {
   const { repRating, repRuntime } = $("repForm").elements;
   return { package: $("repPkg").value, version: $("repVer").value, label: $("repLabel").value,
@@ -2985,32 +2982,34 @@ function reportFields() {
 }
 function parkReport() {
   if (!$("repDlg").open || !reportEditor) return;
-  const { device, initial } = reportEditor;
+  const { draft, initial } = reportEditor;
   const fields = reportFields();
-  if (device && device !== "none" && JSON.stringify(fields) !== initial) {
-    reportEditor.fields = fields;
-    reportDrafts.set(reportKey(device, fields), reportEditor);
+  if (draft.device && draft.device !== "none" && JSON.stringify(fields) !== initial) {
+    draft.fields = fields;
+    reportDrafts.add(draft);
   }
   reportEditor = null;
   $("repForm").reset();
   $("repDraft").innerHTML = "";
 }
-function openReport(app) {
-  const f = $("repForm");
-  f.reset();
-  const device = window.connDevice, key = app && reportKey(device, app);
-  const draft = reportDrafts.get(key);
-  reportDrafts.delete(key);
+function showReportChoices() {
   const resume = $("repDraft");
-  const choices = app ? [] : [...reportDrafts.values()].filter(d => d.device === device);
+  const choices = reportEditor.choices.filter(draft => reportDrafts.has(draft));
   resume.hidden = !choices.length;
   resume.innerHTML = '<option value="">Resume an unfinished report…</option>' + choices.map(({fields}, index) =>
     `<option value="${index}">${esc(fields.package || fields.label || "Unnamed APK")} · ${esc(fields.version || "No version")}</option>`).join("");
   resume.onchange = () => {
     const choice = choices[resume.value];
-    if (choice && choice === reportDrafts.get(reportKey(window.connDevice, choice.fields))) openReport(choice.fields);
+    if (choice && choice.device === window.connDevice && reportDrafts.has(choice)) openReport(null, choice);
   };
-  f.oninput = event => { if (event.target !== resume) resume.hidden = true; };
+}
+function openReport(app, selected) {
+  const f = $("repForm"), device = window.connDevice;
+  f.reset();
+  const choices = [...reportDrafts].filter(draft => draft.device === device && (!app ||
+    (app.package && app.version && draft.fields.package === app.package && draft.fields.version === app.version)));
+  const draft = selected || (app && choices.length === 1 ? choices[0] : null);
+  if (draft) reportDrafts.delete(draft);
   const p = draft?.fields || app || {};
   $("repPkg").value = p.package || ""; $("repVer").value = p.version || "";
   $("repLabel").value = p.label || ""; $("repSrc").value = p.source || "";
@@ -3019,8 +3018,12 @@ function openReport(app) {
     f.elements.repRating.value = p.rating;
     f.elements.repRuntime.value = p.runtime;
   }
-  reportEditor = { device, initial: draft ? null : JSON.stringify(reportFields()) };
-  $("repSave").disabled = false;
+  reportEditor = {
+    draft: draft || { device }, initial: draft ? null : JSON.stringify(reportFields()), choices: draft ? [] : choices,
+  };
+  showReportChoices();
+  f.oninput = event => { if (event.target !== $("repDraft")) $("repDraft").hidden = true; };
+  $("repSave").disabled = !!draft?.saving;
   $("repMsg").textContent = ""; $("repFileNote").textContent = "";
   const known = new Map();
   (storeUI?.androidApps || []).forEach(a => known.set(a.package, a.label));
@@ -3054,26 +3057,35 @@ $("repFile").onchange = async () => {
   }
   $("repFile").value = "";
 };
+function retireSavedReport(draft, submitted) {
+  const active = reportEditor?.draft === draft && $("repDlg").open;
+  if (JSON.stringify(active ? reportFields() : draft.fields) !== JSON.stringify(submitted)) return;
+  if (active) return $("repDlg").close();
+  if (reportDrafts.delete(draft) && reportEditor?.choices.includes(draft) && !$("repDraft").hidden) showReportChoices();
+}
 $("repForm").onsubmit = async e => {
   e.preventDefault();
-  const editor = reportEditor, fields = reportFields();
+  const { draft } = reportEditor, fields = reportFields();
+  if (draft.saving) return;
   if (!$("repPkg").checkValidity()) return ($("repMsg").textContent = "Enter the package name, e.g. org.example.app");
   if (!fields.rating) return ($("repMsg").textContent = "Choose whether it worked");
   const body = { action: "report", package: fields.package.trim(), version: fields.version.trim(),
     label: fields.label.trim(), source: fields.source.trim(), notes: fields.notes.trim(),
     rating: fields.rating, runtime: fields.runtime };
-  $("repSave").disabled = true;
+  draft.saving = $("repSave").disabled = true;
   try {
     const res = await api("/api/android", body);
-    if (editor !== reportEditor) return;
-    $("repDlg").close(); toast(res.message); log(res.message, "ok");
+    retireSavedReport(draft, fields);
+    if (reportEditor?.draft !== draft) return;
+    toast(res.message); log(res.message, "ok");
     loadReports();
   } catch (err) {
-    const key = reportKey(editor.device, fields);
-    if (err.stale && err.status >= 200 && err.status < 300 && reportDrafts.get(key) === editor &&
-        JSON.stringify(editor.fields) === JSON.stringify(fields)) reportDrafts.delete(key);
-    if (editor === reportEditor) $("repMsg").textContent = err.message;
-  } finally { if (editor === reportEditor) $("repSave").disabled = false; }
+    if (err.stale && err.status >= 200 && err.status < 300) retireSavedReport(draft, fields);
+    else if (reportEditor?.draft === draft) $("repMsg").textContent = err.message;
+  } finally {
+    draft.saving = false;
+    if (reportEditor?.draft === draft) $("repSave").disabled = false;
+  }
 };
 loadReports();
 api("/api/host").then(applyHostWording).catch(() => {});

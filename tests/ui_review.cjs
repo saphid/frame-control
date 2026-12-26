@@ -257,6 +257,84 @@ test('APK report entered by hand resumes by choice, not in a blank report or aft
   assert.deepEqual(requests, []);
 });
 
+test('APK report chooser preserves separate drafts before either has a package or version', t => {
+  const {el, switchTo, requests} = reportFixture(t);
+  const resume = el('repDraft');
+  for (const label of ['First app', 'Other app']) {
+    el('repNew').click();
+    el('repLabel').value = label;
+    el('repNotes').value = `Notes for ${label}`;
+    switchTo('b');
+    el('repNew').click();
+    assert.equal(resume.hidden, true);
+    switchTo('a');
+  }
+  el('repNew').click();
+  assert.match(resume.innerHTML, /First app · No version/);
+  assert.match(resume.innerHTML, /Other app · No version/);
+  resume.value = '1'; resume.onchange();
+  assert.equal(el('repNotes').value, 'Notes for Other app');
+  el('repCancel').click();
+  el('repNew').click();
+  resume.value = '0'; resume.onchange();
+  assert.equal(el('repNotes').value, 'Notes for First app');
+  assert.deepEqual(requests, []);
+});
+
+for (const parked of [false, true]) {
+  for (const outcome of ['saved', 'edited', 'rejected']) {
+    test(`APK report late reply after ${parked ? 're-parking' : 'resume'}: ${outcome}`, async t => {
+      const {el, context, open, switchTo, save} = reportFixture(t);
+      let reply;
+      context.fetch = () => new Promise(resolve => { reply = resolve; });
+      open(reportApp);
+      el('repNotes').value = 'Submitted';
+      el('repRating').value = 'works';
+      const saving = save();
+      switchTo('b'); switchTo('a'); open(reportApp);
+      assert.equal(el('repNotes').value, 'Submitted');
+      const pendingSaveDisabled = el('repSave').disabled;
+      if (outcome === 'edited') el('repNotes').value = 'Later edit';
+      if (parked) switchTo('b');
+      const ok = outcome !== 'rejected';
+      reply({ok, status:ok ? 200 : 409, json:async () => ({})});
+      await saving;
+      if (!parked) {
+        assert.equal(el('repDlg').open, outcome !== 'saved');
+        assert.equal(el('repSave').disabled, false);
+        switchTo('b');
+      }
+      switchTo('a'); open(reportApp);
+      assert.equal(el('repNotes').value, {saved:'', edited:'Later edit', rejected:'Submitted'}[outcome]);
+      assert.equal(pendingSaveDisabled, true);
+    });
+  }
+}
+
+test('APK report late success retires only the submitted copy of identical manual reports', async t => {
+  const {el, context, switchTo, save} = reportFixture(t);
+  let reply;
+  context.fetch = () => new Promise(resolve => { reply = resolve; });
+  function enterReport() {
+    el('repNew').click();
+    el('repPkg').value = reportApp.package;
+    el('repVer').value = reportApp.version;
+    el('repRating').value = 'issues';
+    el('repNotes').value = 'Same text';
+  }
+  enterReport();
+  const saving = save();
+  switchTo('b'); switchTo('a'); enterReport();
+  switchTo('b'); switchTo('a'); el('repNew').click();
+  const resume = el('repDraft');
+  assert.equal(resume.innerHTML.match(/org\.example\.app/g).length, 2);
+  reply({ok:true, status:200, json:async () => ({})});
+  await saving;
+  assert.equal(resume.innerHTML.match(/org\.example\.app/g).length, 1);
+  resume.value = '0'; resume.onchange();
+  assert.equal(el('repNotes').value, 'Same text');
+});
+
 for (const status of [200, 409]) test(`APK report late save (${status}) affects only the interrupted draft`, async t => {
   const {el, context, open, switchTo, save} = reportFixture(t);
   let reply;
