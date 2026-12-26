@@ -491,7 +491,7 @@ def _run_ro(cmd, timeout=3):
         return ""
 
 
-def _parse_vdf(data):
+def _parse_vdf(data, *, strict=False):
     """Bounded pure-stdlib parser for Valve binary shortcuts.vdf."""
     if len(data) > MAX_VDF_BYTES:
         raise ValueError("shortcuts.vdf exceeds size limit")
@@ -520,6 +520,10 @@ def _parse_vdf(data):
             if count > MAX_VDF_ENTRIES:
                 raise ValueError("shortcuts.vdf has too many entries")
             key = read_cstr()
+            if strict:
+                key = key.lower()
+                if key in out:
+                    raise ValueError("duplicate key in shortcuts.vdf")
             if t == 0x00:
                 val = read_map(depth + 1)
             elif t == 0x01:
@@ -542,12 +546,17 @@ def _parse_vdf(data):
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
             out[key] = val
+        if strict:
+            raise ValueError("incomplete map in shortcuts.vdf")
         return out
 
-    return read_map(0)
+    result = read_map(0)
+    if strict and pos[0] != n:
+        raise ValueError("unexpected data after shortcuts.vdf")
+    return result
 
 
-def _normalize_vdf_shortcut(entry, include_icon=False):
+def _normalize_vdf_shortcut(entry):
     if not isinstance(entry, dict):
         return None
     low = {str(k).lower(): v for k, v in entry.items()}
@@ -576,11 +585,10 @@ def _normalize_vdf_shortcut(entry, include_icon=False):
         "vr": openvr,
         "tags": tags[:16],
         "source": "vdf",
-        **({"icon": low.get("icon", "")} if include_icon else {}),
     }
 
 
-def _read_vdf_accounts(include_icon=False):
+def _read_vdf_accounts():
     accounts = []
     by_account = {}
     errors = {}
@@ -594,26 +602,11 @@ def _read_vdf_accounts(include_icon=False):
         if not ACCT_RE.fullmatch(acct):
             continue
         acct_dir = os.path.join(USERDATA, acct)
-        config = os.path.join(acct_dir, "config")
-        vdf_path = os.path.join(config, "shortcuts.vdf")
-        if include_icon:
-            # Cleanup needs an exhaustive scan. A linked or inaccessible
-            # account might still depend on an image we are about to retire.
-            try:
-                if (not stat.S_ISDIR(os.lstat(acct_dir).st_mode) or not _inside_home(acct_dir)
-                        or not stat.S_ISDIR(os.lstat(config).st_mode)
-                        or not stat.S_ISREG(os.lstat(vdf_path).st_mode)):
-                    errors[acct] = "Can't verify shortcut icons"
-                    continue
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                errors[acct] = str(exc)
-                continue
-        elif os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+        if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
             continue
         accounts.append(acct)
-        if not include_icon and (os.path.islink(vdf_path) or not os.path.isfile(vdf_path)):
+        vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
+        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
             continue
         if not _inside_home(vdf_path):
             errors[acct] = "shortcuts.vdf resolves outside home directory"
@@ -634,7 +627,7 @@ def _read_vdf_accounts(include_icon=False):
             items = []
             if isinstance(shortcuts_map, dict):
                 for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
-                    norm = _normalize_vdf_shortcut(entry, include_icon)
+                    norm = _normalize_vdf_shortcut(entry)
                     if norm is not None:
                         items.append(norm)
             by_account[acct] = items

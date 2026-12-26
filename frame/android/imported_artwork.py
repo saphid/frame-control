@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -55,6 +56,36 @@ def write(path, data, *, verify=None):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def revision(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns
+
+
+def shortcut_files():
+    # Unlike discovery, cleanup needs every account, including files that
+    # appear during the scan. Never follow a shortcut file or account link.
+    files = {}
+    for account in safe(Path(USERDATA)).iterdir():
+        if not ACCT_RE.fullmatch(account.name):
+            continue
+        config = account / 'config'
+        path = config / 'shortcuts.vdf'
+        try:
+            if not stat.S_ISDIR(account.lstat().st_mode) or not stat.S_ISDIR(config.lstat().st_mode):
+                return None
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_VDF_BYTES:
+            return None
+        files[path] = revision(st)
+    return files
+
+
+def verify_shortcuts(files):
+    if files is not None and shortcut_files() != files:
+        sys.exit("Shortcut icons changed in Steam. Let Steam finish saving and try again.")
 
 
 def render(slot, image):
@@ -180,12 +211,11 @@ class Artwork:
         if len(apks) != 1:
             sys.exit("Can't verify the Android app. Refresh this app's status first.")
         path = apks[0]
-        st = os.lstat(path)
-        revision = (path, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
-        if revision != self.verified_apk:
+        current = (path, revision(os.lstat(path)))
+        if current != self.verified_apk:
             if (_apk_meta(path) or {}).get("package") != self.package:
                 sys.exit("The Android app changed. Refresh this app's status first.")
-            self.verified_apk = revision
+            self.verified_apk = current
 
     def check_target(self):
         # Resolve again after rendering or waiting for the lock. A bare
@@ -397,38 +427,73 @@ class Artwork:
         if live is None:
             live = self.checked(self.ICON_ROWS + "return liveIcons;", icon=True)
         self.check_target()
-        _, accounts, errors = _read_vdf_accounts(include_icon=True)
-        if errors or self.account not in accounts or any(icon is None for _, icon in live):
-            return None
-        icons = [row["icon"] for rows in accounts.values() for row in rows]
-        icons.extend(icon for _, icon in live)
-        return {path for icon in icons if (path := self.icon_path(icon))}
+        icons = [icon for _, icon in live]
+        try:
+            files = shortcut_files()
+            if not files or self.grid.parent / 'shortcuts.vdf' not in files or None in icons:
+                return None, None
+            for path, expected in files.items():
+                with path.open('rb') as source:
+                    if revision(os.fstat(source.fileno())) != expected:
+                        return None, None
+                    data = _parse_vdf(source.read(MAX_VDF_BYTES + 1), strict=True)
+                if set(data) != {'shortcuts'} or not isinstance(data['shortcuts'], dict):
+                    return None, None
+                for row in data['shortcuts'].values():
+                    if not isinstance(row, dict):
+                        return None, None
+                    icons.append(row.get('icon', ''))
+        except (OSError, ValueError):
+            return None, None
+        paths = {path for icon in icons if (path := self.icon_path(icon))}
+        verify_shortcuts(files)
+        return paths, files
 
     def referenced_icons(self, grid_paths=(), live=None):
         saved = self.saved_icons()
         if saved.intersection(grid_paths):
             # Leave backups alone if Steam already uses the image.
-            paths = self.steam_icons(live)
+            paths, files = self.steam_icons(live)
             if paths is None or paths.intersection(grid_paths):
-                return paths
+                return paths, files
             saved = self.saved_icons(grid_paths)
         # An icon can be selected while its backup and journal sync. Read
         # VDF and live paths last. Prepared setters keep watching their
         # supplied live rows through dispatch.
-        paths = self.steam_icons(live)
-        return None if paths is None else paths | saved
+        paths, files = self.steam_icons(live)
+        return (None if paths is None else paths | saved), files
 
     def protect_icons(self, paths, live=None):
         if not paths:
             return
-        icons = self.referenced_icons(paths, live)
+        icons, files = self.referenced_icons(paths, live)
         if icons is None:
             sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
         if paths.intersection(icons):
             sys.exit("A shortcut icon uses this file. Choose another icon in Steam and try again.")
+        return files
+
+    def check_local(self, paths, verify):
+        # Use the same prepared Steam guard as a setter, with no Steam write.
+        # Keep live callbacks registered through the slow local checks, then
+        # confirm the files didn't change during the final live check.
+        def revisions():
+            return {p: revision(p.lstat()) for p in paths if present(safe(p))}
+
+        def prepare(icons=None):
+            nonlocal files, images
+            images = revisions()
+            files = verify(icons)
+
+        files = images = None
+        self.checked(before_call=prepare)
+        self.check_target()
+        if images != revisions():
+            sys.exit("The artwork changed in Steam. Check it and try again.")
+        verify_shortcuts(files)
+        return files is not None
 
     def verify_grid(self, slot, live):
-        # No further Steam round trip after collecting icon dependencies.
         self.check_target()
         if self.hashes(self.grid_images(slot)) != live:
             sys.exit("The artwork changed in Steam. Check it and try again.")
@@ -446,14 +511,23 @@ class Artwork:
             owned[fragment_ext] = live[fragment_ext]
             known.append({**state["before"], fragment_ext: live[fragment_ext]})
         files = self.files(slot)
+
+        def verify_live(paths, icons):
+            shortcuts = self.protect_icons(paths, icons)
+            self.verify_grid(slot, live)
+            verify_shortcuts(shortcuts)
+            return shortcuts
+
+        def local_check(path):
+            self.check_local(files.values(), lambda icons: verify_live({path}, icons))
+
         if state and live not in known:
             if not restoring:
                 sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")
             # Steam may have added a newer format alongside an older override.
             for ext, path in files.items():
                 if ext in live and live[ext] == owned.get(ext):
-                    self.protect_icons({path})
-                    self.verify_grid(slot, live)
+                    local_check(path)
                     path.unlink()
                     del live[ext]
             return
@@ -461,12 +535,6 @@ class Artwork:
         kind = steam.ASSETS[slot]
         # Journal each transition before touching Steam. Either side is a
         # valid retry point, including mixed original/override formats.
-        def verify_live(paths, icons=None):
-            def verify():
-                self.protect_icons(paths, icons)
-                self.verify_grid(slot, live)
-            return verify
-
         def checkpoint(next_live, awaiting=None, clearing=False, fragment=None, verify=None):
             write(record, json.dumps({"owned": owned, "before": live, "after": next_live, "clearing": clearing,
                                       "awaiting": awaiting, "fragment": fragment, "restoring": restoring,
@@ -478,13 +546,13 @@ class Artwork:
             if ext == fragment_ext:
                 # A late write through the original handle must never reach
                 # the restored file, even when Steam truncates it in place.
-                write(files[ext], base64.b64decode(before[ext]), verify=verify_live({files[ext]}))
+                write(files[ext], base64.b64decode(before[ext]), verify=lambda: local_check(files[ext]))
             next_live = {**live, ext: digest(data.encode())}
             pending = returned = False
 
             def prepare_set(icons=None):
                 nonlocal pending
-                checkpoint(next_live, awaiting=ext, verify=verify_live({files[ext]}, icons))
+                checkpoint(next_live, awaiting=ext, verify=lambda: verify_live({files[ext]}, icons))
                 pending = True
 
             try:
@@ -515,7 +583,7 @@ class Artwork:
 
             def prepare_clear(icons=None):
                 nonlocal pending
-                checkpoint({}, clearing=True, verify=verify_live(set(files.values()), icons))
+                checkpoint({}, clearing=True, verify=lambda: verify_live(set(files.values()), icons))
                 pending = True
 
             try:
@@ -530,7 +598,7 @@ class Artwork:
             for ext in before.keys() - after.keys():
                 next_live = live.copy()
                 del next_live[ext]
-                checkpoint(next_live, verify=verify_live({files[ext]}))
+                checkpoint(next_live, verify=lambda: local_check(files[ext]))
                 files[ext].unlink()
                 live = next_live
         if self.current(slot) != after:
@@ -632,8 +700,12 @@ class Artwork:
             if entry and len(entry) == 2 and entry[0] not in (target[0], protected):
                 path = Path(entry[0])
                 if path.parent == self.root and path.name == entry[1] + ".png" and path.is_file():
-                    icons = self.referenced_icons()
-                    if icons is not None and path not in icons and digest(read(path, steam.MAX_ART)) == entry[1]:
+                    def unused(live):
+                        icons, files = self.referenced_icons(live=live)
+                        if icons is not None and path not in icons and digest(read(path, steam.MAX_ART)) == entry[1]:
+                            return files
+
+                    if self.check_local([path], unused):
                         path.unlink()
         if not restoring:
             write(record, json.dumps({"before": target, "after": target, **backup}).encode())

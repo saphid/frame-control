@@ -1033,6 +1033,109 @@ class ImportedArtwork(unittest.TestCase):
     def test_unchanged_uncached_icons_allow_replace_and_clear(self):
         self.check_delayed_launcher('unchanged', 'overlap')
 
+    def test_unchanged_uncached_icons_allow_direct_remove(self):
+        self.check_delayed_launcher('unchanged', 'overlap_scan')
+
+    @contextlib.contextmanager
+    def during_account_scan(self, edit):
+        # Trigger the edit while resolving an inactive account's icon, after
+        # the active VDF was read. Avoid racing a timer against disk speed.
+        config = self.hs['acct1_vdf'].parents[2] / '222222/config'
+        config.mkdir(parents=True, exist_ok=True)
+        marker = config / 'inactive.png'
+        raw = build_shortcuts_vdf([dict(appid=3200000123, name='Other', exe='other')])
+        (config / 'shortcuts.vdf').write_bytes(raw[:-3] + _vdf_str('icon', str(marker)) + raw[-3:])
+        resolve = Path.resolve
+        edited = False
+
+        def delayed(path, *args, **kwargs):
+            nonlocal edited
+            if path == marker and not edited:
+                edited = True
+                edit()
+            return resolve(path, *args, **kwargs)
+
+        with patch.object(Path, 'resolve', delayed):
+            yield
+        self.assertTrue(edited)
+
+    def test_saved_icon_during_account_scan_blocks_remove(self):
+        self.check_saved_during_scan(remove=True, direct=False)
+
+    def test_saved_icon_during_account_scan_blocks_reset(self):
+        self.check_saved_during_scan(remove=False, direct=False)
+
+    def test_saved_icon_during_account_scan_blocks_direct_remove(self):
+        self.check_saved_during_scan(remove=True, direct=True)
+
+    def test_saved_icon_during_account_scan_blocks_direct_reset(self):
+        self.check_saved_during_scan(remove=False, direct=True)
+
+    def check_saved_during_scan(self, *, remove, direct):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        if direct:
+            logo.with_suffix('.jpg').write_bytes(JPG)
+        self.save_other_shortcut_icon(self.old_icon)
+        vdf = self.hs['acct1_vdf']
+        original = vdf.read_bytes()
+        updated = original.replace(_vdf_str('icon', self.old_icon), _vdf_str('icon', str(logo)))
+
+        def select():
+            self.assertTrue(logo.exists())
+            if remove:
+                vdf.with_suffix('.new').write_bytes(updated)
+                vdf.with_suffix('.new').replace(vdf)
+            else:
+                vdf.write_bytes(updated)
+
+        def change():
+            if remove:
+                self.remove(headset=self.hid)
+            else:
+                self.reset('logo')
+
+        with self.during_account_scan(select), self.assertRaisesRegex(server.Failure, 'icon|changed'):
+            change()
+        self.assertEqual(vdf.read_bytes(), updated)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        vdf.write_bytes(original)
+        change()
+        self.assertFalse(logo.exists())
+        if direct:
+            self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
+
+    def test_incomplete_saved_map_blocks_cleanup_until_complete(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.save_other_shortcut_icon(self.old_icon)
+        vdf = self.hs['acct1_vdf']
+        original = vdf.read_bytes()
+        for partial in (b'', b'\x08', original.split(_vdf_str('icon', self.old_icon))[0], original[:-1]):
+            vdf.write_bytes(partial)
+            with self.subTest(size=len(partial)), self.assertRaisesRegex(server.Failure, 'icon'):
+                self.remove(headset=self.hid)
+            self.assertEqual(logo.read_bytes(), PNG)
+            self.assertTrue((self.art / 'logo.original').exists())
+            self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        vdf.write_bytes(original)
+        self.remove(headset=self.hid)
+        self.assertFalse(logo.exists())
+
+    def test_live_icon_during_account_scan_blocks_direct_reset(self):
+        self.check_delayed_launcher('reset', 'overlap_scan_icon')
+
+    def test_live_icon_during_account_scan_blocks_direct_remove(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_icon')
+
+    def test_live_launcher_during_account_scan_blocks_direct_reset(self):
+        self.check_delayed_launcher('reset', 'overlap_scan_launcher')
+
+    def test_live_launcher_during_account_scan_blocks_direct_remove(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_launcher')
+
     def check_delayed_launcher(self, action, change='image'):
         from test_frame_existing import make_test_apk
         overlap = change.startswith('overlap')
@@ -1055,7 +1158,7 @@ class ImportedArtwork(unittest.TestCase):
         globalThis.appStore = {allApps:[{appid:3200000101,app_type:1073741824}]};
         const overlap = change.startsWith('overlap'), listeners = new Set();
         if (overlap) {
-          delete cached.strShortcutIcon;
+          if (!change.startsWith('overlap_scan')) delete cached.strShortcutIcon;
           cached.strLaunchOptions = '';
           for (const appid of [3200000103,3200000105]) appStore.allApps.push({appid,app_type:1073741824});
         }
@@ -1105,6 +1208,11 @@ class ImportedArtwork(unittest.TestCase):
           const {id,method,params} = JSON.parse(line);
           if (/CustomArtworkForApp/.test(params.expression)) {preparing = true; lookup = 0;}
           if (method === 'count') return console.log(listeners.size);
+          if (method === 'edit') {
+            if (change === 'overlap_scan_icon') select();
+            else cached.strLaunchOptions = '--another';
+            return console.log(listeners.size);
+          }
           if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('return this()')) {
             if (last && change === 'overlap_dispatch') select();
             if (last && change === 'dispatch') cached.strShortcutIcon = logo;
@@ -1145,16 +1253,36 @@ class ImportedArtwork(unittest.TestCase):
                 if action == 'unchanged':
                     self.upload('logo', OTHER_PNG)
                     self.assertEqual(logo.read_bytes(), OTHER_PNG)
+                    if change == 'overlap_scan':
+                        logo.with_suffix('.jpg').write_bytes(JPG)
                     self.remove(headset=self.hid)
                     self.assertFalse(logo.exists())
+                    if change == 'overlap_scan':
+                        self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
                     check_released()
                     return
-                with self.assertRaisesRegex(server.Failure, 'changed|icon'):
-                    if action == 'clear':
+
+                def edit():
+                    self.assertTrue(logo.exists())
+                    print('{"method":"edit","params":{}}', file=node.stdin, flush=True)
+                    active.append(int(node.stdout.readline()))
+
+                active = []
+                direct = action in ('remove', 'reset')
+                if direct:
+                    logo.with_suffix('.jpg').write_bytes(JPG)
+                scan = self.during_account_scan(edit) if direct else contextlib.nullcontext()
+                with scan, self.assertRaisesRegex(server.Failure, 'changed|icon|shortcut'):
+                    if action in ('clear', 'remove'):
                         self.remove(headset=self.hid)
+                    elif action == 'reset':
+                        self.reset('logo')
                     else:
                         self.upload('logo', (ROOT / 'site/public/favicon.png').read_bytes())
                 check_released()
+                if direct:
+                    self.assertEqual(active, [2])
+                    self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
         self.assertEqual(logo.read_bytes(), OTHER_PNG if change in ('image', 'overlap_cancel') else PNG)
         self.assertTrue((self.art / 'logo.original').exists())
         self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
