@@ -3,7 +3,7 @@
 input protocol as frame-mac-view; serves the same ui/mac-view.html.
 
 Only loopback is bound. Frame Control owns the master token, the Frame gets
-one-source tickets and reconnect keys. Native libraries are bundled.
+panel tickets and reconnect keys. Native libraries are bundled.
 """
 import argparse
 import base64
@@ -30,6 +30,11 @@ from frame_stream_stats import Stats
 # Viewer fields are untrusted JSON: float('x'), int(None), m['t'] missing.
 MALFORMED = (ValueError, TypeError, KeyError, OverflowError)
 WINDOW_CAPTURE_UNAVAILABLE = 'Individual windows are unavailable in this build. Choose a whole screen instead.'
+ALL_DISPLAYS = 'display:all'
+
+
+def monitor_layout(displays):
+    return {d['src']: (d['x'], d['y'], d['w'], d['h']) for d in displays}
 
 
 class Grants:
@@ -130,7 +135,9 @@ class WebSocket:
 class Session:
     def __init__(self, agent, ws, key, source, query):
         self.agent, self.native, self.ws, self.key, self.source = agent, agent.native, ws, key, source
-        self.src = source['src']
+        # Stop, replacement and reconnect belong to the panel. Capture and
+        # input both use the concrete monitor chosen for this connection.
+        self.src = ALL_DISPLAYS if 'monitors' in source else source['src']
         self.codec = query.get('codec', 'h264')
         if self.codec not in ('h264', 'jpeg'):
             raise ValueError('Unsupported codec')
@@ -202,6 +209,11 @@ class Session:
         if fd < 0:
             raise RuntimeError(error.value.decode(errors='replace'))
         self.source['fd'] = fd
+
+    def monitors_changed(self):
+        if self.src != ALL_DISPLAYS:
+            return False
+        return self.source['monitors'] != monitor_layout(self.agent.windows.displays())
 
     def produce(self):
         native, capture = self.native.lib, None
@@ -290,6 +302,10 @@ class Session:
                         with self.lock:
                             self.reconfiguring = False
                 if now-last_stats >= 1000000:
+                    # DXGI can go idle instead of reporting an unplug. Reopen
+                    # through the normal reconnect path even in that case.
+                    if self.monitors_changed():
+                        return
                     self.ws.send(dict(self.stats.summary(), t='stats', bitrate=self.bitrate,
                                       size='%dx%d' % (self.w, self.h), tier=self.controller.state()['tier']))
                     last_stats = now
@@ -309,10 +325,14 @@ class Session:
             self.controller.close()
             return
         self.ws.send(dict(t='hello', r=self.key))
-        self.ws.send(dict(t='info', src=self.src, title=self.source.get('title', self.source.get('name', 'Test pattern')),
+        title = 'PC' if self.src == ALL_DISPLAYS else self.source.get('title', self.source.get('name', 'Test pattern'))
+        self.ws.send(dict(t='info', src=self.src, title=title,
                           app='PC', codec=self.codec, input=self.input_enabled,
                           inputMessage='Allow pointer and keyboard control in the host sharing dialog.',
                           aspect=self.w/self.h, warm=0))
+        if self.src == ALL_DISPLAYS:
+            self.ws.send(dict(t='monitors', screens=list(self.source['monitors']),
+                              active=self.source['src'], fallback=self.source['fallback']))
         with self.lock:
             if self.stop_event.is_set():
                 self.controller.close()
@@ -345,6 +365,14 @@ class Session:
                         if self.input:
                             if not self.input_enabled and t != 'release':
                                 continue
+                            if t != 'release' and self.monitors_changed():
+                                break
+                            # Switching capture doesn't move Windows focus.
+                            # Let the user choose a window before typing.
+                            if self.src == ALL_DISPLAYS and (t == 'text' or (t == 'k' and m.get('e') == 'down')):
+                                if not self.input.screen_focused():
+                                    self.ws.send(dict(t='focus-screen'))
+                                    continue
                             try:
                                 self.input.handle(m)
                                 self.stats.input(m)
@@ -407,14 +435,20 @@ class Agent:
             return windows, displays
         return [{k: v for k, v in s.items() if k not in ('portal', 'fd', 'node')} for s in self.sources.values()], []
 
-    def source(self, src):
+    def source(self, src, monitor=None):
         if not isinstance(src, str) or not src:
             raise ValueError('Choose a window or screen on this computer first')
         if src == 'test':
             return dict(src='test', title='Test pattern', w=1280, h=720)
         if self.window_capture_reason and src.startswith('window:'):
             raise ValueError(self.window_capture_reason)
-        self.lists()
+        _, displays = self.lists()
+        if self.windows and src == ALL_DISPLAYS:
+            if not displays:
+                raise ValueError('Connect a screen to the PC to resume.')
+            layout = monitor_layout(displays)
+            chosen = monitor if monitor in layout else displays[0]['src']
+            return dict(self.sources[chosen], monitors=layout, fallback=bool(monitor and monitor != chosen))
         if src not in self.sources:
             raise ValueError('Choose a window or screen on this computer first')
         return dict(self.sources[src])
@@ -538,6 +572,9 @@ class Handler(BaseHTTPRequestHandler):
                                     title=s.source.get('title', ''), stats=s.stats.summary(), controller=s.controller.state())
                                     for i, s in agent.sessions.items() if not s.stop_event.is_set()])
                 elif method == 'GET' and url.path in ('/windows', '/displays'):
+                    if agent.windows and url.path == '/displays' and len(displays) > 1:
+                        displays = [dict(src=ALL_DISPLAYS, name='All screens', w=displays[0]['w'],
+                                         h=displays[0]['h']), *displays]
                     data = dict(windows=windows, displays=displays, screen=True)
                 elif method == 'POST' and url.path == '/ticket':
                     agent.source(q.get('src'))
@@ -579,7 +616,7 @@ class Handler(BaseHTTPRequestHandler):
                 key = agent.grants.redeem(query.get('src'), query)
                 if not key:
                     return self.reply({'error': 'forbidden'}, 403)
-                source = agent.source(query.get('src'))
+                source = agent.source(query.get('src'), query.get('monitor'))
                 if self.headers.get('Upgrade', '').lower() != 'websocket' or self.headers.get('Sec-WebSocket-Version') != '13':
                     return self.reply({'error': 'expected WebSocket'}, 400)
                 wskey = self.headers.get('Sec-WebSocket-Key', '')
@@ -591,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                 # under the same lock as redemption, before any capture starts.
                 session = Session(agent, WebSocket(self), key, source, query)
                 for old in list(agent.sessions.values()):
-                    if old.key == key or old.src == source['src']:
+                    if old.key == key or old.src == session.src:
                         if old.key != key:
                             agent.grants.keys.pop(old.key, None)
                             try:
