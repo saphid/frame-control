@@ -1,4 +1,4 @@
-"""Frame Control in VR needs Chromium on the Frame: say so before anything there is changed (#1107).
+"""Frame Control in VR needs Chromium on the Frame, and installs it before the panel if it isn't there (#1107).
 
 The real status and browser checks run here in a throwaway home. The commands that would change the
 Frame are only recorded, and systemctl, flatpak and vrcmd are stand-ins.
@@ -16,12 +16,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ui'))
 import frame_headset
-import frame_panels
 import server
 
-SENTENCE = ('The panel needs Chromium on the Frame. Install it from Apps → Linux apps → Chromium, '
-            'then try again. Nothing on the Frame was changed.')
 READS = ['python3 -', 'python3 - --check-browser']
+INSTALL = 'flatpak install --user -y --noninteractive flathub org.chromium.Chromium'
 OVERLAY = "'valve.steam.desktopgame.2001947813'"
 
 
@@ -32,6 +30,7 @@ class HeadsetBrowser(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
         self.calls = []  # every command sent to the Frame, in order
+        self.flathub = lambda: self.add_browser('flatpak')  # what installing Chromium does
         self.tools = self.home / 'tools'
         self.tool('tools/python3', f'exec "{sys.executable}" "$@"')
         self.tool('tools/systemctl', 'echo "$*" >> "$HOME/systemctl.log"; [ -e "$HOME/open" ]')
@@ -66,6 +65,11 @@ class HeadsetBrowser(unittest.TestCase):
 
     def ssh(self, command, *, stdin=None, text=True, timeout=30):
         self.calls.append(command)
+        if command.startswith('flatpak remote-add'):
+            return 'FRAME_FLATPAK_CHECK=aarch64\n'
+        if command == INSTALL:
+            self.flathub()
+            return 'Installation complete.\n'
         if command not in READS:
             return '{"message": "changed"}'  # an upload, or the script that installs, opens or closes
         script = ("import platform; platform.machine = lambda: 'aarch64'\n" if command == READS[0] else '') + stdin
@@ -81,36 +85,85 @@ class HeadsetBrowser(unittest.TestCase):
         return {str(p.relative_to(self.home)): (p.read_bytes(), p.stat().st_mtime_ns)
                 for p in self.home.rglob('*') if p.is_file() and p.name != 'systemctl.log'}
 
-    def test_without_a_browser_every_start_is_refused_and_an_installation_is_left_alone(self):
+    def run_job(self, action):
+        """The job the page follows, with the stages it showed. Telemetry is recorded, never sent."""
+        stages, report = [], server._run_job
+        def run(job, label, work, progress, cancel=None):
+            def watched(show):
+                return work(lambda stage, *a, **k: (stages.append(stage), show(stage, *a, **k)))
+            report(job, label, watched if progress else work, progress, cancel)
+        with patch.object(server, 'ssh', self.ssh), patch.object(server, '_run_job', run), \
+                patch.object(frame_headset, 'bundle', return_value=b'bundle'), \
+                patch.object(server.frame_telemetry, 'install_finished') as finished, \
+                patch.object(server.frame_telemetry, 'diagnostic') as diagnostic:
+            query = 'id=' + server.headset_action({'action': action, 'acknowledged': True})['job']
+            deadline = time.monotonic() + 30
+            while not server.job_status(query)['done'] and time.monotonic() < deadline:
+                time.sleep(.02)
+            return server.job_status(query), stages, finished, diagnostic
+
+    def test_without_a_browser_every_start_installs_chromium_before_the_panel(self):
         for action in ('install', 'update', 'open'):
             with self.subTest(action=action):
                 self.calls.clear()
+                (self.home / 'flatpak-chromium').unlink(missing_ok=True)
                 if action != 'install':
                     self.add_installation()
-                before = self.files()
-                with patch.object(frame_headset, 'bundle') as bundle, \
-                        self.assertRaises(frame_panels.MissingPrerequisite) as caught:
-                    frame_headset.change(self.ssh, action)
-                self.assertEqual((str(caught.exception), caught.exception.needs), (SENTENCE, 'chromium'))
-                self.assertEqual(self.calls, READS)
-                bundle.assert_not_called()
-                self.assertEqual(self.files(), before)
-        asked = set((self.home / 'systemctl.log').read_text().splitlines())
-        self.assertEqual(asked, {'--user is-active frame-control-headset.service'})
+                job, stages, finished, _ = self.run_job(action)
+                self.assertIsNone(job.get('error'))
+                self.assertEqual(job['message'], 'Installed Chromium, which the panel needs. changed')
+                self.assertEqual([c for c in self.calls if c in (*READS, INSTALL)], [*READS, INSTALL, READS[1]])
+                changed = [i for i, c in enumerate(self.calls) if c.startswith(('umask', f'python3 - {action} '))]
+                self.assertTrue(changed and min(changed) > self.calls.index(INSTALL), self.calls)
+                self.assertRegex(stages[0], 'Installing Chromium')
+                self.assertEqual(stages[1:], ['Starting the panel'])
+                self.assertEqual((finished.call_args.args[:2], finished.call_args.kwargs),
+                                 (('flatpak', True), {'flatpak_id': 'org.chromium.Chromium'}))
+
+    def test_if_chromium_cannot_be_installed_the_panel_is_left_alone_and_the_page_says_why(self):
+        self.add_installation()
+        def offline():
+            raise server.Failure('error: Unable to load summary from remote flathub')
+        for flathub, said in ((offline, "Couldn't install Chromium, which the panel needs. The panel wasn't changed. "
+                                        'error: Unable to load summary from remote flathub'),
+                              (lambda: None, "Chromium was installed, but the panel can't find it on the Frame. ")):
+            for action in ('update', 'open'):
+                with self.subTest(said=said, action=action):
+                    self.flathub = flathub
+                    self.calls.clear()
+                    before = self.files()
+                    job, _, _, _ = self.run_job(action)
+                    self.assertTrue(job['error'].startswith(said), job['error'])
+                    self.assertFalse([c for c in self.calls if c.startswith(('umask', f'python3 - {action} '))])
+                    self.assertEqual(self.files(), before)
+
+    def test_an_unreachable_frame_is_reported_as_that(self):
+        def asleep():
+            raise server.Failure('ssh: connect to host frame port 22: Connection timed out')
+        self.flathub = asleep
+        job, _, _, _ = self.run_job('install')
+        self.assertEqual(job['error'], server.unreachable('ssh: connect to host frame port 22: Connection timed out'))
+
+    def test_chromium_is_not_downloaded_for_a_start_that_will_be_refused(self):
+        for action in ('update', 'open', 'install'):  # nothing to update or open; then already installed
+            if action == 'install':
+                self.add_installation()
+            with self.subTest(action=action), patch.object(frame_headset, 'bundle', return_value=b'bundle'):
+                self.calls.clear()
+                frame_headset.change(self.ssh, action, self.fail)
+                self.assertNotIn(READS[1], self.calls)
 
     def test_each_browser_the_service_can_use_is_enough(self):
+        runtime = (frame_headset.ROOT / 'ui/frame_headset_runtime.py').read_text(encoding='utf-8')
         # Last first: each one added is looked for before the ones already there.
         for which in ('flatpak', 'system', 'xr'):
             found = self.add_browser(which)
-            for action in ('install', 'update', 'open'):
-                with self.subTest(which=which, action=action), \
-                        patch.object(frame_headset, 'bundle', return_value=b'bundle'):
-                    self.calls.clear()
-                    self.assertEqual(frame_headset.change(self.ssh, action), {'message': 'changed'})
-                    self.assertEqual(self.calls[:2], READS)
-                    self.assertTrue(any(c.startswith(f'python3 - {action} ') for c in self.calls), self.calls)
-            runtime = (frame_headset.ROOT / 'ui/frame_headset_runtime.py').read_text(encoding='utf-8')
-            self.assertEqual(json.loads(self.ssh(READS[1], stdin=runtime)), {'browser': found})
+            with self.subTest(which=which), patch.object(frame_headset, 'bundle', return_value=b'bundle'):
+                self.calls.clear()
+                self.assertEqual(frame_headset.change(self.ssh, 'install', self.fail), {'message': 'changed'})
+                self.assertEqual(self.calls[:2], READS)
+                self.assertTrue(any(c.startswith('python3 - install ') for c in self.calls), self.calls)
+                self.assertEqual(json.loads(self.ssh(READS[1], stdin=runtime)), {'browser': found})
 
     def test_an_open_panel_and_close_and_remove_need_no_browser_check(self):
         self.add_installation()
@@ -120,19 +173,6 @@ class HeadsetBrowser(unittest.TestCase):
                 self.calls.clear()
                 self.assertEqual(frame_headset.change(self.ssh, action), {'message': 'changed'})
                 self.assertNotIn(READS[1], self.calls)
-
-    def test_the_page_gets_the_sentence_and_no_error_report_is_sent(self):
-        self.add_installation()
-        for action in ('install', 'update', 'open'):
-            with self.subTest(action=action), patch.object(server, 'ssh', self.ssh), \
-                    patch.object(frame_headset, 'bundle', return_value=b'bundle'), \
-                    patch.object(server.frame_telemetry, 'diagnostic') as diagnostic:
-                query = 'id=' + server.headset_action({'action': action, 'acknowledged': True})['job']
-                deadline = time.monotonic() + 30
-                while not server.job_status(query)['done'] and time.monotonic() < deadline:
-                    time.sleep(.02)
-                self.assertEqual(server.job_status(query).get('error'), SENTENCE)
-                diagnostic.assert_not_called()
 
 
 if __name__ == '__main__':

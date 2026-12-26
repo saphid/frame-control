@@ -286,33 +286,48 @@ def status(ssh):
     return _parse_reply(ssh('python3 -', stdin=PROBE, timeout=15), 'headset status response')
 
 
-def require_browser(ssh):
-    """Refuse, before anything on the Frame is changed, if the panel's service would find no browser there."""
+def has_browser(ssh):
+    """Whether the panel's service would find a browser on the Frame. Changes nothing there."""
     runtime = Path(__file__).with_name('frame_headset_runtime.py').read_text(encoding='utf-8')
-    if not _parse_reply(ssh('python3 - --check-browser', stdin=runtime, timeout=20), 'headset browser check')['browser']:
-        raise MissingPrerequisite('The panel needs Chromium on the Frame. Install it from Apps → Linux apps → Chromium, '
-                                  'then try again. Nothing on the Frame was changed.', 'chromium')
+    reply = _parse_reply(ssh('python3 - --check-browser', stdin=runtime, timeout=20), 'headset browser check')
+    return bool(reply['browser'])
 
 
-def change(ssh, action):
+def ensure_browser(ssh, install_chromium):
+    """Install Chromium if the panel's service would find no browser. True if it was installed."""
+    if has_browser(ssh):
+        return False
+    install_chromium()
+    if not has_browser(ssh):
+        raise MissingPrerequisite("Chromium was installed, but the panel can't find it on the Frame. Check it's in Apps → "
+                                  "Linux apps, then try again. The panel wasn't changed.", 'chromium')
+    return True
+
+
+def change(ssh, action, install_chromium=None):
+    """Run one panel action. install_chromium() is called if a panel that's about to start has no browser."""
     if not isinstance(action, str) or action not in ('install', 'update', 'open', 'close', 'remove'):
         raise ValueError('Invalid headset panel action')
     current = status(ssh)
     if action in ('install', 'update', 'open') and (current.get('arch') != 'aarch64' or current.get('variant') != 'vr'):
         raise ValueError('This feature needs a Steam Frame running Frame OS')
+    data = bundle() if action in ('install', 'update') else None
     # Show only brings a panel that's already open to the front: that one has its browser.
     already_open = action == 'open' and current.get('running') and current.get('overlayRegistered')
-    if action in ('install', 'update', 'open') and not already_open:
-        require_browser(ssh)
-    data = bundle() if action in ('install', 'update') else None
+    # APPLY refuses to install over a panel, or to update or open a missing one: don't download Chromium for that.
+    will_start = action in ('install', 'update', 'open') and bool(current.get('managed')) == (action != 'install')
+    added = will_start and not already_open and ensure_browser(ssh, install_chromium)
     digest = hashlib.sha256(data or b'').hexdigest()
     token = secrets.token_hex(12)
     remote = '/tmp/frame-control-headset-' + token
     try:
         if data is not None:
             ssh('umask 077; cat > ' + remote, stdin=data, text=False, timeout=120)
-        return _parse_reply(ssh(f'python3 - {action} {token} {digest}', stdin=APPLY, timeout=100),
-                            'headset panel response')
+        result = _parse_reply(ssh(f'python3 - {action} {token} {digest}', stdin=APPLY, timeout=100),
+                              'headset panel response')
+        if added:
+            result['message'] = f"Installed Chromium, which the panel needs. {result.get('message', '')}".strip()
+        return result
     finally:
         if data is not None:
             try: ssh('rm -f ' + remote, timeout=10)
