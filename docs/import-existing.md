@@ -54,7 +54,9 @@ saved originals on the Frame.
 
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.
-The app's own folder and original icon file stay untouched.
+The app's own folder and original icon file stay untouched. Keep the saved
+artwork folder in place. If Steam hasn't confirmed an icon upload, retry
+with the same image before resetting it or removing the reference.
 
 ## What is discovered
 

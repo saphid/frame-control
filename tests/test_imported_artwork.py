@@ -405,9 +405,8 @@ class ImportedArtwork(unittest.TestCase):
         self.remove(headset=self.hid)
         self.assertEqual(self.cover.read_bytes(), PNG + b'newer')
 
-    def test_vdf_icon_restore_can_retry_after_rejected_setter(self):
-        original = '"' + self.old_icon + '"'
-        self.save_icon(original)
+    @contextlib.contextmanager
+    def vdf_icon_client(self, reject_attempt):
         evaluate = self.evaluate
         attempts = []
 
@@ -416,7 +415,7 @@ class ImportedArtwork(unittest.TestCase):
                 return None
             if "SetShortcutIcon" in js:
                 attempts.append(js)
-                if len(attempts) == 2:
+                if len(attempts) == reject_attempt:
                     raise SystemExit("Steam unavailable")
             result = evaluate(js, timeout)
             if "SetShortcutIcon" in js:
@@ -424,6 +423,12 @@ class ImportedArtwork(unittest.TestCase):
             return result
 
         with patch.object(self, "evaluate", side_effect=use_vdf):
+            yield attempts
+
+    def test_vdf_icon_restore_can_retry_after_rejected_setter(self):
+        original = '"' + self.old_icon + '"'
+        self.save_icon(original)
+        with self.vdf_icon_client(reject_attempt=2) as attempts:
             self.upload("icon")
             managed = Path(self.icon)
             with self.assertRaisesRegex(server.Failure, "Steam unavailable"):
@@ -494,3 +499,77 @@ class ImportedArtwork(unittest.TestCase):
         original = json.loads((self.art / "grid.original").read_bytes())
         self.assertEqual(base64.b64decode(original["png"]), PNG)
         self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def test_linked_artwork_storage_blocks_removal_until_restored(self):
+        self.upload("grid", JPG)
+        storage = self.art.parent
+        moved = storage.rename(self.hs["home"] / "moved-artwork")
+        saved = snapshot_tree(moved)
+        storage.symlink_to(moved, target_is_directory=True)
+        self.refresh_probe()
+        request = {"action": "remove", "id": self.id, "headset": self.hid}
+        with self.assertRaisesRegex(server.Failure, "artwork"):
+            server.imported_action(request)
+        self.assertEqual(snapshot_tree(moved), saved)
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(self.cover.with_suffix(".jpg").read_bytes(), JPG)
+        storage.unlink()
+        moved.rename(storage)
+        self.refresh_probe()
+        server.imported_action(request)
+        self.assertEqual(self.cover.read_bytes(), PNG)
+        self.assertFalse(self.art.exists())
+
+    def test_first_icon_rejection_allows_retrying_only_the_pending_image(self):
+        self.save_icon(self.old_icon)
+        with self.vdf_icon_client(reject_attempt=1) as attempts:
+            with self.assertRaisesRegex(server.Failure, "Steam unavailable"):
+                self.upload("icon")
+            self.refresh_probe()
+            saved = snapshot_tree(self.art)
+            with self.assertRaisesRegex(server.Failure, "icon"):
+                self.upload("icon", PNG + b"different")
+            with self.assertRaisesRegex(server.Failure, "icon"):
+                self.remove(headset=self.hid)
+            self.assertEqual(snapshot_tree(self.art), saved)
+            self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+            self.assertEqual(len(attempts), 1)
+            self.upload("icon")
+            self.assertEqual(Path(self.icon).read_bytes(), PNG)
+            self.reset("icon")
+            self.assertEqual(self.icon, self.old_icon)
+            self.refresh_probe()
+            server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        self.assertEqual(len(attempts), 3)
+        self.assertFalse(self.art.exists())
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def edit_in_steam_after_rejected_empty_cover(self):
+        self.cover.unlink()
+        evaluate = self.evaluate
+
+        def reject(js, timeout=None):
+            if "SetCustomArtworkForApp" in js:
+                raise SystemExit("Steam unavailable")
+            return evaluate(js, timeout)
+
+        with patch.object(self, "evaluate", side_effect=reject), self.assertRaisesRegex(server.Failure, "Steam unavailable"):
+            self.upload("grid", JPG)
+        newer = JPG[:2] + b"\xff\xfe\x00\x07Steam" + JPG[2:]
+        jpeg = self.cover.with_suffix(".jpg")
+        jpeg.write_bytes(newer)
+        self.refresh_probe()
+        return jpeg, newer
+
+    def test_steam_edit_after_rejected_first_upload_survives_reset(self):
+        jpeg, newer = self.edit_in_steam_after_rejected_empty_cover()
+        self.assertEqual(self.reset("grid")["custom_slots"], [])
+        self.assertEqual(jpeg.read_bytes(), newer)
+        self.assertFalse(self.art.exists())
+
+    def test_steam_edit_after_rejected_first_upload_survives_removal(self):
+        jpeg, newer = self.edit_in_steam_after_rejected_empty_cover()
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        self.assertEqual(jpeg.read_bytes(), newer)
+        self.assertFalse(self.art.exists())
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))

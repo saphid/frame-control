@@ -251,7 +251,8 @@
         return data;
       } catch (error) {
         if (seq !== state.seq || !current(ctx) || error?.stale) return null;
-        setStatus(error.message || 'Could not load artwork.', 'error');
+        if (keepStatus) await loadPreviews(seq, ctx.generation, ctx.device);
+        else setStatus(error.message || 'Could not load artwork.', 'error');
         return null;
       }
     }
@@ -266,6 +267,7 @@
       const ctx = state.context;
       const slotMeta = (state.data?.slots || DEFAULT_SLOTS).find(s => s.slot === slot);
       const label = slotMeta ? slotMeta.label : slot;
+      state.seq++; // Ignore any earlier status or preview still in flight.
       state.busy = true;
       render();
       setStatus(`Uploading and applying ${label}…`);
@@ -298,8 +300,9 @@
         state.busy = false;
         render();
         setStatus(error.message || `Could not upload ${label}.`, 'error');
-        const seq = ++state.seq;
-        loadPreviews(seq, ctx.generation, ctx.device);
+        // Steam may have saved an override before the reply was lost.
+        if (state.kind === 'imported' && !error?.stale) await refreshSlots(true);
+        else loadPreviews(++state.seq, ctx.generation, ctx.device);
         return false;
       }
     }
@@ -313,6 +316,7 @@
       const ctx = state.context;
       const slotMeta = !isAll && (state.data?.slots || DEFAULT_SLOTS).find(s => s.slot === slot);
       const label = isAll ? 'all slots' : (slotMeta ? slotMeta.label : slot);
+      state.seq++; // Ignore any earlier status or preview still in flight.
       state.busy = true;
       render();
       setStatus(`Resetting ${label} to Auto…`);

@@ -254,3 +254,32 @@ test('imported uploads, previews and resets name the headset returned by status'
   }
   ctrl.close();
 });
+
+test('an imported upload with a lost reply refreshes the reset buttons on the original Frame', async () => {
+  const dom = fakeDom();
+  const headset = 'aaaaaaaaaaaaaaaa';
+  let saved = false;
+  const ctrl = ui.mount({
+    document: dom.document,
+    getContext: () => ({generation: 1, device: 'dev-a'}),
+    api: async (path, body, device) => {
+      assert.equal(device, 'dev-a');
+      assert.ok(path.includes('headset=' + headset));
+      return {...sampleStatus(saved ? ['hero'] : []), kind: 'imported', headset_id: headset};
+    },
+    fetchRaw: async (path, opts) => {
+      if (opts.method === 'POST') {
+        saved = true;
+        throw new Error('Lost reply');
+      }
+      return {ok: true, blob: async () => new Blob()};
+    },
+  });
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc', headset});
+  assert.equal(dom.get('customArtResetAll').disabled, true);
+  assert.equal(await ctrl.uploadSlot('hero', {size: 1024, type: 'image/jpeg', name: 'hero.jpg'}), false);
+  assert.equal(dom.get('customArtStatus').textContent, 'Lost reply');
+  assert.equal(dom.get('customArtResetAll').disabled, false);
+  assert.doesNotMatch(dom.get('customArtGrid').innerHTML, /data-art-reset="hero" disabled/);
+  ctrl.close();
+});

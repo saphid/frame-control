@@ -114,10 +114,20 @@ class Artwork:
         stem = str(self.appid) + steam.GRID_FILES[steam.ASSETS[slot]]
         return {ext: safe(self.grid / (stem + "." + ext)) for ext in ("png", "jpg", "jpeg")}
 
+    @staticmethod
+    def grid_data(path):
+        # Only a missing file counts as an empty slot. Permission and link
+        # errors must leave the pending write and original available.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        return base64.b64encode(read(path, steam.MAX_ART)).decode()
+
     def current(self, slot):
         self.checked()
-        return {ext: base64.b64encode(read(path, steam.MAX_ART)).decode()
-                for ext, path in self.files(slot).items() if path.exists()}
+        return {ext: data for ext, path in self.files(slot).items()
+                if (data := self.grid_data(path)) is not None}
 
     @staticmethod
     def hashes(images):
@@ -168,11 +178,9 @@ class Artwork:
                 if self.hashes(self.current(slot)) != next_live:
                     sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
             except (SystemExit, OSError, EOFError, ValueError):
-                # If the old file survived the failed setter intact, a later
-                # edit or clear is independent. Keep both hashes for retries,
-                # but reserve partial-write recovery for unverified results.
-                path = files[ext]
-                if ext in before and path.is_file() and read(path, steam.MAX_ART) == base64.b64decode(before[ext]):
+                # An unchanged destination (including a still-empty slot)
+                # means a later Steam edit is independent of this attempt.
+                if self.grid_data(files[ext]) == before.get(ext):
                     checkpoint(next_live)
                 raise
             live = next_live
@@ -211,25 +219,35 @@ class Artwork:
     def change_icon(self, record, state, before, after, restoring):
         live = self.icon_identity(before)
         known = [state.get("before"), state.get("after")]
+        if restoring:
+            requested = self.icon_identity(after)
+        else:
+            raw = base64.b64decode(after["png"])
+            checksum = digest(raw)
+            path = self.root / (checksum + ".png")
+            requested = [str(path), checksum]
         if state.get("pending") and self.icon_from_vdf and live == known[0] and live != known[1]:
-            # A stale VDF can't confirm an upload. Retrying the same restore
-            # is safe because cleanup still waits for the original path.
-            if not restoring or self.icon_identity(after) != known[1]:
-                sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
+            # Steam may still save the pending path. Only repeat that same
+            # setter, keeping its file until the shortcut confirms the change.
+            if requested != known[1]:
+                if state.get("restoring"):
+                    sys.exit("The icon reset hasn't finished. Try Reset to Auto again.")
+                sys.exit("Steam hasn't confirmed the icon. Retry the same image, then reset if needed.")
         if state and live not in known:
             if not restoring:
                 sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")
             after = before
         elif not restoring:
-            raw = base64.b64decode(after["png"])
-            path = self.root / (digest(raw) + ".png")
-            if path.exists() and read(path, steam.MAX_ART) != raw:
-                sys.exit("The icon file changed on the Frame. Choose a different image.")
-            write(path, raw)
+            if path.exists():
+                if read(path, steam.MAX_ART) != raw:
+                    sys.exit("The icon file changed on the Frame. Check it in Steam first.")
+            else:
+                write(path, raw)
             after = str(path)
         target = self.icon_identity(after)
         if before != after:
-            write(record, json.dumps({"before": live, "after": target, "pending": True}).encode())
+            write(record, json.dumps({"before": live, "after": target, "pending": True,
+                                      "restoring": restoring}).encode())
             self.checked("SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");")
             for _ in range(20):
                 if self.icon() == after:

@@ -1384,8 +1384,17 @@ def main():
     desktop_entries = _scan_desktop_entries()
     running_containers = _run_ro(["podman", "ps", "--format", "{{.Names}}"], timeout=3).split()
     shortcut_checks = _inspect_shortcuts(cef, vdf_by_account)
-    artwork_ids = [k for k in os.listdir(ART_ROOT) if re.fullmatch(r"imp_[0-9a-f]{16}", k)] \
-        if os.path.isdir(ART_ROOT) and os.path.realpath(ART_ROOT) == ART_ROOT else []
+    # A linked or unreadable backup directory isn't evidence that there
+    # are no overrides. Still allow discovery so the user can refresh.
+    artwork_ids = []
+    artwork_unavailable = os.path.realpath(ART_ROOT) != ART_ROOT
+    if not artwork_unavailable:
+        try:
+            artwork_ids = [k for k in os.listdir(ART_ROOT) if re.fullmatch(r"imp_[0-9a-f]{16}", k)]
+        except FileNotFoundError:
+            pass
+        except OSError:
+            artwork_unavailable = True
     artwork_launchers = {}
     for key in artwork_ids:
         path = os.path.join(ART_ROOT, key, "launcher")
@@ -1394,6 +1403,7 @@ def main():
     print(json.dumps({
         "headset_id": _headset_id(),
         "artwork_ids": artwork_ids,
+        "artwork_unavailable": artwork_unavailable,
         "artwork_launchers": artwork_launchers,
         "home": HOME,
         "home_aliases": list(HOME_ALIASES),
@@ -3622,6 +3632,9 @@ def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False
         live = _valid_headset_id(probe.get("headset_id"))
         if headset is not None and headset != live:
             raise ConflictError("The Frame changed. Refresh the app list first.")
+        if probe.get("artwork_unavailable"):
+            raise ConflictError("Can't check the saved artwork. Restore the imported-artwork folder on the Frame "
+                                "without links, check its permissions and try again.")
         if forget_only or item_id in probe.get("artwork_ids", ()):
             _artwork((item_id, headset), "forget" if forget_only else "remove", probe=probe)
         resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
