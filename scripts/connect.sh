@@ -181,17 +181,20 @@ find_block() {
 
 # Checks each step itself, since set -e is off here.
 write_config_locked() {
-  local original present=0
+  local original present=0 rc=0
   original=$(mktemp "$CONFIG.frame-control.XXXXXXXX") || return 1
-  {
-    if [[ -e "$CONFIG" || -L "$CONFIG" ]]; then
-      present=1
-      cat "$CONFIG" > "$original" || { print -u2 "!! Writing $CONFIG failed. It's as it was."; return 1; }
+  if [[ -e "$CONFIG" || -L "$CONFIG" ]]; then
+    present=1
+    if ! cat "$CONFIG" > "$original"; then
+      print -u2 "!! Writing $CONFIG failed. It's as it was."
+      rc=1
     fi
-    write_snapshot "$CONFIG" "$original" "$present"
-  } always {
-    rm -f "$original"
-  }
+  fi
+  if (( rc == 0 )); then
+    write_snapshot "$CONFIG" "$original" "$present" || rc=$?
+  fi
+  rm -f "$original"
+  return $rc
 }
 
 # find_block and managed_block read the same bytes we copy into the proposed config.

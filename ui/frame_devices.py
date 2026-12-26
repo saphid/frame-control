@@ -654,6 +654,9 @@ def restoring_pin(device_id):
         except BaseException:
             path.unlink(missing_ok=True)
             raise
+    except OSError as exc:
+        raise DeviceError("The saved SSH key can't be read, so it was left unchanged. "
+                          "Restore read access to the key file, then check its key again.") from exc
     else:
         # Prepare the original while there's still space. A failed registry save may leave none.
         with _prepared_pin(before) as original:

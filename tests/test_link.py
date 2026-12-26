@@ -479,6 +479,8 @@ class Connecting(unittest.TestCase):
                 self.assertEqual(self.link.snapshot()["phase"], "connected")
                 self.link.close_master()
                 d = self.reg.get(d["id"])
+                pin = fd.known_hosts(d["id"])
+                original = pin.read_bytes()
                 self.lose_pin(d["id"], how)
                 self.hosts({"localhost": "wrong"})  # another device, or a reinstalled headset
                 r = self.command(d)
@@ -499,6 +501,15 @@ class Connecting(unittest.TestCase):
                 scan = fl.devices_action(self.link, {"action": "identity-scan", "id": d["id"]}, None)["scan"]
                 self.assertTrue(scan["recorded_match"])  # its own key, as recorded
                 self.assertFalse(scan["matches"])  # but not usable from the file: trusting restores it
+                if how == "unreadable":
+                    with self.assertRaisesRegex(fd.DeviceError, "Restore read access"):
+                        fl.devices_action(self.link, {"action": "identity-trust", "id": d["id"],
+                                                      "fingerprint": scan["fingerprint"]}, None)
+                    self.assertEqual(pin.stat().st_mode & 0o777, 0)
+                    pin.chmod(0o600)
+                    self.assertEqual(pin.read_bytes(), original)
+                    scan = fl.devices_action(self.link, {"action": "identity-scan", "id": d["id"]}, None)["scan"]
+                    self.assertTrue(scan["matches"])
                 fl.devices_action(self.link, {"action": "identity-trust", "id": d["id"],
                                               "fingerprint": scan["fingerprint"]}, None)
                 self.link.connect(["switch"])

@@ -991,7 +991,7 @@ class ListOfHeadsets(unittest.TestCase):
         before = path.read_bytes()
         path.chmod(0)
         try:
-            with self.assertRaises(OSError), fd.restoring_pin(self.id):
+            with self.assertRaisesRegex(fd.DeviceError, "left unchanged"), fd.restoring_pin(self.id):
                 fd.pin_key(self.id, *OTHER.split())
         finally:
             path.chmod(0o600)
