@@ -41,6 +41,10 @@
   Wireless Adapter or during a SteamVR session.
   [How it works](docs/wireless-traffic.md).
 
+- **The offline banner** now clears as soon as the page hears that Frame
+  Control has reconnected after a server restart. Previously it could remain
+  visible for up to eight seconds while the header already said **Connected**.
+
 - **Microphone & audio routing** in Control Center compares the Frame's audio
   before and after you switch apps, open the dashboard, join a call or
   reconnect. It shows which outputs, microphones and app streams changed. It

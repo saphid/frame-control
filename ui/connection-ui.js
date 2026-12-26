@@ -1028,7 +1028,9 @@
       const devId = s.device && s.device.id;
       const routeChanged = prev && s.route_generation !== prev.route_generation;
       const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
-      const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
+      // A restarted server can reconnect on the same attempt number between updates.
+      const reconnected = s.phase === "connected" && s.status_id && s.status_id !== prev?.status_id;
+      const changed = routeChanged || newAttempt || reconnected || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
       if (link.device !== null && devId !== link.device) {

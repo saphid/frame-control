@@ -28,13 +28,18 @@ const $ = id => {{
   return elements.get(id);
 }};
 let refuse = false;
+let statusReads = 0;
 const shared = {{ online: false, state: null, devGen: 0 }};
 const ui = ConnectionUI.mount({{
   document: {{ hidden: false, querySelectorAll: () => [], querySelector: () => null }},
   window: {{}},
   $,
   act: async (_label, fn) => refuse ? undefined : fn(),
-  api: async () => ({{ ok: true }}),
+  api: async path => {{
+    if (path === '/api/status') return {{ hostname: 'fixture-' + ++statusReads }};
+    if (path === '/api/devices') return {{ devices: [], networks: [] }};
+    return {{ ok: true }};
+  }},
   shared,
   bind: false,
   startPolling: false,
@@ -73,6 +78,42 @@ class LinkUI(unittest.TestCase):
   ui.renderPill();
   assert.match($('conn').innerHTML, /<span>Offline<\/span>/);
   assert.ok($('conn').title.includes('Something.'));
+''')
+
+    def test_restart_reuses_attempt_but_refreshes_the_connected_page(self):
+        self.run_page(r'''
+  const connected = { phase: 'connected', device: {id: 'd1', name: 'Office Frame'},
+    route_generation: 0, attempt: 1, status_id: 'before', now: 1000 };
+  ui.onConnection(connected);
+  await new Promise(setImmediate);
+  assert.equal(statusReads, 1);
+  ui.setOnline(false, 'Server unavailable');
+  ui.onConnection({...connected});
+  assert.match($('conn').innerHTML, /Connected/);
+  assert.equal($('offline').hidden, false);
+  assert.equal(statusReads, 1);
+
+  // The server restarted and reconnected between updates. Only the status ID changed.
+  ui.onConnection({...connected, status_id: 'after'});
+  assert.equal($('offline').hidden, true);
+  await new Promise(setImmediate);
+  assert.equal(shared.online, true);
+  assert.equal(shared.state.hostname, 'fixture-2');
+  ui.onConnection({...connected, status_id: 'after'});
+  assert.equal(statusReads, 2);
+  assert.equal(shared.devGen, 0);
+''')
+
+    def test_older_server_without_status_ids_still_refreshes_on_phase_change(self):
+        self.run_page(r'''
+  const connected = { phase: 'connected', device: {id: 'd1', name: 'Office Frame'}, now: 1000 };
+  ui.onConnection(connected);
+  await new Promise(setImmediate);
+  ui.onConnection({...connected, now: 1001});
+  assert.equal(statusReads, 1);
+  ui.onConnection({...connected, phase: 'connecting'});
+  ui.onConnection(connected);
+  assert.equal(statusReads, 2);
 ''')
 
     def test_the_banner_never_doubles_a_full_stop(self):
