@@ -162,14 +162,19 @@ class LockedCargoFetch(unittest.TestCase):
             process.wait = wait
             return process
 
-        def reap_owned(timeout):
+        def reap_owned(timeout, *, wait_for_adoption):
+            owned_pid = json.loads(self.marker.read_text())['pid']
             deadline = time.monotonic()+timeout
             while time.monotonic() < deadline:
-                pid, status = os.waitpid(json.loads(self.marker.read_text())['pid'], os.WNOHANG)
-                if pid:
-                    return status
+                try:
+                    pid, status = os.waitpid(owned_pid, os.WNOHANG)
+                    if pid:
+                        return status
+                except ChildProcessError:
+                    if not wait_for_adoption:
+                        return
                 time.sleep(.01)
-            self.fail('Owned Git descendant survived source cleanup')
+            self.fail('Owned Git descendant was not reaped after source cleanup')
 
         try:
             with patch.dict(os.environ, {'PATH':str(self.bin)+os.pathsep+os.environ['PATH'],
@@ -191,7 +196,7 @@ class LockedCargoFetch(unittest.TestCase):
                 os.waitpid(process.pid, os.WNOHANG)
             child = json.loads(self.marker.read_text())
             self.assertEqual(child['pgid'], process.pid)
-            status = reap_owned(2)
+            status = reap_owned(2, wait_for_adoption=True)
             self.assertTrue(os.WIFSIGNALED(status))
             self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
             self.assertIsNone(sentinel.poll(), 'Cleanup touched an unrelated process group')
@@ -211,10 +216,7 @@ class LockedCargoFetch(unittest.TestCase):
                         pass
                     process.wait(timeout=5)
                 if self.marker.exists():
-                    try:
-                        reap_owned(2)
-                    except ChildProcessError:
-                        pass
+                    reap_owned(2, wait_for_adoption=False)
             finally:
                 sentinel.kill()
                 sentinel.wait(timeout=5)
