@@ -71,6 +71,8 @@
         <span class="ca-placeholder">${hasImage ? 'Loading preview…' : 'Drop PNG, JPEG or GIF here'}</span>
       </div>
       <p class="ca-desc">${esc(slotInfo.description || '')}</p>
+      ${slotInfo.can_keep ? `<p class="ca-desc">Steam didn't confirm the last change. Check the artwork in Steam first.</p>
+        <button type="button" class="small" data-art-keep="${slot}" ${busy ? 'disabled' : ''}>Keep current artwork…</button>` : ''}
       <div class="ca-actions">
         <input type="file" accept="image/png,image/jpeg,image/gif" hidden data-art-file="${slot}">
         <button type="button" class="small action" data-art-pick="${slot}" ${busy ? 'disabled' : ''}>${isCustom || hasImage ? 'Replace' : 'Upload'}</button>
@@ -309,7 +311,7 @@
       }
     }
 
-    async function resetSlot(slot) {
+    async function resetSlot(slot, keep = false) {
       if (state.busy || !current(state.context) || !state.data) return false;
       const isAll = slot === 'all';
       if (isAll && !confirm(`Reset all custom artwork slots for ${state.name || state.id} back to ${state.kind === 'imported' ? 'the original Steam artwork' : 'automatic artwork'}?`)) {
@@ -318,14 +320,16 @@
       const ctx = state.context;
       const slotMeta = !isAll && (state.data?.slots || DEFAULT_SLOTS).find(s => s.slot === slot);
       const label = isAll ? 'all slots' : (slotMeta ? slotMeta.label : slot);
+      if (keep && (state.kind !== 'imported' || !slotMeta?.can_keep ||
+          !confirm(`Keep the current ${label} in Steam? The original will stay on the Frame, but Reset to Auto will no longer restore it. Only continue if Steam has finished saving.`))) return false;
       state.seq++; // Ignore any earlier status or preview still in flight.
       state.busy = true;
       render();
-      setStatus(`Resetting ${label} to Auto…`);
+      setStatus(keep ? `Keeping the current ${label}…` : `Resetting ${label} to Auto…`);
       try {
         const body = isAll
           ? {action: 'reset', kind: state.kind, id: state.id, all: true}
-          : {action: 'reset', kind: state.kind, id: state.id, slot};
+          : {action: keep ? 'keep' : 'reset', kind: state.kind, id: state.id, slot};
         if (state.headset) body.headset = state.headset;
         if (state.importRef) body.import_ref = state.importRef;
         const payload = await api('/api/artwork/custom', body, ctx.device);
@@ -398,6 +402,8 @@
         if (input) { input.value = ''; input.click(); }
         return;
       }
+      const keep = event.target.closest('[data-art-keep]');
+      if (keep && !keep.disabled) return resetSlot(keep.dataset.artKeep, true);
       const reset = event.target.closest('[data-art-reset]');
       if (reset && !reset.disabled) {
         resetSlot(reset.dataset.artReset);

@@ -3829,6 +3829,11 @@ def set_custom_artwork(target, slot, data):
         return _artwork(target, "set", slot, [ext, base64.b64encode(raw).decode()])
 
 
+def keep_custom_artwork(target, slot):
+    with frame_android._install_lock:
+        return _artwork(target, "keep", slot)
+
+
 def reset_custom_artwork(target, slot=None):
     with frame_android._install_lock:
         return _artwork(target, "reset", slot)

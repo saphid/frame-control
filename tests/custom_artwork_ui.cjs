@@ -262,6 +262,37 @@ test('imported uploads, previews and resets name the headset returned by status'
   ctrl.close();
 });
 
+test('keep current artwork needs confirmation and names just the interrupted slot and import', async () => {
+  const dom = fakeDom();
+  const target = {kind: 'imported', id: 'imp_cccccccccccccccc', headset: 'a'.repeat(16), import_ref: '1'.repeat(32)};
+  const status = {...sampleStatus(['grid']), ...target, headset_id: target.headset};
+  status.slots.find(s => s.slot === 'grid').can_keep = true;
+  const requests = [];
+  let approved = false;
+  const ctrl = ui.mount({
+    document: dom.document,
+    getContext: () => ({generation: 1, device: 'dev-a'}),
+    confirm: message => { assert.match(message, /original/i); return approved; },
+    api: async (path, body) => {
+      if (body) requests.push(body);
+      return status;
+    },
+    fetchRaw: async () => ({ok: false}),
+  });
+  await ctrl.open(target);
+  const markup = dom.get('customArtGrid').innerHTML;
+  assert.match(markup, /data-art-keep="grid"/);
+  assert.doesNotMatch(markup, /data-art-keep="hero"/);
+  const click = dom.listeners.get('customArtGrid').get('click');
+  const event = {target: {closest: sel => sel === '[data-art-keep]' ? {dataset: {artKeep: 'grid'}} : null}};
+  await click(event);
+  assert.equal(requests.length, 0);
+  approved = true;
+  await click(event);
+  assert.deepEqual(requests, [{...target, action: 'keep', slot: 'grid'}]);
+  ctrl.close();
+});
+
 test('an imported upload with a lost reply refreshes the reset buttons on the original Frame', async () => {
   const dom = fakeDom();
   const headset = 'aaaaaaaaaaaaaaaa';

@@ -719,11 +719,11 @@ class ImportedArtwork(unittest.TestCase):
         server.imported_action(dict(target, action='remove', import_ref=self.ref))
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
 
-    def delayed_logo(self, raise_timeout):
+    def queue_upload(self, slot, raw, raise_timeout=True):
         evaluate, queued = self.evaluate, []
 
         def delay(js, timeout=None):
-            if 'SetCustomArtworkForApp' in js:
+            if 'SetCustomArtworkForApp' in js or 'SetShortcutIcon' in js:
                 queued.append(js)
                 if raise_timeout:
                     raise TimeoutError()
@@ -731,9 +731,116 @@ class ImportedArtwork(unittest.TestCase):
             return evaluate(js, timeout)
 
         with patch.object(self, 'evaluate', side_effect=delay), self.assertRaises(server.Failure):
-            self.upload('logo', PNG)
-        evaluate(queued[0])
+            self.upload(slot, raw)
         self.refresh_probe()
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], [slot])
+        saved = snapshot_tree(self.art)
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        with self.assertRaises(server.Failure):
+            self.reset(slot)
+        # Retrying the same request while it is still queued must not let
+        # cleanup race the first request, even if the retry would succeed.
+        with self.assertRaises(server.Failure):
+            self.upload(slot, raw)
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(snapshot_tree(self.art), saved)
+        evaluate(queued[0])
+
+    def test_pending_cover_protects_personal_jpeg_until_setter_lands(self):
+        self.cover.unlink()
+        jpeg = self.cover.with_suffix('.jpg')
+        personal = JPG[:2] + b'\xff\xfe\x00\x07Steam' + JPG[2:]
+        jpeg.write_bytes(personal)
+        self.queue_upload('grid', JPG)
+        self.assertEqual(jpeg.read_bytes(), JPG)
+        with self.assertRaises(server.Failure):
+            server.custom_artwork_post(dict(kind='imported', id=self.id, headset=self.hid,
+                                            import_ref=self.ref, action='keep', slot='grid'))
+        self.remove(headset=self.hid)
+        self.assertEqual(jpeg.read_bytes(), personal)
+        self.assertFalse(self.art.exists())
+
+    def test_pending_live_icon_keeps_file_until_setter_lands(self):
+        self.queue_upload('icon', PNG)
+        self.assertEqual(Path(self.icon).read_bytes(), PNG)
+        self.remove(headset=self.hid)
+        self.assertEqual(self.icon, self.old_icon)
+        self.assertFalse(self.art.exists())
+
+    def test_interrupted_icon_then_steam_edit_keeps_both_paths(self):
+        evaluate = self.evaluate
+
+        def stop(js, timeout=None):
+            result = evaluate(js, timeout)
+            if 'SetShortcutIcon' in js:
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(self, 'evaluate', side_effect=stop), self.assertRaises(KeyboardInterrupt):
+            self.upload('icon')
+        managed = Path(self.icon)
+        self.icon = 'newer Steam icon'
+        self.refresh_probe()
+        status = server.custom_artwork_status(self.query)
+        self.assertEqual([s['slot'] for s in status['slots'] if s.get('can_keep')], ['icon'])
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        server.custom_artwork_post(dict(kind='imported', id=self.id, headset=self.hid,
+                                        import_ref=self.ref, action='keep', slot='icon'))
+        self.remove(headset=self.hid)
+        self.assertEqual(self.icon, 'newer Steam icon')
+        self.assertEqual(managed.read_bytes(), PNG)
+        self.assertEqual([json.loads(p.read_bytes()) for p in self.art.rglob('icon.original')], [self.old_icon])
+
+    def test_pending_clear_cannot_run_twice_and_erase_a_later_choice(self):
+        self.upload('logo')
+        evaluate, queued = self.evaluate, []
+
+        def delay(js, timeout=None):
+            if 'ClearCustomArtworkForApp' in js:
+                queued.append(js)
+                raise TimeoutError()
+            return evaluate(js, timeout)
+
+        with patch.object(self, 'evaluate', side_effect=delay), self.assertRaises(server.Failure):
+            self.reset('logo')
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        evaluate(queued[0])
+        self.remove(headset=self.hid)
+        self.assertFalse(self.art.exists())
+        self.assertFalse((self.grid / f'{APP}_logo.png').exists())
+
+    def test_pending_empty_logo_is_cleared_after_setter_lands(self):
+        self.queue_upload('logo', PNG, False)
+        logo = self.grid / f'{APP}_logo.png'
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.remove(headset=self.hid)
+        self.assertFalse(logo.exists())
+
+    @unittest.skipIf(getattr(os, 'geteuid', lambda: 0)() == 0, 'Needs permissions enforced')
+    def test_inaccessible_backup_blocks_removal_until_permissions_return(self):
+        self.upload('grid', JPG)
+        saved = snapshot_tree(self.art)
+        parent = self.art.parent
+        mode = parent.stat().st_mode
+        try:
+            parent.chmod(0o400)
+            self.refresh_probe()
+            self.assertIn(self.id, self.probe['artwork_ids'])
+            with self.assertRaises(server.Failure):
+                self.remove(headset=self.hid)
+        finally:
+            parent.chmod(mode)
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.refresh_probe()
+        self.remove(headset=self.hid)
+        self.assertEqual(self.cover.read_bytes(), PNG)
+
+    def delayed_logo(self, raise_timeout):
+        self.queue_upload('logo', PNG, raise_timeout)
         logo = self.grid / f'{APP}_logo.png'
         self.assertEqual(logo.read_bytes(), PNG)
         return logo
@@ -768,6 +875,29 @@ class ImportedArtwork(unittest.TestCase):
             self.upload('grid', JPG)
         self.refresh_probe()
         return self.cover.with_suffix('.jpg')
+
+    def test_keep_current_after_interrupted_upload_and_steam_edit(self):
+        jpeg = self.interrupted_grid_upload()
+        original = (self.art / 'grid.original').read_bytes()
+        newer = JPG[:2] + b'\xff\xfe\x00\x07Steam' + JPG[2:]
+        jpeg.write_bytes(newer)
+        self.assertEqual(server.custom_artwork_image(self.query + '&slot=grid'), (newer, 'image/jpeg'))
+        status = server.custom_artwork_status(self.query)
+        self.assertEqual([s['slot'] for s in status['slots'] if s.get('can_keep')], ['grid'])
+        with self.assertRaises(server.Failure):
+            self.reset('grid')
+        keep = dict(kind='imported', id=self.id, headset=self.hid, import_ref=self.ref, action='keep', slot='grid')
+        for wrong in (dict(headset='b' * 16), dict(import_ref='0' * 32), dict(slot='all'), dict(slot='icon')):
+            with self.assertRaises(server.Failure):
+                server.custom_artwork_post({**keep, **wrong})
+        self.assertEqual(server.custom_artwork_post(keep)['custom_slots'], [])
+        self.assertEqual(jpeg.read_bytes(), newer)
+        self.upload('grid', JPG)
+        with self.assertRaises(server.Failure):
+            server.custom_artwork_post(keep)
+        self.remove(headset=self.hid)
+        self.assertEqual(jpeg.read_bytes(), newer)
+        self.assertEqual([p.read_bytes() for p in self.art.rglob('grid.original')], [original])
 
     def test_status_recovers_interrupted_complete_write_before_steam_edit(self):
         jpeg = self.interrupted_grid_upload()

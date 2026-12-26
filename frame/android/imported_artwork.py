@@ -19,6 +19,16 @@ def safe(path):
     return path
 
 
+def present(path):
+    # Path.exists() can also return False for access errors. Only a missing
+    # file means there is no original or pending write to protect.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def read(path, limit):
     safe(path)
     if not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > limit:
@@ -65,9 +75,9 @@ class Artwork:
         self.launcher = job["launcher"]
         self.identity = self.root / "launcher"
         self.signature = job["signature"].encode()
-        if self.identity.exists() and read(self.identity, 64) != self.signature:
+        if present(self.identity) and read(self.identity, 64) != self.signature:
             sys.exit("The Steam shortcut changed. Refresh this app's status first.")
-        if self.root.exists() and any(self.root.glob("*.original")) and not self.identity.exists():
+        if present(self.root) and any(p.suffix == ".original" for p in self.root.iterdir()) and not present(self.identity):
             sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
@@ -99,7 +109,6 @@ class Artwork:
         # Some clients expose the path live. icon_data on the overview is
         # image data, not the path needed by SetShortcutIcon.
         path = self.checked("return typeof d.strShortcutIcon === 'string' ? d.strShortcutIcon : null;")
-        self.icon_from_vdf = not isinstance(path, str)
         if isinstance(path, str):
             return path
         rows = [s for s in _read_vdf_accounts(include_icon=True)[1].get(self.account, []) if s["appid"] == self.appid]
@@ -108,7 +117,7 @@ class Artwork:
             return rows[0]["icon"]
         if required:
             sys.exit("Steam hasn't saved the shortcut icon yet. Try again in a moment.")
-        return ""
+        return None
 
     def files(self, slot):
         stem = str(self.appid) + steam.GRID_FILES[steam.ASSETS[slot]]
@@ -116,13 +125,7 @@ class Artwork:
 
     @staticmethod
     def grid_data(path):
-        # Only a missing file counts as an empty slot. Permission and link
-        # errors must leave the pending write and original available.
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return None
-        return base64.b64encode(read(path, steam.MAX_ART)).decode()
+        return base64.b64encode(read(path, steam.MAX_ART)).decode() if present(path) else None
 
     def current(self, slot):
         self.checked()
@@ -134,10 +137,18 @@ class Artwork:
         return {ext: digest(data.encode()) for ext, data in images.items()}
 
     def recover_journal(self, slot, record, images=None):
-        if not record.exists():
+        if not present(record):
             return {}
         state = json.loads(read(record, 2 * steam.MAX_ART))
         if slot == "icon":
+            if state.get("pending") and images is not None and self.icon_identity(images) == state["after"]:
+                state.pop("pending")
+                write(record, json.dumps(state).encode())
+            return state
+        if state.get("clearing"):
+            if not (self.current(slot) if images is None else images):
+                state = {"before": {}, "after": {}, "owned": {}}
+                write(record, json.dumps(state).encode())
             return state
         # A setter can finish after its reply times out, or outlive the
         # process that called it. Verify just that format under the lock.
@@ -160,6 +171,11 @@ class Artwork:
         live = self.hashes(before)
         owned = state.get("owned", {})
         known = [state.get("before"), state.get("after")]
+        # An unchanged destination does not settle an outstanding setter.
+        # It could still replace the user's original after removal.
+        if state.get("clearing") or state.get("awaiting") or any(
+                live.get(ext) == state["before"].get(ext) for ext in state.get("writing", {})):
+            sys.exit("Steam hasn't confirmed the artwork. Wait and open artwork again.")
         # The last setter may have stopped mid-write. Only a byte-for-byte
         # prefix of that attempt can be repaired automatically.
         for ext, data in state.get("writing", {}).items():
@@ -182,9 +198,9 @@ class Artwork:
         kind = steam.ASSETS[slot]
         # Journal each transition before touching Steam. Either side is a
         # valid retry point, including mixed original/override formats.
-        def checkpoint(next_live, writing=None, awaiting=None):
-            write(record, json.dumps({"owned": owned, "before": live, "after": next_live,
-                                      "writing": writing or {}, "awaiting": awaiting, "restoring": restoring}).encode())
+        def checkpoint(next_live, writing=None, clearing=False):
+            write(record, json.dumps({"owned": owned, "before": live, "after": next_live, "clearing": clearing,
+                                      "writing": writing or {}, "restoring": restoring}).encode())
 
         for ext, data in after.items():
             if before.get(ext) == data:
@@ -193,17 +209,19 @@ class Artwork:
                 sys.exit("The artwork changed in Steam. Check it and try again.")
             next_live = {**live, ext: digest(data.encode())}
             checkpoint(next_live, {ext: data})
+            returned = False
             try:
                 self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
                              f"{json.dumps(ext)}, {kind});", timeout=60)
+                returned = True
                 if self.hashes(self.current(slot)) != next_live:
                     sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
-            except (SystemExit, OSError, EOFError, ValueError):
-                # For an unchanged destination retain the attempted digest
-                # without treating a later unrelated edit as a partial write.
+            except (SystemExit, OSError, EOFError, ValueError) as error:
+                # An explicit rejection before the setter returned can be
+                # retried. A lost reply or delayed save remains in flight.
                 saved = self.grid_data(files[ext])
-                if saved == before.get(ext):
-                    checkpoint(next_live, awaiting=ext)
+                if isinstance(error, SystemExit) and not returned and saved == before.get(ext):
+                    checkpoint(live)
                 else:
                     self.recover_journal(slot, record, {ext: saved})
                 raise
@@ -211,10 +229,14 @@ class Artwork:
             if not restoring:
                 owned[ext] = live[ext]
         if not after and before:
-            checkpoint({})
             if self.current(slot) != before:
                 sys.exit("The artwork changed in Steam. Check it and try again.")
-            self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});")
+            checkpoint({}, clearing=True)
+            try:
+                self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});")
+            except SystemExit:
+                checkpoint(live)
+                raise
         elif after:
             # Steam leaves PNG and JPEG side by side. Retire old variants
             # only after confirming their replacement and their own bytes.
@@ -250,9 +272,13 @@ class Artwork:
             checksum = digest(raw)
             path = self.root / (checksum + ".png")
             requested = [str(path), checksum]
-        if state.get("pending") and self.icon_from_vdf and live == known[0] and live != known[1]:
-            # Steam may still save the pending path. Only repeat that same
-            # setter, keeping its file until the shortcut confirms the change.
+        if state.get("pending"):
+            if live != known[0]:
+                sys.exit("The icon changed before Steam confirmed it. Open artwork again to keep it.")
+            # Even a successful retry can leave the first setter queued.
+            # Only retry an explicit rejection, with the same target.
+            if not state.get("rejected"):
+                sys.exit("Steam hasn't confirmed the icon. Wait and open artwork again.")
             if requested != known[1]:
                 if state.get("restoring"):
                     sys.exit("The icon reset hasn't finished. Try Reset to Auto again.")
@@ -262,7 +288,7 @@ class Artwork:
                 sys.exit("The artwork changed in Steam. Reset to Auto to keep that change, then try again.")
             after = before
         elif not restoring:
-            if path.exists():
+            if present(path):
                 if read(path, steam.MAX_ART) != raw:
                     sys.exit("The icon file changed on the Frame. Check it in Steam first.")
             else:
@@ -270,9 +296,13 @@ class Artwork:
             after = str(path)
         target = self.icon_identity(after)
         if before != after:
-            write(record, json.dumps({"before": live, "after": target, "pending": True,
-                                      "restoring": restoring}).encode())
-            self.checked("SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");")
+            pending = {"before": live, "after": target, "pending": True, "restoring": restoring}
+            write(record, json.dumps(pending).encode())
+            try:
+                self.checked("SteamClient.Apps.SetShortcutIcon(id, " + json.dumps(after) + ");")
+            except SystemExit:
+                write(record, json.dumps({**pending, "rejected": True}).encode())
+                raise
             for _ in range(20):
                 if self.icon() == after:
                     break
@@ -293,21 +323,21 @@ class Artwork:
     def change(self, slot, image=None):
         original = self.root / (slot + ".original")
         record = self.root / (slot + ".json")
-        if record.exists() and not original.exists():
+        if present(record) and not present(original):
             sys.exit("The original artwork is missing. Check the saved artwork on the Frame.")
         restoring = image is None
         # Every Steam write has a journal. A lone backup means the first
         # write never started or the previous reset finished its Steam work.
-        if not record.exists() and original.exists():
+        if not present(record) and present(original):
             if not restoring:
                 sys.exit("Reset to Auto to finish the last change, then try again.")
             original.unlink()
             return
-        if restoring and not original.exists():
+        if restoring and not present(original):
             return
         before = self.icon() if slot == "icon" else self.current(slot)
         state = self.recover_journal(slot, record, before)
-        if not original.exists():
+        if not present(original):
             write(original, json.dumps(before).encode())
         after = json.loads(read(original, 5 * steam.MAX_ART)) if restoring else image
         if slot == "icon":
@@ -318,16 +348,41 @@ class Artwork:
             record.unlink(missing_ok=True)
             original.unlink()
 
-    def preview(self, slot):
+    def keep_current(self, slot):
+        record = self.root / (slot + ".json")
+        original = self.root / (slot + ".original")
+        current = self.icon() if slot == "icon" else self.current(slot)
+        state = self.recover_journal(slot, record, current)
+        if not self.can_keep(state, current):
+            sys.exit("The artwork status changed. Open artwork again.")
+        # Keep the first backup even across a later upload and reset. Leave
+        # managed icons in place in case Steam still references their paths.
+        saved = read(original, 5 * steam.MAX_ART)
+        archive = Path(tempfile.mkdtemp(prefix="kept-", dir=self.root))
+        write(archive / original.name, saved)
+        record.unlink()
+        original.unlink()
+
+    def can_keep(self, state, current):
+        if state.get("pending"):
+            return current is not None and (not state.get("rejected") or self.icon_identity(current) != state["before"])
+        return bool(state.get("writing") or state.get("awaiting") or state.get("clearing"))
+
+    def preview(self, slot, info=None):
+        current = self.icon(required=False) if slot == "icon" else None
+        state = self.recover_journal(slot, self.root / (slot + ".json"), current)
+        if info is not None and self.can_keep(state, current):
+            info["can_keep"] = True
         if slot == "icon":
-            path = Path(self.icon(required=False).strip('"'))
+            if not current:
+                return None
+            path = Path(current.strip('"'))
             if not path.is_absolute() or not _inside_home(str(path)) or not path.is_file() or path.resolve() != path:
                 return None
             ext = path.suffix.lower().lstrip(".")
             if ext not in ("png", "jpg", "jpeg", "gif") or path.stat().st_size > steam.MAX_ART:
                 return None
         else:
-            self.recover_journal(slot, self.root / (slot + ".json"))
             for ext, path in self.files(slot).items():
                 if path.is_file():
                     break
@@ -344,13 +399,15 @@ class Artwork:
             return base64.b64encode(read(pair[1], steam.MAX_ART)).decode() if pair else None
         if action == "set":
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not self.identity.exists():
+            if not present(self.identity):
                 write(self.identity, self.signature)
             self.change(slot, image)
-        if action in ("reset", "remove") and self.root.exists():
+        if action == "keep":
+            self.keep_current(slot)
+        if action in ("reset", "remove") and present(self.root):
             for key in ([slot] if slot else steam.ASSETS):
                 self.change(key)
-            if not any(self.root.glob("*.original")):
+            if not any(p.suffix == ".original" for p in self.root.iterdir()):
                 self.identity.unlink(missing_ok=True)
             if not any(self.root.iterdir()):
                 self.root.rmdir()
@@ -358,9 +415,9 @@ class Artwork:
             return
         result = {}
         for key in steam.ASSETS:
-            pair = self.preview(key)
-            info = {"source": "custom" if (self.root / (key + ".original")).exists() else "auto",
-                    "has_image": bool(pair)}
+            info = {"source": "custom" if present(self.root / (key + ".original")) else "auto"}
+            pair = self.preview(key, info)
+            info["has_image"] = bool(pair)
             if pair:
                 ext, path = pair
                 st = path.stat()

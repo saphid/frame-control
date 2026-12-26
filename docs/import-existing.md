@@ -56,8 +56,14 @@ Frame Control keeps its artwork separate from the old originals.
 Frame Control saves the original library images and the shortcut's original
 icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.
 The app's own folder and original icon file stay untouched. Keep the saved
-artwork folder in place. If Steam hasn't confirmed an icon upload, retry
+artwork folder in place. If Steam rejected an icon upload, retry
 with the same image before resetting it or removing the reference.
+
+If a save was interrupted, wait for Steam to finish and reopen **Custom
+artwork…**. If Frame Control still can't confirm the change and you want
+the picture now in Steam, choose **Keep current artwork…** for that slot.
+This leaves Steam untouched and archives the original in a `kept-` folder
+on the Frame. The next upload will use the current picture as its original.
 
 ## What is discovered
 

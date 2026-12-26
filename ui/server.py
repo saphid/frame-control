@@ -2037,10 +2037,12 @@ def custom_artwork_post(body):
         except ValueError as e:
             raise Failure("Invalid base64 image data", 400) from e
         return custom_artwork_upload(kind, item_id, slot, raw, body.get("headset"), body.get("import_ref"))
-    if action == "reset":
+    if action == "reset" or (action == "keep" and kind == "imported"):
         mod, target = _custom_artwork_target(kind, item_id, body.get("headset"), body.get("import_ref"))
         reset_all = bool(body.get("all")) or body.get("slot") == "all"
         slot = None
+        if action == "keep" and reset_all:
+            raise Failure("Choose one interrupted artwork slot.", 400)
         if not reset_all:
             try:
                 slot = frame_artwork.validate_slot(body.get("slot"))
@@ -2048,14 +2050,19 @@ def custom_artwork_post(body):
                 raise Failure(str(e), 400) from e
         ensure_master()
         try:
-            result = mod.reset_custom_artwork(target, slot)
+            if action == "keep":
+                result = frame_existing.keep_custom_artwork(target, slot)
+            else:
+                result = mod.reset_custom_artwork(target, slot)
         except ValueError as e:
             raise Failure(str(e), 400) from e
         except frame_existing.ConflictError as e:
             raise Failure(str(e), 409) from e
         except frame_android.FrameError as e:
             raise Failure(str(e)) from e
-        if slot is None:
+        if action == "keep":
+            result["message"] = "Kept the current artwork. The original is saved on the Frame."
+        elif slot is None:
             result["message"] = f"Reset all artwork slots to Auto for {result['name']}"
         else:
             label = frame_artwork.SLOT_INFO[slot]["label"]
