@@ -16,10 +16,11 @@ Reference-only contract:
   - Safe open uses ONLY verified trusted launcher identities (active-account Steam
     shortcut `steam://rungameid/<game_id>` or verified Devkit `gameid`). Frame
     Control NEVER executes raw discovered commands or arbitrary shell paths.
-  - Removing an imported entry deletes ONLY the local Frame Control reference.
+  - Removing a reference also undoes artwork changes made here.
 
 Python stdlib only.
 """
+import base64
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ import time
 from pathlib import Path
 
 import frame_android
+import frame_artwork
 import frame_host
 import frame_titles
 from frame_android import FrameError
@@ -378,7 +380,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
     'print(json.dumps({"headset_id": hid}))\n'
 )
 
-REMOTE_PROBE_BODY = r'''
+REMOTE_STEAM = r'''
 import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
@@ -386,6 +388,7 @@ HOME = os.path.realpath(RAW_HOME)
 HOME_ALIASES = tuple(dict.fromkeys(p for p in (HOME, RAW_HOME) if p))
 STEAM = os.path.join(HOME, ".local", "share", "Steam")
 USERDATA = os.path.join(STEAM, "userdata")
+ART_ROOT = os.path.join(HOME, ".local", "share", "frame-control", "imported-artwork")
 COMPATDATA = os.path.join(STEAM, "steamapps", "compatdata")
 ANDROID_DIR = os.path.join(HOME, "Applications", "Android")
 DEVKIT_DIR = os.path.join(HOME, "devkit-game")
@@ -530,7 +533,7 @@ def _parse_vdf(data):
     return read_map(0)
 
 
-def _normalize_vdf_shortcut(entry):
+def _normalize_vdf_shortcut(entry, include_icon=False):
     if not isinstance(entry, dict):
         return None
     low = {str(k).lower(): v for k, v in entry.items()}
@@ -559,10 +562,11 @@ def _normalize_vdf_shortcut(entry):
         "vr": openvr,
         "tags": tags[:16],
         "source": "vdf",
+        **({"icon": low.get("icon", "")} if include_icon else {}),
     }
 
 
-def _read_vdf_accounts():
+def _read_vdf_accounts(include_icon=False):
     accounts = []
     by_account = {}
     errors = {}
@@ -601,7 +605,7 @@ def _read_vdf_accounts():
             items = []
             if isinstance(shortcuts_map, dict):
                 for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
-                    norm = _normalize_vdf_shortcut(entry)
+                    norm = _normalize_vdf_shortcut(entry, include_icon)
                     if norm is not None:
                         items.append(norm)
             by_account[acct] = items
@@ -610,6 +614,9 @@ def _read_vdf_accounts():
     return accounts, by_account, errors
 
 
+'''
+
+REMOTE_PROBE_BODY = REMOTE_STEAM + r'''
 def _cef_probe():
     """Read active Steam account, non-Steam shortcuts, and running appids via CEF (read-only)."""
     try:
@@ -1379,6 +1386,8 @@ def main():
     shortcut_checks = _inspect_shortcuts(cef, vdf_by_account)
     print(json.dumps({
         "headset_id": _headset_id(),
+        "artwork_ids": [k for k in os.listdir(ART_ROOT) if re.fullmatch(r"imp_[0-9a-f]{16}", k)]
+                       if os.path.isdir(ART_ROOT) and os.path.realpath(ART_ROOT) == ART_ROOT else [],
         "home": HOME,
         "home_aliases": list(HOME_ALIASES),
         "cef": cef,
@@ -3582,25 +3591,28 @@ def import_selected(scan_token, ids, device_id=None):
 
 
 def remove_reference(item_id, device_id=None):
-    """Remove ONLY the local Frame Control reference for the live headset. Never touches the Frame."""
+    """Restore artwork we still own before dropping the local reference."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
-    probe = probe_frame()
-    resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
+    with frame_android._install_lock:
+        probe = probe_frame()
+        if item_id in probe.get("artwork_ids", ()):
+            _artwork((item_id, probe.get("headset_id")), "reset", probe=probe)
+        resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
-    with _store_lock:
-        store = _load_store()
-        bucket = store["targets"].get(resolved_key)
-        if not bucket:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        before = len(bucket["items"])
-        removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
-        if not removed:
-            raise NotFoundError("That imported reference was not found for this Frame.")
-        bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
-        bucket["updated_at"] = int(time.time())
-        if len(bucket["items"]) != before:
-            _save_store(store)
+        with _store_lock:
+            store = _load_store()
+            bucket = store["targets"].get(resolved_key)
+            if not bucket:
+                raise NotFoundError("That imported reference was not found for this Frame.")
+            before = len(bucket["items"])
+            removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
+            if not removed:
+                raise NotFoundError("That imported reference was not found for this Frame.")
+            bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
+            bucket["updated_at"] = int(time.time())
+            if len(bucket["items"]) != before:
+                _save_store(store)
 
     return {
         "message": f"Removed {removed['name']} from Frame Control. The app, launcher and saves remain on the Frame.",
@@ -3640,3 +3652,86 @@ def launch_imported(item_id, device_id=None):
         return {"message": f"Opening {item['name']} via Steam Devkit", "item": item}
 
     raise FrameError(f"{item['name']} was imported as a reference only and cannot be opened directly.")
+
+
+# Imported apps have no managed install folder. Keep Steam's original assets
+# and Frame Control's overrides together on the Frame, scoped by import ID.
+def _run_artwork(item, headset, action, slot=None, image=None):
+    launcher = item["launcher"]
+    appid = _valid_shortcut_appid(launcher.get("appid"))
+    account = _saved_account_of(item)
+    if not appid or not account or not headset:
+        raise ConflictError("Sign in to Steam and refresh this app's status first.")
+    job = {"headset": headset, "id": item["id"], "account": account, "appid": appid,
+           "action": action, "slot": slot, "image": image}
+    scripts = Path(frame_android.SHORTCUTS).parent
+    script = REMOTE_STEAM + """
+import sys, types
+steam = types.ModuleType("steam_shortcuts")
+"""
+    script += f"exec({Path(frame_android.SHORTCUTS).read_text(encoding='utf-8')!r}, steam.__dict__)\n"
+    if image:
+        script += f"RENDERER = {(scripts / 'library_artwork.js').read_text(encoding='utf-8')!r}\n"
+    script += (scripts / "imported_artwork.py").read_text(encoding="utf-8")
+    script += f"\nprint(json.dumps(imported_artwork({job!r})))\n"
+    try:
+        return json.loads(frame_android.ssh("python3 -", input=script, timeout=180))
+    except ValueError as exc:
+        raise FrameError("Couldn't read Steam artwork. Open artwork again.") from exc
+
+
+def _artwork(target, action, slot=None, image=None, probe=None):
+    item_id, expected = target
+    if action != "status" and not expected:
+        raise ConflictError("Open artwork again on this Frame.")
+    if slot is not None:
+        frame_artwork.validate_slot(slot)
+    # Previews have a headset ID from the status response and need no full
+    # discovery. The Frame-side reader checks its own machine ID as well.
+    if action == "image":
+        item = next((i for i in saved_items_for(headset_id=expected) if i["id"] == item_id), None)
+        if not item:
+            raise NotFoundError("That imported app is no longer on this Frame.")
+        return _run_artwork(item, expected, action, slot)
+    probe = probe or probe_frame()
+    headset = _valid_headset_id(probe.get("headset_id"))
+    if not headset or (expected and expected != headset):
+        raise ConflictError("The Frame changed. Open artwork again.")
+    saved = saved_items_for(headset_id=headset)
+    item = next((i for i in reconcile_items(saved, probe) if i["id"] == item_id), None)
+    if not item:
+        raise NotFoundError("That imported app is no longer on this Frame.")
+    account, state, _, _ = _determine_steam_account(probe)
+    if state != "active" or account != _saved_account_of(item) or item["status"] != "ready":
+        raise ConflictError("Sign in to the shortcut's Steam account and refresh this app's status first.")
+    result = _run_artwork(item, headset, action, slot, image)
+    slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]
+    return {"kind": "imported", "id": item_id, "name": item["name"], "headset_id": headset,
+            "slots": slots, "custom_slots": [s["slot"] for s in slots if s["source"] == "custom"],
+            "limits": {"max_bytes": frame_artwork.MAX_IMAGE, "formats": ["png", "jpg", "gif"]}}
+
+
+def artwork_status(target):
+    return _artwork(target, "status")
+
+
+def artwork_image(target, slot):
+    encoded = _artwork(target, "image", slot)
+    if encoded:
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            ext = frame_artwork.image_type(data)
+            return data, "image/jpeg" if ext == "jpg" else "image/" + ext
+        except ValueError:
+            return None
+
+
+def set_custom_artwork(target, slot, data):
+    ext, _, _, raw = frame_artwork.validate_custom_image(data)
+    with frame_android._install_lock:
+        return _artwork(target, "set", slot, [ext, base64.b64encode(raw).decode()])
+
+
+def reset_custom_artwork(target, slot=None):
+    with frame_android._install_lock:
+        return _artwork(target, "reset", slot)

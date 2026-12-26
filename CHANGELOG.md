@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Custom artwork…** is now available for apps added with **Import existing…**
+  that have a Steam shortcut. Change the cover, banner, background, logo or
+  icon in the app's details. **Reset to Auto** and **Remove reference…** restore
+  the original artwork and keep any newer changes you made in Steam.
+  [How it works](docs/import-existing.md#custom-artwork).
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

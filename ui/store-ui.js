@@ -1114,12 +1114,13 @@
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
           <div class="row">
             ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
+            ${canOpen && launcher.appid ? `<button type="button" class="small" data-imp="artwork" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Custom artwork…</button>` : ""}
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
-          <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
+          <p class="hint">Removing this reference also undoes artwork changes made here. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
@@ -1884,8 +1885,12 @@
             const id = impBtn.dataset.impId, action = impBtn.dataset.imp, name = impBtn.dataset.name || id;
             if (importedPending.has(id)) return;
             const actionGeneration = shared.devGen;
+            if (action === "artwork") {
+              win.frameCustomArtwork?.open({ kind: "imported", id, name, headset: importedMeta.target?.headset_id });
+              return;
+            }
             if (action === "remove") {
-              if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference in Frame Control is removed. The app, its original launcher, and its saves stay on the Frame.`)) return;
+              if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference is removed. The app, launcher and saves stay on the Frame. Artwork returns to its original state unless you changed it in Steam.`)) return;
             }
             importedPending.add(id);
             impBtn.disabled = true;

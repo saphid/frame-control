@@ -203,3 +203,54 @@ test('open loads metadata and previews, upload posts raw image, reset reverts, c
   assert.equal(dom.get('customArtDlg').open, false);
   assert.ok(revokedUrls.length > beforeCloseRevoked);
 });
+
+test('a file chosen after switching Frames cannot upload or reset on the new Frame', async () => {
+  const dom = fakeDom();
+  let context = {generation: 1, device: 'dev-a'};
+  const writes = [];
+  const ctrl = ui.mount({
+    document: dom.document, getContext: () => context,
+    api: async (path, body, device) => {
+      if (body) writes.push(device);
+      return {...sampleStatus(['grid']), kind: 'imported', headset_id: 'aaaaaaaaaaaaaaaa'};
+    },
+    fetchRaw: async (path, opts) => {
+      if (opts.method === 'POST') writes.push(opts.device);
+      return {ok: true, blob: async () => new Blob(), json: async () => sampleStatus()};
+    },
+  });
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc'});
+  context = {generation: 2, device: 'dev-b'};
+  await ctrl.uploadSlot('grid', {size: 2048, type: 'image/png', name: 'cover.png'});
+  await ctrl.resetSlot('grid');
+  assert.deepEqual(writes, []);
+  ctrl.close();
+});
+
+test('imported uploads, previews and resets name the headset returned by status', async () => {
+  const dom = fakeDom();
+  const headset = 'aaaaaaaaaaaaaaaa';
+  const status = {...sampleStatus(['grid']), kind: 'imported', headset_id: headset};
+  const requests = [];
+  let reset;
+  const ctrl = ui.mount({
+    document: dom.document,
+    getContext: () => ({generation: 1, device: 'dev-a'}),
+    api: async (path, body) => { reset = body; return status; },
+    fetchRaw: async (path, opts) => {
+      requests.push([path, opts.device]);
+      return {ok: true, blob: async () => new Blob(), json: async () => status};
+    },
+  });
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc'});
+  assert.match(dom.get('customArtSummary').textContent, /original artwork/);
+  assert.ok(await ctrl.uploadSlot('grid', {size: 2048, type: 'image/png', name: 'cover.png'}));
+  assert.ok(await ctrl.resetSlot('grid'));
+  assert.equal(reset.headset, headset);
+  assert.ok(requests.length > 5);
+  for (const [path, device] of requests) {
+    assert.ok(path.includes('headset=' + headset));
+    assert.equal(device, 'dev-a');
+  }
+  ctrl.close();
+});

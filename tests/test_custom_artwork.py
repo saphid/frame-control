@@ -327,6 +327,7 @@ class ServerEndpointTests(unittest.TestCase):
     def test_validation_errors_on_bad_params_format_and_size(self):
         for path in (
             '/api/artwork/custom?kind=bad&id=MyGame',
+            '/api/artwork/custom?kind=imported&id=../bad',
             '/api/artwork/custom?kind=title&id=../evil',
             '/api/artwork/custom?kind=android&id=not-a-package',
             '/api/artwork/custom/image?kind=title&id=MyGame&slot=bogus',
@@ -361,6 +362,22 @@ class ServerEndpointTests(unittest.TestCase):
             self.assertIn('12 MiB', json.loads(body)['error'])
         finally:
             conn.close()
+
+    def test_imported_upload_and_reset_forward_the_picker_headset(self):
+        item = 'imp_cccccccccccccccc'
+        headset = 'aaaaaaaaaaaaaaaa'
+        url = f'/api/artwork/custom?kind=imported&id={item}&slot=grid&headset={headset}'
+        with patch.object(server, 'ensure_master'), \
+                patch.object(server.frame_existing, 'set_custom_artwork', return_value={'name': 'Game'}) as upload, \
+                patch.object(server.frame_existing, 'reset_custom_artwork', return_value={'name': 'Game'}) as reset:
+            code, _, body = self.req('POST', url, body=PNG_BYTES, headers=self.auth({'Content-Type': 'image/png'}))
+            self.assertEqual(code, 200, body)
+            upload.assert_called_once_with((item, headset), 'grid', PNG_BYTES)
+            payload = {'kind': 'imported', 'id': item, 'action': 'reset', 'all': True, 'headset': headset}
+            code, _, body = self.req('POST', '/api/artwork/custom', body=json.dumps(payload),
+                                     headers=self.auth({'Content-Type': 'application/json'}))
+            self.assertEqual(code, 200, body)
+            reset.assert_called_once_with((item, headset), None)
 
     def test_get_upload_image_and_reset_routes_for_titles_and_android(self):
         fake_title_status = {'kind': 'title', 'id': 'MyGame', 'name': 'My Game', 'custom_slots': ['grid'], 'slots': []}

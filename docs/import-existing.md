@@ -36,6 +36,23 @@ Lepton containers stay untouched.
 5. Open an imported app's details view (**Details** or **⋯**) to check its live
    status, run **Refresh status**, or choose **Remove reference…**.
 
+## Custom artwork
+
+Open the imported app's details and choose **Custom artwork…**. You can
+preview or replace its cover, banner, background, logo and icon. Sign in to
+the Steam account that owns the shortcut and choose **Refresh status** if
+needed. An import without a Steam shortcut has no library artwork to edit.
+
+**Reset to Auto** restores what was there before the first upload for that
+slot, including a picture you chose yourself or an empty slot. **Remove
+reference…** does this for all five slots. Any newer edits or clears in
+Steam take precedence. If Steam can't restore the artwork, the reference
+stays so you can try again.
+
+Frame Control saves the original library images and the shortcut's original
+icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.
+The app's own folder and original icon file stay untouched.
+
 ## What is discovered
 
 | Source on the Frame | Kind | Safe Open in Frame Control |
@@ -95,15 +112,15 @@ Lepton containers stay untouched.
   - If you intentionally changed the launcher target, open the entry's details
     (**Details** or **⋯**), choose **Remove reference…**, and then run
     **Import existing…** again to track the updated shortcut.
-- **Reference-only removal**: **Remove reference…** deletes only the entry from
-  Frame Control's local `imported-apps.json`. The app, its original launcher,
-  Steam shortcut, and saves remain untouched on the Frame.
+- **Reference removal**: **Remove reference…** undoes [artwork changes](#custom-artwork)
+  and removes the entry from the local list. The app, its launcher, Steam
+  shortcut and saves stay on the Frame.
 
 ## Limits and verification
 
 - Does not migrate external installs into Frame Control's managed
-  `~/Applications/Android/<package>/meta.json` format, does not manage custom
-  Steam artwork or display overrides for imported references, and does not
+  `~/Applications/Android/<package>/meta.json` format, does not manage display
+  overrides for imported references, and does not
   uninstall external apps.
 - Apps installed inside **Lepton Development** (`compatdata/3056000`) are still
   wiped by Lepton when Lepton Development exits unless `LEPTON_NO_CLEANUP=1` is

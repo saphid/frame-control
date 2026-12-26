@@ -213,6 +213,7 @@ test('imported details modal hides Open for wrong_account/stale items and respec
   storeUI.openInstalledImported('imp_aaaaaaaaaaaaaaaa');
   assert.equal(f.el('installedDetail').open, true);
   assert.match(f.el('installedDetailBody').innerHTML, /Different Steam account/);
+  assert.doesNotMatch(f.el('installedDetailBody').innerHTML, /data-imp="artwork"/);
   assert.doesNotMatch(f.el('installedDetailBody').innerHTML, /data-imp="launch"/);
   assert.match(f.el('installedDetailBody').innerHTML, /Remove reference/);
 
@@ -423,4 +424,20 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
   assert.deepEqual(removedIds, ['imp_1111111111111111']);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_1111111111111111'), false);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_2222222222222222'), true);
+});
+
+test('an imported Steam shortcut opens the shared artwork picker', async () => {
+  const {f, storeUI} = setup();
+  const id = 'imp_cccccccccccccccc', name = 'Moon Lander';
+  storeUI.importedApps = [{id, name, status: 'ready', launch_supported: true,
+    launcher: {method: 'steam_shortcut', appid: 3200000201}}];
+  storeUI.openInstalledImported(id);
+  let opened;
+  f.context.window.frameCustomArtwork = {open: options => { opened = options; }};
+  assert.match(f.el('installedDetailBody').innerHTML, /data-imp="artwork".*Custom artwork…/);
+  await f.listeners['body-click']({target: {
+    dataset: {imp: 'artwork', impId: id, name},
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  assert.deepEqual(opened, {kind: 'imported', id, name, headset: undefined});
 });
