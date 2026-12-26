@@ -839,7 +839,7 @@ def _apk_meta(apk_path):
 
 '''
 
-REMOTE_PROBE_BODY += REMOTE_APK + r'''
+REMOTE_PROBE_BODY += REMOTE_APK + f"_LEPTON_HINT_RE = re.compile({_LEPTON_HINT_RE.pattern!r}, re.I)\n" + r'''
 def _scan_android_dirs():
     managed = []
     unmanaged = []
@@ -1211,14 +1211,39 @@ def _shortcut_check_key(exe, start_dir=""):
 
 def _inspect_apk_dir(folder):
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
-        return None, 0, None, False, []
+        return None, 0, None, False
     apks = _list_apk_entries(folder)
     apk_count = len(apks)
     apk_info = _apk_meta(apks[0]) if apk_count == 1 else None
     inst_text = (_read_text(os.path.join(folder, "instance.id"), 64) or "").strip()
     inst = int(inst_text) if inst_text.isascii() and inst_text.isdigit() and int(inst_text) > 0 else None
     flat_marker = os.path.exists(os.path.join(folder, "lepton-show-flatscreen"))
-    return apk_info, apk_count, inst, flat_marker, apks
+    return apk_info, apk_count, inst, flat_marker
+
+
+def _launcher_apks(resolved, start_dir, *, lepton=False):
+    # Inspect the same distinct folders as the Frame-side artwork guard.
+    # Only script contents can prove a legacy launcher is still Lepton.
+    parent = os.path.dirname(resolved)
+    apk, count, instance, flat = _inspect_apk_dir(parent)
+    if start_dir and os.path.isdir(start_dir) and _inside_home(start_dir):
+        start = os.path.realpath(start_dir)
+        if start != parent:
+            other, extra, other_instance, other_flat = _inspect_apk_dir(start)
+            if extra or not count:
+                instance = instance or other_instance
+                flat = flat or other_flat
+            count += extra
+            apk = (apk or other) if count == 1 else None
+    return {
+        "lepton": lepton,
+        "parent": parent,
+        "display_parent": _display_path(parent),
+        "has_flatscreen_marker": flat,
+        "instance": instance,
+        "apk_count": count,
+        "apk": apk,
+    }
 
 
 def _resolve_exec_check(raw_exe, start_dir=""):
@@ -1285,49 +1310,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                     head = f.read(MAX_SCRIPT_BYTES)
                 if not head.startswith((b"\x7fELF", b"MZ", b"PK\x03\x04")):
                     text = head.decode("utf-8", errors="replace")
-                    # A thin wrapper may only expose Lepton in its filename.
-                    # Inspect nearby APKs without treating the name as proof
-                    # of the script contents for legacy launcher checks.
-                    pattern = r"(?:lepton|lepton-steamlaunch|\.apk\b|applications/android/|steam_compat_install_path)"
-                    lepton = bool(re.search(pattern, text, re.I))
-                    if lepton or re.search(pattern, token, re.I):
-                        parent = os.path.dirname(resolved or candidate)
-                        apk_info, apk_count, inst, flat_marker, apks = _inspect_apk_dir(parent)
-                        if expanded_start_dir and os.path.isdir(expanded_start_dir) and _inside_home(expanded_start_dir):
-                            try:
-                                real_parent = os.path.realpath(parent)
-                                real_start = os.path.realpath(expanded_start_dir)
-                            except OSError:
-                                real_parent, real_start = parent, expanded_start_dir
-                            if real_start != real_parent:
-                                apk_info2, apk_count2, inst2, flat2, apks2 = _inspect_apk_dir(real_start)
-                                combined = []
-                                seen_apks = set()
-                                for p in apks + apks2:
-                                    try:
-                                        key = os.path.realpath(p) if not os.path.islink(p) else p
-                                    except OSError:
-                                        key = p
-                                    if key not in seen_apks:
-                                        seen_apks.add(key)
-                                        combined.append(p)
-                                apk_count = len(combined)
-                                if apk_count == 1:
-                                    apk_info = apk_info if len(apks) == 1 else apk_info2
-                                else:
-                                    apk_info = None
-                                if apk_count2 > 0 or len(apks) == 0:
-                                    inst = inst or inst2
-                                    flat_marker = flat_marker or flat2
-                        hint = {
-                            "lepton": lepton,
-                            "parent": parent,
-                            "display_parent": _display_path(parent),
-                            "has_flatscreen_marker": flat_marker,
-                            "instance": inst,
-                            "apk_count": apk_count,
-                            "apk": apk_info,
-                        }
+                    if _LEPTON_HINT_RE.search(text):
+                        hint = _launcher_apks(resolved, expanded_start_dir, lepton=True)
         except OSError:
             pass
     return {
@@ -1410,9 +1394,17 @@ def _inspect_shortcuts(cef, vdf_by_account):
     for row in all_rows:
         exe = row.get("exe") or ""
         sdir = _normalize_shortcut_start_dir(row.get("start_dir"))
-        key = f"{_normalize_shortcut_exe(exe)}\x00{sdir}"
+        key = _shortcut_check_key(exe, sdir)
         if key not in inspected:
             inspected[key] = _resolve_exec_check(exe, sdir)
+        check = inspected[key]
+        if not check["resolved"] or check["escapes_home"] or check["script_hint"]:
+            continue
+        if _LEPTON_HINT_RE.search(exe):
+            check["script_hint"] = _launcher_apks(check["resolved"], os.path.expanduser(sdir))
+        elif _LEPTON_HINT_RE.search(row.get("launch_options") or "") and "options_hint" not in check:
+            # A plain shortcut may share this executable and start directory.
+            check["options_hint"] = _launcher_apks(check["resolved"], os.path.expanduser(sdir))
     return inspected
 
 
@@ -1671,7 +1663,10 @@ def _shortcut_check_lookup(shortcut_checks, sc):
     raw_start_dir = _normalize_shortcut_start_dir(sc.get("start_dir"))
     norm_key = _shortcut_check_key(exe, sc.get("start_dir"))
     if norm_key in shortcut_checks and isinstance(shortcut_checks[norm_key], dict):
-        return shortcut_checks[norm_key]
+        check = shortcut_checks[norm_key]
+        if check.get("options_hint") and _LEPTON_HINT_RE.search(sc.get("launch_options") or ""):
+            return {**check, "script_hint": check["options_hint"]}
+        return check
     raw_key = f"{exe}\x00{raw_start_dir}"
     if raw_key in shortcut_checks and isinstance(shortcut_checks[raw_key], dict):
         return shortcut_checks[raw_key]

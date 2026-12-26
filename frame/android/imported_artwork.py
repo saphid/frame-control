@@ -110,15 +110,18 @@ class Artwork:
             }});
           }}
           const d = await details(id, 'strShortcutExe', 'strShortcutStartDir', 'strLaunchOptions', ...extra);
-          const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
-            || (typeof g_steamID === 'string' && g_steamID)
-            || (typeof loginStore !== 'undefined' && loginStore?.accountID);
-          const apps = appStore.allApps.filter(a => a.appid === id && a.app_type === 1073741824);
-          if (![String({self.account}), '{76561197960265728 + int(self.account)}'].includes(String(sid))
-              || apps.length !== 1 || !d || !d.strShortcutExe
-              || JSON.stringify([d.strShortcutExe, d.strShortcutStartDir, d.strLaunchOptions,
-                                 apps[0].devkit_gameid || '']) !== JSON.stringify({json.dumps(self.launcher)}))
-            throw Error('Check the active Steam account and shortcut on the Frame.');
+          function check(d) {{
+            const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
+              || (typeof g_steamID === 'string' && g_steamID)
+              || (typeof loginStore !== 'undefined' && loginStore?.accountID);
+            const apps = appStore.allApps.filter(a => a.appid === id && a.app_type === 1073741824);
+            if (![String({self.account}), '{76561197960265728 + int(self.account)}'].includes(String(sid))
+                || apps.length !== 1 || !d || !d.strShortcutExe
+                || JSON.stringify([d.strShortcutExe, d.strShortcutStartDir, d.strLaunchOptions,
+                                   apps[0].devkit_gameid || '']) !== JSON.stringify({json.dumps(self.launcher)}))
+              throw Error('Check the active Steam account and shortcut on the Frame.');
+          }}
+          check(d);
         """
 
     def check_package(self, executable):
@@ -147,7 +150,7 @@ class Artwork:
                 sys.exit("The Android app changed. Refresh this app's status first.")
             self.verified_apk = revision
 
-    def checked(self, expression="", timeout=20, *, icon=False):
+    def checked(self, expression="", timeout=20, *, icon=False, before_call=None):
         # Resolve again after rendering or waiting for the lock. A bare
         # command can change target via PATH just like an absolute symlink.
         executable = self.executable if "/" in self.executable else shutil.which(self.executable)
@@ -158,8 +161,20 @@ class Artwork:
         # Fetch a single complete row. A cached launcher and a freshly
         # registered icon can belong to different uses of the shortcut.
         fields = ["strShortcutIcon"] if icon else []
+        if before_call is not None:
+            # No async launcher lookup between the final file check and the
+            # setter. Also reject a changed account or updated cached row.
+            expression = """return async () => {
+              check(d);
+              const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
+              if (cached) check({
+                strShortcutExe: cached.strShortcutExe ?? d.strShortcutExe,
+                strShortcutStartDir: cached.strShortcutStartDir ?? d.strShortcutStartDir,
+                strLaunchOptions: cached.strLaunchOptions ?? d.strLaunchOptions
+              });
+            """ + expression + "};"
         return steam.evaluate("(async () => {const extra = " + json.dumps(fields) + ";" + self.guard + expression + "})()",
-                              timeout=timeout)
+                              timeout=timeout, before_call=before_call)
 
     def icon(self, required=True):
         # shortcuts.vdf can lag behind an unsaved choice in the live client.
@@ -250,12 +265,19 @@ class Artwork:
         # so retain its exact path and a recoverable copy of the grid image.
         record = folder / "icon.json"
         if not present(record):
-            return False
+            # A lone original has no outstanding setter. Archive it just
+            # like Keep, without inventing an override for a later import.
+            archive = Path(tempfile.mkdtemp(prefix="kept-", dir=folder))
+            self.preserve_archived_icon(archive, path)
+            os.replace(folder / "icon.original", archive / "icon.original")
+            return True
         state = json.loads(read(record, 2 * steam.MAX_ART))
+        if state.get("pending") and state.get("restoring") and not state.get("rejected"):
+            return False
         if state.get("icon_copy"):
             self.copied_icon(folder, state["icon_copy"])
             return True
-        if (state.get("pending") and state.get("restoring")) or not present(path):
+        if not present(path):
             return False
         image = read(path, steam.MAX_ART)
         saved = folder / ("icon-" + digest(image) + path.suffix)
@@ -369,15 +391,22 @@ class Artwork:
                 # the restored file, even when Steam truncates it in place.
                 write(files[ext], base64.b64decode(before[ext]), verify=verify_live({files[ext]}))
             next_live = {**live, ext: digest(data.encode())}
-            checkpoint(next_live, awaiting=ext, verify=verify_live({files[ext]}))
-            returned = False
+            pending = returned = False
+
+            def prepare_set():
+                nonlocal pending
+                checkpoint(next_live, awaiting=ext, verify=verify_live({files[ext]}))
+                pending = True
+
             try:
                 self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
-                             f"{json.dumps(ext)}, {kind});", timeout=60)
+                             f"{json.dumps(ext)}, {kind});", timeout=60, before_call=prepare_set)
                 returned = True
                 if self.hashes(self.current(slot)) != next_live:
                     sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
             except (SystemExit, OSError, EOFError, ValueError) as error:
+                if not pending:
+                    raise
                 # An explicit rejection before the setter returned can be
                 # retried. A lost reply or delayed save remains in flight.
                 saved = self.grid_data(files[ext])
@@ -393,11 +422,18 @@ class Artwork:
             if not restoring:
                 owned[ext] = live[ext]
         if not after and before:
-            checkpoint({}, clearing=True, verify=verify_live(set(files.values())))
+            pending = False
+
+            def prepare_clear():
+                nonlocal pending
+                checkpoint({}, clearing=True, verify=verify_live(set(files.values())))
+                pending = True
+
             try:
-                self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});")
+                self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});", before_call=prepare_clear)
             except SystemExit:
-                checkpoint(live)
+                if pending:
+                    checkpoint(live)
                 raise
         elif after:
             # Steam leaves PNG and JPEG side by side. Retire old variants
@@ -447,7 +483,10 @@ class Artwork:
             # Only retry an explicit rejection, with the same target.
             if not state.get("rejected"):
                 sys.exit("Steam hasn't confirmed the icon. Wait and open artwork again.")
-            if requested != known[1]:
+            # A rejected restore never queued the old path. If another
+            # shortcut has reused it, retry with the verified copy instead.
+            detached = restoring and state.get("restoring") and copy
+            if requested != known[1] and not detached:
                 if state.get("restoring"):
                     sys.exit("The icon reset hasn't finished. Try Reset to Auto again.")
                 sys.exit("Steam hasn't confirmed the icon. Retry the same image, then reset if needed.")
