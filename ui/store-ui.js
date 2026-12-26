@@ -1619,8 +1619,9 @@
       androidLoaded = false; latestTitleIds.clear();
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
-      installedPackage = null; installedImportedId = null; importedDelete = null;
+      installedPackage = null; installedImportedId = null;
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
+      importedDelete = null;
       $("installedDetail")?.close();
       $("existingImportDlg")?.close();
       renderImportedShortcuts();
