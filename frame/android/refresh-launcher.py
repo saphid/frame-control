@@ -40,12 +40,11 @@ def refresh_launcher(package, instance, legacy, launcher):
                 or read_file(directory, 'shortcut.id') != str(shortcut).encode('ascii')
                 or hashlib.sha256(read_file(directory, 'launch.sh')).hexdigest() != digest):
             return
-        temp = '.launch-' + uuid.uuid4().hex
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-        # Directory locks only coordinate our own writers. An editor can save
-        # after the last stat. Exchange the names so we can inspect the exact
-        # file we displaced, and never unlink an unrecognised version.
-        cleanup = True
+        # Stage at a unique backup name. Once exchanged, keep both names:
+        # an editor with the old inode open can still write to it much later.
+        backup = 'launch.sh.before-refresh-' + uuid.uuid4().hex
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        staged = True
         try:
             with os.fdopen(fd, 'wb') as out:
                 out.write(launcher)
@@ -57,19 +56,22 @@ def refresh_launcher(package, instance, legacy, launcher):
                 return
             rename = getattr(ctypes.CDLL(None), 'renameat2', None)
             exchange = 2  # Linux RENAME_EXCHANGE
-            cleanup = False
-            if not rename or rename(directory, temp.encode(), directory, b'launch.sh', exchange):
-                cleanup = True
+            if not rename:
                 return
-            displaced = current(temp)
-            if (os.path.samestat(old, displaced) and old.st_mode == displaced.st_mode
-                    and displaced.st_size == size and hashlib.sha256(read_file(directory, temp)).hexdigest() == digest):
-                cleanup = True
-            elif (os.path.samestat(new, current()) and read_file(directory, 'launch.sh') == launcher
-                  and not rename(directory, temp.encode(), directory, b'launch.sh', exchange)):
-                # A second save during rollback also survives under the temporary name.
-                cleanup = os.path.samestat(new, current(temp)) and read_file(directory, temp) == launcher
+            staged = False
+            if rename(directory, backup.encode(), directory, b'launch.sh', exchange):
+                staged = True
+                return
         finally:
-            if cleanup:
+            if staged:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(temp, dir_fd=directory)
+                    os.unlink(backup, dir_fd=directory)
+
+        # Roll back a racing save if our replacement is still in place. A
+        # second save during the rollback survives under the backup name.
+        displaced = current(backup)
+        if (os.path.samestat(old, displaced) and old.st_mode == displaced.st_mode
+                and displaced.st_size == size and hashlib.sha256(read_file(directory, backup)).hexdigest() == digest):
+            return
+        if os.path.samestat(new, current()) and read_file(directory, 'launch.sh') == launcher:
+            rename(directory, backup.encode(), directory, b'launch.sh', exchange)

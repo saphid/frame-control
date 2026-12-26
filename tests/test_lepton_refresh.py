@@ -85,8 +85,27 @@ class LauncherRefresh(unittest.TestCase):
             updated = script.stat()
             self.refresh()
             self.assertTrue(os.path.samestat(updated, script.stat()))
-            self.assertEqual(before, siblings())
+            after = siblings()
+            backup, = after.keys() - before.keys()
+            self.assertTrue(backup.startswith('launch.sh.before-refresh-'))
+            self.assertEqual(after.pop(backup)[0], self.legacy)
+            self.assertEqual(before, after)
             steam.assert_not_called()
+
+    def test_open_writer_can_save_after_refresh(self):
+        script = self.install('openwriter')
+        prior = script.with_name('launch.sh.before-refresh-prior')
+        prior.write_bytes(b'earlier edit')
+        with script.open('ab') as editor:
+            original = os.fstat(editor.fileno())
+            self.refresh()
+            self.assertEqual(script.read_bytes(), Path(android.LAUNCHER).read_bytes())
+            editor.write(b'echo personal-edit\n')
+        self.refresh()
+        saved = [p for p in script.parent.iterdir() if os.path.samestat(original, p.stat())]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), self.legacy + b'echo personal-edit\n')
+        self.assertEqual(prior.read_bytes(), b'earlier edit')
 
     def test_custom_linked_inconsistent_and_recovering_apps_are_untouched(self):
         custom = self.install('custom')
