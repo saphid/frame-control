@@ -8,6 +8,11 @@
   other entries. If the file can't be read, or something else is between the marks of
   Frame Control's own block, nothing is changed in it now, and setup says why.
 
+- **Android apps already installed** get the updated Steam launcher when you
+  open **Installed apps** in Frame Control. You can then start them from Steam
+  without copying the APK again. Frame Control leaves edited launch scripts
+  and your Steam shortcut settings alone.
+
 - **Decky**, the **VR panel** and **Optional VR software** follow you when you
   switch headsets. They used to keep the old headset's details and the box you
   had ticked, so **Remove**, **Install** and the other buttons could then act on

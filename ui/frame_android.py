@@ -11,7 +11,7 @@ Python stdlib only. CLI: python3 ui/frame_android.py
   install-obb PKG OBB [OBB ...] | backup-data PKG ARCHIVE | restore-data PKG ARCHIVE
   refresh-art PKG|--all | patch SRC DST [--add NAME=PATH ...] | list | launch PKG | stop PKG | remove PKG | probe PKG
 """
-import base64, gzip, json, os, re, shlex, shutil, struct, subprocess, sys, threading, time, zlib
+import base64, gzip, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys, threading, time, zlib
 
 import frame_apk
 import frame_artwork
@@ -29,6 +29,8 @@ APPS_DIR = 'Applications/Android'          # relative to the Frame's $HOME
 COMPAT = '.local/share/Steam/steamapps/compatdata'
 SHADERS = '.local/share/Steam/steamapps/shadercache'
 LAUNCHER = os.path.join(ROOT, 'frame', 'android', 'lepton-app.sh')
+# Byte length and SHA-256 of the stock launch.sh shipped through 0.4.83.
+LEGACY_LAUNCHER = (3490, '91a18dea7b10f1130c60061e3823342c7c6615034d4c8d589de2558bbd16aa3c')
 SHORTCUTS = os.path.join(ROOT, 'frame', 'android', 'steam_shortcuts.py')
 # OpenXR API layer that lets OpenXR 1.1 apps run on SteamVR's 1.0-only Android
 # runtime (frame/openxr-compat, docs/vr-apks.md). Injected into VR APKs.
@@ -1540,7 +1542,17 @@ def _metadata_records(*, private_data, package=None):
     """The library supports links. Private data requires a non-linked installation at every level."""
     import frame_android_data
     command = shlex.join(['python3', '-', 'metadata', package or '', 'private' if private_data else 'library'])
-    out = ssh(command, input=frame_android_data.REMOTE.read_text(encoding='utf-8'))
+    script = frame_android_data.REMOTE.read_text(encoding='utf-8')
+    if not private_data and not package:
+        # Piggyback on Installed apps. A missing or still-old bundle can still list apps.
+        try:
+            with open(LAUNCHER, 'rb') as f:
+                launcher = f.read()
+        except OSError:
+            launcher = None
+        if launcher and hashlib.sha256(launcher).hexdigest() != LEGACY_LAUNCHER[1]:
+            script = f'LAUNCHER_REFRESH = {LEGACY_LAUNCHER!r}, {launcher!r}\n' + script
+    out = ssh(command, input=script)
     try:
         records = json.loads(out)
     except (ValueError, RecursionError):
