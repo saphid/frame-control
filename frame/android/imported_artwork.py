@@ -59,7 +59,7 @@ def digest(data):
 
 
 def revision(st):
-    return st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def shortcut_files():
@@ -473,25 +473,46 @@ class Artwork:
             sys.exit("A shortcut icon uses this file. Choose another icon in Steam and try again.")
         return files
 
-    def check_local(self, paths, verify):
-        # Use the same prepared Steam guard as a setter, with no Steam write.
-        # Keep live callbacks registered through the slow local checks, then
-        # confirm the files didn't change during the final live check.
+    def retire_local(self, path, paths, verify):
+        # Keep Steam watching the launcher and icons through the final disk
+        # scans. Move the file aside reversibly before asking Steam to confirm.
         def revisions():
             return {p: revision(p.lstat()) for p in paths if present(safe(p))}
 
         def prepare(icons=None):
-            nonlocal files, images
+            nonlocal staged
             images = revisions()
             files = verify(icons)
+            if files is None:
+                return  # Keep an unverified managed icon.
+            self.check_target()
+            if path not in images or images != revisions():
+                sys.exit("The artwork changed in Steam. Check it and try again.")
+            staged = Path(tempfile.mkdtemp(prefix='.frame-art-', dir=path.parent)) / path.name
+            path.rename(staged)
+            # Renaming changes ctime. The other fields must still match.
+            if revision(staged.lstat())[:-1] != images[path][:-1]:
+                sys.exit("The artwork changed in Steam. Check it and try again.")
+            verify_shortcuts(files)
 
-        files = images = None
-        self.checked(before_call=prepare)
-        self.check_target()
-        if images != revisions():
-            sys.exit("The artwork changed in Steam. Check it and try again.")
-        verify_shortcuts(files)
-        return files is not None
+        staged = None
+        try:
+            self.checked(before_call=prepare)
+        except BaseException:
+            if staged is not None and present(staged):
+                # Never replace a newer Steam image at the same path.
+                try:
+                    os.link(staged, path, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+                staged.unlink()
+            raise
+        else:
+            if staged is not None:
+                staged.unlink()
+        finally:
+            if staged is not None:
+                staged.parent.rmdir()
 
     def verify_grid(self, slot, live):
         self.check_target()
@@ -518,8 +539,8 @@ class Artwork:
             verify_shortcuts(shortcuts)
             return shortcuts
 
-        def local_check(path):
-            self.check_local(files.values(), lambda icons: verify_live({path}, icons))
+        def retire(path):
+            self.retire_local(path, files.values(), lambda icons: verify_live({path}, icons))
 
         if state and live not in known:
             if not restoring:
@@ -527,8 +548,7 @@ class Artwork:
             # Steam may have added a newer format alongside an older override.
             for ext, path in files.items():
                 if ext in live and live[ext] == owned.get(ext):
-                    local_check(path)
-                    path.unlink()
+                    retire(path)
                     del live[ext]
             return
 
@@ -546,7 +566,10 @@ class Artwork:
             if ext == fragment_ext:
                 # A late write through the original handle must never reach
                 # the restored file, even when Steam truncates it in place.
-                write(files[ext], base64.b64decode(before[ext]), verify=lambda: local_check(files[ext]))
+                def detach(icons=None):
+                    write(files[ext], base64.b64decode(before[ext]), verify=lambda: verify_live({files[ext]}, icons))
+
+                self.checked(before_call=detach)
             next_live = {**live, ext: digest(data.encode())}
             pending = returned = False
 
@@ -598,8 +621,8 @@ class Artwork:
             for ext in before.keys() - after.keys():
                 next_live = live.copy()
                 del next_live[ext]
-                checkpoint(next_live, verify=lambda: local_check(files[ext]))
-                files[ext].unlink()
+                checkpoint(next_live)
+                retire(files[ext])
                 live = next_live
         if self.current(slot) != after:
             sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
@@ -705,8 +728,7 @@ class Artwork:
                         if icons is not None and path not in icons and digest(read(path, steam.MAX_ART)) == entry[1]:
                             return files
 
-                    if self.check_local([path], unused):
-                        path.unlink()
+                    self.retire_local(path, [path], unused)
         if not restoring:
             write(record, json.dumps({"before": target, "after": target, **backup}).encode())
 

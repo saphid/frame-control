@@ -1136,6 +1136,30 @@ class ImportedArtwork(unittest.TestCase):
     def test_live_launcher_during_account_scan_blocks_direct_remove(self):
         self.check_delayed_launcher('remove', 'overlap_scan_launcher')
 
+    def test_live_icon_during_final_scan_blocks_reset(self):
+        self.check_delayed_launcher('reset', 'overlap_scan_final_icon')
+
+    def test_live_icon_during_final_scan_blocks_remove(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_final_icon')
+
+    def test_live_launcher_during_final_scan_blocks_reset(self):
+        self.check_delayed_launcher('reset', 'overlap_scan_final_launcher')
+
+    def test_live_launcher_during_final_scan_blocks_remove(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_final_launcher')
+
+    def test_uncached_launcher_during_final_scan_blocks_remove(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_final_uncached')
+
+    def test_live_icon_at_local_commit_rolls_back_reset(self):
+        self.check_delayed_launcher('reset', 'overlap_scan_commit_icon')
+
+    def test_live_launcher_at_local_commit_rolls_back_remove(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_commit_launcher')
+
+    def test_new_image_at_local_commit_survives_rollback(self):
+        self.check_delayed_launcher('remove', 'overlap_scan_commit_new_icon')
+
     def check_delayed_launcher(self, action, change='image'):
         from test_frame_existing import make_test_apk
         overlap = change.startswith('overlap')
@@ -1158,7 +1182,7 @@ class ImportedArtwork(unittest.TestCase):
         globalThis.appStore = {allApps:[{appid:3200000101,app_type:1073741824}]};
         const overlap = change.startsWith('overlap'), listeners = new Set();
         if (overlap) {
-          if (!change.startsWith('overlap_scan')) delete cached.strShortcutIcon;
+          if (!change.startsWith('overlap_scan') || change.endsWith('_uncached')) delete cached.strShortcutIcon;
           cached.strLaunchOptions = '';
           for (const appid of [3200000103,3200000105]) appStore.allApps.push({appid,app_type:1073741824});
         }
@@ -1208,9 +1232,13 @@ class ImportedArtwork(unittest.TestCase):
           const {id,method,params} = JSON.parse(line);
           if (/CustomArtworkForApp/.test(params.expression)) {preparing = true; lookup = 0;}
           if (method === 'count') return console.log(listeners.size);
+          if (method === 'restore') { cached.strLaunchOptions = ''; return console.log(listeners.size); }
           if (method === 'edit') {
-            if (change === 'overlap_scan_icon') select();
-            else cached.strLaunchOptions = '--another';
+            if (change.endsWith('_icon')) select();
+            else if (change.endsWith('_uncached')) {
+              for (const listener of listeners) if (listener.id === 3200000101)
+                listener.cb({...cached,strShortcutIcon:'',strLaunchOptions:'--another'});
+            } else cached.strLaunchOptions = '--another';
             return console.log(listeners.size);
           }
           if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('return this()')) {
@@ -1233,6 +1261,9 @@ class ImportedArtwork(unittest.TestCase):
 
             class Inspector:
                 def send(self, message):
+                    if ('_commit_' in change and 'return this()' in message and logo.with_suffix('.jpg').exists()
+                            and not logo.exists() and not active):
+                        edit()
                     print(message, file=node.stdin, flush=True)
 
                 def recv(self):
@@ -1247,6 +1278,7 @@ class ImportedArtwork(unittest.TestCase):
                 evaluate = steam.evaluate
                 steam.evaluate = lambda js, **kw: self.evaluate(js) if 'renderLibraryArtwork(' in js else evaluate(js, **kw)
 
+            active = []
             with patch.object(self, 'setup_steam', side_effect=setup):
                 self.upload('logo')
                 self.refresh_probe()
@@ -1263,16 +1295,34 @@ class ImportedArtwork(unittest.TestCase):
                     return
 
                 def edit():
-                    self.assertTrue(logo.exists())
+                    self.assertEqual(logo.exists(), '_commit_' not in change)
+                    if change == 'overlap_scan_commit_new_icon':
+                        logo.write_bytes(OTHER_PNG)
                     print('{"method":"edit","params":{}}', file=node.stdin, flush=True)
                     active.append(int(node.stdout.readline()))
 
-                active = []
                 direct = action in ('remove', 'reset')
                 if direct:
                     logo.with_suffix('.jpg').write_bytes(JPG)
-                scan = self.during_account_scan(edit) if direct else contextlib.nullcontext()
-                with scan, self.assertRaisesRegex(server.Failure, 'changed|icon|shortcut'):
+                # After resolving all icons, the grid hash check scans the APK
+                # directory once, then the final target check scans it again.
+                scans = []
+                listdir = os.listdir
+
+                def scan_folder(path):
+                    entries = listdir(path)
+                    if scans and str(path) == str(folder):
+                        scans.append(path)
+                        if len(scans) == 3:
+                            edit()
+                    return entries
+
+                with contextlib.ExitStack() as stack, self.assertRaisesRegex(server.Failure, 'changed|icon|shortcut'):
+                    if '_final_' in change:
+                        stack.enter_context(self.during_account_scan(lambda: scans.append('ready')))
+                        stack.enter_context(patch('os.listdir', scan_folder))
+                    elif direct and '_commit_' not in change:
+                        stack.enter_context(self.during_account_scan(edit))
                     if action in ('clear', 'remove'):
                         self.remove(headset=self.hid)
                     elif action == 'reset':
@@ -1281,8 +1331,28 @@ class ImportedArtwork(unittest.TestCase):
                         self.upload('logo', (ROOT / 'site/public/favicon.png').read_bytes())
                 check_released()
                 if direct:
-                    self.assertEqual(active, [2])
+                    self.assertEqual(active, [3 if change.endswith('_uncached') else 2])
+                    newer = change == 'overlap_scan_commit_new_icon'
+                    self.assertEqual(logo.read_bytes(), OTHER_PNG if newer else PNG)
+                    self.assertFalse(list(self.grid.glob('.frame-art-*')))
+                    self.assertTrue((self.art / 'logo.original').exists())
+                    self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+                    print('{"method":"restore","params":{}}', file=node.stdin, flush=True)
+                    self.assertEqual(node.stdout.readline().strip(), '0')
+                    if action == 'remove':
+                        self.remove(headset=self.hid)
+                    else:
+                        self.reset('logo')
+                    check_released()
+                    if newer:
+                        self.assertEqual(logo.read_bytes(), OTHER_PNG)
+                    else:
+                        self.assertFalse(logo.exists())
+                    self.assertFalse(list(self.grid.glob('.frame-art-*')))
                     self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
+                    self.assertFalse((self.art / 'logo.original').exists())
+                    self.assertEqual(bool(frame_existing.saved_items_for(headset_id=self.hid)), action == 'reset')
+                    return
         self.assertEqual(logo.read_bytes(), OTHER_PNG if change in ('image', 'overlap_cancel') else PNG)
         self.assertTrue((self.art / 'logo.original').exists())
         self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
