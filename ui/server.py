@@ -361,8 +361,9 @@ def _parse_remote_dict(raw, what="headset"):
     return parsed
 
 
-def _read_status(**options):
-    return _parse_remote_dict(ssh("python3 -", stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
+def _read_status(*, basic=False, **options):
+    command = "python3 - --basic" if basic else "python3 -"
+    return _parse_remote_dict(ssh(command, stdin=(HERE / "frame_status.py").read_text(encoding="utf-8"),
                                   timeout=20, **options))
 
 
@@ -376,8 +377,8 @@ def _public_status(sample):
     return sample
 
 
-def status(_body):
-    return _public_status(_read_status())
+def status(query):
+    return _public_status(_read_status(basic=query.get("detail") == ["basic"]))
 
 
 def attempt_status(device_id, status_id):
@@ -3429,7 +3430,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(state_data)
             elif path == "/api/status":
                 attempt = self.headers.get("X-Frame-Attempt")
-                self.send_json(status({}) if attempt is None else attempt_status(self.headers.get("X-Frame-Device"), attempt))
+                if attempt is None:
+                    self.send_json(status(parse_qs(url.query)))
+                else:
+                    self.send_json(attempt_status(self.headers.get("X-Frame-Device"), attempt))
             elif path == "/api/audio-routes":
                 with working(self.headers.get("X-Frame-Device")):
                     probe = (HERE / "frame_audio_routes.py").read_text(encoding="utf-8")
@@ -3795,6 +3799,40 @@ class LoopbackServer(ThreadingHTTPServer):
 _ONE_SERVER = None
 
 
+def trim_desktop_log():
+    """Keep recent diagnostics on restart, after taking the server lock and before starting workers."""
+    path = os.environ.get("FRAME_CONTROL_LOG")
+    if os.environ.get("FRAME_CONTROL_APP") != "1" or not path or os.path.basename(path) != "server.log":
+        return
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size <= 1024 * 1024:
+            return
+        # Only the file the desktop app handed us for both output streams. Keep its
+        # inode so those inherited descriptors and Show Server Log stay together.
+        if not all(os.path.samestat(info, os.fstat(fd)) for fd in (1, 2)):
+            return
+        keep = 256 * 1024  # reports read the last 64 KiB
+        with open(path, "r+b", buffering=0) as log:
+            current = os.fstat(log.fileno())
+            if not os.path.samestat(info, current) or current.st_nlink != 1 or current.st_size != info.st_size:
+                return
+            log.seek(-keep, os.SEEK_END)
+            tail = log.read(keep)
+            if len(tail) != keep or log.seek(0, os.SEEK_END) != info.st_size:
+                return
+            log.seek(0)
+            if log.write(tail) != keep:
+                return
+            if os.fstat(log.fileno()).st_size != info.st_size:
+                return  # another writer appended meanwhile
+            log.truncate(keep)
+            for fd in (1, 2):
+                os.lseek(fd, 0, os.SEEK_END)
+    except (OSError, ValueError):
+        pass  # log maintenance must never prevent startup
+
+
 def one_server():
     """Only one Frame Control server per user: two would each connect, reconnect and
     edit the headsets on their own, and could move each other's installs to another
@@ -3822,6 +3860,7 @@ def main():
         # Refuse before starting daemon workers: the losing process exits through
         # Python teardown, which can race TLS work and crash instead of exit 1.
         _ONE_SERVER = one_server()
+        trim_desktop_log()
     httpd = LoopbackServer(("127.0.0.1", args.port), Handler)
     sweep_tmp()
     if os.environ.get('FRAME_COMPAT_SEARCH_REPORTS') != '0':

@@ -55,7 +55,7 @@ next request can still run. Lines larger than 1 MiB close the adapter as before.
 | Tool | Arguments | Effect |
 |---|---|---|
 | `computer_state` | none | Read-only gamescope window IDs/focus and bounded AT-SPI tree; reports incomplete observations |
-| `status` | none | Battery, services, installed games and Flatpaks |
+| `status` | optional `detail` of `full` (default) or `basic` | Battery, services, installed games and Flatpaks. Basic skips the 200 ms CPU and VR sample and returns `performance: null`. |
 | `running` | none | Read-only list of running Steam-managed games, including their app IDs |
 | `panels` | none | Read-only list of existing SteamVR dashboard panels, their keys and reported visibility, including hidden panels |
 | `screenshot` | `view`: `headset` (default) or `desktop` | Returns PNG image content to the MCP client |
@@ -74,6 +74,13 @@ Only install free software with its developer's consent. There is no purchase,
 entitlement bypass or arbitrary shell tool. `install` returns a background job
 ID; it does not claim the installation has finished. APK and sideloaded title
 installs remain in the main UI for now.
+
+Use `{"detail":"basic"}` for `status` when you only need battery, services or
+installed apps. If you use `--url`, an older server may still return a full sample.
+
+The stdio adapter handles one request at a time. If you need an install result
+and an independent status snapshot, ask for `job` first so the poll can return
+before the headset probe.
 
 Use `running` to find the app ID before requesting `quit`. The existing quit
 helper asks Steam to terminate the game, then can terminate its game processes
