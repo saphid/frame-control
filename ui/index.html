@@ -3928,6 +3928,12 @@ window.addEventListener("beforeunload", event => {
 });
 let contactEdits = 0, contactSaved = 0, contactRequest = 0;
 let contactWrites = Promise.resolve();
+// A desktop restart must leave the server available to both queues. A second
+// choice can join either one while the first request is waiting for its reply.
+window.waitForPrivacySaves = async (restartingServer = false) => {
+  while (privacyPending) await Promise.all([telemetryWrites, contactWrites]);
+  if (restartingServer) document.body.inert = true;  // no more input before the replacement page
+};
 function queueContactWrite(write) {
   ++contactRequest;
   const result = trackPrivacyWrite(contactWrites.then(write));

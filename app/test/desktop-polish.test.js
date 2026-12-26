@@ -112,7 +112,7 @@ test("a page veto leaves the server, tray and OBS usable until Quit succeeds", (
   const source = fs.readFileSync(path.join(__dirname, "../main.js"), "utf8");
   const app = new EventEmitter(), win = { webContents: new EventEmitter() };
   const child = new EventEmitter(), events = [];
-  const ctx = { app, win, obsSource: { child }, quitting: false, closeForQuit: false,
+  const ctx = { app, win, update: { rollback: {} }, obsSource: { child }, quitting: false, closeForQuit: false,
     showWindow() {}, health: { quitCleanly: () => events.push("clean") },
     stopServer: () => events.push("server"), stopObs: () => events.push("obs"),
     setTimeout: () => 1, clearTimeout() {} };
@@ -133,3 +133,35 @@ test("a page veto leaves the server, tray and OBS usable until Quit succeeds", (
   app.emit("will-quit", event);
   assert.deepEqual(events, ["wait", "obs", "quit", "clean", "server"]);
 });
+
+for (const action of ['restartServer', 'installUpdate', 'rollBack']) {
+  test(`${action} waits for queued privacy choices before stopping the server or starting an installer`, async () => {
+    const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+    const section = (a, b) => source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a)));
+    const events = [];
+    let release;
+    const saved = new Promise(resolve => { release = resolve; });
+    const child = new (require('node:events').EventEmitter)();
+    const ctx = { win: { webContents: { isCrashed: () => false, executeJavaScript: () => saved } }, server: child, url: 'http://127.0.0.1/',
+      starting: null, quitting: false, endServer: () => events.push('stop'), load: () => events.push('reload'),
+      update: { status: 'available', current: '1', latest: { version: '2' }, how: {}, rollback: { to: '0' } },
+      setUpdate(fields) { Object.assign(ctx.update, fields); }, setRollback(fields) { Object.assign(ctx.update.rollback, fields); },
+      howToUpdate: () => ({}), updater: { assetName() {}, rollbackTarget: async () => ({ version: '0' }),
+        isNewer: () => true, prepare: async () => () => events.push('start') }, process, rollbackCache: {},
+      health: { previous() {}, skip() {} }, app: { quit: () => events.push('quit') } };
+    require('node:vm').runInNewContext(section('let restarting =', '// On macOS the page') +
+      section('async function rollBack(', '// Two bad starts') + section('async function installUpdate(', 'function scheduleUpdateChecks'), ctx);
+    const result = ctx[action]({ confirmed: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, []);
+    const second = ctx[action]({ confirmed: true });
+    release();
+    await Promise.all([result, second]);
+    assert.deepEqual(events, action === 'restartServer' ? ['stop', 'reload'] : ['start', 'quit']);
+    if (action === 'restartServer') {
+      ctx.win.webContents.executeJavaScript = () => assert.fail('no live server to drain');
+      await ctx.restartServer();
+      assert.deepEqual(events, ['stop', 'reload', 'reload']);
+    }
+  });
+}

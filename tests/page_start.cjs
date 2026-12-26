@@ -521,3 +521,49 @@ test('a rejected contact edit reconciles saved report contact without replacing 
   assert.equal($('cEmail').value, 'draft@example');
   assert.equal($('cUpdates').checked, true);
 });
+
+test('late identification closes custom artwork and removes imported Open buttons until refreshed', async () => {
+  const p = latePage(), box = p.els.importedShortcutsList = {};
+  let open = true;
+  p.c.window.frameCustomArtwork = { close() { open = false; } };
+  let finish;
+  const store = StoreUI.mount({ $: id => p.els[id], window: p.c.window, bind: false, shared: { devGen: 0 },
+    act: () => new Promise(resolve => { finish = resolve; }) });
+  p.hooks.dropStoreLists = store.dropLists;
+  const item = { id: 'shared', category: 'shortcut', status: 'ready', launch_supported: true };
+  store.importedApps = [{ ...item, name: 'Old shortcut' }];
+  store.renderImportedShortcuts();
+  assert.match(box.innerHTML, /data-imp="launch"/);
+  const refresh = store.refreshImportedApps();
+  p.on('B');
+  finish({ items: [{ ...item, name: 'Stale refresh' }] });
+  await refresh;
+  assert.deepEqual([open, box.hidden, box.innerHTML], [false, true, '']);
+  store.importedApps = [{ ...item, name: 'New shortcut' }];
+  store.renderImportedShortcuts();
+  assert.match(box.innerHTML, /New shortcut/);
+  assert.match(box.innerHTML, /data-imp="launch"/);
+});
+
+test('desktop restart drains both privacy queues including changes made during the wait', async () => {
+  const p = privacyPage(), replies = [], sent = [];
+  p.c.api = (path, body) => new Promise(resolve => {
+    sent.push(body.email ?? body.diagnostics);
+    replies.push(() => resolve({ sent: [], id: 'user', ...body }));
+  });
+  p.c.setTelemetry({ diagnostics: true });
+  p.c.saveContact(address('first@example.org'));
+  await tick();
+  let ready = false;
+  const waiting = Promise.resolve(p.c.window.waitForPrivacySaves?.()).then(() => { ready = true; });
+  p.c.setTelemetry({ diagnostics: false });
+  p.c.saveContact(address(''));
+  replies.splice(0).forEach(answer => answer());
+  await tick();
+  assert.equal(ready, false);
+  assert.deepEqual(sent.filter(v => typeof v === 'boolean'), [true, false]);
+  assert.deepEqual(sent.filter(v => typeof v === 'string'), ['first@example.org', '']);
+  replies.splice(0).forEach(answer => answer());
+  await waiting;
+  assert.equal(ready, true);
+});

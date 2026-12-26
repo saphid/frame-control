@@ -203,3 +203,49 @@ test('open loads metadata and previews, upload posts raw image, reset reverts, c
   assert.equal(dom.get('customArtDlg').open, false);
   assert.ok(revokedUrls.length > beforeCloseRevoked);
 });
+
+test('late device identification invalidates reset, outstanding file selection and old replies', async () => {
+  const dom = fakeDom(), sent = [], title = { kind: 'title', id: 'MyGame' };
+  let device = null, reply;
+  const ctrl = ui.mount({ document: dom.document, getContext: () => ({ generation: 0, device }),
+    api: async (_, body, target) => {
+      if (body) sent.push(['reset', target]);
+      else if (device) return new Promise(resolve => { reply = resolve; });
+      return sampleStatus(['grid']);
+    },
+    fetchRaw: async (_, opts) => {
+      if (opts.method === 'POST') sent.push(['upload', opts.device]);
+      return { ok: false };
+    } });
+  const file = { name: 'cover.png', size: 1024, type: 'image/png' };
+  await ctrl.open(title);
+  device = 'B';
+  await ctrl.resetSlot('grid');
+  ctrl.close();
+  await ctrl.uploadSlot('grid', file);
+  const opening = ctrl.open(title);
+  await ctrl.uploadSlot('grid', file);
+  await ctrl.resetSlot('grid');
+  assert.deepEqual(sent, []);
+  reply(sampleStatus(['grid']));
+  await opening;
+  assert.equal(await ctrl.resetSlot('grid'), true);
+  assert.deepEqual(sent, [['reset', 'B']]);
+});
+
+test('a late reset response cannot replace a reopened artwork dialog', async () => {
+  const dom = fakeDom(), title = { kind: 'title', id: 'MyGame' };
+  let finish, device = null;
+  const ctrl = ui.mount({ document: dom.document, getContext: () => ({ generation: 0, device }),
+    api: async (_, body) => body ? new Promise(resolve => { finish = resolve; }) : sampleStatus(['grid']),
+    fetchRaw: async () => ({ ok: false }) });
+  await ctrl.open(title);
+  const reset = ctrl.resetSlot('grid');
+  ctrl.close();
+  device = 'B';
+  await ctrl.open(title);
+  finish(sampleStatus([]));
+  assert.equal(await reset, false);
+  assert.deepEqual(ctrl.state.data.custom_slots, ['grid']);
+  assert.equal(ctrl.state.busy, false);
+});

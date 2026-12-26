@@ -164,6 +164,7 @@
       id: null,
       name: '',
       data: null,
+      context: null,
       busy: false,
       seq: 0,
       objectUrls: [],
@@ -190,7 +191,7 @@
       get('customArtTitle').textContent = state.name ? `Artwork · ${state.name}` : 'Custom artwork';
       get('customArtSummary').textContent = state.data ? summaryText(state.data) : 'Loading artwork slots…';
       get('customArtResetAll').disabled = state.busy || !state.data || customCount === 0;
-      get('customArtGrid').innerHTML = slots.map(s => slotCardMarkup(s, state.busy)).join('');
+      get('customArtGrid').innerHTML = slots.map(s => slotCardMarkup(s, state.busy || !state.data)).join('');
     }
 
     async function loadPreviews(seq, gen, device) {
@@ -221,15 +222,23 @@
       }));
     }
 
+    // The first device name can arrive without a generation change. A file picker
+    // or a request can outlive the dialog, even for the same title on both devices.
+    function current(seq = state.seq) {
+      const ctx = getContext();
+      return dlg.open && seq === state.seq && state.context && state.context.device === ctx.device
+        && state.context.generation === ctx.generation;
+    }
+
     async function refreshSlots(keepStatus = false) {
-      if (!state.kind || !state.id) return null;
+      if (!current() || !state.kind || !state.id) return null;
       const seq = ++state.seq;
       const ctx = getContext();
       if (!keepStatus) setStatus('Loading artwork from the Frame…');
       try {
         const q = `kind=${encodeURIComponent(state.kind)}&id=${encodeURIComponent(state.id)}`;
         const data = await api(`/api/artwork/custom?${q}`, undefined, ctx.device);
-        if (seq !== state.seq || getContext().generation !== ctx.generation) return null;
+        if (!current(seq)) return null;
         state.data = data;
         if (data.name) state.name = data.name;
         render();
@@ -237,14 +246,15 @@
         await loadPreviews(seq, ctx.generation, ctx.device);
         return data;
       } catch (error) {
-        if (seq !== state.seq || error?.stale) return null;
+        if (!current(seq) || error?.stale) return null;
         setStatus(error.message || 'Could not load artwork.', 'error');
         return null;
       }
     }
 
     async function uploadSlot(slot, file) {
-      if (state.busy || !state.kind || !state.id) return false;
+      if (state.busy || !state.data || !current()) return false;
+      const request = state.seq;
       const validationError = validateFile(file, state.data?.limits);
       if (validationError) {
         setStatus(validationError, 'error');
@@ -266,7 +276,7 @@
           body: file,
         });
         const payload = await res.json().catch(() => ({error: `HTTP ${res.status}`}));
-        if (getContext().generation !== ctx.generation) return false;
+        if (!current(request)) return false;
         if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
         state.data = payload;
         if (payload.name) state.name = payload.name;
@@ -278,9 +288,10 @@
         toast(payload.message || `Updated ${label}`);
         const seq = ++state.seq;
         await loadPreviews(seq, ctx.generation, ctx.device);
-        onUpdated(state.kind, state.id);
+        if (current(seq)) onUpdated(state.kind, state.id);
         return true;
       } catch (error) {
+        if (!current(request)) return false;
         state.busy = false;
         render();
         setStatus(error.message || `Could not upload ${label}.`, 'error');
@@ -291,7 +302,8 @@
     }
 
     async function resetSlot(slot) {
-      if (state.busy || !state.kind || !state.id) return false;
+      if (state.busy || !state.data || !current()) return false;
+      const request = state.seq;
       const isAll = slot === 'all';
       if (isAll && !confirm(`Reset all custom artwork slots for ${state.name || state.id} back to automatic artwork?`)) {
         return false;
@@ -307,7 +319,7 @@
           ? {action: 'reset', kind: state.kind, id: state.id, all: true}
           : {action: 'reset', kind: state.kind, id: state.id, slot};
         const payload = await api('/api/artwork/custom', body, ctx.device);
-        if (getContext().generation !== ctx.generation) return false;
+        if (!current(request)) return false;
         state.data = payload;
         if (payload.name) state.name = payload.name;
         state.busy = false;
@@ -317,9 +329,10 @@
         toast(msg);
         const seq = ++state.seq;
         await loadPreviews(seq, ctx.generation, ctx.device);
-        onUpdated(state.kind, state.id);
+        if (current(seq)) onUpdated(state.kind, state.id);
         return true;
       } catch (error) {
+        if (!current(request)) return false;
         state.busy = false;
         render();
         if (!error?.stale) setStatus(error.message || `Could not reset ${label}.`, 'error');
@@ -330,6 +343,7 @@
     }
 
     async function open({kind, id, name = ''}) {
+      state.context = getContext();
       state.kind = kind;
       state.id = id;
       state.name = name || id;
@@ -341,17 +355,20 @@
       return refreshSlots();
     }
 
-    function close() {
+    function invalidate() {
       state.seq++;
+      state.context = state.data = null;
       revokePreviews();
+      get('customArtGrid').innerHTML = '';
+    }
+
+    function close() {
+      invalidate();
       if (dlg.open) dlg.close();
     }
 
     get('customArtClose').onclick = close;
-    dlg.addEventListener('close', () => {
-      state.seq++;
-      revokePreviews();
-    });
+    dlg.addEventListener('close', () => { if (!dlg.open) invalidate(); });
     get('customArtResetAll').onclick = () => resetSlot('all');
 
     const grid = get('customArtGrid');
@@ -386,7 +403,7 @@
 
     grid.addEventListener('change', event => {
       const input = event.target.closest('[data-art-file]');
-      if (!input || !input.files || !input.files[0]) return;
+      if (!input || !grid.contains(input) || !input.files?.[0]) return;
       uploadSlot(input.dataset.artFile, input.files[0]);
     });
 

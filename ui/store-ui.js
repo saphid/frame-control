@@ -1330,14 +1330,14 @@
 
     async function confirmExistingImport() {
       if (existingScan.busy || existingScan.importing || !existingScan.token || !existingScan.selected.size) return;
-      const gen = shared.devGen;
+      const gen = shared.devGen, device = win.connDevice;
       const ids = [...existingScan.selected];
       existingScan.importing = true;
       existingScan.error = "";
       renderExistingImport();
       try {
         const res = await api("/api/imported", { action: "import", scan_token: existingScan.token, ids });
-        if (gen !== shared.devGen) return;
+        if (gen !== shared.devGen || device !== win.connDevice) return;
         existingScan.importing = false;
         importedSeq++;
         importedApps = Array.isArray(res.items) ? res.items : importedApps;
@@ -1350,7 +1350,7 @@
         renderHome();
         renderFirstDay();
       } catch (e) {
-        if (gen !== shared.devGen || e.stale) return;
+        if (gen !== shared.devGen || device !== win.connDevice || e.stale) return;
         existingScan.importing = false;
         existingScan.error = e.message;
         renderExistingImport();
@@ -1358,9 +1358,9 @@
     }
 
     async function refreshImportedApps(openId = null) {
-      const gen = shared.devGen;
+      const gen = shared.devGen, device = win.connDevice;
       const res = await act("Refresh imported apps", () => api("/api/imported", { action: "refresh" }));
-      if (!res || gen !== shared.devGen) return;
+      if (!res || gen !== shared.devGen || device !== win.connDevice) return;
       importedSeq++;
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
@@ -1590,6 +1590,9 @@
       gm.owned = null; gm.byId = new Map();
       if (gm.src === "owned") gm.results = [];
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
+      renderImportedShortcuts();
+      existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
+      if ($("existingImportDlg")?.open) $("existingImportDlg").close();
       androidLoaded = false; latestTitleIds.clear();
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
@@ -1607,9 +1610,6 @@
       gm.country = null; gm.dl = null; clearTimer(gm.poll);
       gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = "";
       gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 };
-      existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
-      $("existingImportDlg")?.close();
-      renderImportedShortcuts();
     }
 
     function bindEvents() {
@@ -1890,7 +1890,7 @@
           const impBtn = e.target.closest?.("[data-imp]");
           if (impBtn) {
             const id = impBtn.dataset.impId, action = impBtn.dataset.imp, name = impBtn.dataset.name || id;
-            if (importedPending.has(id)) return;
+            if (importedPending.has(id) || !importedApps.some(item => item.id === id)) return;
             const actionGeneration = shared.devGen;
             if (action === "remove") {
               if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference in Frame Control is removed. The app, its original launcher, and its saves stay on the Frame.`)) return;

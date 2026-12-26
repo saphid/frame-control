@@ -8,9 +8,11 @@
   removals now run in order, and a report updates your saved address without
   replacing a draft. The page warns before reloading while changes are pending.
   If a save stops Quit, the desktop app stays connected until you can quit again.
+  Restart Server, updates and rollbacks wait for pending saves too.
 
 - If the headset name arrives late, Frame Control clears the old app removal
-  buttons, desktop panel selection and media list. A slow reply in Privacy
+  buttons, imported shortcuts, artwork dialog, desktop panel selection and
+  media list. A slow reply in Privacy
   no longer overwrites a saved choice or a contact email being edited.
 
 - **Status, running games, your Steam games, clips and other lists** never show another

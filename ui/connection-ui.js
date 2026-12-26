@@ -253,6 +253,7 @@
     }
 
     function dropStatus() {
+      win.frameCustomArtwork?.close();
       shared.state = null;
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
@@ -1078,7 +1079,6 @@
         if (hooks.padReset) hooks.padReset();
         clearTimer(shared.volTimer); shared.volTimer = null;
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
-        win.frameCustomArtwork?.close();
         dropLists(s.device.name);
         ["titleDlg", "apkAltDlg", "pwDlg", "repDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
         const wi = hooks.getWi ? hooks.getWi() : null;
