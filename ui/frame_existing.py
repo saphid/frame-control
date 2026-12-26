@@ -391,7 +391,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
 )
 
 REMOTE_STEAM = r'''
-import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
+import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, stat, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
 HOME = os.path.realpath(RAW_HOME)
@@ -590,11 +590,26 @@ def _read_vdf_accounts(include_icon=False):
         if not ACCT_RE.fullmatch(acct):
             continue
         acct_dir = os.path.join(USERDATA, acct)
-        if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+        config = os.path.join(acct_dir, "config")
+        vdf_path = os.path.join(config, "shortcuts.vdf")
+        if include_icon:
+            # Cleanup needs an exhaustive scan. A linked or inaccessible
+            # account might still depend on an image we are about to retire.
+            try:
+                if (not stat.S_ISDIR(os.lstat(acct_dir).st_mode) or not _inside_home(acct_dir)
+                        or not stat.S_ISDIR(os.lstat(config).st_mode)
+                        or not stat.S_ISREG(os.lstat(vdf_path).st_mode)):
+                    errors[acct] = "Can't verify shortcut icons"
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors[acct] = str(exc)
+                continue
+        elif os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
             continue
         accounts.append(acct)
-        vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
-        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
+        if not include_icon and (os.path.islink(vdf_path) or not os.path.isfile(vdf_path)):
             continue
         if not _inside_home(vdf_path):
             errors[acct] = "shortcuts.vdf resolves outside home directory"
@@ -780,13 +795,18 @@ def _cef_probe():
         return {"running": False}
 
 
-def _list_apk_entries(folder):
+'''
+
+REMOTE_APK = r'''
+def _list_apk_entries(folder, *, strict=False):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
         return []
     try:
         names = sorted(os.listdir(folder))
     except OSError:
+        if strict:
+            raise
         return []
     out = []
     for fn in names:
@@ -813,6 +833,9 @@ def _apk_meta(apk_path):
         return None
 
 
+'''
+
+REMOTE_PROBE_BODY += REMOTE_APK + r'''
 def _scan_android_dirs():
     managed = []
     unmanaged = []
@@ -3473,8 +3496,10 @@ def reconcile_items(saved_items, probe):
                 and active_account == _saved_account_of(item)):
             shortcut = active_by_appid.get(launcher.get("appid"))
             signature = probe.get("artwork_launchers", {}).get(artwork_key)
+            # Reset can leave just a kept archive, without a launcher marker.
+            current = _artwork_signature(shortcut, item) if shortcut else None
             if (status in ("missing", "stale", "unsupported", "already_managed", "ambiguous")
-                    or not shortcut or (signature and signature != _artwork_signature(shortcut, item))):
+                    or not shortcut or any(old and old != current for old in (signature, item.get("artwork_variant")))):
                 item["can_forget"] = True
         reconciled.append(item)
 
@@ -3755,11 +3780,15 @@ def _run_artwork(item, headset, shortcut, check, action, slot=None, image=None, 
         raise ConflictError("The Steam shortcut changed. Refresh this app's status first.")
     job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
            "launcher": _artwork_launcher(shortcut), "signature": signature,
-           "target": launcher.get("target"), "executable": check.get("token") or "",
+           "target": launcher.get("target") or check.get("resolved"), "executable": check.get("token") or "",
+           "package": item.get("package"), "android_folder": item.get("android_folder"),
            "start_dir": _normalize_shortcut_start_dir(shortcut.get("start_dir")),
            "action": action, "slot": slot, "image": image, "keep_revision": keep_revision}
     scripts = Path(frame_android.SHORTCUTS).parent
-    script = REMOTE_STEAM + """
+    script = REMOTE_STEAM
+    if job["package"]:
+        script += frame_android._apk_parser_script() + REMOTE_APK
+    script += """
 import sys, types
 steam = types.ModuleType("steam_shortcuts")
 """

@@ -69,7 +69,7 @@ class ImportedArtwork(unittest.TestCase):
         script = script.replace("print(json.dumps(imported_artwork(", "steam.evaluate = evaluate\nprint(json.dumps(imported_artwork(")
         output = io.StringIO()
         try:
-            with contextlib.redirect_stdout(output):
+            with contextlib.redirect_stdout(output), patch.dict(sys.modules):
                 exec(script, {"evaluate": self.evaluate})
         except SystemExit as error:
             raise frame_android.FrameError(str(error)) from None
@@ -83,7 +83,7 @@ class ImportedArtwork(unittest.TestCase):
             return {"images": source["images"]}
         self.assertIn(f"const id = {APP};", js)
         self.assertIn("String(111111)", js)
-        if "GetAppDetails(a.appid)" in js:
+        if "a.appid !== id" in js:
             return []
         if "strShortcutIcon" in js:
             return self.icon
@@ -169,12 +169,12 @@ class ImportedArtwork(unittest.TestCase):
         self.remove(headset=self.hid)
         self.assertEqual(jpeg.read_bytes(), personal)
 
-    def retarget_link(self, refresh=True):
+    def retarget_link(self, refresh=True, bare=False):
         self.remove(headset=self.hid)
-        link = self.hs['home'] / 'Apps/active'
+        link = self.hs['bin'] / 'selected-game' if bare else self.hs['home'] / 'Apps/active'
         link.symlink_to(self.hs['heroic'])
         self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([{
-            'appid': APP, 'name': 'Active', 'exe': f'"{link}"', 'start_dir': f'"{link.parent}"',
+            'appid': APP, 'name': 'Active', 'exe': link.name if bare else f'"{link}"', 'start_dir': f'"{link.parent}"',
         }]))
         self.refresh_probe()
         report = frame_existing.scan()
@@ -191,6 +191,129 @@ class ImportedArtwork(unittest.TestCase):
         if refresh:
             self.refresh_probe()
         return snapshot_tree(self.art)
+
+    def test_path_launcher_retargeted_after_probe(self):
+        with patch.dict(os.environ, PATH=str(self.hs['bin']) + os.pathsep + os.environ['PATH']):
+            saved = self.retarget_link(refresh=False, bare=True)
+            with self.assertRaisesRegex(server.Failure, 'shortcut changed'):
+                self.remove(headset=self.hid)
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertFalse(self.cover.exists())
+
+    def test_package_replaced_while_rendering(self):
+        from test_frame_existing import make_test_apk
+        self.upload('grid', JPG)
+        self.refresh_probe()
+        saved = snapshot_tree(self.art)
+        evaluate = self.evaluate
+
+        def replace(js, timeout=None):
+            if 'renderLibraryArtwork(' in js:
+                (self.hs['ext_and_dir'] / 'player.apk').write_bytes(make_test_apk('org.external.different'))
+            return evaluate(js, timeout)
+
+        with patch.object(self, 'evaluate', side_effect=replace), self.assertRaisesRegex(server.Failure, 'changed'):
+            self.upload('logo')
+        self.assertFalse((self.grid / f'{APP}_logo.png').exists())
+        self.assertEqual(snapshot_tree(self.art), saved)
+
+    def test_uncached_shortcut_details_protect_live_icon(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        folder = self.hs['ext_and_dir']
+        details = {'strShortcutExe': f'"{folder}/run-lepton.sh"', 'strShortcutStartDir': f'"{folder}"'}
+        evaluate = self.evaluate
+        seen = []
+
+        def live(js, timeout=None):
+            if 'a.appid !== id' not in js:
+                return evaluate(js, timeout)
+            program = """
+            const loginStore = {accountID:111111};
+            const appStore = {allApps:[3200000101,3200000103].map(appid=>({appid,app_type:1073741824}))};
+            const appDetailsStore = {GetAppDetails: id => id === 3200000101 ? DETAILS : undefined};
+            const SteamClient = {Apps:{RegisterForAppDetails(id,cb) {
+              cb({strShortcutIcon:LOGO}); return {unregister(){}};
+            }}};
+            EXPR.then(value => console.log(JSON.stringify(value)));
+            """.replace('DETAILS', json.dumps(details)).replace('LOGO', json.dumps(str(logo))).replace('EXPR', js)
+            result = subprocess.run(['node'], input=program, text=True, capture_output=True, check=True)
+            rows = json.loads(result.stdout)
+            seen.extend(rows)
+            return rows
+
+        with patch.object(self, 'evaluate', side_effect=live), self.assertRaisesRegex(server.Failure, 'icon'):
+            self.remove(headset=self.hid)
+        self.assertIn([3200000103, str(logo)], seen)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+
+    def test_unavailable_live_details_do_not_trust_an_old_vdf(self):
+        self.upload('logo')
+        evaluate = self.evaluate
+
+        def missing(js, timeout=None):
+            return [[3200000103, None]] if 'a.appid !== id' in js else evaluate(js, timeout)
+
+        with patch.object(self, 'evaluate', side_effect=missing), self.assertRaisesRegex(server.Failure, 'icon'):
+            self.remove(headset=self.hid)
+        self.assertEqual((self.grid / f'{APP}_logo.png').read_bytes(), PNG)
+
+    def test_linked_inactive_vdf_protects_managed_png(self):
+        self.upload('icon', OTHER_PNG)
+        icon = Path(self.icon)
+        config = self.hs['acct1_vdf'].parents[2] / '222222/config'
+        config.mkdir(parents=True, exist_ok=True)
+        raw = build_shortcuts_vdf([{'appid': 3200000103, 'name': 'Other', 'exe': 'other'}])
+        saved = config / 'other.vdf'
+        saved.write_bytes(raw[:-3] + _vdf_str('icon', str(icon)) + raw[-3:])
+        (config / 'shortcuts.vdf').symlink_to(saved)
+        self.refresh_probe()
+        self.remove(headset=self.hid)
+        self.assertEqual(icon.read_bytes(), OTHER_PNG)
+        self.assertEqual(self.icon, self.old_icon)
+
+    def test_icon_selected_during_journal_sync_blocks_clear(self):
+        self.upload('logo')
+        logo = self.grid / f'{APP}_logo.png'
+        self.refresh_probe()
+        sync = os.fsync
+
+        def select(fd):
+            sync(fd)
+            self.icon = str(logo)
+            self.save_icon(self.icon)
+
+        with patch('os.fsync', side_effect=select), self.assertRaisesRegex(server.Failure, 'icon'):
+            self.remove(headset=self.hid)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def test_archived_variant_can_be_forgotten_after_another_options_change(self):
+        self.upload('grid', JPG)
+        row = next(s for s in self.probe['vdf_shortcuts']['111111'] if s['appid'] == APP)
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([{**row, 'launch_options': '--second'}]))
+        self.refresh_probe()
+        self.remove(headset=self.hid, forget_only=True)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
+        self.select_reference(item)
+        variant = self.art.with_name(self.id + '.' + item['artwork_variant'])
+        server.custom_artwork_post(self.stop_before_setter('logo', PNG))
+        self.upload('logo')
+        self.reset('logo')
+        self.assertTrue(list(variant.glob('kept-*/logo.original')))
+        saved = snapshot_tree(variant)
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([{**row, 'launch_options': '--third'}]))
+        self.refresh_probe()
+        request = dict(action='remove', id=self.id, headset=self.hid, import_ref=self.ref)
+        with self.assertRaises(server.Failure):
+            server.imported_action(request)
+        server.imported_action(dict(request, forget_only=True))
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+        self.assertEqual(snapshot_tree(variant), saved)
 
     def test_retargeted_link_blocks_removal(self):
         saved = self.retarget_link()
@@ -244,7 +367,7 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def live(js, timeout=None):
-            if 'GetAppDetails(a.appid)' in js:
+            if 'a.appid !== id' in js:
                 return [[3200000103, str(logo)]]
             return evaluate(js, timeout)
 

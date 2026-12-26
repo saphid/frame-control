@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -78,8 +79,12 @@ class Artwork:
         self.grid = Path(USERDATA) / self.account / "config/grid"
         self.launcher = job["launcher"]
         self.executable = os.path.expanduser(job["executable"])
+        self.start_dir = os.path.expanduser(job["start_dir"])
         if "/" in self.executable and not os.path.isabs(self.executable):
-            self.executable = os.path.join(os.path.expanduser(job["start_dir"]) or HOME, self.executable)
+            self.executable = os.path.join(self.start_dir or HOME, self.executable)
+        self.package = job["package"]
+        self.android_folder = job["android_folder"]
+        self.verified_apk = None
         target = job["target"] or ""
         self.target = os.path.join(HOME, target[2:]) if target.startswith("~/") else target
         self.identity = self.root / "launcher"
@@ -90,9 +95,12 @@ class Artwork:
             sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
-          let d = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
-          if (!d && typeof SteamClient.Apps.RegisterForAppDetails === 'function') {{
-            d = await new Promise(ok => {{
+          async function details(id) {{
+            const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
+            if (cached) return cached;
+            if (typeof SteamClient === 'undefined' || typeof SteamClient.Apps?.RegisterForAppDetails !== 'function')
+              return null;
+            return new Promise(ok => {{
               let reg;
               const timer = setTimeout(() => {{ reg?.unregister(); ok(null); }}, 1500);
               reg = SteamClient.Apps.RegisterForAppDetails(id, x => {{
@@ -100,6 +108,7 @@ class Artwork:
               }});
             }});
           }}
+          const d = await details(id);
           const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
             || (typeof g_steamID === 'string' && g_steamID)
             || (typeof loginStore !== 'undefined' && loginStore?.accountID);
@@ -111,10 +120,36 @@ class Artwork:
             throw Error('Check the active Steam account and shortcut on the Frame.');
         """
 
+    def check_package(self, executable):
+        if self.android_folder:
+            folder = safe(Path(ANDROID_DIR) / self.android_folder)
+            apks = _list_apk_entries(folder, strict=True)
+            if not apks and self.android_folder == self.package and folder.is_dir():
+                # Import also accepts a package-named folder without an APK.
+                return
+        else:
+            folders = {Path(executable).resolve().parent}
+            if self.start_dir and _inside_home(self.start_dir) and os.path.isdir(self.start_dir):
+                folders.add(Path(self.start_dir).resolve())
+            apks = [path for folder in folders for path in _list_apk_entries(folder, strict=True)]
+        if len(apks) != 1:
+            sys.exit("Can't verify the Android app. Refresh this app's status first.")
+        path = apks[0]
+        st = os.lstat(path)
+        revision = (path, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+        if revision != self.verified_apk:
+            if (_apk_meta(path) or {}).get("package") != self.package:
+                sys.exit("The Android app changed. Refresh this app's status first.")
+            self.verified_apk = revision
+
     def checked(self, expression="", timeout=20):
-        # An absolute shortcut path can be a link that changed since the probe.
-        if self.target and os.path.isabs(self.executable) and os.path.realpath(self.executable) != self.target:
+        # Resolve again after rendering or waiting for the lock. A bare
+        # command can change target via PATH just like an absolute symlink.
+        executable = self.executable if "/" in self.executable else shutil.which(self.executable)
+        if not executable or (self.target and os.path.realpath(executable) != self.target):
             sys.exit("The Steam shortcut changed. Refresh this app's status first.")
+        if self.package:
+            self.check_package(executable)
         return steam.evaluate("(async () => {" + self.guard + expression + "})()", timeout=timeout)
 
     def icon(self, required=True):
@@ -184,21 +219,15 @@ class Artwork:
     def referenced_icons(self):
         # Steam may still be saving a shortcut. Check both the saved paths
         # across accounts and the paths the live client can already see.
-        _, accounts, errors = _read_vdf_accounts(include_icon=True)
-        if errors or self.account not in accounts:
-            sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
-        icons = [row["icon"] for rows in accounts.values() for row in rows]
         others = self.checked("""
-          return appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
-            .map(a => [a.appid, typeof appDetailsStore !== 'undefined'
-              ? appDetailsStore.GetAppDetails(a.appid)?.strShortcutIcon ?? null : null]);
+          return Promise.all(appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
+            .map(async a => [a.appid, (await details(a.appid))?.strShortcutIcon ?? null]));
         """)
-        saved = {row["appid"] for row in accounts[self.account]}
-        for appid, icon in others:
-            if icon is not None:
-                icons.append(icon)
-            elif appid not in saved:
-                sys.exit("Steam hasn't saved all shortcut icons. Try again in a moment.")
+        _, accounts, errors = _read_vdf_accounts(include_icon=True)
+        if errors or self.account not in accounts or any(icon is None for _, icon in others):
+            return None
+        icons = [row["icon"] for rows in accounts.values() for row in rows]
+        icons.extend(icon for _, icon in others)
         # A saved original is a path, including after Keep or a reimport.
         for folder in self.root.parent.iterdir():
             if not re.fullmatch(r"imp_[0-9a-f]{16}(?:[.][0-9a-f]{64})?", folder.name):
@@ -214,7 +243,12 @@ class Artwork:
         return {Path(icon.strip().strip('"')).expanduser().resolve() for icon in icons if icon}
 
     def protect_icons(self, paths):
-        if paths and paths.intersection(self.referenced_icons()):
+        if not paths:
+            return
+        icons = self.referenced_icons()
+        if icons is None:
+            sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
+        if paths.intersection(icons):
             sys.exit("A shortcut icon uses this file. Choose another icon in Steam and try again.")
 
     def verify_grid(self, slot, live):
@@ -249,8 +283,11 @@ class Artwork:
         kind = steam.ASSETS[slot]
         # Journal each transition before touching Steam. Either side is a
         # valid retry point, including mixed original/override formats.
-        def verify_live():
-            self.verify_grid(slot, live)
+        def verify_live(paths):
+            def verify():
+                self.protect_icons(paths)
+                self.verify_grid(slot, live)
+            return verify
 
         def checkpoint(next_live, awaiting=None, clearing=False, fragment=None, verify=None):
             write(record, json.dumps({"owned": owned, "before": live, "after": next_live, "clearing": clearing,
@@ -260,13 +297,12 @@ class Artwork:
         for ext, data in after.items():
             if before.get(ext) == data:
                 continue
-            self.protect_icons({files[ext]})
             if ext == fragment_ext:
                 # A late write through the original handle must never reach
                 # the restored file, even when Steam truncates it in place.
-                write(files[ext], base64.b64decode(before[ext]), verify=verify_live)
+                write(files[ext], base64.b64decode(before[ext]), verify=verify_live({files[ext]}))
             next_live = {**live, ext: digest(data.encode())}
-            checkpoint(next_live, awaiting=ext, verify=verify_live)
+            checkpoint(next_live, awaiting=ext, verify=verify_live({files[ext]}))
             returned = False
             try:
                 self.checked(f"await SteamClient.Apps.SetCustomArtworkForApp(id, {json.dumps(data)}, "
@@ -290,8 +326,7 @@ class Artwork:
             if not restoring:
                 owned[ext] = live[ext]
         if not after and before:
-            self.protect_icons(set(files.values()))
-            checkpoint({}, clearing=True, verify=verify_live)
+            checkpoint({}, clearing=True, verify=verify_live(set(files.values())))
             try:
                 self.checked(f"await SteamClient.Apps.ClearCustomArtworkForApp(id, {kind});")
             except SystemExit:
@@ -303,8 +338,7 @@ class Artwork:
             for ext in before.keys() - after.keys():
                 next_live = live.copy()
                 del next_live[ext]
-                self.protect_icons({files[ext]})
-                checkpoint(next_live, verify=verify_live)
+                checkpoint(next_live, verify=verify_live({files[ext]}))
                 files[ext].unlink()
                 live = next_live
         if self.current(slot) != after:
@@ -383,9 +417,10 @@ class Artwork:
         for entry in known:
             if entry and len(entry) == 2 and entry[0] not in (target[0], protected):
                 path = Path(entry[0])
-                if (path.parent == self.root and path.name == entry[1] + ".png" and path.is_file()
-                        and path not in self.referenced_icons() and digest(read(path, steam.MAX_ART)) == entry[1]):
-                    path.unlink()
+                if path.parent == self.root and path.name == entry[1] + ".png" and path.is_file():
+                    icons = self.referenced_icons()
+                    if icons is not None and path not in icons and digest(read(path, steam.MAX_ART)) == entry[1]:
+                        path.unlink()
         if not restoring:
             write(record, json.dumps({"before": target, "after": target}).encode())
 
