@@ -3812,13 +3812,17 @@ def _run_artwork(item, headset, shortcut, check, action, slot=None, image=None, 
     account = _saved_account_of(item)
     if not appid or not account or not headset:
         raise ConflictError("Sign in to Steam and refresh this app's status first.")
-    signature = _artwork_signature(shortcut, item)
+    # Repair an interrupted move under the saved identity, even when the
+    # current launcher is different. This operation cannot apply artwork.
+    repair = action == "recover"
+    signature = (item.get("artwork_signature") or item.get("artwork_variant") or ""
+                 if repair else _artwork_signature(shortcut, item))
     if any(old and old != signature for old in (item.get("artwork_signature"), item.get("artwork_variant"))):
         raise ConflictError("The Steam shortcut changed. Remove this reference and import the app again.")
     if not item.get("artwork_signature") and action == "set":
         raise ConflictError("Open artwork again to check this shortcut first.")
     job = {"headset": headset, "id": _artwork_key(item), "account": account, "appid": appid,
-           "launcher": _artwork_launcher(shortcut), "signature": signature,
+           "launcher": None if repair else _artwork_launcher(shortcut), "signature": signature,
            "target": launcher.get("target") or check.get("resolved"), "executable": check.get("token") or "",
            "android": bool(item.get("package") or item.get("kind") == "android_shortcut"),
            "package": item.get("package"), "android_folder": item.get("android_folder"),
@@ -3875,6 +3879,8 @@ def _artwork(target, action, slot=None, image=None, probe=None, keep_revision=No
     account, state, _, _ = _determine_steam_account(probe)
     if state != "active" or account != _saved_account_of(item):
         raise ConflictError("Sign in to the shortcut's Steam account and refresh this app's status first.")
+    if item.get("can_forget") and action in ("status", "reset", "remove", "forget"):
+        _run_artwork(item, headset, {}, {}, "recover")
     if action == "forget":
         if not item.get("can_forget"):
             raise ConflictError("Refresh the app list and use Remove reference to restore the artwork.")

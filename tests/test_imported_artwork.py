@@ -1199,6 +1199,181 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
         self.assertFalse(self.art.exists())
 
+    def interrupt_move(self, path, change, *, stop):
+        def stopped_worker(cmd, input, timeout):
+            # Run the real Frame script in a disposable process. Exit after
+            # the move, before Steam replies, bypassing all Python cleanup.
+            script = input.replace('"/etc/machine-id"', repr(str(self.hs['etc'] / 'machine-id')))
+            guard = f'''
+def dispatch(js, timeout=None, before_call=None):
+    if 'renderLibraryArtwork(' in js:
+        return json.loads(js.rsplit('renderLibraryArtwork(', 1)[1][:-1])
+    if before_call:
+        before_call()
+        if not Path({str(path)!r}).exists():
+            os._exit(42)
+    if 'SetCustomArtworkForApp' in js:
+        Path({str(path.with_suffix('.jpg'))!r}).write_bytes(base64.b64decode({base64.b64encode(JPG)!r}))
+    if 'return liveIcons;' in js:
+        return [[{APP}, '']]
+steam.evaluate = dispatch
+'''
+            script = script.replace('print(json.dumps(imported_artwork(', guard + 'print(json.dumps(imported_artwork(')
+            worker = subprocess.run([sys.executable, '-'], input=script, text=True, capture_output=True, timeout=10)
+            self.assertEqual(worker.returncode, 42, worker.stderr)
+            raise frame_android.FrameError('Worker stopped')
+
+        def reject(js, timeout=None):
+            if not path.exists():
+                raise SystemExit('A shortcut icon changed in Steam.')
+            return evaluate(js, timeout)
+
+        evaluate = self.evaluate
+        full = OSError(errno.ENOSPC, 'Disk full')
+        if stop:
+            with patch.object(frame_android, 'ssh', side_effect=stopped_worker), self.assertRaises(server.Failure):
+                change()
+        else:
+            with patch.object(self, 'evaluate', reject), patch('os.link', side_effect=full), self.assertRaises(server.Failure):
+                change()
+        self.assertFalse(path.exists())
+
+    def test_interrupted_cover_upload_preserves_steam_clear_on_reset(self):
+        self.check_cover_recovery(remove=False, clear=True)
+
+    def test_interrupted_cover_upload_preserves_steam_clear_on_remove(self):
+        self.check_cover_recovery(remove=True, clear=True)
+
+    def test_interrupted_cover_upload_preserves_new_jpeg_on_reset(self):
+        self.check_cover_recovery(remove=False, clear=False)
+
+    def test_interrupted_cover_upload_preserves_new_jpeg_on_remove(self):
+        self.check_cover_recovery(remove=True, clear=False)
+
+    def check_cover_recovery(self, *, remove, clear):
+        self.interrupt_move(self.cover, lambda: self.upload('grid', JPG), stop=True)
+        jpeg = self.cover.with_suffix('.jpg')
+        self.assertEqual(jpeg.read_bytes(), JPG)
+        personal = JPG[:2] + b'\xff\xfe\x00\x07Steam' + JPG[2:]
+        if clear:
+            jpeg.unlink()
+        else:
+            jpeg.write_bytes(personal)
+        self.refresh_probe()
+        server.custom_artwork_status(self.query)
+        self.assertFalse(self.cover.exists())
+        if remove:
+            self.remove(headset=self.hid)
+        else:
+            self.reset('grid')
+        self.assertFalse(self.cover.exists())
+        self.assertEqual(jpeg.read_bytes() if jpeg.exists() else None, None if clear else personal)
+        self.assertFalse(list(self.grid.glob('.frame-art-*')))
+
+    def test_interrupted_logo_reset_preserves_later_clear(self):
+        self.check_logo_clear(remove=False)
+
+    def test_interrupted_logo_remove_preserves_later_clear(self):
+        self.check_logo_clear(remove=True)
+
+    def check_logo_clear(self, *, remove):
+        logo = self.grid / f'{APP}_logo.png'
+        logo.write_bytes(PNG)
+        self.upload('logo', OTHER_PNG)
+        self.refresh_probe()
+        jpeg = logo.with_suffix('.jpg')
+        jpeg.write_bytes(JPG)
+        change = (lambda: self.remove(headset=self.hid)) if remove else (lambda: self.reset('logo'))
+        self.interrupt_move(logo, change, stop=True)
+        jpeg.unlink()
+        self.save_other_shortcut_icon(logo)
+        with self.assertRaisesRegex(server.Failure, 'icon'):
+            change()
+        self.assertFalse(logo.exists())
+        staged, = self.grid.glob('.frame-art-*/' + logo.name)
+        self.assertEqual(staged.read_bytes(), OTHER_PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.save_other_shortcut_icon(self.old_icon)
+        change()
+        self.assertFalse(logo.exists())
+        self.assertFalse(jpeg.exists())
+        self.assertFalse(self.art.exists())
+
+    def test_changed_options_repair_interrupted_reset(self):
+        self.check_changed_recovery(remove=False, stop=True)
+
+    def test_changed_options_repair_interrupted_remove(self):
+        self.check_changed_recovery(remove=True, stop=True)
+
+    def test_changed_options_repair_disk_full_reset(self):
+        self.check_changed_recovery(remove=False, stop=False)
+
+    def test_changed_options_repair_disk_full_remove(self):
+        self.check_changed_recovery(remove=True, stop=False)
+
+    def test_changed_options_repair_keeps_new_file(self):
+        self.check_changed_recovery(remove=True, stop=True, newer=True)
+
+    def test_changed_options_repair_does_not_apply_unreferenced_image(self):
+        self.check_changed_recovery(remove=False, stop=True, referenced=False)
+
+    def test_changed_options_repair_checks_unsaved_sibling_icon(self):
+        self.upload('logo')
+        self.refresh_probe()
+        logo = self.grid / f'{APP}_logo.png'
+        logo.with_suffix('.jpg').write_bytes(JPG)
+        self.interrupt_move(logo, lambda: self.reset('logo'), stop=True)
+        row = next(s for s in self.probe['vdf_shortcuts']['111111'] if s['appid'] == APP)
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([dict(row, launch_options='--changed')]))
+        self.refresh_probe()
+        with self.partial_details({APP: '', 3200000103: str(logo)}):
+            self.remove(headset=self.hid, forget_only=True)
+        self.assertEqual(logo.read_bytes(), PNG)
+        self.assertTrue((self.art / 'logo.original').exists())
+
+    def check_changed_recovery(self, *, remove, stop, newer=False, referenced=True):
+        self.upload('logo')
+        self.refresh_probe()
+        logo = self.grid / f'{APP}_logo.png'
+        logo.with_suffix('.jpg').write_bytes(JPG)
+        change = (lambda: self.remove(headset=self.hid)) if remove else (lambda: self.reset('logo'))
+        self.interrupt_move(logo, change, stop=stop)
+        rows = [s for s in self.probe['vdf_shortcuts']['111111'] if s['appid'] in (APP, 3200000103)]
+        raw = build_shortcuts_vdf([dict(rows[0], launch_options='--changed'), rows[1]])
+        self.hs['acct1_vdf'].write_bytes(raw[:-3] + _vdf_str('icon', str(logo)) + raw[-3:] if referenced else raw)
+        if newer:
+            logo.write_bytes(OTHER_PNG)
+        self.refresh_probe()
+        if stop:
+            marker = self.art / 'launcher'
+            signature = marker.read_bytes()
+            marker.write_bytes(b'0' * 64)
+            with self.assertRaises(server.Failure):
+                self.remove(headset=self.hid, forget_only=True)
+            self.assertTrue((self.art / 'retiring').exists())
+            marker.write_bytes(signature)
+            with self.assertRaises(server.Failure):
+                server.custom_artwork_status(self.query)
+            with self.assertRaises(server.Failure):
+                change()
+        else:
+            with patch('os.link', side_effect=OSError(errno.ENOSPC, 'Disk full')), self.assertRaises(server.Failure):
+                self.remove(headset=self.hid, forget_only=True)
+            self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
+        self.remove(headset=self.hid, forget_only=True)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        self.select_reference(frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0])
+        self.refresh_probe()
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], [])
+        self.assertEqual(logo.read_bytes() if logo.exists() else None,
+                         OTHER_PNG if newer else PNG if referenced else None)
+        self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
+        self.assertTrue((self.art / 'logo.original').exists())
+        self.assertFalse((self.art / 'retiring').exists())
+        self.assertFalse(list(self.grid.glob('.frame-art-*')))
+
     def check_staging_retry(self, *, remove, stop, newer=False, missing=False):
         self.upload('logo')
         self.refresh_probe()
@@ -1213,39 +1388,8 @@ class ImportedArtwork(unittest.TestCase):
             else:
                 self.reset('logo')
 
-        def stopped_worker(cmd, input, timeout):
-            # Run the real Frame script in a disposable process. Exit after
-            # the move, before Steam replies, bypassing all Python cleanup.
-            script = input.replace('"/etc/machine-id"', repr(str(self.hs['etc'] / 'machine-id')))
-            guard = f'''
-def dispatch(js, timeout=None, before_call=None):
-    if before_call:
-        before_call()
-        if not Path({str(logo)!r}).exists():
-            os._exit(42)
-    if 'return liveIcons;' in js:
-        return [[{APP}, '']]
-steam.evaluate = dispatch
-'''
-            script = script.replace('print(json.dumps(imported_artwork(', guard + 'print(json.dumps(imported_artwork(')
-            worker = subprocess.run([sys.executable, '-'], input=script, text=True, capture_output=True, timeout=10)
-            self.assertEqual(worker.returncode, 42, worker.stderr)
-            raise frame_android.FrameError('Worker stopped')
-
-        def reject(js, timeout=None):
-            if not logo.exists():
-                raise SystemExit('A shortcut icon changed in Steam.')
-            return evaluate(js, timeout)
-
-        evaluate = self.evaluate
+        self.interrupt_move(logo, change, stop=stop)
         full = OSError(errno.ENOSPC, 'Disk full')
-        if stop:
-            with patch.object(frame_android, 'ssh', side_effect=stopped_worker), self.assertRaises(server.Failure):
-                change()
-        else:
-            with patch.object(self, 'evaluate', reject), patch('os.link', side_effect=full), self.assertRaises(server.Failure):
-                change()
-        self.assertFalse(logo.exists())
         self.save_other_shortcut_icon(logo)
         if newer:
             logo.write_bytes(OTHER_PNG)

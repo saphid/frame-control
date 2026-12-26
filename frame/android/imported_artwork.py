@@ -109,6 +109,7 @@ class Artwork:
         self.root = safe(Path(ART_ROOT) / job["id"])
         self.grid = Path(USERDATA) / self.account / "config/grid"
         self.launcher = job["launcher"]
+        self.repair_only = job["action"] == "recover"
         self.executable = os.path.expanduser(job["executable"])
         self.start_dir = os.path.expanduser(job["start_dir"])
         if "/" in self.executable and not os.path.isabs(self.executable):
@@ -123,10 +124,6 @@ class Artwork:
         self.pending_move = self.root / "retiring"
         self.retired_move = self.root / "retired"
         self.signature = job["signature"].encode()
-        if present(self.identity) and read(self.identity, 64) != self.signature:
-            sys.exit("The Steam shortcut changed. Refresh this app's status first.")
-        if present(self.root) and any(p.suffix == ".original" for p in self.root.iterdir()) and not present(self.identity):
-            sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
           const subscriptions = [], cachedRows = [];
@@ -167,22 +164,26 @@ class Artwork:
             }});
           }}
           try {{
-          const d = await details(id, 'strShortcutExe', 'strShortcutStartDir', 'strLaunchOptions', ...extra);
+          const repairing = {json.dumps(self.repair_only)};
+          const d = repairing ? {{}} : await details(id, 'strShortcutExe', 'strShortcutStartDir', 'strLaunchOptions', ...extra);
           function check(d) {{
             if (changed || !cachedRows.every(matches => matches()))
               throw Error('A shortcut or icon changed in Steam. Check it and try again.');
             const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
               || (typeof g_steamID === 'string' && g_steamID)
               || (typeof loginStore !== 'undefined' && loginStore?.accountID);
+            if (![String({self.account}), '{76561197960265728 + int(self.account)}'].includes(String(sid)))
+              throw Error('Check the active Steam account on the Frame.');
+            if (repairing) return;
             const apps = appStore.allApps.filter(a => a.appid === id && a.app_type === 1073741824);
-            if (![String({self.account}), '{76561197960265728 + int(self.account)}'].includes(String(sid))
-                || apps.length !== 1 || !d || !d.strShortcutExe
+            if (apps.length !== 1 || !d || !d.strShortcutExe
                 || JSON.stringify([d.strShortcutExe, d.strShortcutStartDir, d.strLaunchOptions,
                                    apps[0].devkit_gameid || '']) !== JSON.stringify({json.dumps(self.launcher)}))
               throw Error('Check the active Steam account and shortcut on the Frame.');
           }}
           function checkCurrent() {{
             check(d);
+            if (repairing) return;
             const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
             if (cached) check({{
               strShortcutExe: cached.strShortcutExe ?? d.strShortcutExe,
@@ -220,6 +221,8 @@ class Artwork:
             self.verified_apk = current
 
     def check_target(self):
+        if self.repair_only:
+            return
         # Resolve again after rendering or waiting for the lock. A bare
         # command can change target via PATH just like an absolute symlink.
         executable = self.executable if "/" in self.executable else shutil.which(self.executable)
@@ -410,7 +413,7 @@ class Artwork:
         return paths
 
     ICON_ROWS = """
-          const others = await Promise.all(appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
+          const others = await Promise.all(appStore.allApps.filter(a => a.app_type === 1073741824 && (repairing || a.appid !== id))
             .map(async a => [a.appid, (await details(a.appid, 'strShortcutIcon'))?.strShortcutIcon ?? null]));
           checkCurrent();
           const paths = new Map([[id, d.strShortcutIcon ?? null], ...others]);
@@ -475,6 +478,46 @@ class Artwork:
             sys.exit("A shortcut icon uses this file. Choose another icon in Steam and try again.")
         return files
 
+    @staticmethod
+    def image_revisions(paths):
+        return {p.name: list(revision(p.lstat())) for p in paths if present(safe(p))}
+
+    def recover_grid_move(self, path, slot, images):
+        files = self.files(slot)
+        others = [p for p in files.values() if p != path]
+        before = {name: rev for name, rev in images.items() if name != path.name}
+        current = self.image_revisions(others)
+        if current == before and not self.repair_only:
+            return True
+
+        # Steam may have cleared the entire slot or selected another format
+        # after the move. A rollback must not hide that choice. A different
+        # launcher can only get the file back to repair an existing icon.
+        restore = False
+
+        def inspect(live=None):
+            nonlocal restore
+            icons, shortcuts = self.referenced_icons(live=live)
+            if icons is None:
+                sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
+            restore = path in icons
+            if restore and current != before:
+                sys.exit("A shortcut icon needs the previous artwork. Choose another icon in Steam and try again.")
+            if current != before:
+                # Even a newly written copy of the same JPEG belongs to Steam.
+                # Only unchanged overrides remain ours to remove on Reset.
+                record = self.root / (slot + '.json')
+                owned = json.loads(read(record, 2 * steam.MAX_ART)).get('owned', {})
+                owned = {ext: value for ext, value in owned.items() if files[ext].name in current
+                         and current[files[ext].name] == before.get(files[ext].name)}
+                write(record, json.dumps({'owned': owned}).encode())
+            verify_shortcuts(shortcuts)
+
+        self.checked(before_call=inspect)
+        if current != self.image_revisions(others):
+            sys.exit("The artwork changed in Steam. Check it and try again.")
+        return restore
+
     def recover_move(self):
         pending = present(self.pending_move)
         record = self.pending_move if pending else self.retired_move
@@ -482,28 +525,35 @@ class Artwork:
             return
         # Only accept a staging directory beside this shortcut's own image.
         # Never take an absolute path from a saved move.
-        move = json.loads(read(record, 512))
+        move = json.loads(read(record, 2048))
         name, directory = move['image'], move['directory']
-        if not re.fullmatch(r'\.frame-art-[0-9a-f]{32}', directory):
+        if (not re.fullmatch(r'\.frame-art-[0-9a-f]{32}', directory) or not self.signature
+                or read(self.identity, 64) != self.signature or move['signature'] != self.signature.decode()):
             sys.exit("Can't verify the saved artwork. Check it on the Frame.")
+        slot = None
         if re.fullmatch(r'[0-9a-f]{64}\.png', name):
             path = self.root / name
-        elif name in {f'{self.appid}{suffix}.{ext}' for suffix in steam.GRID_FILES.values()
-                      for ext in ('png', 'jpg', 'jpeg')}:
-            path = self.grid / name
         else:
-            sys.exit("Can't verify the saved artwork. Check it on the Frame.")
+            stem, _, ext = name.rpartition('.')
+            slot = next((key for key, kind in steam.ASSETS.items() if kind in steam.GRID_FILES
+                         and stem == str(self.appid) + steam.GRID_FILES[kind]), None)
+            if not slot or ext not in ('png', 'jpg', 'jpeg'):
+                sys.exit("Can't verify the saved artwork. Check it on the Frame.")
+            path = self.grid / name
         staged = safe(path.parent / directory / name)
         if pending and present(staged):
-            if not staged.is_file():
+            if not staged.is_file() or list(revision(staged.lstat()))[:-1] != move['images'][name][:-1]:
                 sys.exit("Can't recover the saved artwork. Check it on the Frame.")
             # Link without replacing a newer Steam image. A previous worker
             # may also have stopped between this link and the unlink below.
-            try:
-                os.link(staged, safe(path), follow_symlinks=False)
-            except FileExistsError:
-                if not path.is_file():
-                    raise
+            if slot and not present(safe(path)) and not self.recover_grid_move(path, slot, move['images']):
+                record = record.rename(self.retired_move)
+            else:
+                try:
+                    os.link(staged, safe(path), follow_symlinks=False)
+                except FileExistsError:
+                    if not path.is_file():
+                        raise
         elif pending and not present(safe(path)):
             sys.exit("Can't find the image being restored. Check the artwork on the Frame and try again.")
         staged.unlink(missing_ok=True)
@@ -514,28 +564,26 @@ class Artwork:
     def retire_local(self, path, paths, verify):
         # Keep Steam watching the launcher and icons through the final disk
         # scans. Move the file aside reversibly before asking Steam to confirm.
-        def revisions():
-            return {p: revision(p.lstat()) for p in paths if present(safe(p))}
-
         def prepare(icons=None):
             nonlocal staged
-            images = revisions()
+            images = self.image_revisions(paths)
             files = verify(icons)
             if files is None:
                 return  # Keep an unverified managed icon.
 
             def verify_move():
                 self.check_target()
-                if path not in images or images != revisions():
+                if path.name not in images or images != self.image_revisions(paths):
                     sys.exit("The artwork changed in Steam. Check it and try again.")
 
             directory = '.frame-art-' + os.urandom(16).hex()
-            write(self.pending_move, json.dumps({'image': path.name, 'directory': directory}).encode(), verify=verify_move)
+            move = {'image': path.name, 'directory': directory, 'images': images, 'signature': self.signature.decode()}
+            write(self.pending_move, json.dumps(move).encode(), verify=verify_move)
             staged = path.parent / directory / path.name
             staged.parent.mkdir(mode=0o700)
             path.rename(staged)
             # Renaming changes ctime. The other fields must still match.
-            if revision(staged.lstat())[:-1] != images[path][:-1]:
+            if list(revision(staged.lstat()))[:-1] != images[path.name][:-1]:
                 sys.exit("The artwork changed in Steam. Check it and try again.")
             verify_shortcuts(files)
 
@@ -871,7 +919,18 @@ class Artwork:
         action, slot = job["action"], job["slot"]
         # Under the same lock as retire_local, before a missing image can be
         # mistaken for a later Steam edit and its backup discarded.
-        self.recover_move()
+        moving = present(self.pending_move) or present(self.retired_move)
+        if self.repair_only and not moving:
+            return
+        if present(self.identity) and read(self.identity, 64) != self.signature:
+            sys.exit("The Steam shortcut changed. Refresh this app's status first.")
+        if present(self.root) and any(p.suffix == ".original" for p in self.root.iterdir()) and not present(self.identity):
+            sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
+        if moving:
+            self.checked()
+            self.recover_move()
+        if self.repair_only:
+            return
         image = render(slot, job["image"]) if action == "set" else None
         self.checked()
         if action == "image":
