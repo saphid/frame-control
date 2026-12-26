@@ -204,7 +204,7 @@ class DesktopPower(unittest.TestCase):
             return r.status, dict(r.getheaders()), r.read()
         try:
             with patch.object(server, '_power', self.observation), \
-                 patch.object(server, 'LINK', SimpleNamespace(active_device=lambda: {'id': 'new'})), \
+                 patch.object(server, 'LINK', SimpleNamespace(active_device=lambda: {'id': 'new'}, reg=SimpleNamespace(pins_ready=lambda: True))), \
                  patch.object(frame_power.sampler, 'stream_report') as run:
                 for path in ('/api/power', '/api/power/report?id=x&format=html'):
                     self.assertEqual(request('GET', path, key=False)[0], 403)

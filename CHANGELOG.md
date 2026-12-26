@@ -6,6 +6,17 @@
   from one desktop session to the next. When the server starts and its log is
   over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.
 
+- **Your privacy choices** no longer change if their file is damaged or can't be read.
+  Before, usage statistics counted as on again, even if you had turned them off. Now
+  no statistics, compatibility results or error details are sent then, and the page says
+  what to do. Events that couldn't be deleted when you turned a choice off are no
+  longer sent if you turn it on again.
+
+- **Your SSH config** is now left alone in more cases: unless everything between the
+  marks of Frame Control's own block is a plain setting or a comment, nothing in the
+  file is changed, and Frame Control says why. Before, some unusual spellings of `Host`
+  and `Match` were missed there.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your
@@ -22,6 +33,13 @@
   moment right after a page loads isn't covered yet, as before. Tested with
   simulated headsets.
 
+- **Your list of headsets, imported apps and screenshot copying** aren't replaced any
+  more if their file is damaged or can't be read. Before, the app went on as if there
+  was nothing, and its next save wrote over the file. Now a copy of a damaged file is
+  kept, and one that can't be read is left alone. A change to a headset that can't be
+  saved is undone, and the app says why. A headset's saved SSH key is only replaced by
+  one that you've checked.
+
 - **Finding the Frame** follows the same rules in the desktop, iPhone and Android
   apps, and no longer depends on `frame.local`. If the address you typed or last
   used doesn't answer, the app looks for the Frame's own announcement, the last
@@ -34,6 +52,13 @@
   found at a new IP must still show the SSH key you accepted. The iPhone app now asks
   you to confirm that key before it first connects. Before the desktop's setup wizard
   opens a terminal for an address, it shows the address and port, and asks. See
+  [How the apps find the Frame](docs/finding-the-frame.md).
+
+- **Setup in a terminal** finds the Frame by IP as well as by name, and asks if
+  more than one may be answering. It shows the address and asks before it uses
+  the Developer Mode password, and saves the `ssh frame` alias once a login has
+  worked. `scripts/connect.sh` runs the same setup if Python 3.9 or later is
+  installed; without it, it finds the Frame as before. See
   [How the apps find the Frame](docs/finding-the-frame.md).
 
 - **SteamVR stream check** in the Windows and Linux Wireless Adapter doctors

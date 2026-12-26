@@ -166,10 +166,12 @@ def tick(now=None):
             if changed:
                 _save(d)
             return None
-        d['sent'] = (d['sent'] + [f"{r['from']}>{r['to']}"])[-KEEP_SENT:]
-        d['reports'] = (d['reports'] + [dict(props, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))])[-KEEP_SENT:]
-        _save(d)
-    frame_telemetry.capture('update_health', props)
+        with frame_telemetry._changing():  # if another copy of the app has it, the next tick does all this
+            frame_telemetry._read_lines(frame_telemetry.OUTBOX, strict=True)  # as it does if this can't be read just now
+            d['sent'] = (d['sent'] + [f"{r['from']}>{r['to']}"])[-KEEP_SENT:]
+            d['reports'] = (d['reports'] + [dict(props, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))])[-KEEP_SENT:]
+            _save(d)
+            frame_telemetry.capture('update_health', props)
     return props
 
 

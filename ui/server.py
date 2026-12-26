@@ -827,13 +827,13 @@ def stream_command(query):
 
 def _record_channel(command, stderr):
     ensure_master()
-    proc = subprocess.Popen([*SSH, FRAME, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+    proc = server_ssh.open_channel([*SSH, FRAME, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
     _live_tunnels.add(proc)  # killed if the server stops: the Frame then finishes the file
     return proc
 
 
 recorder = frame_clips.Recorder(_record_channel, lambda cmd, timeout: ssh(cmd, timeout=timeout), fetch_file,
-                                lambda fn: busy_thread(fn).start(), release=lambda proc: _live_tunnels.discard(proc))
+                                lambda fn: busy_thread(fn).start(), release=server_ssh.release_channel)
 
 
 def _headset_record_run(command, timeout):
@@ -1029,9 +1029,10 @@ def auto_sync(body):
     if action == "settings":
         return autosync.update({k: body[k] for k in ("screenshots", "clips") if isinstance(body.get(k), bool)})
     if action == "now":
-        if not _sync_device():
+        device = _sync_device()
+        if not device:
             raise Failure("Connect a headset first", 409)
-        return dict(autosync.copy_all(), message="Copying everything that isn't on this computer yet…")
+        return dict(autosync.copy_all(device), message="Copying everything that isn't on this computer yet…")
     if action == "resume":
         return dict(autosync.resume(), message="Copying again")
     raise Failure("action must be settings, now or resume", 400)
@@ -1371,17 +1372,17 @@ def open_thing(body):
         raise Failure("No headset address to use: add one on the Devices tab", 400)
     try:
         if what == "terminal":
-            return {"message": f"Opened an SSH session in {terminal(['ssh', *opts, alias])}"}
+            return {"message": f"Opened an SSH session in {server_ssh.open_session(['ssh', *opts, alias])}"}
         if what in ("reboot", "poweroff", "suspend"):
             # logind answers "challenge" over SSH, so sudo (and the password) is needed.
-            where = terminal(["ssh", "-t", *opts, alias, "sudo", "systemctl", what])
+            where = server_ssh.open_session(["ssh", "-t", *opts, alias, "sudo", "systemctl", what])
             return {"message": f"Confirm with the Developer Mode password in {where} to {what}"}
         if what == "steamlink":
             return {"message": frame_host.open_steam_link()}
         if what == "rdp":
             return {"message": frame_host.open_rdp(alias, host)}
         if what == "sftp":
-            return {"message": f"Opened an SFTP session in {terminal(['sftp', *opts, alias])}"}
+            return {"message": f"Opened an SFTP session in {server_ssh.open_session(['sftp', *opts, alias])}"}
         if what == "shots":
             SHOTS_DIR.mkdir(parents=True, exist_ok=True)
             frame_host.open_path(SHOTS_DIR)
@@ -1477,9 +1478,9 @@ def _active_device_id():
 def imported_list(query=""):
     refresh = parse_qs(query).get("refresh") == ["1"]
     dev_id = _active_device_id()
-    if refresh or frame_existing.needs_headset_lookup(device_id=dev_id):
-        ensure_master()
     try:
+        if refresh or frame_existing.needs_headset_lookup(device_id=dev_id):
+            ensure_master()
         return frame_existing.list_imported(device_id=dev_id, force_probe=refresh)
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e
@@ -2350,7 +2351,8 @@ def _tmp_places():
     """Where each kind of staging folder goes, and its name before the server's PID."""
     tmp = Path(tempfile.gettempdir())
     return [(tmp, WEB_TMP_PREFIX), (tmp, ANDROID_BACKUP_TMP), (tmp, frame_titles.TMP_PREFIX), (tmp, frame_android.TMP_PREFIX),
-            (tmp, frame_agent.TMP_PREFIX), (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
+            (tmp, frame_agent.TMP_PREFIX), (tmp, frame_link.SSH_TMP_PREFIX),
+            (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
             (frame_host.cache_dir(), server_ssh.LOCAL_BIN_PREFIX)]
 
 
@@ -2707,12 +2709,37 @@ def steam_pipewire_action(body):
 
 # ---- Mac in the headset (frame_macview.py), PC in the headset (frame_pcview.py) ----
 
+def _open_view_tunnel(command, **kwargs):
+    """A tunnel may outlive its viewer or be replaced while it is still closing."""
+    try:
+        proc = server_ssh.open_channel(command, **kwargs)
+    except (Failure, OSError) as exc:
+        raise frame_macview.MacViewError(str(exc)) from exc
+
+    def reap():
+        try:
+            proc.wait()
+        finally:
+            server_ssh.release_channel(proc)
+
+    _live_tunnels.add(proc)
+    try:
+        threading.Thread(target=reap, daemon=True).start()
+    except (OSError, RuntimeError) as exc:
+        try:
+            proc.kill()
+        finally:
+            reap()
+        raise frame_macview.MacViewError(str(exc)) from exc
+    return proc
+
+
 # The tunnel gets its own connection: the shared master's options would win
 # over anything added after them.
 macview = frame_pcview.host_view(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"],
                                 lambda remote, stdin=None, timeout=30: ssh(remote, stdin=stdin.encode("utf-8") if stdin is not None else None,
                                                                            timeout=timeout, text=False).decode("utf-8", errors="replace"),
-                                FRAME, track=_live_tunnels.add)
+                                FRAME, track=_live_tunnels.add, open_tunnel=_open_view_tunnel)
 
 
 def macview_state(query=None):
@@ -2930,11 +2957,22 @@ def power_action(body):
     if action != 'start':
         raise Failure('Unknown observation action', 400)
     with _route_lock:
-        headset = {'alias': FRAME, 'deviceId': LINK.active_device()['id'] if LINK else None}
-        try:
-            return _power.start(body.get('preset'), tuple([*SSH, FRAME]), headset)
-        except ValueError as exc:
-            raise Failure(str(exc), 409) from exc
+        link, route = LINK, [*SSH, FRAME]
+    headset = {'alias': route[-1], 'deviceId': link.active_device()['id'] if link else None}
+    # The worker owns the checked key once started. Never wait for the key writer
+    # under the route lock, and don't miss a switch while preparing the observation.
+    with contextlib.ExitStack() as pending:
+        lifetime = pending.enter_context(contextlib.ExitStack())
+        command = server_ssh._checked_command(route, lifetime)
+        with _route_lock:
+            if link is not LINK or route != [*SSH, FRAME]:
+                raise Failure('The headset changed. Start the observation again.', 409)
+            try:
+                state = _power.start(body.get('preset'), command, headset, release=lifetime.close)
+            except ValueError as exc:
+                raise Failure(str(exc), 409) from exc
+            pending.pop_all()
+            return state
 
 
 POST = {
@@ -3572,6 +3610,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(str(e), e.status, e.apk, e.extra)
         except (ValueError, TypeError) as e:
             self.send_json({"error": f"bad request: {e}"}, 400)
+        except frame_host.CantReplace as e:  # a file on this computer, which the message names
+            self.send_error_json(str(e), 409)
         except frame_android.FrameError as e:
             frame_telemetry.diagnostic(f"POST {path} {action_of(body)}", e)
             self.send_error_json(str(e), 502)
@@ -3612,7 +3652,7 @@ class Handler(BaseHTTPRequestHandler):
         # pipe would stall ffmpeg. It's only read if the stream fails to start.
         errors = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen([*SSH, FRAME, remote], stdin=subprocess.PIPE,
+            proc = server_ssh.open_channel([*SSH, FRAME, remote], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=errors)
         except BaseException:
             errors.close()
@@ -3685,7 +3725,7 @@ class Handler(BaseHTTPRequestHandler):
                         f.close()
                     except OSError:
                         pass
-            _live_tunnels.discard(proc)
+            server_ssh.release_channel(proc)
 
     def upload(self):
         """Raw file body. X-Filename names it; X-Mode is 'push', 'push-replace', 'apk' (install), 'apkinfo' (read only)

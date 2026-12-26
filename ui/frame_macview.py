@@ -121,7 +121,8 @@ class MacView:
     host = "mac"
     viewer_profile = "mac-view"
 
-    def __init__(self, tunnel_ssh, run, frame, track=None):
+    def __init__(self, tunnel_ssh, run, frame, track=None, open_tunnel=None):
+        self.open_tunnel = open_tunnel  # the server owns and tracks its checked SSH channels
         self.tunnel_ssh = list(tunnel_ssh)
         self.run = run
         self.frame = frame
@@ -330,12 +331,13 @@ class MacView:
                 target = (self.frame, self.host_opts)  # retarget() may change these meanwhile
             # `via` first: ssh keeps the first value of an option, so USB-C's HostName wins
             # while the headset's pinned identity (in host_opts) still checks it.
-            proc = subprocess.Popen([*self.tunnel_ssh, "-o", "ControlPath=none", *via, *target[1],
-                                     "-o", "ExitOnForwardFailure=yes",
-                                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-N",
-                                     "-R", f"127.0.0.1:{port}:127.0.0.1:{self.port}", target[0]],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+            launch = self.open_tunnel or subprocess.Popen
+            proc = launch([*self.tunnel_ssh, "-o", "ControlPath=none", *via, *target[1],
+                           "-o", "ExitOnForwardFailure=yes",
+                           "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-N",
+                           "-R", f"127.0.0.1:{port}:127.0.0.1:{self.port}", target[0]],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
             # A taken port makes ssh exit once it's connected; a working
             # tunnel answers the agent's status from the Frame's side.
             ok = False
@@ -352,7 +354,8 @@ class MacView:
                     if ok:
                         self.tunnel, self.remote_port = proc, port
             if ok:
-                self.track(proc)
+                if not self.open_tunnel:
+                    self.track(proc)
                 self._supervise()
                 return True
             if proc.poll() is None:

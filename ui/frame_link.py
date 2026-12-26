@@ -27,14 +27,17 @@ Python stdlib only. Runs on this computer, never on the Frame.
 """
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import copy
 import hashlib
 import ipaddress
 import os
+from pathlib import Path
 import queue
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -56,6 +59,7 @@ NETWORK_EVERY = 5      # how often the network fingerprint is read
 TAILSCALE_EVERY = 30
 RETRY = (5, 10, 20, 30)  # seconds before automatic retries after a failure
 REQUEST_GAP = 5        # a request may start a new attempt this long after the last one
+IMPORT_AGAIN = 60  # seconds until a failed import from ~/.ssh/config is tried again
 SCAN_TTL = 600         # a key shown for "Trust a new key" may be trusted this long after it was read
 
 STAGES = [("network", "Checking this computer's network"), ("find", "Finding the headset"),
@@ -436,6 +440,62 @@ def ssh_target(host, ip):
         return host
 
 
+SSH_TMP_PREFIX = "frame-ssh-key-"  # followed by the owner PID for server.sweep_tmp
+
+
+class MissingPin(frame_devices.DeviceError):
+    pass
+
+
+def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False):
+    """Bind a managed command to one reconciled key until its caller closes lifetime.
+    Only a synchronous first contact may hold the writer lock while ssh saves a new key.
+    Long-running channels use a private file and may finish on a different thread.
+    """
+    if not reg.pins_ready():
+        raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
+    prefix = "HostKeyAlias=frame-control-"
+    did = next((arg[len(prefix):] for flag, arg in zip(command, command[1:])
+                if flag == "-o" and arg.startswith(prefix)), None)
+    if not did or not frame_devices.NAME_RE.fullmatch(did):
+        return command  # an alias the user manages
+    option = f"UserKnownHostsFile={frame_devices.known_hosts_opt(did)}"
+    if option not in command:
+        return command
+    try:
+        with contextlib.ExitStack() as reading:
+            reading.enter_context(reg.pin_snapshot())
+            if (first_contact and "StrictHostKeyChecking=accept-new" in command
+                    and "StrictHostKeyChecking=yes" not in command
+                    and not frame_devices.identity_established(reg.get(did))):
+                lifetime.enter_context(reading.pop_all())
+                return command
+            try:
+                saved = frame_devices.known_hosts(did).read_bytes()
+            except OSError as exc:
+                raise MissingPin("Check the headset's saved key on the Devices tab before connecting.") from exc
+        if session:
+            # A terminal can start after the launcher exits. Its child takes ownership on launch.
+            folder = tempfile.mkdtemp(prefix="frame-session-")
+            lifetime.callback(shutil.rmtree, folder, ignore_errors=True)
+        else:
+            folder = lifetime.enter_context(tempfile.TemporaryDirectory(prefix=f"{SSH_TMP_PREFIX}{os.getpid()}-"))
+        copy_path = Path(folder) / "known_hosts"
+        copy_path.write_bytes(saved)
+    except OSError as exc:
+        raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY) from exc
+    if session:
+        # Pass the path separately. Windows cmd cannot carry quotes embedded in an option.
+        index = command.index(option)
+        args = [*command[:index - 1], *command[index + 1:]]
+        args = ["StrictHostKeyChecking=yes" if a == "StrictHostKeyChecking=accept-new" else a for a in args]
+        return [sys.executable, "-I", "-B", "-X", "utf8", str(Path(frame_host.__file__).resolve()),
+                "session", str(copy_path), *args]
+    snapshot = 'UserKnownHostsFile="%s"' % copy_path.as_posix().replace("%", "%%")
+    options = {option: snapshot, "StrictHostKeyChecking=accept-new": "StrictHostKeyChecking=yes"}
+    return [options.get(arg, arg) if i and command[i - 1] == "-o" else arg for i, arg in enumerate(command)]
+
+
 def _unlink(path):
     try:
         os.unlink(path)
@@ -628,6 +688,7 @@ class Link:
         self.last_fp = None
         self.last_attempt = 0
         self.config_mtime = None
+        self.import_failed, self.import_again = -1, 0  # its mtime when it couldn't be imported, and when to try that again
         self.thread = None
         self.attempt_gen = 0
         self.pending = None             # an ssh handshake still running
@@ -776,6 +837,8 @@ class Link:
         Windows' console, and ssh resolves the name itself."""
         device = self.active_device()
         routed = self.routed_device
+        if routed and routed.get("recovering"):
+            return routed["alias"], self.first_route(routed)
         if self.routed is not None and routed and routed["alias"] == device["alias"]:
             device = routed  # as every command has it now (a frozen route, a login change deferred)
         via = self.state.get("via") if self.state.get("phase") == "connected" else None
@@ -787,13 +850,15 @@ class Link:
         headset's currently routed address and pinned identity."""
         with self.route_lock:
             alias, opts = self.applied
-        if not alias:
+        if not alias or not self.reg.pins_ready():
             device = self.active_device()
             alias, opts = device["alias"], self.first_route(device)
         return alias, list(opts)
 
     def status_route(self, device_id, status_id):
         """Freeze the command destination for one connected attempt, or reject an obsolete read."""
+        if not self.reg.pins_ready():
+            return None
         with self.route_lock, self.cond:
             state = self.state
             if (not status_id or self.stopped or self.kicks or state["phase"] != "connected"
@@ -858,8 +923,10 @@ class Link:
     # ---- the device this server talks to ----
     def active_device(self):
         """The active headset from the registry, or a stand-in for a bare ssh alias."""
+        if not self.reg.pins_ready():
+            return dict(self.NONE, recovering=True)
         if self.override:
-            return self.reg.by_alias(self.override) or self.bare(self.override)
+            return self.reg.by_alias(self.override) or self._unlisted(self.override)
         want = self.reg.active()
         if want:
             try:
@@ -874,7 +941,14 @@ class Link:
             return devices[0]
         if self.reg.emptied():
             return self.NONE  # every headset was removed: reach nothing until one is added
-        return self.bare("frame")  # never set up here, or set up before the registry existed
+        return self._unlisted("frame")  # never set up here, or set up before the registry existed
+
+    def _unlisted(self, alias):
+        # A managed alias can temporarily lack its device id during recovery. Use the same
+        # decision for the page, the connector and commands that open a separate window.
+        if self.reg.recorded_keys(alias) is not None:
+            return dict(self.NONE, recovering=True)
+        return self.bare(alias)
 
     NONE = {"id": "none", "name": "No headset", "alias": "frame-control-no-headset", "user": None, "port": None,
             "addresses": [], "transient": True, "none": True, "identity_files": []}
@@ -895,7 +969,7 @@ class Link:
 
     def host_opts(self, device, host):
         """What every ssh command adds to reach DEVICE at HOST."""
-        if device.get("none"):
+        if device.get("none") or not self.reg.pins_ready():
             return ["-o", "HostName=no-headset.invalid"]  # fails at once, with ssh's own "can't resolve"
         # Each headset its own shared connection (see frame_host.control_path).
         mux = ["-o", f"ControlPath={frame_host.control_path(self.control_tag(device))}"] if self.control else []
@@ -947,16 +1021,10 @@ class Link:
         if not device or device.get("transient") or device.get("none") or not device.get("id"):
             return
         did = device["id"]
-        if frame_devices.pinned(did):
-            fps = [f for _, f in frame_devices.pinned_keys(did)]
-            if fps and (device.get("identity") != fps or not device.get("identity_established")):
-                try:
-                    current = self.reg.get(did)
-                except frame_devices.DeviceError:
-                    return
-                if current.get("identity") != fps or not current.get("identity_established"):
-                    frame_host.make_private(frame_devices.known_hosts(did))  # ssh wrote it
-                    self.reg.record_identity(did, fps)
+        try:
+            self.reg.settle_pin(did, private=True)
+        except OSError:
+            return  # wait for the next pass to reconcile and record the key
         if not tighten:
             return
         with self.route_lock:
@@ -1021,6 +1089,12 @@ class Link:
                     self.busy = False
                     self.cond.notify_all()
 
+    def recover(self):
+        """If the list of headsets couldn't be read from the start and can be now, go by it from here on. With work_lock
+        held: the headset in use and the route change together, and not while something is running."""
+        if self.reg.blind and not self.work() and self.reg.look():
+            self.invalidate()
+
     def watch_config(self):
         """Set Up Connection may have added a headset or found a new address: pick it up."""
         with self.work_lock:
@@ -1031,18 +1105,32 @@ class Link:
             mtime = frame_devices.ssh_config().stat().st_mtime
         except OSError:
             mtime = None
-        if mtime != self.config_mtime:
-            self.config_mtime = mtime
+        self.recover()
+        if mtime != self.config_mtime and (mtime != self.import_failed or now() >= self.import_again) and not self.reg.cant_change():
             before = self.active_device()
             if before.get("transient") and not before.get("none") and self.routed is not None:
                 # A bare alias is in use: a headset set up now doesn't take over by itself.
                 self.override = self.override or before["alias"]
                 self.session_alias = self.session_alias or before["alias"]  # and stays on the list
-            if self.reg.sync_from_config():
+            try:
+                synced = self.reg.sync_from_config()
+                if synced is None:  # a copy of a damaged list couldn't be made, say
+                    self.import_failed, self.import_again = mtime, now() + IMPORT_AGAIN
+            except OSError:
+                again, self.import_failed, self.import_again = mtime == self.import_failed, mtime, now() + IMPORT_AGAIN
+                if not again:
+                    raise  # said once: after that, it's only tried again
+                synced = None
+            if synced is not None:
+                self.config_mtime = mtime
+            if synced:
                 self.devices_changed()
                 after = self.active_device()
-                if (before.get("user"), before.get("port")) != (after.get("user"), after.get("port")):
+                if (before["id"], before.get("user"), before.get("port")) != (after["id"], after.get("user"), after.get("port")):
                     self.deferred = True  # Set Up Connection changed the active headset's login
+        # Another copy can finish the import first. A no-op sync still needs to retire the waiting route.
+        if self.routed_device and self.routed_device.get("recovering") and not self.active_device().get("recovering"):
+            self.deferred = True
         if self.deferred and not self.work():
             self.invalidate()
 
@@ -1157,6 +1245,9 @@ class Link:
         log_failure(stage, message, raw, probes, hosts)
 
     def attempt(self, device):
+        if device.get("recovering"):
+            self.fail("find", "Waiting to recover the headset's saved SSH key. Check access to the list of headsets and SSH files.")
+            return False
         if device.get("none"):
             self.fail("find", "No headset is set up. Add one on the Devices tab.")
             return False
@@ -1331,7 +1422,7 @@ class Link:
         if device.get("transient"):
             return
         self.reg.record_success(device["id"], host, net.get("id"), rtt, ip=ip)
-        self.reg.record_identity(device["id"], [f for _, f in frame_devices.pinned_keys(device["id"])])
+        self.reg.settle_pin(device["id"])
         # Set Up Connection may have changed the block while this attempt ran: take that
         # in (and reconnect) rather than writing this attempt's older settings over it.
         with self.work_lock:
@@ -1361,9 +1452,10 @@ class Link:
                         pairing["expected_block"]["hostname"] = host
                     else:
                         self.setup_pairing = None
-                self.config_mtime = frame_devices.ssh_config().stat().st_mtime
+                mtime = frame_devices.ssh_config().stat().st_mtime
                 self.reg.set_config_host(device["id"], host)
-                self.reg.sync_from_config()  # records the login it now holds
+                if self.reg.sync_from_config() is not None:  # records the login it now holds
+                    self.config_mtime = mtime
         except OSError:
             pass  # not fatal: the app itself doesn't need the file
 
@@ -1444,6 +1536,18 @@ class Link:
                     "-o", "ServerAliveCountMax=2", "-N", alias]
         else:
             argv = [*self.mux_base, *extra, *opts, "-v", "-o", "ConnectTimeout=10", alias, "true"]
+        with contextlib.ExitStack() as lifetime:
+            try:
+                argv = checked_ssh(self.reg, argv, lifetime, first_contact=True)
+            except MissingPin:
+                return self.failed("identity", [], True, alias, host=a["host"], device=device)
+            except frame_devices.DeviceError as exc:
+                self.fail("identity", str(exc), str(exc))
+                return "stop"
+            return self._open_ssh(argv, device, a, user, opts, target)
+
+    def _open_ssh(self, argv, device, a, user, opts, target):
+        alias = device["alias"]
         lines = queue.Queue()
         collecting = [True]
         reader_done = threading.Event()
@@ -1687,8 +1791,10 @@ class Link:
                     "-o", "StrictHostKeyChecking=yes",
                     *self.host_opts(device, ssh_target(a["host"], res.get("ip"))), device["alias"], "true"]
             try:
-                r = frame_host.run_ssh(argv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                                       encoding="utf-8", errors="replace", timeout=20)
+                with contextlib.ExitStack() as lifetime:
+                    argv = checked_ssh(self.reg, argv, lifetime)
+                    r = frame_host.run_ssh(argv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                                           encoding="utf-8", errors="replace", timeout=20)
                 err = r.stderr.strip()
                 if r.returncode == 0:
                     rows[i].update(ssh="ok", detail=f"{lead} · SSH works")
@@ -1701,6 +1807,10 @@ class Link:
                     rows[i].update(ssh="denied", detail="Answered, but refused this computer's key")
                 else:
                     rows[i].update(ssh="failed", detail=self.explain(err) or (err.splitlines() or ["SSH failed"])[-1])
+            except MissingPin:
+                rows[i].update(ssh="unpinned", detail=f"{lead} · identity not saved yet")
+            except frame_devices.DeviceError as exc:
+                rows[i].update(ssh="failed", detail=str(exc))
             except (OSError, subprocess.TimeoutExpired):
                 rows[i].update(ssh="failed", detail="SSH took too long")
             put()
@@ -1735,6 +1845,8 @@ class Link:
         first, then the rest in order. -> {"type", "fingerprint", "host", "saved", "recorded",
         "matches", "recorded_match"}; the key is kept (SCAN_TTL) for trust_identity, which pins
         exactly it."""
+        if not self.reg.pins_ready():
+            raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
         device = self.reg.get(device_id)
         if not device["addresses"]:
             raise frame_devices.DeviceError("This headset has no addresses to ask")
@@ -1751,7 +1863,7 @@ class Link:
         for host in hosts:
             key, err_text = self._scan_one(device, host, route)
             if key:
-                saved = frame_devices.pinned_keys(device_id)
+                saved = self.reg.keys_for_comparison(device_id)
                 recorded = [f for f in device.get("identity") or [] if isinstance(f, str)]
                 scan = {"type": key[0], "blob": key[1], "fingerprint": key[2], "host": host,
                         "port": device["port"], "user": device["user"], "at": now()}
@@ -1856,13 +1968,7 @@ class Link:
             if not isinstance(fingerprint, str) or fingerprint != scan["fingerprint"]:
                 raise frame_devices.DeviceError("That isn't the key the headset showed. Check its key again")
             self.scans.pop(device_id)
-        d = self.reg.get(device_id)  # still a headset here
-        if (d["port"], d["user"]) != (scan["port"], scan["user"]) or \
-                scan["host"] not in [a["host"] for a in d["addresses"]]:
-            raise frame_devices.DeviceError("The headset's address, port or user changed since its key was read. "
-                                            "Check its key again")
-        frame_devices.pin_key(device_id, scan["type"], scan["blob"])
-        self.reg.record_identity(device_id, [scan["fingerprint"]])
+        self.reg.trust_identity(device_id, scan)
         return scan
 
 
@@ -1870,8 +1976,14 @@ class Link:
 
 def devices_view(link):
     """Every headset with its addresses, the networks they worked on, and the current network."""
-    snap = link.reg.snapshot()
-    active = link.active_device()
+    try:
+        with link.reg.pin_snapshot():
+            snap = link.reg.snapshot()
+            active = link.active_device()
+            pins = {d["id"]: (frame_devices.pinned(d["id"]), frame_devices.pinned_keys(d["id"]))
+                    for d in snap["devices"]}
+    except OSError:
+        snap, active, pins = link.reg.snapshot(), link.active_device(), {}
     networks = {nid: n for nid, n in (snap.get("networks") or {}).items() if isinstance(nid, str) and isinstance(n, dict)}
     names = {nid: link.reg.network_name(dict(n, id=nid)) for nid, n in networks.items()}
     devices = []
@@ -1883,14 +1995,14 @@ def devices_view(link):
     for d in snap["devices"]:
         view = {k: v for k, v in d.items() if k not in ("config_host", "addresses")}
         view["active"] = d["id"] == active["id"]
-        view["pinned"] = frame_devices.pinned(d["id"])
-        view["keys"] = [{"type": t, "fingerprint": f} for t, f in frame_devices.pinned_keys(d["id"])]
+        view["pinned"], keys = pins.get(d["id"], (False, []))
+        view["keys"] = [{"type": t, "fingerprint": f} for t, f in keys]
         # It had an identity, but the saved key is gone or unusable: nothing is trusted until checked.
         view["identity_lost"] = not view["pinned"] and frame_devices.identity_established(d)
         view["addresses"] = [dict(a, network_names=[names.get(n, "an unnamed network") for n in a["networks"]])
                              for a in d["addresses"]]
         devices.append(view)
-    return {"devices": devices, "active": active["id"], "network": link.state["network"],
+    return {"devices": devices, "problem": link.reg.problem, "damagedCopy": snap.get("damaged_copy") if "damaged_seen" in snap else None, "active": active["id"], "network": link.state["network"],
             "networks": [dict(n, id=nid, display=names[nid]) for nid, n in networks.items()],
             "kinds": frame_devices.KIND_LABEL}
 
@@ -1916,6 +2028,7 @@ def login_change(reg, did, body):
 def devices_action(link, body, open_setup, busy=lambda: 0):
     """POST /api/devices {"action": ..., "id": device id, ...}. -> {"message", ...devices_view}.
     busy() counts installs in progress: nothing may move them to another headset."""
+    link.recover()
     if not isinstance(body, dict):
         raise frame_devices.DeviceError("request body must be a JSON object")
     reg = link.reg
@@ -2037,8 +2150,11 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
         msg = "Saved the network's name"
     elif action == "setup":
         alias = frame_devices.check_alias(body.get("alias"))
-        host = frame_devices.check_host(body["host"]) if body.get("host") else None
-        link.reg.undismiss(alias)
+        import frame_setup
+        host = frame_setup.terminal_address(body["host"]) if body.get("host") else None
+        if why := reg.cant_change():
+            raise frame_devices.DeviceError(why)
+        # One that was removed here before is listed again once it's set up (frame_connect.listed_again).
         where = open_setup(alias, host)
         msg = f"Opened Set Up Connection for '{alias}' in {where}"
     elif action == "retry":
@@ -2134,6 +2250,8 @@ def mdns_find(link, device_id=None):
     is skipped once an IPv4 address shows this headset's saved key.
     """
     device = link.reg.get(device_id) if device_id else link.active_device()
+    if not link.reg.pins_ready():
+        raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
     known = {a["host"].rstrip(".").lower() for a in device.get("addresses") or []}
     import frame_discovery
     try:
@@ -2170,7 +2288,7 @@ def mdns_find(link, device_id=None):
     # One that didn't answer is scanned again: it may have only just woken.
     answered = {r["ip"] for r in rows if r and r["state"] == "answered"}
     candidates = [ip for ip in candidates if ip not in answered]
-    saved = frame_devices.pinned_keys(device["id"]) if device.get("id") else []
+    saved = link.reg.keys_for_comparison(device["id"]) if device.get("id") else []
     # A random SSH service on the subnet is not a Frame. With no existing pin,
     # use explicit IP entry; do not offer unverified scan results for pairing.
     # The scan finds IPv4 addresses, so a headset that only answered over IPv6 is still scanned for.

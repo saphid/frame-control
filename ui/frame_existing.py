@@ -47,7 +47,6 @@ class ConflictError(FrameError):
 class NotFoundError(FrameError):
     """Referenced import does not exist for this target (HTTP 404)."""
 STORE_FILE = "imported-apps.json"
-MAX_STORE_BYTES = 4 * 1024 * 1024
 MAX_TARGET_LEN = 4096
 SCAN_TTL = 600
 MAX_SCANS = 16
@@ -136,20 +135,20 @@ def _empty_store():
     return {"version": STORE_VERSION, "targets": {}}
 
 
+def _saved_store():
+    return frame_host.load_saved(_store_path(), lambda raw: isinstance(raw, dict) and raw.get("version") == STORE_VERSION
+                                 and isinstance(raw.get("targets"), dict))
+
+
 def _load_store():
-    path = _store_path()
-    try:
-        st = path.stat()
-        if st.st_size > MAX_STORE_BYTES:
-            return _empty_store()
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return _empty_store()
-    if not isinstance(raw, dict) or raw.get("version") != STORE_VERSION:
-        return _empty_store()
-    targets = raw.get("targets")
-    if not isinstance(targets, dict):
-        return _empty_store()
+    raw, problem = _saved_store()
+    if problem and problem != frame_host.DAMAGED:
+        raise FrameError(f"Your list of imported apps can't be read: {_store_path()} ({problem})")
+    return _cleaned(raw) if raw else _empty_store()
+
+
+def _cleaned(raw):
+    targets = raw["targets"]
     cleaned = {}
     for tkey, bucket in targets.items():
         if not isinstance(tkey, str) or not (tkey.startswith("headset:") or tkey.startswith("device:")):
@@ -178,6 +177,10 @@ def _load_store():
 def _save_store(data):
     path = _store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    raw, problem = _saved_store()
+    if raw and frame_host.loses(raw, _cleaned(raw)):
+        problem = frame_host.DAMAGED  # some of it is from a newer version, say: keep a copy
+    frame_host.before_saving(path, problem)
     payload = json.dumps(data, indent=1, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".imported-apps-", suffix=".tmp", dir=str(path.parent))
     try:

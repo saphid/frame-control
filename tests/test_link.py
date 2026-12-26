@@ -479,6 +479,8 @@ class Connecting(unittest.TestCase):
                 self.assertEqual(self.link.snapshot()["phase"], "connected")
                 self.link.close_master()
                 d = self.reg.get(d["id"])
+                pin = fd.known_hosts(d["id"])
+                original = pin.read_bytes()
                 self.lose_pin(d["id"], how)
                 self.hosts({"localhost": "wrong"})  # another device, or a reinstalled headset
                 r = self.command(d)
@@ -499,6 +501,15 @@ class Connecting(unittest.TestCase):
                 scan = fl.devices_action(self.link, {"action": "identity-scan", "id": d["id"]}, None)["scan"]
                 self.assertTrue(scan["recorded_match"])  # its own key, as recorded
                 self.assertFalse(scan["matches"])  # but not usable from the file: trusting restores it
+                if how == "unreadable":
+                    with self.assertRaisesRegex(fd.DeviceError, "Restore read access"):
+                        fl.devices_action(self.link, {"action": "identity-trust", "id": d["id"],
+                                                      "fingerprint": scan["fingerprint"]}, None)
+                    self.assertEqual(pin.stat().st_mode & 0o777, 0)
+                    pin.chmod(0o600)
+                    self.assertEqual(pin.read_bytes(), original)
+                    scan = fl.devices_action(self.link, {"action": "identity-scan", "id": d["id"]}, None)["scan"]
+                    self.assertTrue(scan["matches"])
                 fl.devices_action(self.link, {"action": "identity-trust", "id": d["id"],
                                               "fingerprint": scan["fingerprint"]}, None)
                 self.link.connect(["switch"])
@@ -1186,6 +1197,15 @@ class Connecting(unittest.TestCase):
         self.assertEqual(row["ssh"], "ok", row)
         self.assertIn("jump host", row["detail"])
 
+    def test_setup_in_a_terminal_keeps_the_port(self):
+        for host in ("192.168.1.50:2222", "[fd00::50]:2222", "fd00::50", "fe80::1%en0", "[fe80::1%en0]:2222", "frame.local"):
+            opened = []
+            fl.devices_action(self.link, {"action": "setup", "alias": "frame-9", "host": host}, lambda alias, target: opened.append(target))
+            self.assertEqual(opened, [host])
+        for host in ("[fd00::50]:x", "[fd00::50]:0", "192.168.1.50:0", "-oProxyCommand=x", "[-oProxyCommand=x]:22", 7):
+            with self.subTest(host), self.assertRaises(fd.DeviceError):
+                fl.devices_action(self.link, {"action": "setup", "alias": "frame-9", "host": host}, mock.Mock())
+
     def test_devices_api_checks_everything(self):
         d = self.device("localhost")
         bad = [{"action": "address-add", "id": d["id"], "host": "-oProxyCommand=touch /tmp/x"},
@@ -1493,7 +1513,8 @@ class ServerConnection(unittest.TestCase):
                                         "  User steamos\nHost *\n# <<< steam-frame (frame) <<<\n")
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "FRAME_CONTROL_SSH_DIR": str(ssh_dir),
                "FRAME_CONTROL_DATA_DIR": str(cls.dir / "data"), "FAKESSH_LOG": str(cls.dir / "calls.jsonl"),
-               "FAKESSH_DIR": str(cls.dir), "FAKESSH_HOSTS": json.dumps({"localhost": "ok", "127.0.0.1": "ok"}),
+               "FAKESSH_DIR": str(cls.dir), "FAKESSH_PINS": "1",
+               "FAKESSH_HOSTS": json.dumps({"localhost": "ok", "127.0.0.1": "ok"}),
                "PATH": f"{FAKESSH}{os.pathsep}{os.environ['PATH']}"}
         env.pop("FRAME_ALIAS", None)
         cls.log = tempfile.TemporaryFile()
@@ -1537,6 +1558,7 @@ class ServerConnection(unittest.TestCase):
         status, devices = self.request("GET", "/api/devices")
         self.assertEqual(status, 200)
         self.assertEqual([d["alias"] for d in devices["devices"]], ["frame"])
+        self.assertTrue(devices["devices"][0]["pinned"])
         self.assertEqual(devices["nextAlias"], "frame-2")
 
     def test_events_stream_the_state(self):

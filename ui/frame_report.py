@@ -246,6 +246,8 @@ def diagnostics(activity=(), include_logs=False, limit=DIAG_MAX):
     t = frame_telemetry.state()
     levels = ', '.join(f"{name} {'on' if on else 'off'}" for name, on in
                        (('usage', t['usage']), ('compat', t['compat']), ('error details', t['diagnostics'])))
+    if t['problem']:
+        levels = f"choices can't be read ({t['problem']}), so all off"
     env = [
         f"Frame Control {frame_telemetry.app_version()}"
         f"{' (built app)' if os.environ.get('FRAME_CONTROL_PACKAGED') else ' (source checkout)'}",

@@ -666,8 +666,8 @@ def _copy_tree(src, dest, timeout=3 * 3600, previous=None):
     and their final permissions match. dest must be a plain path.
     """
     name = os.path.basename(src.rstrip('/\\'))
-    opts = frame_android.SSH_OPTS           # read now: the server swaps in its multiplexed options
-    if _rsync():
+    rsync = _rsync()
+    if rsync:
         reuse = []
         if previous:
             try:
@@ -676,15 +676,18 @@ def _copy_tree(src, dest, timeout=3 * 3600, previous=None):
                 options = b''
             if b'--link-dest' in options and b'--chmod' in options:
                 reuse = ['-c', '--chmod=Du=rwx,Dgo=rx,Fu=rwx,Fog=rx', f'--link-dest={previous}']
-        cmd = ['rsync', '-a', *reuse, '-e', shlex.join(['ssh', *opts]),
-               src.rstrip('/') + '/', f'{frame_android.FRAME}:{dest.rstrip("/")}/']
     else:
         # scp -r copies src *into* dest when dest exists, so dest must not.
         ssh(f'rm -rf {shlex.quote(dest)}', timeout=60)
-        cmd = ['scp', *opts, '-r', src, f'{frame_android.FRAME}:{dest}']
     try:
-        frame_host.run_ssh(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                           encoding='utf-8', errors='replace', timeout=timeout)
+        with frame_android.ssh_route() as (alias, opts):
+            if rsync:
+                cmd = ['rsync', '-a', *reuse, '-e', shlex.join(['ssh', *opts]),
+                       src.rstrip('/') + '/', f'{alias}:{dest.rstrip("/")}/']
+            else:
+                cmd = ['scp', *opts, '-r', src, f'{alias}:{dest}']
+            frame_host.run_ssh(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                               encoding='utf-8', errors='replace', timeout=timeout)
     except subprocess.TimeoutExpired:
         raise FrameError(f'copying {name} to the Frame timed out')
     except subprocess.CalledProcessError as e:

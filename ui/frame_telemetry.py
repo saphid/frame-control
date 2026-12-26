@@ -29,6 +29,7 @@ Events wait in an outbox file and are sent in batches from a background thread,
 so going offline loses nothing. The last SENT_KEEP sent events are kept on this
 computer so the page can show exactly what left it.
 """
+import contextlib
 import http.client
 import ipaddress
 import json
@@ -45,6 +46,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import frame_devices
 import frame_host
 import frame_timezones
 
@@ -124,45 +126,105 @@ def _defaults():
             'frames_seen': [], 'compat_sent': []}
 
 
+_held = False  # by _changing()
+SHORT_WAIT = 2  # seconds
+
+
+@contextlib.contextmanager
+def _changing(wait=0):
+    """While the settings or the outbox are read and then written: nobody else does that, in this process or in another
+    copy of the app that shares the folder. Raises OSError if that one has it. Only a choice that somebody is making
+    and the note of what was just sent wait for it (SHORT_WAIT), and hold up nothing else meanwhile. Anything else that the
+    app saves by itself is left out then."""
+    global _held
+    give_up = time.monotonic() + wait
+    while True:
+        with _lock:
+            taking = contextlib.nullcontext() if _held else frame_devices.file_lock(STATE / 'telemetry.lock', timeout=-1)
+            try:
+                taking.__enter__()
+            except OSError:
+                if time.monotonic() >= give_up:
+                    raise
+            else:
+                before, _held = _held, True
+                try:
+                    yield
+                    return
+                finally:
+                    _held = before
+                    taking.__exit__(None, None, None)
+        time.sleep(0.05)
+
+
+def _why(error):
+    """In a message: why _changing() failed."""
+    return error.strerror or "another copy of Frame Control is using it"
+
+
+def _load():
+    """-> (settings, what's wrong with their file). If something is, nobody knows what this person chose: every level
+    is off until they choose again."""
+    s = _defaults()
+    # Every version has written all three: if one is missing, or anything but on or off, something has gone wrong.
+    saved, problem = frame_host.load_saved(SETTINGS, lambda d: isinstance(d, dict)
+                                           and all(isinstance(d.get(level), bool) for level in LEVELS))
+    if problem:
+        return {**s, **dict.fromkeys(LEVELS, False)}, problem
+    if saved is None:
+        if _held:
+            try:
+                OUTBOX.unlink(missing_ok=True)  # from before somebody deleted the settings: nobody knows what was off, and it has the old id
+            except OSError:
+                try:
+                    s['usage'] = not _read_lines(OUTBOX, strict=True)
+                except OSError:
+                    s['usage'] = False  # state() says that they're still there, and turning it on deletes them first
+            _save(s)  # keep the id stable from the first call
+            return s, None
+        try:
+            with _changing():  # another copy of the app may be starting or saving a choice right now
+                return _load()
+        except OSError as e:
+            return {**s, **dict.fromkeys(LEVELS, False)}, _why(e)
+    if isinstance(saved.get('id'), str) and saved['id']:
+        s['id'] = saved['id']
+    for level in LEVELS:
+        s[level] = saved[level]
+    for key in ('notice_shown', 'installed_sent'):
+        if isinstance(saved.get(key), bool):
+            s[key] = saved[key]
+    nv = saved.get('notice_version')
+    if type(nv) is int and nv >= 0:
+        s['notice_version'] = nv
+    for key in ('last_version', 'last_open_day'):
+        if isinstance(saved.get(key), str) or saved.get(key) is None:
+            s[key] = saved.get(key)
+    for key in ('frames_seen', 'compat_sent'):
+        if isinstance(saved.get(key), list):
+            s[key] = [item for item in saved[key] if isinstance(item, str)]
+    return s, None
+
+
 def settings():
     with _lock:
-        s = _defaults()
-        try:
-            with open(SETTINGS, encoding='utf-8') as f:
-                saved = json.load(f)
-            if isinstance(saved, dict):
-                if isinstance(saved.get('id'), str) and saved['id']:
-                    s['id'] = saved['id']
-                for key in ('usage', 'compat', 'diagnostics', 'notice_shown', 'installed_sent'):
-                    if isinstance(saved.get(key), bool):
-                        s[key] = saved[key]
-                nv = saved.get('notice_version')
-                if type(nv) is int and nv >= 0:
-                    s['notice_version'] = nv
-                for key in ('last_version', 'last_open_day'):
-                    if isinstance(saved.get(key), str) or saved.get(key) is None:
-                        s[key] = saved.get(key)
-                for key in ('frames_seen', 'compat_sent'):
-                    if isinstance(saved.get(key), list):
-                        s[key] = [item for item in saved[key] if isinstance(item, str)]
-        except (OSError, ValueError):
-            pass
-        if not SETTINGS.exists():
-            _save(s)  # keep the id stable from the first call
-        return s
+        return _load()[0]
 
 
-def _save(s):
+def _save(s, asked=False):
+    """asked: it's a choice this person is making now, so they hear about it if it can't be saved."""
     tmp = SETTINGS.with_suffix('.tmp')
     try:
         STATE.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(s, indent=1), encoding='utf-8')
         os.replace(tmp, SETTINGS)
-    except OSError:
+    except OSError as e:
         try:
             tmp.unlink()
         except OSError:
             pass
+        if asked:
+            raise frame_host.CantReplace(f"nothing was changed in {SETTINGS} ({e.strerror or e})") from e
 
 
 def enabled(level):
@@ -174,23 +236,42 @@ def enabled(level):
 
 
 def update_settings(changes):
-    """Apply the page's choices. Turning a level off drops its unsent events; a send already
-    under way finishes first, so nothing leaves after this returns."""
+    """Apply the page's choices. Turning a level off drops its unsent events; a send that this process has under way
+    finishes first. Turning one on drops what's still waiting from before, or the level stays off."""
     if not isinstance(changes, dict):
         raise ValueError('expected a JSON object')
-    with _send_lock, _lock:
-        s = settings()
-        if changes.get('noticeShown'):
-            s['notice_shown'], s['notice_version'] = True, NOTICE_VERSION
-        for level in LEVELS:
-            if level in changes:
-                s[level] = bool(changes[level])
-                s['notice_shown'] = True  # only the notice itself moves notice_version on
-        _save(s)
-        _drop_unwanted(s)
-    if changes.get('compat'):
+    choices = {level: bool(changes[level]) for level in LEVELS if level in changes}
+    refused = None
+    try:
+        with _send_lock, _changing(SHORT_WAIT if choices else 0):
+            s, problem = _load()
+            if problem and not choices:
+                return state()  # only a choice may take the file's place
+            frame_host.before_saving(SETTINGS, problem)
+            on = [level for level in choices if choices[level] and not s[level]]
+            if on:
+                try:
+                    _drop_unwanted({level: level not in on for level in LEVELS})
+                except OSError as e:
+                    refused = frame_host.CantReplace("This stays off, because older events that are still waiting couldn't "
+                                                     f"be deleted from {OUTBOX} ({e.strerror or e}). Try again.")
+                    choices = {level: choices[level] for level in choices if level not in on}
+                    if not choices:
+                        raise refused from e
+            if changes.get('noticeShown'):
+                s['notice_shown'], s['notice_version'] = True, NOTICE_VERSION
+            if choices:
+                s.update(choices, notice_shown=True)  # only the notice itself moves notice_version on
+            _save(s, asked=True)
+            with contextlib.suppress(OSError):  # state() says so, and flush() tries again
+                _drop_unwanted(s)
+    except OSError as e:
+        raise frame_host.CantReplace(f"nothing was changed in {SETTINGS} ({_why(e)}). Try again.") from e
+    if choices.get('compat'):
         backfill_compat()
     _wake.set()
+    if refused:
+        raise refused
     return state()
 
 
@@ -201,11 +282,19 @@ def _notice_current(s):
 
 
 def state():
-    """What the page shows: the choices, why sending is blocked, and what was sent."""
-    s = settings()
-    return {'usage': s['usage'], 'compat': s['compat'], 'noticeShown': _notice_current(s),
+    """What the page shows: the choices, why sending is blocked, and what was sent. undeleted: some of what's waiting
+    belongs to a level that's off, so it's never sent, but it isn't deleted yet. Or nobody knows, as it can't be read."""
+    with _lock:
+        s, problem = _load()
+        try:
+            waiting = _read_lines(OUTBOX, strict=True)
+            undeleted = not all(_wanted(e, s) for e in waiting)
+        except OSError:
+            waiting, undeleted = [], not all(s[level] for level in LEVELS)
+    return {'problem': problem, 'usage': s['usage'], 'compat': s['compat'], 'noticeShown': _notice_current(s),
             'diagnostics': s['diagnostics'],
-            'blocked': blocked(), 'id': s['id'], 'queued': len(_read_lines(OUTBOX)),
+            'blocked': blocked(), 'id': s['id'], 'queued': len(waiting),
+            'undeleted': undeleted and not problem,
             'sent': list(reversed(_read_lines(SENT)))[:50]}
 
 
@@ -396,16 +485,24 @@ def app_version():
 
 def capture(event, props=None, level='usage'):
     """Queue an event if its level is on. Never raises."""
+    return _queue(event, lambda s, waiting: [props or {}], level)
+
+
+def _queue(event, several, level, wait=0):
+    """One event for each of the properties that several(settings, what's waiting) gives, all in one write. Never raises."""
     try:
-        if level not in LEVELS or not enabled(level):
+        if level not in LEVELS or blocked():
             return False
-        s = settings()
-        e = {'event': event, 'distinct_id': s['id'], 'uuid': str(uuid.uuid4()),
-             'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-             'properties': {**common(), **(props or {}), 'level': level}}
-        with _lock:
-            lines = _read_lines(OUTBOX) + [e]
-            _write_lines(OUTBOX, lines[-OUTBOX_MAX:])
+        with _changing(wait):
+            s = settings()
+            if not s[level]:
+                return False
+            waiting = _read_lines(OUTBOX, strict=True)
+            new = [{'event': event, 'distinct_id': s['id'], 'uuid': str(uuid.uuid4()),
+                    'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'properties': {**common(), **props, 'level': level}} for props in several(s, waiting)]
+            if new:
+                _write_lines(OUTBOX, (waiting + new)[-OUTBOX_MAX:])
         return True
     except Exception:
         return False
@@ -446,8 +543,10 @@ def app_started():
     (left out when sending if the notice this person saw came before it: flush)."""
     if blocked():
         return
-    with _lock:
-        s = settings()
+    with _changing():
+        s, problem = _load()
+        if problem:
+            return
         version, today = app_version(), time.strftime('%Y-%m-%d')
         cc = country()
         where = {'country': cc} if cc else {}
@@ -472,17 +571,24 @@ def frame_seen(build, version, headset=None, saved=None):
     headset = headset if isinstance(headset, str) and re.fullmatch(r'[0-9a-f]{16}', headset) else None
     key = f'{build}/{version}' + (f'/{headset}' if headset else '')
     with _lock:
-        s = settings()
-        if not build or key in s['frames_seen']:
-            return
-        s['frames_seen'] = (s['frames_seen'] + [key])[-FRAMES_SEEN_KEEP:]
-        _save(s)
-    p = {'steamos_build': str(build)[:40], 'steamos_version': str(version or '')[:40]}
-    if headset:
-        p['headset_id'] = headset
-    if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 0:
-        p['headsets_saved'] = saved
-    capture('frame_connected', p)
+        s, problem = _load()
+        if not build or problem or key in s['frames_seen']:
+            return  # as nearly always
+    try:
+        with _changing():  # the choices are read again here, so one that was just made stays
+            s, problem = _load()
+            if problem or not build or key in s['frames_seen']:
+                return
+            s['frames_seen'] = (s['frames_seen'] + [key])[-FRAMES_SEEN_KEEP:]
+            _save(s)
+            p = {'steamos_build': str(build)[:40], 'steamos_version': str(version or '')[:40]}
+            if headset:
+                p['headset_id'] = headset
+            if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 0:
+                p['headsets_saved'] = saved
+            capture('frame_connected', p)
+    except OSError:
+        return  # the next status brings it again
 
 
 def install_finished(kind, ok, seconds=None, error=None, diagnose=True, **props):
@@ -564,6 +670,10 @@ def compat_report(report):
     scrubbed; the source is kept only as F-Droid or a public download host."""
     if not isinstance(report, dict) or not report.get('id') or not enabled('compat'):
         return False
+    return capture('compat_report', _compat_props(report), level='compat')
+
+
+def _compat_props(report):
     p = {k: report.get(k) for k in COMPAT_FIELDS if report.get(k) not in (None, '')}
     for k, n in (('notes', 1000), ('label', 120), ('version', 80)):
         if k in p:
@@ -573,7 +683,7 @@ def compat_report(report):
         p['source'] = src
     elif src.startswith(('http://', 'https://')) and _scrub_url(src) != '<url>':
         p['source'] = _scrub_url(src)
-    return capture('compat_report', p, level='compat')
+    return p
 
 
 def backfill_compat():
@@ -581,21 +691,23 @@ def backfill_compat():
     try:
         import frame_compat_db
         if frame_compat_db.shared():
-            return 0  # the maintainer's copy writes to the database directly
-        done = set(settings()['compat_sent'])
-        done |= {e['properties'].get('id') for e in _read_lines(OUTBOX) if e.get('event') == 'compat_report'}
-        n = 0
-        for r in frame_compat_db._outbox():
-            if r.get('id') not in done and compat_report(r):
-                n += 1
-        return n
+            return  # the maintainer's copy writes to the database directly
+        kept = [_compat_props(r) for r in frame_compat_db._outbox() if r.get('id')]
     except Exception:
-        return 0
+        return
+
+    def missing(s, waiting):
+        done = {*s['compat_sent'], *(e['properties'].get('id') for e in waiting
+                                     if e.get('event') == 'compat_report' and isinstance(e.get('properties'), dict))}
+        return [p for p in kept if p['id'] not in done]
+    if kept:
+        _queue('compat_report', missing, 'compat', SHORT_WAIT)
 
 
 # ---- the outbox -----------------------------------------------------------------
 
-def _read_lines(path):
+def _read_lines(path, strict=False):
+    """strict: raises OSError if there is a file that can't be read, which isn't the same as an empty one."""
     try:
         with open(path, encoding='utf-8', errors='replace') as f:
             out = []
@@ -607,7 +719,9 @@ def _read_lines(path):
                 if isinstance(row, dict):
                     out.append(row)
             return out
-    except OSError:
+    except OSError as e:
+        if strict and (not isinstance(e, FileNotFoundError) or os.path.lexists(path)):
+            raise
         return []
 
 
@@ -626,14 +740,19 @@ def _write_lines(path, rows):
         raise
 
 
+def _wanted(event, s):
+    """Whether its level is on."""
+    level = event['properties'].get('level') if isinstance(event.get('properties'), dict) else None
+    return level in LEVELS and s[level]
+
+
 def _drop_unwanted(s):
-    """Unsent events whose level is now off never leave the computer."""
-    keep = {level: s[level] for level in LEVELS}
-    rows = _read_lines(OUTBOX)
-    kept = [e for e in rows
-            if isinstance(e.get('properties'), dict) and keep.get(e['properties'].get('level'), False)]
+    """Unsent events whose level is now off never leave the computer. -> the others"""
+    rows = _read_lines(OUTBOX, strict=True)
+    kept = [e for e in rows if _wanted(e, s)]
     if len(kept) != len(rows):
         _write_lines(OUTBOX, kept)
+    return kept
 
 
 def post(batch, timeout=20):
@@ -672,12 +791,16 @@ class SendError(RuntimeError):
 def flush(timeout=20):
     """Send what's queued. Returns how many were sent; on failure they stay queued."""
     with _send_lock:
-        if blocked() or not settings()['notice_shown']:
+        if blocked():
             return 0
-        with _lock:
-            s = settings()
-            _drop_unwanted(s)
-            batch = _read_lines(OUTBOX)[:100]
+        try:
+            with _changing():
+                s, problem = _load()
+                if problem or not s['notice_shown']:
+                    return 0  # with a problem, what's waiting stays until it's known what this person chose
+                batch = _drop_unwanted(s)[:100]
+        except OSError:
+            return 0
         if not batch:
             return 0
         if not _notice_current(s):  # what a newer notice added stays here until it's been seen
@@ -689,17 +812,18 @@ def flush(timeout=20):
         except SendError:
             return 0
         sent_ids = {e.get('uuid') for e in batch if isinstance(e.get('uuid'), str)}
-        with _lock:
-            _write_lines(OUTBOX, [e for e in _read_lines(OUTBOX)
+        with _changing(SHORT_WAIT):  # or it would be sent again, and be missing from what the page lists as sent
+            _write_lines(OUTBOX, [e for e in _read_lines(OUTBOX, strict=True)
                                   if not (isinstance(e.get('uuid'), str) and e.get('uuid') in sent_ids)])
             _write_lines(SENT, (_read_lines(SENT) + batch)[-SENT_KEEP:])
             compat = [e['properties'].get('id') for e in batch
                       if e.get('event') == 'compat_report' and isinstance(e.get('properties'), dict)
                       and isinstance(e['properties'].get('id'), str)]
             if compat:  # remembered only once PostHog has them, so an opt-out before sending can't lose them
-                s = settings()
+                s, problem = _load()
                 s['compat_sent'] = (s['compat_sent'] + compat)[-5000:]
-                _save(s)
+                if not problem:
+                    _save(s)
         return len(batch)
 
 

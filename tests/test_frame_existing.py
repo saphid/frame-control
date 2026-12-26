@@ -3933,6 +3933,16 @@ class RealServerAndBrowserE2ETest(unittest.TestCase):
         self.addCleanup(_cleanup)
         return listener
 
+    @staticmethod
+    def _write_mock_host_keys(ssh_dir, *ports):
+        # The local ssh shims don't save keys on first contact. Let config import
+        # seed a distinct synthetic identity for each loopback headset instead.
+        with (ssh_dir / "known_hosts").open("w", encoding="ascii") as hosts:
+            for port in ports:
+                key = hashlib.sha256(str(port).encode("ascii")).digest()
+                blob = base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + key)
+                hosts.write(f"[127.0.0.1]:{port} ssh-ed25519 {blob.decode('ascii')}\n")
+
     def _check_empty_library_and_import_routes(self, page, proof_dir):
         def capture(name):
             if proof_dir:
@@ -4008,6 +4018,7 @@ class RealServerAndBrowserE2ETest(unittest.TestCase):
             # Write a managed ~/.ssh/config entry + loopback TCP listener so frame_link connects
             # cleanly in full desktop mode with X-Frame-Device active.
             dummy_ssh_port = self._start_mock_ssh_listener().port
+            self._write_mock_host_keys(ssh_dir, dummy_ssh_port)
 
             (ssh_dir / "config").write_text(
                 "# >>> steam-frame (frame) >>>\n"
@@ -4314,6 +4325,7 @@ sys.exit(p.returncode)
                 d.mkdir()
 
             port_a, port_b = (self._start_mock_ssh_listener().port for _ in range(2))
+            self._write_mock_host_keys(ssh_dir, port_a, port_b)
             (ssh_dir / "config").write_text(
                 "# >>> steam-frame (frame) >>>\n"
                 "Host frame\n"

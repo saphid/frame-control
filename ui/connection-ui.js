@@ -1223,13 +1223,16 @@
       const focusedAction = focus?.dataset.devDetails ? "data-dev-details" : "data-use";
       if ($("devCount")) $("devCount").textContent = dv.list.length;
       if ($("devList")) {
-        $("devList").innerHTML = dv.list.map(d => {
+        const problem = dv.data.problem;
+        $("devList").innerHTML = (problem ? `<div class="sub" role="alert">${problem === "it's damaged" ? "The file with your headsets is damaged. A copy of it is kept when a new one is saved."
+          : `Frame Control can't read the file with your headsets (${esc(problem)}). Nothing is changed in it until it can.`}</div>`
+          : dv.data.damagedCopy ? `<div class="sub" role="status">The file with your headsets was damaged. A copy of it is kept: ${esc(dv.data.damagedCopy)}</div>` : "") + (dv.list.map(d => {
           const [dot, text, full] = deviceStatus(d);
           return `<div class="item dev-item${d.id === dv.sel ? " sel" : ""}" data-dev="${esc(d.id)}">
             <button class="dev-details grow" data-dev-details="${esc(d.id)}" aria-pressed="${d.id === dv.sel}" aria-label="Details for ${esc(d.name)}"><span class="dot ${dot}"></span><span><span class="t">${esc(d.name)} ${d.active ? '<span class="tag">In use</span>' : ''}</span>
             <span class="s"${full ? ` title="${esc(full)}"` : ''}>${esc(text)}</span></span></button>
             ${d.active ? "" : `<button class="small" data-use="${esc(d.id)}">Use this headset</button>`}</div>`;
-        }).join("") || `<div class="sub">No headsets yet. Add one to get started.</div>`;
+        }).join("") || `<div class="sub">No headsets yet. Add one to get started.</div>`);
         $("devList").querySelectorAll("[data-dev]").forEach(el => el.onclick = e => {
           if (e.target.closest("[data-use]")) return useDevice(e.target.closest("[data-use]").dataset.use);
           if (e.target.closest("[data-dev-details]")) {

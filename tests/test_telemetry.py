@@ -301,8 +301,8 @@ class Sending(Base):
 
     def test_an_older_notice_is_shown_again_and_holds_back_the_country(self):
         got = self.serve()
-        tm.SETTINGS.write_text(json.dumps({"id": "x", "notice_shown": True, "installed_sent": True,
-                                           "last_version": "9.9.9"}))  # as 0.4.5 saved it
+        tm.SETTINGS.write_text(json.dumps({"id": "x", "usage": True, "compat": False, "diagnostics": False, "notice_shown": True,
+                                           "installed_sent": True, "last_version": "9.9.9"}))  # as 0.4.5 saved it
         self.assertFalse(tm.state()["noticeShown"])
         with mock.patch.dict(os.environ, {"FRAME_CONTROL_TIMEZONE": "Europe/Berlin"}):
             tm.app_started()
@@ -316,8 +316,8 @@ class Sending(Base):
 
     def test_turning_usage_on_still_waits_for_the_new_notice(self):
         got = self.serve()
-        tm.SETTINGS.write_text(json.dumps({"id": "x", "usage": False, "notice_shown": True, "installed_sent": True,
-                                           "last_version": "9.9.9"}))  # 0.4.5, usage off
+        tm.SETTINGS.write_text(json.dumps({"id": "x", "usage": False, "compat": False, "diagnostics": False, "notice_shown": True,
+                                           "installed_sent": True, "last_version": "9.9.9"}))  # 0.4.5, usage off
         tm.update_settings({"usage": True})
         self.assertFalse(tm.state()["noticeShown"])  # so the page shows it
         with mock.patch.dict(os.environ, {"FRAME_CONTROL_TIMEZONE": "Europe/Berlin"}):
@@ -1139,11 +1139,12 @@ class Hardening(Base):
         }), encoding="utf-8")
         s = tm.settings()
         self.assertTrue(isinstance(s["id"], str) and s["id"])
-        self.assertIs(s["usage"], True)
+        self.assertEqual([s[level] for level in tm.LEVELS], [False] * 3)  # a choice that can't be read isn't a yes
         self.assertEqual(s["notice_version"], 0)
         self.assertEqual(s["frames_seen"], [])
         self.assertEqual(s["compat_sent"], [])
         self.assertFalse(tm.state()["noticeShown"])
+        tm.update_settings({"usage": False})  # until then, nothing is written over it
         tm.frame_seen("20260101", "3.7")
         self.assertEqual(tm.settings()["frames_seen"], ["20260101/3.7"])
 
@@ -1169,6 +1170,7 @@ class Hardening(Base):
 
     def test_read_lines_and_drop_unwanted_tolerate_corrupt_utf8_and_non_dict_rows(self):
         good = {"event": "app_opened", "uuid": "u-1", "properties": {"level": "usage"}}
+        tm.settings()  # a first run deletes what's waiting
         with open(tm.OUTBOX, "wb") as f:
             f.write(b"\xff\xfe bad-bytes\n")
             f.write(b'"not-a-dict"\n')

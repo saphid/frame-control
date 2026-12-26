@@ -17,7 +17,18 @@ implementation.
 Nothing is sent until the first-run notice has been shown. The notice's
 **Share more to help fix problems** button turns on the second and third
 levels together. Either can be turned off later. Turning a level off
-deletes that level's events that haven't been sent yet.
+deletes that level's events that haven't been sent yet. If that doesn't work right
+away, the panel says so: they still aren't sent, and the level can't be turned on
+again until they're gone.
+
+What's already on its way when you turn a level off can't be called back. An older
+version of Frame Control that uses the same data folder at the same time doesn't know
+these rules, and can turn a level back on.
+
+If the file with your choices is damaged or can't be read, all three levels count
+as off, so nothing is sent. The panel says what's wrong. If it's damaged, tick what you want to
+share or choose **Keep everything off**: a copy of the old file is kept beside it. If it
+can't be read, your choices count again once it can be. **Check again** shows them.
 
 **Show what's been sent** in the panel lists the last 50 events that left your
 computer, exactly as they were sent.
@@ -26,7 +37,9 @@ computer, exactly as they were sent.
 
 - Events carry a random id, made when Frame Control first runs and kept in
   its data folder (`telemetry/settings.json`). It isn't derived from your
-  computer, account or network. To get a new one, delete that file.
+  computer, account or network. To get a new one, quit Frame Control and delete
+  that file. That resets your choices too, and events that haven't been sent yet are
+  deleted. If they can't be, usage statistics start turned off.
 - Events are sent without person profiles (`$process_person_profile: false`)
   and without location lookup (`$geoip_disable: true`). Each carries a
   placeholder address (`$ip: 0.0.0.0`), so PostHog stores that instead of

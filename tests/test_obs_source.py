@@ -51,9 +51,25 @@ class ObsHelperRouteTests(unittest.TestCase):
 
     def test_verified_ssh_route_options_are_passed_to_ssh(self):
         proc = _mock_stream_proc()
-        with mock.patch.object(obs.subprocess, 'Popen', return_value=proc) as popen, \
-             mock.patch.object(obs._Sender, 'send'):
-            rc = obs.main([
+        opened = []
+
+        def launch(argv, **kwargs):
+            pin.write_text('frame-control-dev1 ssh-ed25519 QkJC\n')
+            option = next(a for a in argv if a.startswith('UserKnownHostsFile='))
+            saved = Path(option.split('=', 1)[1].strip('"').replace('%%', '%'))
+            self.assertIn('ssh-ed25519 QUFB', saved.read_text())
+            opened.append(saved)
+            return proc
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {'FRAME_CONTROL_DATA_DIR': tmp, 'FRAME_CONTROL_SSH_DIR': ''}), \
+                mock.patch.object(frame_devices, 'ssh_dir', return_value=Path(tmp)), \
+                mock.patch.object(obs.subprocess, 'Popen', side_effect=launch) as popen, \
+                mock.patch.object(obs._Sender, 'send'):
+            pin = frame_devices.known_hosts('dev1')
+            pin.parent.mkdir()
+            pin.write_text('frame-control-dev1 ssh-ed25519 QUFB\n')
+            args = [
                 '--frame', 'frame',
                 '--port', '15120',
                 '--ssh-option', 'StrictHostKeyChecking=yes',
@@ -63,14 +79,20 @@ class ObsHelperRouteTests(unittest.TestCase):
                 '--ssh-option', 'HashKnownHosts=no',
                 '--ssh-option', 'User=steamos',
                 '--ssh-port', '2222',
-            ])
+            ]
+            rc = obs.main(args)
+            self.assertFalse(opened[0].exists())
+            with mock.patch.object(frame_devices.Registry, 'pins_ready', return_value=False), self.assertRaisesRegex(RuntimeError, 'recover'):
+                obs.main(args)
+            popen.assert_called_once()
         self.assertEqual(rc, 0)
         argv = popen.call_args.args[0]
         pairs = list(zip(argv, argv[1:]))
         self.assertIn(('-o', 'StrictHostKeyChecking=yes'), pairs)
         self.assertIn(('-o', 'HostName=100.64.2.9'), pairs)
         self.assertIn(('-o', 'HostKeyAlias=frame-control-dev1'), pairs)
-        self.assertIn(('-o', 'UserKnownHostsFile=~/.ssh/frame-control-hosts/dev1'), pairs)
+        path = opened[0].as_posix().replace('%', '%%')
+        self.assertIn(('-o', f'UserKnownHostsFile="{path}"'), pairs)
         self.assertIn(('-o', 'HashKnownHosts=no'), pairs)
         self.assertIn(('-o', 'User=steamos'), pairs)
         self.assertIn(('-p', '2222'), pairs)

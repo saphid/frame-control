@@ -252,7 +252,7 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 # install's clean-up) to the other headset.
 _work_lock = threading.Lock()
 _work = [0]
-NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/contact", "/api/contact/prompt", "/api/queue",
+NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/telemetry", "/api/contact", "/api/contact/prompt", "/api/queue",
                     "/api/job/cancel", "/api/setup/discover", "/api/setup/pair-devkit"}
 
 
@@ -746,15 +746,62 @@ def _retryable_windows_ssh(result):
     return bool(_WINDOWS_SSH_DROPPED.search(_get("strip_ansi")(text)))
 
 
+def _checked_command(command, lifetime, *, first_contact=False, session=False):
+    link = _get("LINK")
+    if not link:
+        return command
+    try:
+        return frame_link.checked_ssh(link.reg, command, lifetime, first_contact=first_contact, session=session)
+    except frame_devices.DeviceError as exc:
+        raise Failure(str(exc)) from exc
+
+
+@contextlib.contextmanager
+def helper_route(*, script=False):
+    """Read the alias and options together, then release the route lock before reading the key."""
+    with _get("_route_lock"):
+        if script:
+            alias, command = _get("FRAME"), list(_get("SSH"))
+        else:
+            android = _get("frame_android")
+            alias, command = android.FRAME, ["ssh", *android.SSH_OPTS]
+    with contextlib.ExitStack() as lifetime:
+        yield alias, _checked_command(command, lifetime)[1:]
+
+
+frame_android.ssh_route = helper_route
+
+
+def _run_checked_ssh(command, **kwargs):
+    with contextlib.ExitStack() as lifetime:
+        argv = _checked_command(command, lifetime, first_contact=True)
+        return _get("frame_host").run_ssh(argv, **kwargs)
+
+
+def open_channel(command, *, rsync=None, **kwargs):
+    """Keep the checked key available after Popen, until the channel owner releases it."""
+    with contextlib.ExitStack() as lifetime:
+        argv = _checked_command(command, lifetime)
+        if rsync is not None:
+            argv = [*rsync[0], "-e", shlex.join(argv), *rsync[1]]
+        proc = _get("subprocess").Popen(argv, **kwargs)
+        proc._frame_ssh_files = lifetime.pop_all()
+        return proc
+
+
+def release_channel(proc):
+    _get("_live_tunnels").discard(proc)
+    proc._frame_ssh_files.close()
+
+
 def _run_retryable_ssh(command, **kwargs):
     """Retry one Windows connection drop. Only use for operations safe to restart.
     command() builds the argv from the current route, so the retry follows a new address
     the connector picked; it is never retried on a different headset."""
-    fh = _get("frame_host")
     link = _get("LINK")
     route_gen = link.gen if link else None
     alias = _get("FRAME")
-    result = fh.run_ssh(command(), **kwargs)
+    result = _run_checked_ssh(command(), **kwargs)
     if not _get("_retryable_windows_ssh")(result):
         return result
     if link:
@@ -765,7 +812,7 @@ def _run_retryable_ssh(command, **kwargs):
         _get("ensure_master")()
     if _get("FRAME") != alias:
         return result  # switched headsets meanwhile: the first failure stands
-    return fh.run_ssh(command(), **kwargs)
+    return _run_checked_ssh(command(), **kwargs)
 
 
 def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None):
@@ -789,7 +836,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
         if retry and route is None:
             r = _get("_run_retryable_ssh")(lambda: [*_get("SSH"), _get("FRAME"), remote], **run)
         else:
-            r = fh.run_ssh([*(route if route is not None else [*_get("SSH"), _get("FRAME")]), remote], **run)
+            r = _run_checked_ssh([*(route if route is not None else [*_get("SSH"), _get("FRAME")]), remote], **run)
     except sub.TimeoutExpired:
         raise fh.link_failure(Failure(f"Timed out talking to {alias}"))
     except OSError as error:
@@ -849,9 +896,19 @@ def terminal(argv):
 
 # ---- Headsets and device route helpers -------------------------------------
 
+def open_session(command):
+    with contextlib.ExitStack() as lifetime:
+        argv = _checked_command(command, lifetime, session=True)
+        where = _get("terminal")(argv)
+        lifetime.pop_all()  # the terminal child now owns the snapshot
+        return where
+
+
 def open_setup(alias, host=None):
     """Set Up Connection for `alias` in a terminal window, as the app's menu does."""
     argv = [sys.executable, "-I", "-u", "-B", "-X", "utf8", str(_get("HERE") / "frame_connect.py"), "--alias", alias]
+    if os.environ.get("FRAME_USER"):  # a new terminal window may not get our environment
+        argv += ["--user", os.environ["FRAME_USER"]]
     return _get("terminal")(argv + ([host] if host else []))
 
 
@@ -903,8 +960,11 @@ def connection_route():
     link = _get("LINK")
     if link and link.thread and link.thread.is_alive():
         link.ensure(wait=5)
-    with _get("_route_lock"):
-        alias, opts = link.ssh_route() if link else (_get("FRAME"), list(_get("HOST_OPTS")))
+    if link:
+        alias, opts = link.ssh_route()  # releases its route lock before reconciling saved keys
+    else:
+        with _get("_route_lock"):
+            alias, opts = _get("FRAME"), list(_get("HOST_OPTS"))
     try:
         return _get("frame_link").safe_ssh_route(alias, opts)
     except ValueError as e:
@@ -919,7 +979,7 @@ def fetch_file(remote, local):
     sub = _get("subprocess")
     try:
         # Modern scp uses SFTP, so the remote path isn't parsed by a shell. -p keeps its time.
-        r = _get("frame_host").run_ssh(
+        r = _run_checked_ssh(
             ["scp", "-p", *_get("SSH")[1:], f"{_get('FRAME')}:{remote}", str(local)],
             capture_output=True, stdin=sub.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=3600,
         )
@@ -1130,14 +1190,14 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30)
     if cancel:
         cancel.check()
-    argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2",
-            "-e", shlex.join(_get("SSH")), str(path), f"{_get('FRAME')}:{remote_part}"]
+    argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2"]
+    paths = [str(path), f"{_get('FRAME')}:{remote_part}"]
     deadline = tm.monotonic() + timeout
     errors = _get("tempfile").TemporaryFile()
     proc = None
     stop_hook = None
     try:
-        proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors)
+        proc = open_channel(_get("SSH"), rsync=(argv, paths), stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors)
         tunnels.add(proc)
         if cancel:
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1209,7 +1269,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
                     proc.stdout.close()
                 except OSError:
                     pass
-            tunnels.discard(proc)
+            release_channel(proc)
         try:
             errors.close()
         except OSError:
@@ -1256,7 +1316,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         deadline_timer = None
         timed_out = th.Event()
         try:
-            proc = sub.Popen(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors)
+            proc = open_channel(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors)
             tunnels.add(proc)
             if cancel:
                 stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1359,7 +1419,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                         proc.stdin.close()
                     except OSError:
                         pass
-                tunnels.discard(proc)
+                release_channel(proc)
             try:
                 errors.close()
             except OSError:

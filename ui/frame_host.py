@@ -8,6 +8,7 @@ CLI (used by the Electron app, so terminal handling lives in one place):
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shlex
@@ -17,6 +18,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 MAC = sys.platform == "darwin"
@@ -143,6 +145,98 @@ def data_dir(*parts):
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "frame-control"
     return base.joinpath(*parts)
+
+
+class CantReplace(HostError):
+    """A file of the app's own mustn't be written over: nobody knows what it said, and it can't be kept."""
+
+
+DAMAGED = "it's damaged"
+
+
+def load_saved(path, valid=lambda data: isinstance(data, dict)):
+    """What a JSON file of the app's own says. -> (data, problem). (None, None): there isn't one yet, so the defaults
+    count. With a problem (DAMAGED, or why it can't be read) nobody knows what it said, which isn't the same."""
+    for wait in (0.05, 0.1, 0.2, None) if WINDOWS else (None,):  # there, a file that's being replaced can't be read for a moment
+        try:
+            raw = Path(path).read_bytes()
+            break
+        except FileNotFoundError:
+            return None, "it's a link to a file that isn't there" if os.path.lexists(path) else None
+        except OSError as e:
+            if wait is None or not isinstance(e, PermissionError):
+                return None, e.strerror or str(e)
+            time.sleep(wait)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None, DAMAGED
+    return (data, None) if _depth(data) < 100 and valid(data) else (None, DAMAGED)
+
+
+def _depth(data):
+    """How deep lists and objects are nested, without recursion. No version writes more than a few levels, and code that
+    walks through them couldn't take hundreds."""
+    depth, level = 0, [data]
+    while level and depth < 100:
+        level = [v for x in level if isinstance(x, (dict, list)) for v in (x.values() if isinstance(x, dict) else x)]
+        depth += 1
+    return depth
+
+
+def loses(before, after):
+    """Whether something of `before` is missing or different in `after`: what an app that doesn't know it would drop. What
+    was added, or stands for nothing (None, False, "", an empty list), doesn't count."""
+    if not before:
+        return False
+    if isinstance(before, dict):
+        return not isinstance(after, dict) or any(v and (k not in after or loses(v, after[k])) for k, v in before.items())
+    if isinstance(before, list):
+        return not isinstance(after, list) or len(before) != len(after) or any(map(loses, before, after))
+    return before != after
+
+
+def damaged_copies(path):
+    """The copies that before_saving() has kept."""
+    path = Path(path)
+    return [p for p in path.parent.glob("*.damaged-*") if p.name.startswith(f"{path.name}.damaged-")]
+
+
+def before_saving(path, problem):
+    """Before a change is written over a file that load_saved() had a problem with. Of a damaged one, a copy is kept
+    beside it. One that can't be read stays as it is: raises CantReplace, as if there can't be a copy.
+    -> the copy, or None."""
+    if not problem:
+        return None
+    path = Path(path)
+    if problem != DAMAGED:
+        raise CantReplace(f"{path} can't be read, so nothing was changed in it ({problem})")
+    try:
+        raw = path.read_bytes()
+        for copy in damaged_copies(path):
+            try:
+                if copy.read_bytes() == raw:
+                    return copy
+            except OSError:
+                pass  # so there will be one that can be read
+        name = f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
+        for n in range(1, 1000):
+            copy = path.with_name(name if n == 1 else f"{name}-{n}")
+            try:
+                f = os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb")
+            except FileExistsError:
+                continue
+            try:
+                with f:
+                    f.write(raw)
+                shutil.copymode(path, copy)
+                return copy
+            except BaseException:
+                copy.unlink()
+                raise
+        raise OSError("too many copies already")
+    except OSError as e:
+        raise CantReplace(f"{path} is damaged and couldn't be copied, so nothing was changed in it ({e.strerror or e})") from e
 
 
 def cache_dir(*parts):
@@ -541,7 +635,23 @@ def open_rdp(alias, host=None):
     raise MissingRdpClient("No RDP client found: install Remmina or FreeRDP")
 
 
+def _session(path, program, *args):
+    """The terminal owns this single-use known_hosts file until its SSH client exits."""
+    pin = Path(path)
+    if (program not in ("ssh", "sftp") or pin.name != "known_hosts" or not pin.parent.name.startswith("frame-session-")
+            or not pin.is_file()):
+        sys.exit("This terminal session is unavailable. Open a new one from Frame Control.")
+    option = 'UserKnownHostsFile="%s"' % pin.as_posix().replace("%", "%%")
+    try:
+        return subprocess.call([program, "-o", option, *args])
+    finally:
+        pin.unlink(missing_ok=True)
+        pin.parent.rmdir()
+
+
 def main(argv):
+    if len(argv) >= 4 and argv[0] == "session":
+        sys.exit(_session(*argv[1:]))
     if len(argv) >= 3 and argv[0] == "terminal" and argv[1] == "--":
         try:
             print(f"Opened {open_terminal(argv[2:])}")

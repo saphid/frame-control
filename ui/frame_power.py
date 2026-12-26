@@ -38,7 +38,7 @@ class Observation:
                     'headset': self.report['headset'] if self.report else None,
                     'started': self.started, 'stopped': self.report['stopped'] if self.report else None}
 
-    def start(self, preset, route, headset):
+    def start(self, preset, route, headset, *, release=None):
         if sampler is None:
             raise ValueError('Desktop power-report resources are missing; reinstall the desktop app')
         if preset not in PRESETS:
@@ -63,7 +63,7 @@ class Observation:
                        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2', route[-1],
                        'python3', '-', '--probe', '--count', str(count), '--interval', str(interval)]
             try:
-                self.thread = threading.Thread(target=self._collect, args=(command, count, interval), daemon=True)
+                self.thread = threading.Thread(target=self._collect, args=(command, count, interval, release), daemon=True)
                 self.thread.start()
             except Exception:
                 # A failed worker launch must not replace the last exportable
@@ -73,7 +73,7 @@ class Observation:
                 raise
             return self.status()
 
-    def _collect(self, command, count, interval):
+    def _collect(self, command, count, interval, release):
         def received(sample):
             with self.lock:
                 self.report['samples'].append(sample)
@@ -88,8 +88,12 @@ class Observation:
             with self.lock:
                 self.report['stopped'] = self.reason or f'Observation interrupted: {exc}'
         finally:
-            with self.lock:
-                self.running = False
+            try:
+                if release:
+                    release()
+            finally:
+                with self.lock:
+                    self.running = False
 
     def stop(self, reason='Stopped by user; received samples retained'):
         with self.lock:

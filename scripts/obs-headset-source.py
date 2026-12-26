@@ -9,7 +9,8 @@ With --srt the Frame sends encrypted MPEG-TS straight to an OBS listener.
 This process never binds a listening socket.
 """
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
 import ipaddress
 import os
 import queue
@@ -187,6 +188,25 @@ def build_ssh_command(frame, command, ssh_options=(), ssh_port=None):
             '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
             '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
             *route_args, frame, 'bash', '-lc', shlex.quote(command)]
+
+
+def checked_stream_command(command, lifetime):
+    """The app's route can be stale by the time this independent helper starts."""
+    if not any(flag == '-o' and arg.startswith('HostKeyAlias=frame-control-')
+               for flag, arg in zip(command, command[1:])):
+        return command  # standalone SSH alias
+    ui = str(Path(__file__).resolve().parents[1] / 'ui')
+    if ui not in sys.path:
+        sys.path.insert(0, ui)  # the app runs this script with python -I
+    import frame_devices
+    import frame_link
+    try:
+        checked = frame_link.checked_ssh(frame_devices.Registry(), command, lifetime)
+    except frame_devices.DeviceError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if checked == command or 'StrictHostKeyChecking=yes' not in checked:
+        raise RuntimeError("Check the headset's saved key on the Devices tab before connecting.")
+    return checked
 
 
 def remote_command(height=720, fps=30, audio=True, srt_target=None):
@@ -523,7 +543,8 @@ def main(argv=None):
         print('This stream is not encrypted: anyone on the network path can watch and hear it.', file=sys.stderr)
     # The signal handler must return normally, including when delivered inside
     # a packet/I/O callback. The watchdog terminates SSH to unblock the reader.
-    with SignalStop() as shutdown:
+    with SignalStop() as shutdown, ExitStack() as lifetime:
+        ssh = checked_stream_command(ssh, lifetime)
         with (nullcontext() if args.srt else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as udp:
             options = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
             proc = subprocess.Popen(ssh, stdin=subprocess.PIPE if args.srt else subprocess.DEVNULL,

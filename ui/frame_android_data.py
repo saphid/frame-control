@@ -19,10 +19,11 @@ REMOTE = Path(android.ROOT) / 'frame/android/app-data.py'
 
 def _stream(command, src=None, dst=None):
     try:
-        result = frame_host.run_ssh(['ssh', *android.SSH_OPTS, android.FRAME, command],
-                                    stdin=src if src else subprocess.DEVNULL,
-                                    stdout=dst if dst else subprocess.PIPE,
-                                    stderr=subprocess.PIPE, timeout=1800)
+        with android.ssh_route() as (alias, opts):
+            result = frame_host.run_ssh(['ssh', *opts, alias, command],
+                                        stdin=src if src else subprocess.DEVNULL,
+                                        stdout=dst if dst else subprocess.PIPE,
+                                        stderr=subprocess.PIPE, timeout=1800)
     except subprocess.TimeoutExpired:
         raise android.FrameError('app-data transfer timed out')
     except OSError as error:

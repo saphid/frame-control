@@ -303,6 +303,9 @@ class Pins(Base):
                            stdin=subprocess.DEVNULL, check=True, timeout=10)
         self.assertFalse(fd.seed_pin("d3", ["frame.local"]))  # port 22: not that entry
         self.assertTrue(fd.seed_pin("d3", ["frame.local"], port=2222))
+        with open(self.ssh / "known_hosts", "a", encoding="utf-8") as f:  # as ssh writes it, however it was typed
+            f.write("[fd00::50]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\n")
+        self.assertTrue(fd.seed_pin("d4", ["FD00:0:0:0:0:0:0:50"], port=2222))
         self.assertIn(f"frame-control-d3 {KEY}", fd.known_hosts("d3").read_text())
 
     def test_hashed_pins_are_found_and_forgotten(self):

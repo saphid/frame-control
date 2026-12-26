@@ -2,7 +2,7 @@
 
 The desktop, iPhone and Android apps follow the same rules. Change this page and
 all three together. On the desktop, they cover **Set Up Connection** and **Find on this
-network**. For setup in a terminal, see [ssh.md](ssh.md).
+network** and setup in a terminal (`ui/frame_connect.py` and `scripts/connect.sh`).
 
 ## Where addresses come from
 
@@ -52,8 +52,8 @@ Discovery only suggests an address. It never proves which headset is there.
     key" asks the same way.
   - The Android app can know several Frames. If the address you typed is new and doesn't
     answer, and it finds a Frame it already knows somewhere else, it asks before using it.
-  - The desktop app saves the first key it sees without
-    asking (`StrictHostKeyChecking=accept-new`), and refuses a different one later.
+  - The desktop app and setup in a terminal save the first key they see without
+    asking (`StrictHostKeyChecking=accept-new`), and refuse a different one later.
 
 ## Where the desktop differs
 
@@ -66,7 +66,7 @@ Discovery only suggests an address. It never proves which headset is there.
   before, `frame.local`, and the names and IPv4 addresses that the system's mDNS tool
   reports (only the names with `dns-sd`). It lists everything else for you to pick: a
   Frame's last IP, an IPv6 address, and whatever only the built-in query found.
-- The wizard doesn't scan. If it finds nothing, type the IP that the headset shows in Quick
+- The wizard and setup in a terminal don't scan. If they find nothing, type the IP that the headset shows in Quick
   Settings (**Settings → Internet**).
 - **Find on this network** scans the network your router is on if the headset's SSH key is
   saved, unless an IPv4 address has already shown that key. So it can scan even though the
@@ -76,6 +76,37 @@ Discovery only suggests an address. It never proves which headset is there.
   the wizard first shows the address and port the terminal will connect to, and asks. The
   default is Cancel, which opens nothing. Without an address, the terminal looks for the
   Frame itself.
+- For a Frame that's already set up, setup in a terminal first tries the address it has. If that
+  doesn't answer, it uses the address that shows the Frame's saved SSH key. The login has to
+  prove that key. If only `~/.ssh/known_hosts` has a key for the address that the Frame already has, `ssh`
+  checks it by its own rules. Setup stops if Frame Control's list of headsets can't be read. If the list
+  or the saved key is lost or damaged, it also stops, unless `known_hosts` still has the Frame's key.
+  None of this applies to a new address that you type.
+- Setup never changes or removes what's in your `~/.ssh/known_hosts`. On a first connection, `ssh`
+  itself saves the key it sees there. For a Frame that's already set up, the Frame's key is added
+  once a login has worked, if there's none for its address. If there's another one, setup tells
+  you which line to change.
+- With nothing paired, setup in a terminal starts at an address where port 32000 answers, if
+  there is one, and tries `frame.local` before the announced addresses. If more than one
+  Frame may be answering, it lists them and asks for the address. It also asks if one Frame is
+  announced twice without an address in common, such as IPv4 in one and IPv6 in the other.
+- Before the Developer Mode password is used, setup in a terminal shows the user, the address and
+  any port other than 22, and asks. The default is no. Before you answer yes, check that the address is the one
+  your headset shows in Quick Settings.
+- Setup in a terminal writes the SSH alias only once a login has worked. If the login fails or
+  you stop before that, the alias stays as it was. If the app has saved another connection for
+  the alias in the meantime, that one stays, and setup says so.
+- Before anything else, setup in a terminal checks that it can read your SSH config and that it's clear
+  where Frame Control's own block begins and ends. Otherwise it stops, says why, and changes nothing.
+  Everything outside that block stays as it is, to the byte.
+- If you type an address without a port, setup uses the port that the alias has, if it leads there.
+  Otherwise it uses the one that `ssh` takes for that address, which is 22 unless your SSH config
+  says something else.
+- `scripts/connect.sh` runs the same setup if there is a Python 3.9 or later. Without one, it
+  tries the address in your SSH config, `frame.local`, `frame`, and then the names that
+  `dns-sd` lists. It doesn't recognize an IPv6 address that's written differently from the
+  one in your SSH config. It doesn't know Frame Control's list of headsets either, so only `ssh`'s
+  own rules apply there.
 
 ## Evidence
 

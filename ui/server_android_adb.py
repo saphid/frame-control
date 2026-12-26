@@ -129,7 +129,7 @@ class AdbTunnel:
         self.local = {p: pick_port() for p in self.remote}
         fwd = [a for p, lp in self.local.items() for a in ("-L", f"127.0.0.1:{lp}:127.0.0.1:{p}")]
         # Its own connection (ControlPath=none), so killing it drops the forwards.
-        self.proc = _proc = sub.Popen(
+        self.proc = _proc = server_ssh.open_channel(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlPath=none", *_get("HOST_OPTS"),
              "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=5", "-N", *fwd, _get("FRAME")],
             stdin=sub.DEVNULL, stdout=sub.DEVNULL, stderr=sub.PIPE)
@@ -165,7 +165,6 @@ class AdbTunnel:
 
     def _stop_ssh(self):
         sub = _get("subprocess")
-        tunnels = _get("_live_tunnels")
         proc, self.proc = self.proc, None
         if not proc:
             return
@@ -186,7 +185,7 @@ class AdbTunnel:
         except OSError:
             pass
         finally:
-            tunnels.discard(proc)
+            server_ssh.release_channel(proc)
             if proc.stderr:
                 try:
                     proc.stderr.close()
