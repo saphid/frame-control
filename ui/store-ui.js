@@ -988,13 +988,15 @@
     async function installStoreApp() {
       const gen = shared.devGen, o = currentOffer(); if (!o) return;
       const key = `${o.source}:${o.id}`, existing = sourceState.jobs.get(key);
+      // A late first name clears the jobs without changing devGen. A new job can reuse the same offer key.
+      const current = job => gen === shared.devGen && sourceState.jobs.get(key) === job;
       if (!existing && o.package && androidApps.some(app => app.package === o.package)) {
         $("appDetail")?.close(); openInstalledApp(o.package); return;
       }
       if (existing?.result?.game_data) {
         let error = ""; existing.addingData = true; existing.dataError = ""; updateInstall();
-        const added = await runJob(`Add game data for ${o.name}`, `${key}:data`, () => api("/api/sources", { action: "game-data", package: existing.result.package }), j => { if (gen === shared.devGen) error = j.error || ""; });
-        if (gen !== shared.devGen) return;
+        const added = await runJob(`Add game data for ${o.name}`, `${key}:data`, () => api("/api/sources", { action: "game-data", package: existing.result.package }), j => { if (current(existing)) error = j.error || ""; });
+        if (!current(existing)) return;
         Object.assign(existing, { addingData: false, dataError: added ? "" : error || "We couldn't add the game data. Try again." });
         if (added) existing.result = { ...existing.result, game_data: false };
         updateInstall(); return;
@@ -1004,11 +1006,11 @@
       if (existing && !existing.done) return;
       const jobState = { stage: "Downloading", percent: null, done: false }; sourceState.jobs.set(key, jobState); updateInstall();
       const result = await runJob(`Install ${o.name}`, key, () => api("/api/sources/install", { source: o.source, id: o.id, version_code: o.version_code ?? null }), j => {
-        if (gen !== shared.devGen) return;
+        if (!current(jobState)) return;
         Object.assign(jobState, { stage: j.stage || "Downloading", percent: j.percent ?? null, error: j.error });
         updateInstall();
       });
-      if (gen !== shared.devGen) return;
+      if (!current(jobState)) return;
       if (result === null) { sourceState.jobs.delete(key); updateInstall(); return; }
       Object.assign(jobState, { done: true, result, error: result ? null : jobState.error || "We couldn't finish the installation. Try again." });
       updateInstall();
@@ -1620,6 +1622,9 @@
 
     // Installed details have actions tied to this headset. Keep other drafts and store searches.
     function dropLists() {
+      sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
+      if ($("appDetail")?.open) $("appDetail").close();
+      if ($("detailBody")) $("detailBody").innerHTML = "";
       gm.owned = null; gm.byId = new Map(); gm.dl = null; clearTimer(gm.poll);
       if ($("gmDl")) $("gmDl").textContent = "";
       updateSteamOwnership();
@@ -1638,8 +1643,6 @@
 
     function clearOnSwitch() {
       dropLists();
-      sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
-      $("appDetail")?.close();
       gm.loading = false; gm.error = ""; gm.seq++; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
       $("steamDetail")?.close();
       gm.country = null;

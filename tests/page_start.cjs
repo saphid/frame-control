@@ -314,6 +314,58 @@ test('late identification removes installed-app actions until the named headset 
   assert.match(p.els.installedDetailBody.innerHTML, /data-name="B"/);
 });
 
+function browseApps(p, runJob) {
+  const offer = { source: 'fdroid', id: 'player', package: 'org.player', name: 'Player', downloadable: true };
+  const els = p.els;
+  els.appDetail = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
+  els.detailBody = {}; els.detailInstall = {};
+  let details, list;
+  const store = StoreUI.mount({ $: id => els[id], window: p.c.window, bind: false, shared: { devGen: 0 }, runJob,
+    api: (url, body) => {
+      if (url.startsWith('/api/sources/details?')) return new Promise(done => { details = done; });
+      if (url === '/api/android' && !body) return new Promise(done => { list = done; });
+      return p.c.api(url, body);
+    } });
+  p.hooks.dropStoreLists = store.dropLists;
+  store.sourceState.apps = [{ name: 'Player', offers: [offer] }];
+  store.gm.storeDraft = 'portal';
+  return { store, details: () => details({}), list: () => list({ apps: [] }) };
+}
+
+for (const phase of ['connecting', 'connected']) for (const action of ['View installed app', 'Open in Steam', 'Add game data']) {
+  test(`late identification while ${phase} retires ${action} before the Android list arrives`, async () => {
+    const p = latePage(), { store, details, list } = browseApps(p);
+    if (action === 'View installed app') store.androidApps = [{ package: 'org.player' }];
+    else store.sourceState.jobs.set('fdroid:player', { done: true, result: { package: 'org.player', game_data: action === 'Add game data' } });
+    const opening = store.openStoreApp(0);
+    assert.equal(p.els.detailInstall.textContent, action);
+    p.c.connUI.onConnection({ ...state('B'), phase });
+    const loading = store.loadAndroid();
+    details(); await opening;
+    await store.installStoreApp();
+    assert.deepEqual(p.sent.filter(([method]) => method === 'POST'), []);
+    assert.equal(p.els.appDetail.open, false);
+    assert.equal(p.els.detailBody.innerHTML, '');
+    assert.equal(store.sourceState.jobs.size, 0);
+    assert.equal(store.gm.storeDraft, 'portal');
+    list(); await loading;
+    const fresh = store.openStoreApp(0); details(); await fresh;
+    assert.equal(p.els.detailInstall.textContent, 'Install on the Frame');
+  });
+}
+
+test('a delayed install cancellation cannot remove the same offer’s job on the newly named headset', async () => {
+  const p = latePage(); let finish;
+  const { store, details } = browseApps(p, () => new Promise(done => { finish = done; }));
+  const opening = store.openStoreApp(0); details(); await opening;
+  const prior = store.installStoreApp();
+  p.on('B');
+  const current = { done: false, stage: 'Installing' };
+  store.sourceState.jobs.set('fdroid:player', current);
+  finish(null); await prior;
+  assert.equal(store.sourceState.jobs.get('fdroid:player'), current);
+});
+
 test('late identification forgets the desktop window and picker before capture can target B', () => {
   const p = latePage(), desk = { panels: [{ window: 10 }], pick: '0/10', focus: '0/10', shown: '0/10', loaded: true, request: 4 };
   p.els.panelPick = { innerHTML: 'A', value: desk.pick };

@@ -12,11 +12,12 @@
 
 - If the headset name arrives late, Frame Control clears the old app removal
   buttons, imported shortcuts, artwork dialog, desktop panel selection and
-  media list. Phone pairing, session cancellation and travel mode wait for
-  a fresh check. Steam details keep your search and show fresh library actions
-  once the headset answers. A status refresh keeps Install and Play disabled
-  while Steam is answering. Reconnecting to the same headset keeps your
-  unsaved phone notification choice, including App name only.
+  media list. It closes Browse apps details so the old headset’s install and
+  launch buttons can’t act on the new one. Phone pairing, session cancellation
+  and travel mode wait for a fresh check. Steam details keep your search and
+  show fresh library actions once the headset answers. A status refresh keeps
+  Install and Play disabled while Steam is answering. Reconnecting to the same
+  headset keeps your unsaved phone notification choice, including App name only.
   Reopen VR mod to check the game again. A slow reply in Privacy
   no longer overwrites a saved choice or a contact email being edited.
 
