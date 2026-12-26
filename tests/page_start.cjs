@@ -470,3 +470,54 @@ test('a report refreshes clean contact fields and keeps edits made during a save
     assert.match($('cStatus').textContent, /report@example.org/);
   }
 });
+
+test('reload warns until both queued removal and opt-out have settled', async () => {
+  const p = privacyPage(), waiting = [];
+  p.c.api = (path, body) => new Promise(resolve => waiting.push(() => resolve({ sent: [], id: 'user', ...body })));
+  const pending = () => {
+    let blocked = false;
+    p.keys.beforeunload?.[0]({ preventDefault() { blocked = true; } });
+    assert.equal(p.els.privacyPending?.hidden, !blocked);
+    return blocked;
+  };
+  const writes = [p.c.setTelemetry({ diagnostics: true }), p.c.setTelemetry({ diagnostics: false }),
+    p.c.saveContact(address('first@example.org')), p.c.saveContact(address(''))];
+  await tick();
+  assert.equal(waiting.length, 2);
+  assert.equal(pending(), true);
+  waiting.shift()(); waiting.shift()();
+  await tick();
+  assert.equal(waiting.length, 2);
+  assert.equal(pending(), true);
+  waiting.shift()();
+  await tick();
+  assert.equal(pending(), true);
+  waiting.shift()();
+  await Promise.all(writes);
+  assert.equal(pending(), false);
+});
+
+test('a rejected contact edit reconciles saved report contact without replacing the draft', async () => {
+  const p = privacyPage(), $ = p.c.$;
+  const saved = { email: 'report@example.org', updates: false, followup: true };
+  let first;
+  p.c.api = async (_, body) => {
+    if (body) throw new Error('invalid email');
+    if (!first) return new Promise(resolve => { first = resolve; });
+    return saved;
+  };
+  $('cRemove').hidden = true;
+  const read = p.c.loadContact();
+  await tick();
+  $('cEmail').value = 'draft@example';
+  $('cUpdates').checked = true;
+  $('contactForm').oninput();
+  await assert.rejects(p.c.saveContact(address('draft@example')), /invalid email/);
+  first(saved);
+  await read;
+  await tick();
+  assert.equal($('cRemove').hidden, false);
+  assert.match($('cStatus').textContent, /report@example.org/);
+  assert.equal($('cEmail').value, 'draft@example');
+  assert.equal($('cUpdates').checked, true);
+});

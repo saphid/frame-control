@@ -1045,6 +1045,7 @@ window.frameStart = (() => {
         <span class="sub">Error messages and where in Frame Control they happened, with your home
           folder, user name, addresses and keys removed.</span></label>
       <div class="hint" id="tStatus"></div>
+      <p id="privacyPending" role="status" hidden>Saving privacy changes… Keep this window open until saving finishes.</p>
       <h3 style="margin-top:22px">Contact email (optional)</h3>
       <form id="contactForm">
         <input type="email" id="cEmail" maxlength="254" placeholder="you@example.com" aria-label="Email address">
@@ -3883,7 +3884,7 @@ async function loadTelemetry() {
 async function setTelemetry(change) {
   const revision = ++telemetryRevision;
   try {
-    const write = telemetryWrites.then(() => api("/api/telemetry", change));
+    const write = trackPrivacyWrite(telemetryWrites.then(() => api("/api/telemetry", change)));
     telemetryWrites = write.catch(() => {});
     const s = await write;
     if (revision === telemetryRevision) {
@@ -3911,11 +3912,25 @@ const telemetryLoaded = new Promise(done => frameStart.then(() => done(loadTelem
 
 // ---- contact email: two separate opt-ins (ui/frame_contact.py, docs/privacy.md) ----
 const contact = { email: "", updates: false, followup: false };
+// Count queued changes too. Reloading would discard them before the server could see them.
+let privacyPending = 0;
+function trackPrivacyWrite(write) {
+  privacyPending++;
+  $("privacyPending").hidden = false;
+  return write.finally(() => {
+    if (!--privacyPending) $("privacyPending").hidden = true;
+  });
+}
+window.addEventListener("beforeunload", event => {
+  if (!privacyPending) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
 let contactEdits = 0, contactSaved = 0, contactRequest = 0;
 let contactWrites = Promise.resolve();
 function queueContactWrite(write) {
   ++contactRequest;
-  const result = contactWrites.then(write);
+  const result = trackPrivacyWrite(contactWrites.then(write));
   contactWrites = result.catch(() => {});
   return result;
 }
@@ -3937,6 +3952,10 @@ function saveContact(change) {
     if (!change.fromPrompt) contactSaved = edits;
     renderContact(s, contactSaved === contactEdits);
     return s;
+  }).catch(error => {
+    // The failed edit may have superseded a read after a report saved an address.
+    refreshContact().catch(() => {});
+    throw error;
   });
 }
 async function refreshContact() {
