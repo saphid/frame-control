@@ -89,7 +89,7 @@ class StoreJobs(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_desktop_store_actions_keep_the_displayed_installed_receipt(self):
-        result = subprocess.run(['node', str(Path(__file__).parent / 'page/framey_desktop_store.mjs')],
+        result = subprocess.run(['node', str(Path(__file__).parent / 'page/framey_desktop_store_receipt.mjs')],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
