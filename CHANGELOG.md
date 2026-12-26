@@ -7,6 +7,7 @@
   unticked although sharing was on, or a change could be refused. Saves and
   removals now run in order, and a report updates your saved address without
   replacing a draft. The page warns before reloading while changes are pending.
+  If a save stops Quit, the desktop app stays connected until you can quit again.
 
 - If the headset name arrives late, Frame Control clears the old app removal
   buttons, desktop panel selection and media list. A slow reply in Privacy

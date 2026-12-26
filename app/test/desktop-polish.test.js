@@ -106,3 +106,30 @@ test("Electron wrapper uses unified frame_connect.py setup, current URLs, and al
               `View menu should bind ${label} to CmdOrCtrl+${key}`);
   }
 });
+
+test("a page veto leaves the server, tray and OBS usable until Quit succeeds", () => {
+  const { EventEmitter } = require("node:events");
+  const source = fs.readFileSync(path.join(__dirname, "../main.js"), "utf8");
+  const app = new EventEmitter(), win = { webContents: new EventEmitter() };
+  const child = new EventEmitter(), events = [];
+  const ctx = { app, win, obsSource: { child }, quitting: false, closeForQuit: false,
+    showWindow() {}, health: { quitCleanly: () => events.push("clean") },
+    stopServer: () => events.push("server"), stopObs: () => events.push("obs"),
+    setTimeout: () => 1, clearTimeout() {} };
+  app.quit = () => events.push("quit");
+  const start = source.indexOf('win.webContents.on("will-prevent-unload"');
+  const veto = start < 0 ? "" : source.slice(start, source.indexOf("if (CHROME_CSS)", start));
+  require("node:vm").runInNewContext(veto + source.slice(source.indexOf("  let obsQuitWaiting"), source.indexOf('  process.on("exit"')), ctx);
+  const event = { preventDefault() { events.push("wait"); } };
+  app.emit("before-quit", event);
+  win.webContents.emit("will-prevent-unload", event);
+  assert.deepEqual(events, []);
+  assert.equal(ctx.quitting || ctx.closeForQuit, false);
+  app.emit("before-quit", event);
+  assert.equal(ctx.closeForQuit, true);
+  app.emit("will-quit", event);
+  assert.deepEqual(events, ["wait", "obs"]);
+  child.emit("close");
+  app.emit("will-quit", event);
+  assert.deepEqual(events, ["wait", "obs", "quit", "clean", "server"]);
+});
