@@ -131,9 +131,24 @@ def evaluate(js, timeout=20, *, before_call=None):
         if before_call is not None:
             if result.get('type') != 'function' or not result.get('objectId'):
                 sys.exit('Steam could not prepare the artwork change.')
-            before_call()
-            result = request(2, 'Runtime.callFunctionOn', objectId=result['objectId'],
-                             functionDeclaration='function() { return this(); }', returnByValue=True)
+            # Keep the live registrations on the prepared function while the
+            # Frame checks those exact paths and commits its journal.
+            handle = result['objectId']
+            try:
+                snapshot = request(2, 'Runtime.callFunctionOn', objectId=handle,
+                                   functionDeclaration='function() { return this.icons; }', returnByValue=True)
+                if 'value' not in snapshot:
+                    sys.exit('Steam did not confirm the shortcut icons.')
+                before_call(snapshot['value'])
+                result = request(3, 'Runtime.callFunctionOn', objectId=handle,
+                                 functionDeclaration='function() { return this(); }', returnByValue=True)
+            except BaseException:
+                try:
+                    request(4, 'Runtime.callFunctionOn', objectId=handle,
+                            functionDeclaration='function() { this.cancel(); }', returnByValue=True)
+                except (OSError, EOFError, ValueError, SystemExit):
+                    pass  # A lost connection also has a JS expiry timer.
+                raise
         return result.get('value')
     finally:
         ws.close()

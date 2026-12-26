@@ -90,7 +90,7 @@ class ImportedArtwork(unittest.TestCase):
             return {"images": source["images"]}
         self.assertIn(f"const id = {APP};", js)
         self.assertIn("String(111111)", js)
-        if "a.appid !== id" in js:
+        if "return liveIcons;" in js:
             return [[APP, self.icon]]
         if "return typeof d.strShortcutIcon" in js:
             return self.icon
@@ -336,6 +336,66 @@ class ImportedArtwork(unittest.TestCase):
         item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
         self.assertEqual(item['package'], 'org.external.different')
 
+    def test_unmanaged_folder_first_apk_allows_forget(self):
+        self.check_folder_apk(appears=True)
+
+    def test_unmanaged_folder_last_apk_allows_forget(self):
+        self.check_folder_apk(appears=False)
+
+    def test_unmanaged_folder_split_launcher_first_apk_allows_forget(self):
+        self.check_folder_apk(appears=True, split=True)
+
+    def test_package_named_folder_still_verifies_without_apk(self):
+        self.check_folder_apk(appears=False, named=True)
+
+    def check_folder_apk(self, appears, named=False, split=False):
+        from test_frame_existing import make_test_apk
+        self.remove(headset=self.hid)
+        package = 'org.external.player'
+        folder = self.hs['home'] / 'Applications/Android' / (package if named else 'Player')
+        folder.mkdir()
+        launcher = folder / 'launch.sh'
+        command = 'exec "$@"' if split else 'exec lepton waitforexitandrun -- "$PWD/player.apk"'
+        launcher.write_text(f'#!/bin/sh\n{command}\n')
+        launcher.chmod(0o755)
+        apk = folder / 'player.apk'
+        if not appears:
+            apk.write_bytes(make_test_apk(package))
+        row = dict(appid=APP, name='Player', exe=f'"{launcher}"', start_dir=f'"{folder}"')
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
+        cef = [dict(row, start_dir='', launch_options='./run-lepton.sh')] if split else []
+        self.refresh_probe(cef)
+        report = frame_existing.scan()
+        self.id = next(c['id'] for c in report['candidates'] if c['launcher'].get('appid') == APP)
+        item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
+        self.assertEqual(item['android_folder'], folder.name)
+        self.assertEqual(item.get('package'), None if appears else package)
+        self.select_reference(item)
+        self.upload('grid', JPG)
+        saved = snapshot_tree(self.art.parent / self.id)
+        if appears:
+            apk.write_bytes(make_test_apk(package))
+        else:
+            apk.unlink()
+        self.refresh_probe(cef)
+        current = frame_existing.list_imported(force_probe=True)['items'][0]
+        if named:
+            self.assertEqual(current['status'], 'ready')
+            self.remove(headset=self.hid)
+            self.assertEqual(self.cover.read_bytes(), PNG)
+            return
+        self.assertNotEqual(current['status'], 'ready')
+        self.assertFalse(current['launch_supported'])
+        self.assertTrue(current['can_forget'])
+        with self.assertRaises(server.Failure):
+            self.remove(headset=self.hid)
+        self.remove(headset=self.hid, forget_only=True)
+        self.assertEqual(snapshot_tree(self.art.parent / self.id), saved)
+        self.assertEqual(self.cover.with_suffix('.jpg').read_bytes(), JPG)
+        report = frame_existing.scan()
+        item = frame_existing.import_selected(report['scan_token'], [self.id])['imported'][0]
+        self.assertEqual(item.get('package'), package if appears else None)
+
     def test_unknown_package_needs_review_when_apk_appears(self):
         self.upload('grid', JPG)
         store = frame_existing._load_store()
@@ -403,7 +463,7 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def live(js, timeout=None):
-            if 'a.appid !== id' not in js and 'return typeof d.strShortcutIcon' not in js:
+            if 'return liveIcons;' not in js and 'return typeof d.strShortcutIcon' not in js:
                 return evaluate(js, timeout)
             program = """
             const loginStore = {accountID:111111}, cached = DETAILS, icons = ICONS;
@@ -505,7 +565,7 @@ class ImportedArtwork(unittest.TestCase):
         seen = []
 
         def live(js, timeout=None):
-            if 'a.appid !== id' not in js:
+            if 'return liveIcons;' not in js:
                 return evaluate(js, timeout)
             program = """
             const loginStore = {accountID:111111};
@@ -532,7 +592,7 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def missing(js, timeout=None):
-            return [[3200000103, None]] if 'a.appid !== id' in js else evaluate(js, timeout)
+            return [[3200000103, None]] if 'return liveIcons;' in js else evaluate(js, timeout)
 
         with patch.object(self, 'evaluate', side_effect=missing), self.assertRaisesRegex(server.Failure, 'icon'):
             self.remove(headset=self.hid)
@@ -754,7 +814,7 @@ class ImportedArtwork(unittest.TestCase):
         evaluate = self.evaluate
 
         def live(js, timeout=None):
-            if 'a.appid !== id' in js:
+            if 'return liveIcons;' in js:
                 return [[3200000103, str(logo)]]
             return evaluate(js, timeout)
 
@@ -856,9 +916,38 @@ class ImportedArtwork(unittest.TestCase):
     def test_prepared_operation_rechecks_live_icon_at_dispatch(self):
         self.check_delayed_launcher('replace', 'dispatch')
 
+    def test_uncached_icon_second_callback_blocks_clear(self):
+        self.check_delayed_launcher('clear', 'overlap_sync')
+
+    def test_uncached_icon_late_callback_blocks_replace(self):
+        self.check_delayed_launcher('replace', 'overlap_late')
+
+    def test_uncached_icon_change_at_dispatch_blocks_clear(self):
+        self.check_delayed_launcher('clear', 'overlap_dispatch')
+
+    def test_uncached_primary_icon_change_blocks_replace(self):
+        self.check_delayed_launcher('replace', 'overlap_primary')
+
+    def test_uncached_icon_incomplete_update_blocks_clear(self):
+        self.check_delayed_launcher('clear', 'overlap_incomplete')
+
+    def test_cached_icon_evicted_during_sibling_lookups_blocks_clear(self):
+        self.check_delayed_launcher('clear', 'overlap_evicted')
+
+    def test_uncached_icon_cancel_releases_registrations(self):
+        self.check_delayed_launcher('replace', 'overlap_cancel')
+
+    def test_unchanged_uncached_icons_allow_replace_and_clear(self):
+        self.check_delayed_launcher('unchanged', 'overlap')
+
     def check_delayed_launcher(self, action, change='image'):
         from test_frame_existing import make_test_apk
-        self.save_icon(self.old_icon)
+        overlap = change.startswith('overlap')
+        if overlap:
+            rows = [s for s in self.probe['vdf_shortcuts']['111111'] if s['appid'] in (APP, 3200000103, 3200000105)]
+            self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf(rows))
+        else:
+            self.save_icon(self.old_icon)
         self.refresh_probe()
         logo = self.grid / f'{APP}_logo.png'
         folder = self.hs['ext_and_dir']
@@ -871,12 +960,40 @@ class ImportedArtwork(unittest.TestCase):
         session.connect();
         globalThis.loginStore = {accountID:111111};
         globalThis.appStore = {allApps:[{appid:3200000101,app_type:1073741824}]};
-        globalThis.appDetailsStore = {GetAppDetails: () => cached};
+        const overlap = change.startsWith('overlap'), listeners = new Set();
+        if (overlap) {
+          delete cached.strShortcutIcon;
+          cached.strLaunchOptions = '';
+          for (const appid of [3200000103,3200000105]) appStore.allApps.push({appid,app_type:1073741824});
+        }
+        let fastCache = change === 'overlap_evicted' ? {strShortcutIcon:''} : undefined;
+        globalThis.appDetailsStore = {GetAppDetails: id => id === 3200000101 ? cached : id === 3200000103 ? fastCache : undefined};
+        function select() {
+          for (const listener of listeners) if (listener.id === 3200000103) listener.cb({strShortcutIcon:logo});
+        }
         // Learn the last registration from the first, successful upload so
         // edits still hit that wait if the number of detail queries changes.
         let preparing = false, lookup = 0, last = 0;
         globalThis.SteamClient = {Apps:{RegisterForAppDetails(id,cb) {
           if (preparing) ++lookup;
+          if (overlap) {
+            const listener = {id,cb}; listeners.add(listener);
+            const editing = last && preparing;
+            if (editing && id === 3200000105 && change === 'overlap_evicted') setTimeout(() => fastCache = undefined, 20);
+            setTimeout(() => {
+              if (!listeners.has(listener)) return;
+              cb({...cached, strShortcutIcon:''});
+              if (editing && id === 3200000101 && change === 'overlap_primary')
+                setTimeout(() => { if (listeners.has(listener)) cb({...cached, strShortcutIcon:logo}); }, 20);
+              if (editing && id === 3200000103) {
+                if (change === 'overlap_incomplete') cb({});
+                if (change === 'overlap_sync') select();
+                if (change === 'overlap_late') setTimeout(select, 20);
+                if (change === 'overlap_cancel') fs.copyFileSync(image, logo);
+              }
+            }, editing && id === 3200000105 ? 80 : 2);
+            return {unregister() {listeners.delete(listener)}};
+          }
           const editing = last && preparing && (change === 'image' ? lookup === 1 : lookup === last);
           if (editing) setTimeout(() => {
             if (change === 'image' && image) fs.copyFileSync(image, logo);
@@ -894,7 +1011,9 @@ class ImportedArtwork(unittest.TestCase):
         require('readline').createInterface({input:process.stdin}).on('line', line => {
           const {id,method,params} = JSON.parse(line);
           if (/CustomArtworkForApp/.test(params.expression)) {preparing = true; lookup = 0;}
-          if (method === 'Runtime.callFunctionOn') {
+          if (method === 'count') return console.log(listeners.size);
+          if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('return this()')) {
+            if (last && change === 'overlap_dispatch') select();
             if (last && change === 'dispatch') cached.strShortcutIcon = logo;
             last = lookup;
             preparing = false;
@@ -907,6 +1026,10 @@ class ImportedArtwork(unittest.TestCase):
             (folder / 'new.bin').write_bytes(make_test_apk('org.external.different'))
         with subprocess.Popen(['node', '-e', program, str(logo), str(image), json.dumps(cached), change, str(folder)],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as node:
+            def check_released():
+                print('{"method":"count","params":{}}', file=node.stdin, flush=True)
+                self.assertEqual(node.stdout.readline().strip(), '0')
+
             class Inspector:
                 def send(self, message):
                     print(message, file=node.stdin, flush=True)
@@ -931,13 +1054,15 @@ class ImportedArtwork(unittest.TestCase):
                     self.assertEqual(logo.read_bytes(), OTHER_PNG)
                     self.remove(headset=self.hid)
                     self.assertFalse(logo.exists())
+                    check_released()
                     return
                 with self.assertRaisesRegex(server.Failure, 'changed|icon'):
                     if action == 'clear':
                         self.remove(headset=self.hid)
                     else:
                         self.upload('logo', (ROOT / 'site/public/favicon.png').read_bytes())
-        self.assertEqual(logo.read_bytes(), OTHER_PNG if change == 'image' else PNG)
+                check_released()
+        self.assertEqual(logo.read_bytes(), OTHER_PNG if change in ('image', 'overlap_cancel') else PNG)
         self.assertTrue((self.art / 'logo.original').exists())
         self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
         if change == 'image':
@@ -1239,7 +1364,7 @@ class ImportedArtwork(unittest.TestCase):
                 }).catch(e => console.log(e.message));
                 '''
                 folder = self.hs["ext_and_dir"]
-                match = {"strShortcutExe": f'"{folder}/run-lepton.sh"', "strShortcutStartDir": f'"{folder}"', "strLaunchOptions": ""}
+                match = {"strShortcutExe": f'"{folder}/run-lepton.sh"', "strShortcutStartDir": f'"{folder}"', "strLaunchOptions": "", "strShortcutIcon": ""}
                 program = program.replace('MATCH', json.dumps(match)).replace('EXPR', js)
                 output = subprocess.run(['node'], input=program, text=True, capture_output=True, check=True).stdout
                 called, error = output.strip().splitlines()

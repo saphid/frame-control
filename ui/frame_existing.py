@@ -3068,11 +3068,17 @@ def _revalidate_steam_shortcut_identity(
                     "Ambiguous Android app",
                     f"Launcher folder contains {script_hint['apk_count']} APK files; package identity is ambiguous.",
                 )
-            state, label, detail, _, _ = _validate_unmanaged_android_folder(
+            state, label, detail, live_package, _ = _validate_unmanaged_android_folder(
                 u, managed_pkgs, expected_package=item.get("package"),
             )
             if state != "ok":
                 return (state, label, detail)
+            if live_package != item.get("package"):
+                return (
+                    "ambiguous",
+                    "App identity changed",
+                    "The Android package changed. Check the app folder or import this app again.",
+                )
             if len(active_unmanaged_shortcuts.get(folder, [])) > 1:
                 return (
                     "ambiguous",

@@ -96,21 +96,48 @@ class Artwork:
             sys.exit("Can't verify the original shortcut. Check the saved artwork on the Frame.")
         self.guard = f"""
           const id = {self.appid};
+          const subscriptions = [], cachedRows = [];
+          let changed = false, handedOff = false, expiry;
+          function release() {{
+            clearTimeout(expiry);
+            for (const reg of subscriptions.splice(0)) {{
+              try {{ reg.unregister(); }} catch {{}}
+            }}
+          }}
           async function details(id, ...fields) {{
             const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(id);
-            if (cached && fields.every(field => typeof cached[field] === 'string')) return cached;
+            const snapshot = row => Object.fromEntries(fields.map(key => [key, row?.[key]]));
+            if (cached && fields.every(field => typeof cached[field] === 'string')) {{
+              const first = snapshot(cached);
+              cachedRows.push(() => {{
+                const current = appDetailsStore.GetAppDetails(id);
+                return fields.every(key => first[key] === current?.[key]);
+              }});
+              return first;
+            }}
             if (typeof SteamClient === 'undefined' || typeof SteamClient.Apps?.RegisterForAppDetails !== 'function')
               return null;
             return new Promise(ok => {{
-              let reg;
-              const timer = setTimeout(() => {{ reg?.unregister(); ok(null); }}, 1500);
-              reg = SteamClient.Apps.RegisterForAppDetails(id, x => {{
-                clearTimeout(timer); setTimeout(() => reg?.unregister()); ok(x);
+              let first;
+              const timer = setTimeout(() => ok(null), 1500);
+              const reg = SteamClient.Apps.RegisterForAppDetails(id, row => {{
+                clearTimeout(timer);
+                if (first) {{
+                  if (fields.some(key => first[key] !== row?.[key])) changed = true;
+                  return;
+                }}
+                first = snapshot(row);
+                ok(first);
               }});
+              if (!reg || typeof reg.unregister !== 'function') changed = true;
+              else subscriptions.push(reg);
             }});
           }}
+          try {{
           const d = await details(id, 'strShortcutExe', 'strShortcutStartDir', 'strLaunchOptions', ...extra);
           function check(d) {{
+            if (changed || !cachedRows.every(matches => matches()))
+              throw Error('A shortcut or icon changed in Steam. Check it and try again.');
             const sid = (typeof App !== 'undefined' && App?.m_strSteamID)
               || (typeof g_steamID === 'string' && g_steamID)
               || (typeof loginStore !== 'undefined' && loginStore?.accountID);
@@ -174,20 +201,32 @@ class Artwork:
         self.check_target()
         # Fetch a single complete row. A cached launcher and a freshly
         # registered icon can belong to different uses of the shortcut.
-        fields = ["strShortcutIcon"] if icon else []
+        grid_write = before_call is not None and not icon
+        fields = ["strShortcutIcon"] if icon or grid_write else []
         if before_call is not None:
-            # No async launcher lookup between the final file check and the
-            # setter. Also reject a changed account or updated cached row.
-            expression = """
+            # Keep uncached rows under observation across the local checks.
+            # Expire without dispatch if the CDP connection disappears.
+            expression = (self.ICON_ROWS if grid_write else "const liveIcons = null;") + """
+            if (liveIcons?.some(([, path]) => typeof path !== 'string'))
+              throw Error('Cannot verify a shortcut icon in Steam. Check it and try again.');
             const iconSnapshot = () => JSON.stringify(appStore.allApps.filter(a => a.app_type === 1073741824)
               .map(a => [a.appid, typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(a.appid)?.strShortcutIcon]));
             const icons = iconSnapshot();
-            return async () => {
-              checkCurrent();
-              if (iconSnapshot() !== icons) throw Error('A shortcut icon changed in Steam. Check it and try again.');
-            """ + expression + "};"
-        return steam.evaluate("(async () => {const extra = " + json.dumps(fields) + ";" + self.guard + expression + "})()",
-                              timeout=timeout, before_call=before_call)
+            const dispatch = async () => {
+              try {
+                checkCurrent();
+                if (iconSnapshot() !== icons) throw Error('A shortcut icon changed in Steam. Check it and try again.');
+            """ + expression + """
+              } finally { release(); }
+            };
+            dispatch.icons = liveIcons;
+            dispatch.cancel = () => { changed = true; release(); };
+            expiry = setTimeout(dispatch.cancel, 20000);
+            handedOff = true;
+            return dispatch;
+            """
+        return steam.evaluate("(async () => {const extra = " + json.dumps(fields) + ";" + self.guard + expression +
+                              "} finally { if (!handedOff) release(); } })()", timeout=timeout, before_call=before_call)
 
     def icon(self, required=True):
         # shortcuts.vdf can lag behind an unsaved choice in the live client.
@@ -339,22 +378,25 @@ class Artwork:
                     paths.add(path)
         return paths
 
-    def referenced_icons(self, grid_paths=()):
-        # Steam may still be saving a shortcut. Check both the saved paths
-        # across accounts and the paths the live client can already see.
-        live = self.checked("""
+    ICON_ROWS = """
           const others = await Promise.all(appStore.allApps.filter(a => a.app_type === 1073741824 && a.appid !== id)
             .map(async a => [a.appid, (await details(a.appid, 'strShortcutIcon'))?.strShortcutIcon ?? null]));
           checkCurrent();
           const paths = new Map([[id, d.strShortcutIcon ?? null], ...others]);
-          return appStore.allApps.filter(a => a.app_type === 1073741824).map(a => {
+          const liveIcons = appStore.allApps.filter(a => a.app_type === 1073741824).map(a => {
             const path = paths.get(a.appid);
             const cached = typeof appDetailsStore !== 'undefined' && appDetailsStore.GetAppDetails(a.appid);
             if (typeof cached?.strShortcutIcon === 'string' && cached.strShortcutIcon !== path)
               throw Error('A shortcut icon changed in Steam. Check it and try again.');
             return [a.appid, path ?? null];
           });
-        """, icon=True)
+    """
+
+    def referenced_icons(self, grid_paths=(), live=None):
+        # Steam may still be saving a shortcut. Check both the saved paths
+        # across accounts and the paths the live client can already see.
+        if live is None:
+            live = self.checked(self.ICON_ROWS + "return liveIcons;", icon=True)
         self.check_target()
         _, accounts, errors = _read_vdf_accounts(include_icon=True)
         if errors or self.account not in accounts or any(icon is None for _, icon in live):
@@ -366,10 +408,10 @@ class Artwork:
             paths.update(self.saved_icons(grid_paths))
         return paths
 
-    def protect_icons(self, paths):
+    def protect_icons(self, paths, live=None):
         if not paths:
             return
-        icons = self.referenced_icons(paths)
+        icons = self.referenced_icons(paths, live)
         if icons is None:
             sys.exit("Can't check shortcut icons. Let Steam save its shortcuts and try again.")
         if paths.intersection(icons):
@@ -409,9 +451,9 @@ class Artwork:
         kind = steam.ASSETS[slot]
         # Journal each transition before touching Steam. Either side is a
         # valid retry point, including mixed original/override formats.
-        def verify_live(paths):
+        def verify_live(paths, icons=None):
             def verify():
-                self.protect_icons(paths)
+                self.protect_icons(paths, icons)
                 self.verify_grid(slot, live)
             return verify
 
@@ -430,9 +472,9 @@ class Artwork:
             next_live = {**live, ext: digest(data.encode())}
             pending = returned = False
 
-            def prepare_set():
+            def prepare_set(icons=None):
                 nonlocal pending
-                checkpoint(next_live, awaiting=ext, verify=verify_live({files[ext]}))
+                checkpoint(next_live, awaiting=ext, verify=verify_live({files[ext]}, icons))
                 pending = True
 
             try:
@@ -461,9 +503,9 @@ class Artwork:
         if not after and before:
             pending = False
 
-            def prepare_clear():
+            def prepare_clear(icons=None):
                 nonlocal pending
-                checkpoint({}, clearing=True, verify=verify_live(set(files.values())))
+                checkpoint({}, clearing=True, verify=verify_live(set(files.values()), icons))
                 pending = True
 
             try:
@@ -555,7 +597,7 @@ class Artwork:
             pending = {"before": live, "after": target, "pending": True, "restoring": restoring, **backup,
                        "attempt": os.urandom(16).hex()}
 
-            def prepare_icon():
+            def prepare_icon(_icons=None):
                 self.check_target()
                 if self.icon_identity(before) != live or self.icon_identity(after) != target:
                     sys.exit("The icon changed in Steam. Check it and try again.")
