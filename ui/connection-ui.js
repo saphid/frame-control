@@ -165,7 +165,7 @@
     const cd = { editing: null, editDev: null, session: 0, sig: "", phase: null };
     let devicesSeq = 0;
 
-    let refreshing = null, pollTimer = null;
+    let refreshing = null, pollTimer = null, statusGeneration = 0;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
     let comfortRevision = 0, comfortChanging = 0;
     let comfortGeneration = null;
@@ -277,9 +277,14 @@
       invalidateStatus();
     }
 
+    function statusGuard() {
+      const device = shared.devGen, connection = statusGeneration;
+      return () => device === shared.devGen && connection === statusGeneration;
+    }
+
     function refresh() {
       if (refreshing) return refreshing;
-      const generation = shared.devGen;
+      const current = statusGuard();
       const route = link.s;
       const setup = win.frameSetupWizard?.state;
       const verify = setup?.open && setup.connection?.generation != null && route?.phase === 'connected';
@@ -290,7 +295,7 @@
           const result = verify
             ? await api("/api/status", undefined, route.device.id, route.status_id)
             : await api("/api/status");
-          if (generation !== shared.devGen) return;
+          if (!current()) return;
           if (verify && (!route.status_id || result?.status_id !== route.status_id ||
               link.s?.status_id !== route.status_id || !result.sample)) {
             win.frameSetupWizard?.connectionChanged(route, null);
@@ -308,7 +313,8 @@
           }
           syncComfortPolling(shared.state);
         } catch (e) {
-          if (generation !== shared.devGen || e.stale) return;
+          if (!current() || e.stale) return;
+          if (e.offline) setOnline(false, e.message);
           desktopBattery.invalidate();
           renderPerformance(null);
           shared.stateRead = { valid: false, error: e };
@@ -318,7 +324,7 @@
           if (!e.offline) { setConn(false, "Error"); log("Status failed: " + e.message, "e"); }
           if (!shared.state) ["games", "flatpaks"].forEach(id => { if ($(id)) failed($(id), e); });
         } finally {
-          if (generation === shared.devGen) finishRefresh();
+          if (current()) finishRefresh();
         }
       })();
       return refreshing;
@@ -1028,7 +1034,9 @@
       const devId = s.device && s.device.id;
       const routeChanged = prev && s.route_generation !== prev.route_generation;
       const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
-      const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
+      // A restarted server can reconnect on the same attempt number between updates.
+      const reconnected = s.phase === "connected" && s.status_id && s.status_id !== prev?.status_id;
+      const changed = routeChanged || newAttempt || reconnected || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
       if (link.device !== null && devId !== link.device) {
@@ -1078,6 +1086,12 @@
         if (routeChanged) closeTrust();
         invalidateStatus();
       }
+      // Retire only status work on a reconnect. Other reads and drafts still belong to this headset.
+      const disconnected = prev?.phase === "connected" && prev.status_id && s.phase !== "connected";
+      if (disconnected || (prev && reconnected)) {
+        statusGeneration++;
+        if (refreshing) finishRefresh();
+      }
       // After the other headset's status is cleared: the dialog's offer reads it.
       renderPill(); renderConnDlg();
       win.frameSetupWizard?.connectionChanged(s);
@@ -1086,12 +1100,12 @@
           log(`Connected to ${s.device.name} via ${viaText(s.via)} on ${netLabel(s)}`, "ok");
           if ($("offline")) $("offline").hidden = true;
           const reload = link.reload;
-          link.reload = false;
           if (link.readTool && hooks.readHeadsetTool) hooks.readHeadsetTool(workspace.tool);
           link.readTool = false;
-          const generation = shared.devGen;
+          const current = statusGuard();
           refresh().then(() => {
-            if (generation !== shared.devGen) return;
+            if (!current()) return;
+            link.reload = false;
             if (reload) reloadAll();
             checkContactPrompt();
           });
