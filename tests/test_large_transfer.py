@@ -155,6 +155,112 @@ class FakeRsyncProc:
 
 
 class LargeTransfer(unittest.TestCase):
+    def test_copy_waits_through_connect_timeouts_then_sends_once(self):
+        waits, attempts = [], []
+        link = mock.Mock(gen=3)
+        link.snapshot.return_value = {"phase": "failed"}
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 16:
+                link.snapshot.return_value = {"phase": "failed", "retry_at": 123, "error": {"stage": "find"}}
+            if len(waits) in (40, 101):
+                link.snapshot.return_value = {"phase": "connected", "status_id": str(len(waits))}
+
+        def launch(argv, **kw):
+            attempts.append(len(waits))
+            if len(attempts) <= 6:
+                return FakeStreamProc(argv, returncode=255, fail_on_write=True, stderr=kw["stderr"],
+                                      stderr_text="ssh: connect to host 192.0.2.1 port 22: Connection timed out\n")
+            return FakeStreamProc(argv)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server.frame_host, "WINDOWS", True), \
+                mock.patch.multiple(server, LINK=link, FRAME="test-copy"), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=launch), \
+                mock.patch.object(server, "ssh", return_value="sample.bin\n") as publish, \
+                mock.patch.object(server._CancelHandle, "wait", side_effect=wait), \
+                mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"payload")
+            job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+            result = _wait_job(job)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["message"], "Sent to ~/Downloads/sample.bin")
+        self.assertEqual(attempts, [0, 5, 15, 40, 70, 100, 101])
+        publish.assert_called_once()
+        diagnostic.assert_not_called()
+
+    def test_copy_can_be_cancelled_while_out_of_reach(self):
+        failure = server.frame_host.link_failure(server.Failure(
+            "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "LINK", None), \
+                mock.patch.object(server, "push_file", side_effect=failure) as push, \
+                mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"payload")
+            job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                state = server.job_status("id=" + job)
+                if state.get("stage") or state["done"]:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(state["done"])
+            self.assertIn("out of reach", state["stage"])
+            server.cancel_job({"job": job})
+            self.assertTrue(_wait_job(job)["cancelled"])
+            push.assert_called_once()
+            diagnostic.assert_not_called()
+
+    def test_copy_rechecks_file_and_headset_before_retry(self):
+        for change in ("file", "headset"):
+            link = mock.Mock(gen=1)
+            link.snapshot.return_value = {"phase": "failed"}
+            failure = server.frame_host.link_failure(server.Failure(
+                "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+
+            def change_target(seconds):
+                if change == "file":
+                    source.write_bytes(b"changed payload")
+                else:
+                    link.gen = 2
+                link.snapshot.return_value = {"phase": "connected", "status_id": "new"}
+
+            with self.subTest(change), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", link), \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=change_target), \
+                    mock.patch.object(server, "push_file", side_effect=failure) as push:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn(change + " changed", _wait_job(job)["error"])
+                push.assert_called_once()
+
+    def test_copy_reports_real_errors_and_never_replays_publication(self):
+        for reason in ("No space left on device", "Permission denied", "publication"):
+            def fail(path, *, report, cancel):
+                if reason == "publication":
+                    cancel.begin_publication()
+                    raise server.frame_host.link_failure(server.Failure(
+                        "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+                raise server.Failure(reason)
+
+            with self.subTest(reason), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", None), \
+                    mock.patch.object(server, "push_file", side_effect=fail) as push, \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+                self.assertIn(reason if reason != "publication" else "isn't answering", result["error"])
+                push.assert_called_once()
+                diagnostic.assert_called_once()
+
     def test_desktop_http_copy_runs_as_async_job_and_stays_on_selected_headset(self):
         with tempfile.TemporaryDirectory() as tmp, server.LoopbackServer(("127.0.0.1", 0), server.Handler) as httpd:
             source = Path(tmp) / "usb-file.bin"

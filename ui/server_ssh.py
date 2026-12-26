@@ -441,6 +441,11 @@ class _CancelHandle:
         if self._event.is_set():
             raise JobCancelled()
 
+    def wait(self, seconds):
+        """Sleeps, unless the job is cancelled."""
+        self._event.wait(seconds)
+        self.check()
+
     def begin_publication(self):
         with self._lock:
             self.check()
@@ -841,8 +846,12 @@ def strip_ansi(s):
 def terminal(argv):
     """Open a terminal window running argv (for anything needing a password)."""
     fh = _get("frame_host")
+    if argv[0] in ("ssh", "sftp") and not fh.which(argv[0]):
+        raise Failure(f"Can't find {argv[0]}. Install the OpenSSH client and try again.", 400)
     try:
         return fh.open_terminal(argv)
+    except fh.MissingTool as e:
+        raise Failure(str(e), 400)
     except fh.HostError as e:
         raise Failure(str(e), 500)
 
@@ -1397,8 +1406,8 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     return send(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace)
 
 
-def _validate_local_file(body):
-    """Validate a desktop-selected local file path before starting a direct SSH copy."""
+def _local_file_info(body):
+    """Validate a desktop-selected local file before starting a direct SSH copy."""
     if _get("os").environ.get("FRAME_CONTROL_APP") != "1":
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
     raw = body.get("path")
@@ -1415,7 +1424,34 @@ def _validate_local_file(body):
         raise Failure("That file is no longer available on this computer", 400) from None
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
         raise Failure("Choose a nonempty regular file", 400)
-    return path
+    return path, info
+
+
+def _validate_local_file(body):
+    return _local_file_info(body)[0]
+
+
+def _wait_for_copy_retry(link, generation, error, attempt, cancel):
+    """Follow the connector's schedule, waking early for a new connection."""
+    delay = frame_link.RETRY[min(attempt, len(frame_link.RETRY) - 1)]
+    if not link:
+        cancel.wait(delay)
+        return
+    previous = link.snapshot().get("status_id")
+    link.lost(str(error), generation)
+    while True:
+        cancel.wait(1)
+        state = link.snapshot()
+        if state["phase"] == "connected" and state.get("status_id") != previous:
+            return
+        delay -= 1
+        # The connector already backs off while looking for a sleeping headset.
+        # Don't start another file stream during those probes. A bare SSH alias
+        # without scheduled retries still gets the timed attempt.
+        looking = (state["phase"] == "connecting" or
+                   (state.get("retry_at") and (state.get("error") or {}).get("stage") in ("network", "find")))
+        if link.gen != generation or (delay <= 0 and not looking):
+            return
 
 
 def transfer_local(body):
@@ -1427,10 +1463,37 @@ def transfer_local(body):
     replace = body.get("replace", False)
     if not isinstance(replace, bool):
         raise Failure("Replace must be true or false", 400)
-    path = Download(_validate_local_file(body), replace)
+    source, original = _local_file_info(body)
+    path = Download(source, replace)
+    link = _get("LINK")
+    generation = link.gen if link else None
 
     def work(report, cancel):
-        _get("ensure_master")()
-        return {"message": _get("push_file")(path, report=report, cancel=cancel)}
+        attempt = 0
+        while True:
+            _get("ensure_master")()
+            cancel.check()
+            if link is not _get("LINK") or (link and generation != link.gen):
+                raise Failure("The headset changed. Choose the file again.", 409)
+            if attempt:
+                try:
+                    current = source.stat()
+                except OSError:
+                    raise Failure("The file is no longer available. Choose it again.", 400) from None
+                if (not os.path.samestat(original, current) or original.st_size != current.st_size
+                        or original.st_mtime_ns != current.st_mtime_ns):
+                    raise Failure("The file changed while waiting. Choose it again.", 409)
+            try:
+                return {"message": _get("push_file")(path, report=report, cancel=cancel)}
+            except Failure as error:
+                # Only a failed connection, before the remote rename. After that point
+                # a missing reply could mean the file was already saved.
+                if (cancel._publishing or not getattr(error, "frame_link_failed", False)
+                        or not re.search(r"^ssh: connect to host .+ port [0-9]+: ", str(error), re.M)
+                        or not unreachable(str(error))):
+                    raise
+                report("The headset is out of reach. Copying will resume when it reconnects.")
+                _wait_for_copy_retry(link, generation, error, attempt, cancel)
+                attempt += 1
 
     return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True)

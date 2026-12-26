@@ -92,7 +92,11 @@ class Unreachable(HostError):
     """The Frame, or a service on it, didn't answer: the person's to sort out, not a fault here."""
 
 
-class MissingRdpClient(HostError):
+class MissingTool(HostError):
+    """An app or system tool the person can install or restore."""
+
+
+class MissingRdpClient(MissingTool):
     """Remote desktop needs a client installed on this computer."""
 
 
@@ -243,13 +247,17 @@ def open_path(path):
     """Show a folder or file in the file manager."""
     path = str(path)
     if WINDOWS:
-        os.startfile(path)  # noqa: pylint only on Windows
+        try:
+            os.startfile(path)  # noqa: pylint only on Windows
+        except FileNotFoundError:
+            if path.startswith(("https://", "http://")):
+                raise MissingTool("Windows couldn't find a browser. Set a default browser in Settings.") from None
+            raise MissingTool(f"Windows couldn't open {path}. Check the folder in File Explorer and try again.") from None
         return
     opener = "open" if MAC else which("xdg-open")
     if not opener:
-        raise HostError("xdg-open isn't installed, so the folder can't be opened")
-    subprocess.Popen([opener, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **DETACHED)
+        raise MissingTool("Can't find xdg-open. Install xdg-utils and try again.")
+    _spawn([opener, path])
 
 
 def reveal_path(path):
@@ -264,16 +272,26 @@ def reveal_path(path):
         cmd = f'explorer /select,"{raw}"'  # as one string: Explorer wants the quotes after the comma
     else:
         return open_path(path.parent)
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **DETACHED)
+    _spawn(cmd)
 
 
 open_url = open_path  # the same openers hand URLs to the default browser
 
 
 def _spawn(argv):
-    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **DETACHED)
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **DETACHED)
+    except FileNotFoundError:
+        # Windows often omits the filename. Explorer alone takes a single command line.
+        tool = "explorer.exe" if isinstance(argv, str) else Path(argv[0]).name
+        if tool == "mstsc.exe":
+            raise MissingTool("Can't find Remote Desktop Connection (mstsc.exe). Reinstall it in Windows.") from None
+        if tool == "explorer.exe":
+            raise MissingTool("Can't find File Explorer (explorer.exe). Check your Windows installation.") from None
+        if tool == "open":
+            raise MissingTool("Can't find the macOS open command. Check that /usr/bin is on your PATH.") from None
+        raise MissingTool(f"Can't find {tool}. Reinstall it and try again.") from None
 
 
 def open_terminal(argv, title="Frame Control"):
@@ -292,6 +310,8 @@ def open_terminal(argv, title="Frame Control"):
             r = subprocess.run(["osascript", "-e", 'tell application "Terminal"',
                                 "-e", f'do script "{command}"', "-e", "activate", "-e", "end tell"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+        except FileNotFoundError:
+            raise MissingTool("Can't find osascript to open Terminal. Check that /usr/bin is on your PATH.") from None
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise HostError(f"Couldn't open Terminal: {exc}") from None
         if r.returncode != 0:
@@ -314,8 +334,13 @@ def open_terminal(argv, title="Frame Control"):
         if any(c in a for a in (*argv, title) for c in '"%\r\n\0'):
             raise HostError("Can't pass quotes or % to a Windows terminal")
         inner = " ".join(f'"{a}"' for a in argv)
-        subprocess.Popen(f'cmd.exe /c start "{title}" cmd.exe /k "{inner}"', **DETACHED)
+        try:
+            subprocess.Popen(f'cmd.exe /c start "{title}" cmd.exe /k "{inner}"', **DETACHED)
+        except FileNotFoundError:
+            raise MissingTool("Can't find Command Prompt (cmd.exe). Check your Windows installation.") from None
         return "a terminal window"
+    if not which("bash"):
+        raise MissingTool("Can't find bash. Install Bash to run commands in the terminal.")
     script = f'{shlex.join(argv)}; echo; read -r -p "Press Enter to close. " _'
     # flags=None: the terminal takes the whole command as one string after -e.
     for name, flags in (("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("ptyxis", ["--"]),
@@ -332,7 +357,7 @@ def open_terminal(argv, title="Frame Control"):
         else:
             _spawn([exe, *flags, "bash", "-c", script])
         return name
-    raise HostError("No terminal program found (tried gnome-terminal, konsole, xterm and others)")
+    raise MissingTool("No terminal program found. Install a terminal such as Konsole or xterm.")
 
 
 def clipboard_text():
@@ -433,6 +458,8 @@ def ssh_hostname(alias):
     try:
         out = run_ssh(["ssh", "-G", alias], capture_output=True, stdin=subprocess.DEVNULL, text=True,
                       encoding="utf-8", errors="replace", timeout=10).stdout
+    except FileNotFoundError:
+        raise MissingTool("Can't find ssh to look up the headset. Install the OpenSSH client.") from None
     except (OSError, subprocess.TimeoutExpired):
         return alias
     for line in out.splitlines():
@@ -461,8 +488,9 @@ def open_steam_link():
                 _spawn([exe])
                 return "Opened Steam Link"
     else:
-        if which("steamlink"):
-            _spawn([which("steamlink")])
+        exe = which("steamlink")
+        if exe:
+            _spawn([exe])
             return "Opened Steam Link"
         if which("flatpak") and _probe_ok(["flatpak", "info", "com.valvesoftware.SteamLink"]):
             _spawn(["flatpak", "run", "com.valvesoftware.SteamLink"])
@@ -527,7 +555,11 @@ def open_rdp(alias, host=None):
         open_url("https://apps.apple.com/app/windows-app/id1295203466")
         return "Windows App isn't installed; opened its App Store page"
     if WINDOWS:
-        _spawn(["mstsc.exe", str(rdp_file(host))])
+        try:
+            connection = rdp_file(host)
+        except FileNotFoundError:
+            raise MissingTool("Can't save the Remote Desktop connection file. Check the app's cache folder.") from None
+        _spawn(["mstsc.exe", str(connection)])
         # Windows asks about the unsigned connection file first.
         return f"Opened Remote Desktop to {host}: choose Connect, {RDP_LOGIN}"
     if which("remmina"):

@@ -1388,10 +1388,15 @@ def open_thing(body):
         if what == "shot":
             saved = shot_local_path(body.get("id"))
             if not saved.exists():
-                raise Failure("That screenshot isn't saved on this computer yet", 404)
+                raise Failure("That screenshot isn't on this computer. Save it again, then try Open.", 404)
             frame_host.reveal_path(saved)
             return {"message": f"Showed {saved.name} in {frame_host.FILE_MANAGER}"}
-    except (frame_host.Unreachable, frame_host.MissingRdpClient) as e:
+    except FileNotFoundError:
+        if what not in ("shots", "videos", "shot"):
+            raise
+        folder = frame_clips.VIDEOS_DIR if what == "videos" else SHOTS_DIR
+        raise Failure(f"Can't find the capture folder. Check that {folder} is available, then try again.", 404) from None
+    except (frame_host.Unreachable, frame_host.MissingTool) as e:
         raise Failure(str(e), 400)  # a prerequisite to fix, not an unexpected failure
     except frame_host.HostError as e:
         raise Failure(str(e), 500)
