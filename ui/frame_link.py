@@ -1901,6 +1901,7 @@ class Link:
 
 def devices_view(link):
     """Every headset with its addresses, the networks they worked on, and the current network."""
+    ready = link.reg.pins_ready()
     snap = link.reg.snapshot()
     active = link.active_device()
     networks = {nid: n for nid, n in (snap.get("networks") or {}).items() if isinstance(nid, str) and isinstance(n, dict)}
@@ -1914,8 +1915,8 @@ def devices_view(link):
     for d in snap["devices"]:
         view = {k: v for k, v in d.items() if k not in ("config_host", "addresses")}
         view["active"] = d["id"] == active["id"]
-        view["pinned"] = frame_devices.pinned(d["id"])
-        view["keys"] = [{"type": t, "fingerprint": f} for t, f in frame_devices.pinned_keys(d["id"])]
+        view["pinned"] = ready and frame_devices.pinned(d["id"])
+        view["keys"] = [{"type": t, "fingerprint": f} for t, f in frame_devices.pinned_keys(d["id"])] if ready else []
         # It had an identity, but the saved key is gone or unusable: nothing is trusted until checked.
         view["identity_lost"] = not view["pinned"] and frame_devices.identity_established(d)
         view["addresses"] = [dict(a, network_names=[names.get(n, "an unnamed network") for n in a["networks"]])

@@ -448,11 +448,19 @@ def remember(host, port, user, keys):
     return True
 
 
+def setup_registry():
+    registry = frame_devices.Registry()
+    if not registry.pins_ready():
+        raise OSError("Frame Control couldn't recover a saved headset key. Restore access to the SSH "
+                      "and Frame Control folders, then run setup again.")
+    return registry
+
+
 def paired_headset(configured):
     """(keys, last IPs) already saved for this alias's headset. The keys, [(type, blob)],
     are Frame Control's pin, else what ssh's known_hosts has for the address that setup saved.
     Raises OSError or ValueError if the headset had a key that can't be found or read."""
-    registry = frame_devices.Registry()
+    registry = setup_registry()
     device = registry.by_alias(FRAME_ALIAS)
     if not device and (why := registry.cant_change()):
         raise OSError(f"{why}. Repair that, then run this again")
@@ -497,7 +505,7 @@ def listed_again():
 
 def app_has_key():
     """Whether Frame Control has a key of its own for the alias's headset."""
-    device = frame_devices.Registry().by_alias(FRAME_ALIAS)
+    device = setup_registry().by_alias(FRAME_ALIAS)
     return bool(device and frame_devices.pinned_entries(device["id"]))
 
 
@@ -977,6 +985,11 @@ def main(argv):
     while len(argv) >= 2 and argv[0] in ("--alias", "--user"):
         (use_alias if argv[0] == "--alias" else use_user)(argv[1])
         argv = argv[2:]
+    try:
+        setup_registry()  # even an explicit address must wait for key recovery
+    except OSError as exc:
+        say(str(exc))
+        raise SystemExit(KEY_PROBLEM) from exc
     say("==> Looking for the Steam Frame")
     before, _ = config_parts(read_to_edit())  # before even the first address lookup
     frame_devices.let_ssh_read(CONFIG)

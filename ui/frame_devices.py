@@ -532,7 +532,7 @@ def as_ssh_writes(host):
         return host.lower()
 
 
-def seed_pin(device_id, hosts, port=22, sources=None, known=None, *, seeded=None):
+def seed_pin(device_id, hosts, port=22, sources=None, known=None, *, seeded=None, journal=None):
     """Copy the host keys ssh already trusts for one of `hosts` into the headset's file
     under its alias, so moving to per-headset pinning asks nobody to trust anything again.
     -> True if a key is pinned. Never replaces what's in the file already, also if it can't be used.
@@ -561,12 +561,16 @@ def seed_pin(device_id, hosts, port=22, sources=None, known=None, *, seeded=None
             # file at an absent path, and remember exactly what we installed.
             target = known_hosts(device_id)
             with _prepared_pin(keys) as tmp:
+                if journal:
+                    journal(target, _pin_stamp(Path(tmp))[:-1])
                 try:
-                    candidate = _install_new_pin(Path(tmp), target)
+                    candidate = _install_new_pin(Path(tmp), target, journal)
                 except FileExistsError:
                     return pinned(device_id)
                 if seeded is not None:
                     seeded.append((target, candidate))
+                if journal:
+                    journal(target, candidate)
             return True
     return False
 
@@ -587,11 +591,8 @@ def _prepared_pin(lines):
         frame_host.make_private(tmp)  # Windows: this user only, not the folder's inherited ACL
         yield tmp
     finally:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def _write_pin(device_id, lines):
@@ -685,7 +686,7 @@ def _link_pin(source, target):
         return False
 
 
-def _install_new_pin(tmp, target):
+def _install_new_pin(tmp, target, journal=None, old=None):
     """Install only at an absent path, including on volumes without hard links."""
     candidate = _pin_stamp(tmp)
     if frame_host.WINDOWS:  # rename on Windows never replaces an existing name
@@ -698,10 +699,15 @@ def _install_new_pin(tmp, target):
         identity = os.fstat(descriptor)
         try:
             with os.fdopen(descriptor, "wb") as out:
+                # This volume needs a copy. Record its own inode before writing
+                # any keys, and keep writing through the exclusive descriptor.
+                if journal:
+                    journal(target, _stamp_of(identity)[:5], old, _pin_stamp(old) if old else None,
+                            hashlib.sha256(data).hexdigest())
                 out.write(data)
                 out.flush()
                 identity = os.fstat(out.fileno())
-            tmp.unlink()  # do not depend on later access to clean up the staging file
+            tmp.unlink()
         except BaseException:
             if os.path.samestat(identity, target.lstat()):
                 target.unlink()
@@ -718,7 +724,7 @@ def _published_pin(target, candidate):
 
 
 @contextlib.contextmanager
-def replacing_pin(device_id, keys):
+def replacing_pin(device_id, keys, *, journal=None):
     """Install the confirmed key while saving Devices. Keep the original inode for rollback."""
     path = known_hosts(device_id)
     try:
@@ -731,6 +737,8 @@ def replacing_pin(device_id, keys):
         raise DeviceError("No SSH host key to save")
     with _prepared_pin(lines) as tmp:
         original = Path(tmp + ".old")
+        if journal:
+            journal(path, _pin_stamp(Path(tmp))[:-1], original if before else None, before[0] if before else None)
         moved = False
         if before is not None and not _link_pin(path, original):
             # Move the original, including a relative symlink, within its directory.
@@ -742,13 +750,15 @@ def replacing_pin(device_id, keys):
                 raise DeviceError("The saved SSH key changed. Check its key again.")
             if moved or before is None:
                 try:
-                    installed = _install_new_pin(Path(tmp), path)
+                    installed = _install_new_pin(Path(tmp), path, journal, original if moved else None)
                 except FileExistsError:
                     raise DeviceError("The saved SSH key changed. Check its key again.") from None
             else:
                 candidate = _pin_stamp(Path(tmp))
                 os.replace(tmp, path)
                 installed = _published_pin(path, candidate)
+            if journal:
+                journal(path, installed, original if before else None, _pin_stamp(original) if before else None)
             yield path, installed, original if before is not None else None
         except BaseException:
             if (installed is not None or moved) and _pin_stamp(path) == installed:
@@ -762,12 +772,13 @@ def replacing_pin(device_id, keys):
                         if installed is not None and _pin_stamp(path) == installed:
                             path.unlink()
                         raise
-            if not moved and before is not None:
+            if not moved and before is not None and (installed or _pin_state(path) == before):
                 original.unlink(missing_ok=True)
             raise
         else:
             if before is not None:
-                original.unlink()
+                with contextlib.suppress(OSError):
+                    original.unlink()
 
 
 def scan_file(device_id):
@@ -863,7 +874,11 @@ class Registry:
 
     # -- storage --
     def _file_stamp(self):
-        stat = self.path.stat()
+        return self._registry_stamp(self.path)
+
+    @staticmethod
+    def _registry_stamp(path):
+        stat = path.stat()
         # Saves atomically replace the file. Fast consecutive saves can have the
         # same timestamp and size; its identity still changes in that case.
         return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
@@ -971,24 +986,40 @@ class Registry:
                 raise DeviceError(why)
             self._unsaved = self._unsaved or bool(why)
 
-    def _save_pins(self, pins):
-        """Keep enough to finish a rollback if the key folder disappears during the registry write.
-        The registry and its commit id are replaced together. No key material goes in the journal."""
-        if not pins:
-            return self.save()
-        token = self.data["pin_commit"] = secrets.token_hex(16)
-        entries = [(path.name, stamp, old.name if old else None, _pin_stamp(old) if old else None)
-                   for path, stamp, old in pins]
+    def _note_pin(self, path, stamp, old=None, previous=None, digest=None):
+        """Publish intent before touching either name, then record the exact installed file.
+        Renaming or linking changes ctime, so only the second stamp includes it. Keep all
+        earlier seeds in the same transaction until the registry publishes its token."""
+        if not self._pending_pins:
+            self.data["pin_commit"] = secrets.token_hex(16)
+        self._pending_pins[path.name] = (path.name, stamp, old.name if old else None, previous)
+        if digest:
+            self._pending_pins[path.name] += (digest,)
+        token, entries = self.data["pin_commit"], list(self._pending_pins.values())
         tmp = self._pin_journal.with_suffix(".pins.tmp")
         try:
             tmp.write_text(json.dumps([token, entries]), encoding="utf-8")
             os.replace(tmp, self._pin_journal)
         finally:
             tmp.unlink(missing_ok=True)
+
+    def _save_pins(self):
         self.save()
-        if not self._unsaved:
+        if self._pending_pins and not self._unsaved:
             with contextlib.suppress(OSError):
                 self._pin_journal.unlink()
+
+    def _empty_copy(self, token, did, current):
+        """A no-link copy can be interrupted while publishing its exclusive open.
+        Only use a pending record as proof of that empty file's identity."""
+        if not current or current[5]:
+            return False
+        try:
+            pending, entries = json.loads(self._pin_journal.with_suffix(".pins.tmp").read_bytes())
+            return pending == token and any(name == did and tuple(stamp) == current[:5]
+                                            for name, stamp, *_ in entries)
+        except (FileNotFoundError, ValueError, TypeError, RecursionError):
+            return False
 
     def _finish_pins(self):
         """Under the registry lock. Only undo the exact files this save installed, never a later edit."""
@@ -1003,15 +1034,26 @@ class Registry:
         try:
             token, entries = json.loads(raw)
             if token != self.data.get("pin_commit"):
-                for did, stamp, old, previous in entries:
+                for did, stamp, old, previous, *copy_digest in entries:
                     if not NAME_RE.fullmatch(did) or (old and not re.fullmatch(r"\.seed-[a-z0-9_]+\.old", old)):
                         raise ValueError
                     path = known_hosts(did)
-                    if _pin_stamp(path) != tuple(stamp):
+                    current = _pin_stamp(path)
+                    if len(stamp) not in (5, 7, 8) or (old and len(previous) not in (7, 8)):
+                        raise ValueError
+                    # A crash between moving the old key and installing the new
+                    # one can leave the name absent. A later deletion must stay.
+                    moving = old and len(stamp) != 8 and current is None
+                    if not moving and (not current or current[:len(stamp)] != tuple(stamp)) and not (
+                            len(stamp) == 7 and self._empty_copy(token, did, current)):
                         continue
+                    if len(stamp) == 5 and current and current[5]:
+                        if [hashlib.sha256(path.read_bytes()).hexdigest()] != copy_digest:
+                            continue  # another writer changed the copy before confirmation
                     if old:
                         original = path.with_name(old)
-                        if _pin_stamp(original) != tuple(previous):
+                        saved = _pin_stamp(original)
+                        if not saved or saved[:len(previous)] != tuple(previous):
                             raise OSError("The previous headset key changed during recovery")
                         os.replace(original, path)
                     else:
@@ -1053,14 +1095,14 @@ class Registry:
                 now = self._file_stamp()
             if now != self._stamp:
                 return "Another program has just changed your list of headsets, so nothing was changed in it. Try again."
+            # The rename commits both the registry and the pins. No fallible
+            # lookup after it may send just the pins down the rollback path.
+            stamp = self._registry_stamp(tmp)
             os.replace(tmp, self.path)
         finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        self._stamp, self.problem, self._dropped = self._file_stamp(), None, False
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        self._stamp, self.problem, self._dropped = stamp, None, False
         return None
 
     def left_over(self):
@@ -1154,6 +1196,7 @@ class Registry:
                 if asked and (why := self._cant_change()):
                     raise DeviceError(why)
                 before = copy.deepcopy(self.data)
+                self._pending_pins = {}
                 self._depth, self._asked, self._unsaved = 1, asked, False
                 try:
                     yield
@@ -1357,9 +1400,9 @@ class Registry:
                     scan["host"] not in [a["host"] for a in d["addresses"]]:
                 raise DeviceError("The headset's address, port or user changed since its key was read. "
                                   "Check its key again")
-            with replacing_pin(device_id, [(scan["type"], scan["blob"])]) as pin:
+            with replacing_pin(device_id, [(scan["type"], scan["blob"])], journal=self._note_pin):
                 self.record_identity(device_id, [scan["fingerprint"]], asked=True)
-                self._save_pins([pin])  # nested registry changes leave saving to the outer operation
+                self._save_pins()  # nested registry changes leave saving to the outer operation
 
     def record_identity(self, device_id, fingerprints, asked=False):
         """Remember the fingerprints of the key saved for a headset, so that losing the pin
@@ -1466,7 +1509,7 @@ class Registry:
             try:
                 changed = self._import(blocks, seed, seeded)
                 if changed:
-                    self._save_pins([(path, stamp, None) for path, stamp in seeded])
+                    self._save_pins()
             except BaseException:
                 self._unsaved = True
                 raise
@@ -1521,7 +1564,7 @@ class Registry:
                     # Another computer may have had its address before.
                     own = recovered
                     lost.remove(b["alias"])
-                if seed and host and seed_pin(d["id"], [host], b["port"], known=own, seeded=seeded):
+                if seed and host and seed_pin(d["id"], [host], b["port"], known=own, seeded=seeded, journal=self._note_pin):
                     d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or d.get("identity")
                     d["identity_established"] = True
             elif host and host != d.get("config_host"):
@@ -1530,7 +1573,7 @@ class Registry:
                 if not any(a["host"] == host for a in d["addresses"]):
                     d["addresses"].insert(0, dict(new_address(host), label="From Set Up Connection"))
                 if seed and seed_pin(d["id"], [host], b["port"], known=self.recorded_keys(d["alias"]),
-                                     seeded=seeded) and not d.get("identity"):
+                                     seeded=seeded, journal=self._note_pin) and not d.get("identity"):
                     d["identity"] = [f for _, f in pinned_keys(d["id"])][:8] or None
                     d["identity_established"] = True
                 changed = True

@@ -1009,6 +1009,92 @@ class ListOfHeadsets(unittest.TestCase):
         self.assertEqual(self.link.snapshot()['device']['id'], other.by_alias('frame')['id'])
         self.assertIn('StrictHostKeyChecking=yes', self.link.applied[1])
 
+    def test_journal_precedes_each_pin_install(self):
+        (self.dir / 'known_hosts').touch()
+        fs.write_managed_config('frame', '192.0.2.17', user='deck')
+        fs.write_managed_config('polar', '192.0.2.18')
+        replace = os.replace
+        for operation in ('import', 'trust'):
+            with self.subTest(operation=operation):
+                if operation == 'trust':
+                    fd.pin_key(self.id, *KEY.split())
+                    self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+                before = self.path.read_bytes(), {p: p.read_bytes() for p in fd.pin_dir().iterdir()}
+                seen = set()
+
+                def publish(source, target):
+                    if target == self.reg._pin_journal:
+                        _, entries = json.loads(Path(source).read_bytes())
+                        for did, *_ in entries:
+                            if did not in seen:
+                                self.assertNotIn(OTHER.encode(), fd.known_hosts(did).read_bytes() if fd.known_hosts(did).exists() else b'')
+                                seen.add(did)
+                        if len(seen) == (2 if operation == 'import' else 1):
+                            raise PermissionError('Cannot publish intent')
+                    return replace(source, target)
+
+                with mock.patch.object(fd, '_keygen', return_value=mock.Mock(stdout=f'host {OTHER}\n')), \
+                        mock.patch.object(os, 'replace', publish), self.assertRaises(PermissionError):
+                    self.reg.sync_from_config() if operation == 'import' else self.trust_other_key()
+                self.assertTrue(fd.Registry(self.path, self.config).pins_ready())
+                self.assertEqual((self.path.read_bytes(), {p: p.read_bytes() for p in fd.pin_dir().iterdir()}), before)
+
+    def test_registry_publication_commits_the_key_before_cleanup(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        stamp, replace, committed = self.reg._file_stamp, os.replace, False
+
+        def publish(source, target):
+            nonlocal committed
+            replace(source, target)
+            if target == self.path:
+                committed = True
+
+        def check():
+            if committed:
+                raise PermissionError('Cannot stat the new registry')
+            return stamp()
+
+        with mock.patch.object(os, 'replace', publish), mock.patch.object(self.reg, '_file_stamp', check):
+            self.trust_other_key()
+        self.assertTrue(committed)
+        self.assertIn(OTHER.encode(), fd.known_hosts(self.id).read_bytes())
+        self.assertEqual(fd.Registry(self.path, self.config).recorded_keys('frame'), [fd.fingerprint(OTHER.split()[1])])
+
+    @locked
+    def test_pending_key_is_unavailable_to_devices_and_terminal_setup(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.reg.record_identity(self.id, [fd.fingerprint(KEY.split()[1])])
+        pin = fd.known_hosts(self.id)
+
+        def unavailable():
+            self.dir.chmod(0)
+            raise PermissionError('Interrupted')
+
+        try:
+            with mock.patch.object(self.reg, '_replace', unavailable), self.assertRaises(OSError):
+                self.trust_other_key()
+        finally:
+            self.dir.chmod(0o700)
+        pin.parent.chmod(0o500)
+        try:
+            self.assertFalse(self.reg.pins_ready())
+            view = frame_link.devices_view(self.link)['devices'][0]
+            self.assertEqual((view['pinned'], view['keys']), (False, []))
+            fc = fs.frame_connect
+            with mock.patch.multiple(fc, FRAME_ALIAS='frame', CONFIG=self.config), mock.patch.object(fc, 'say') as say, \
+                    mock.patch.object(fc, 'pick_host') as find, self.assertRaises(SystemExit) as stopped:
+                fc.main([])
+            self.assertEqual(stopped.exception.code, fc.KEY_PROBLEM)
+            self.assertIn('recover', str(say.call_args_list))
+            find.assert_not_called()
+            with self.assertRaisesRegex(OSError, 'recover'):
+                fc.paired_headset('192.0.2.1')
+        finally:
+            pin.parent.chmod(0o700)
+        self.assertTrue(self.reg.pins_ready())
+        self.assertIn(KEY.encode(), pin.read_bytes())
+
     @locked
     def test_reconcile_interrupted_key_saves_before_routing(self):
         (self.dir / 'known_hosts').touch()
@@ -1340,7 +1426,8 @@ with open(sys.argv[1], 'a+') as lock:
                         self.trust_other_key()
                 finally:
                     self.dir.chmod(0o700)
-                self.assertEqual(len(attempts), 1 if first else 2)
+                # A read-only registry now prevents even the first swap.
+                self.assertEqual(len(attempts), 1 if first else 0)
                 self.assertEqual((pin.read_bytes(), pin.lstat().st_ino, pin.stat().st_mode), before)
                 self.assertEqual(pin.is_symlink(), link)
                 self.assertEqual(list(pin.parent.iterdir()), [pin])
