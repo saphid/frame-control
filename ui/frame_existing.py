@@ -418,6 +418,9 @@ MAX_DESKTOP_BYTES = 65536
 inventory_errors = []
 desktop_dependencies = []
 indirect_flatpaks = set()
+profile_roots = set()
+profile_claims = set()
+opaque_launchers = set()
 
 
 def _read_text(path, limit=65536):
@@ -480,15 +483,6 @@ def _headset_id():
     if not mid:
         return None
     return hashlib.sha256(("frame-control-headset:" + mid).encode("utf-8")).hexdigest()[:16]
-
-
-def _run_ro(cmd, timeout=3):
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout)
-        return r.stdout if r.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
 
 
 def _parse_vdf(data):
@@ -868,8 +862,6 @@ def _scan_android_dirs():
         inventory_errors.append('Android folders')
         return managed, unmanaged
     for name in names:
-        if name.startswith("."):
-            continue
         full = os.path.join(ANDROID_DIR, name)
         is_link = os.path.islink(full)
         escapes = not _inside_home(full)
@@ -892,6 +884,9 @@ def _scan_android_dirs():
         inst = _launcher_instance(full) if not escapes and not is_link else None
         launcher = os.path.join(full, 'launch.sh')
         verified = _verified_instance(full, launcher, inst)
+        if name.startswith('.'):
+            profile_claims.add(verified)
+            continue
         if meta is not None:
             sc = meta.get("shortcut")
             managed.append({
@@ -1177,11 +1172,17 @@ def _scan_devkit():
 
 
 def _scan_flatpaks():
+    try:
+        listing = subprocess.check_output(['flatpak', 'list', '--app', '--columns=application,name,version,installation'],
+                                          stderr=subprocess.DEVNULL, text=True, timeout=4)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
     out = []
-    for line in _run_ro(["flatpak", "list", "--app", "--columns=application,name,version,installation"], timeout=4).splitlines():
+    for line in listing.splitlines():
         parts = line.split("\t")
-        if len(parts) == 4:
-            out.append({"id": parts[0], "name": parts[1], "version": parts[2], "installation": parts[3]})
+        if len(parts) != 4:
+            return None
+        out.append({"id": parts[0], "name": parts[1], "version": parts[2], "installation": parts[3]})
     return out
 
 
@@ -1407,30 +1408,44 @@ def _argument_path(value, base):
     return os.path.join(base, os.path.expanduser(value))
 
 
-def _interpreter_paths(words, start_dir, base, nested):
+def _interpreter_paths(words, start_dir, base, depth):
+    wrapped = False
     while words and (os.path.basename(words[0]) in ('env', 'exec', '%command%') or re.match(r'^\w+=', words[0])):
+        wrapped = True
         words = words[1:]
         if words and words[0].startswith('-'):
             raise ValueError
-    if len(words) < 2:
+    if not words:
         return []
     program = os.path.basename(words[0])
-    if re.fullmatch(r'python[.0-9]*|perl|ruby|node', program):
+    if len(words) > 1 and re.fullmatch(r'python[.0-9]*|perl|ruby|node', program):
         raise ValueError
-    if program not in ('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'fish'):
+    if len(words) == 1 or program not in ('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'fish'):
+        if wrapped or depth:
+            command = words[0]
+            if '/' in command:
+                if not start_dir and not os.path.isabs(command):
+                    raise ValueError
+                executable = _argument_path(command, base)
+            else:
+                executable = shutil.which(command)
+            if executable:
+                resolved = os.path.realpath(executable, strict=True)
+                return sorted(_path_dependencies(executable)) + _script_paths(resolved, start_dir, depth=depth + 1)
         return []
     args = words[1:]
     if args[0] == '--':
         args = args[1:]
-    if nested or not args or args[0].startswith('-') or (not start_dir and not os.path.isabs(args[0])):
+    if not args or args[0].startswith('-') or (not start_dir and not os.path.isabs(args[0])):
         raise ValueError
-    script = os.path.realpath(_argument_path(args[0], base), strict=True)
-    if not _path_within(script, HOME) or not os.path.isfile(script):
+    operand = _argument_path(args[0], base)
+    script = os.path.realpath(operand, strict=True)
+    if os.path.normpath(operand) != script or not _path_within(script, HOME) or not os.path.isfile(script):
         raise ValueError
-    return _script_paths(script, start_dir, shell_input=True)
+    return _script_paths(script, start_dir, shell_input=True, depth=depth + 1)
 
 
-def _argument_paths(command, start_dir, program='', *, indirect=False, nested=False):
+def _argument_paths(command, start_dir, program='', *, indirect=False, depth=0):
     try:
         if len(command) > MAX_DESKTOP_BYTES or '\x00' in start_dir:
             raise ValueError
@@ -1439,12 +1454,20 @@ def _argument_paths(command, start_dir, program='', *, indirect=False, nested=Fa
             raise ValueError
         base = os.path.join(HOME, os.path.expanduser(start_dir))
         paths = _path_dependencies(base) if start_dir else set()
-        paths.update(_interpreter_paths(([program] if program else []) + words, start_dir, base, nested))
+        paths.update(_interpreter_paths(([program] if program else []) + words, start_dir, base, depth))
         for word in words:
             if '\x00' in word:
                 raise ValueError
             if indirect:
                 indirect_flatpaks.update(re.findall(r'(?<![\w-])[\w-]+(?:\.[\w-]+){2,}', word, re.ASCII))
+            if 'STEAM_COMPAT_DATA_PATH=' in word:
+                root = word.partition('STEAM_COMPAT_DATA_PATH=')[2]
+                if not root or (not start_dir and not root.startswith(('/', '~/', '$HOME/', '${HOME}/'))):
+                    raise ValueError
+                root = _argument_path(root, base)
+                if '$' in root or not _path_within(root, HOME) or os.path.realpath(root) != root:
+                    raise ValueError
+                profile_roots.add(root)
             value = word.partition('=')[2] if re.match(r'^[\w-]+=', word) else word
             if value.startswith('file:///'):
                 value = urllib.request.url2pathname(value[7:])
@@ -1464,19 +1487,29 @@ def _argument_paths(command, start_dir, program='', *, indirect=False, nested=Fa
         return []
 
 
-def _script_paths(program, start_dir, *, shell_input=False):
+def _script_paths(program, start_dir, *, shell_input=False, steam=False, depth=0):
     if not _path_within(program, HOME) or not os.path.isfile(program):
         return []
     try:
+        if depth > 2:
+            raise ValueError
         with open(program, 'rb') as source:
             raw = source.read(MAX_SCRIPT_BYTES + 1)
-        if not shell_input and not re.match(rb'^#![^\n]*\b[a-z]*sh\b', raw) and not program.endswith('.sh'):
-            return []
+        if not shell_input and not re.match(rb'^#![^\n]*\b(?:ba|da|a|k|z)?sh\b', raw):
+            if raw.startswith(b'#!'):
+                opaque_launchers.add(program)
+                return []
+            if not program.endswith('.sh'):
+                return []
         if len(raw) > MAX_SCRIPT_BYTES:
             raise ValueError
         if hashlib.sha256(raw).hexdigest() == LEPTON_LAUNCHER:
             folder = os.path.dirname(program)
+            if not steam:
+                profile_claims.add(_verified_instance(folder, program, _launcher_instance(folder), raw))
             return _argument_paths(['app.apk', 'instance.id', 'shortcut.id', 'launch.lock'], folder)
+        if re.search(rb'lepton|\.apk\b|STEAM_COMPAT_INSTALL_PATH', raw, re.I):
+            profile_claims.add(None)
         paths = set()
         lines = raw.decode().splitlines()
         if len(lines) > 256:
@@ -1488,7 +1521,7 @@ def _script_paths(program, start_dir, *, shell_input=False):
             if words[0] in ('cd', 'eval', 'source', '.') or any(
                     re.search(r'[;&|<>`*?]|\$(?!(?:HOME|PWD)\b|\{(?:HOME|PWD)\})', word) for word in words):
                 raise ValueError
-            paths.update(_argument_paths(words, start_dir, indirect=True, nested=True))
+            paths.update(_argument_paths(words, start_dir, indirect=True, depth=depth + 1))
         return sorted(path for path in paths if os.path.lexists(path))
     except (OSError, ValueError):
         inventory_errors.append('launcher scripts')
@@ -1621,11 +1654,17 @@ def _inspect_shortcuts(cef, vdf_by_account):
         paths = _argument_paths(arguments, sdir, program)
         if '/' in check['token']:
             paths.extend(_argument_paths([check['token']], sdir))
-        row['argument_paths'] = paths + _script_paths(check['resolved'], sdir)
+        row['argument_paths'] = paths + _script_paths(check['resolved'], sdir, steam=bool(check['script_hint']))
     return inspected
 
 
 def collect_inventory():
+    inventory_errors.clear()
+    desktop_dependencies.clear()
+    indirect_flatpaks.clear()
+    profile_roots.clear()
+    profile_claims.clear()
+    opaque_launchers.clear()
     cef = _cef_probe()
     accounts, vdf_by_account, vdf_errors = _read_vdf_accounts()
     managed_android, unmanaged_android = _scan_android_dirs()
@@ -1653,11 +1692,15 @@ def collect_inventory():
         "unmanaged_android": unmanaged_android,
         "lepton_compat": lepton_compat,
         "devkit": devkit,
-        "flatpaks": flatpaks,
+        "flatpaks": flatpaks or [],
+        "flatpaks_checked": flatpaks is not None,
         "desktop_entries": desktop_entries,
-        "desktop_dependencies": desktop_dependencies,
-        "indirect_flatpaks": sorted(indirect_flatpaks.intersection(app['id'] for app in flatpaks)),
-        "inventory_errors": inventory_errors,
+        "desktop_dependencies": list(desktop_dependencies),
+        "indirect_flatpaks": sorted(indirect_flatpaks.intersection(app['id'] for app in flatpaks or [])),
+        "profile_roots": sorted(profile_roots),
+        "profile_claims": sorted(profile_claims, key=str),
+        "opaque_launchers": sorted(opaque_launchers),
+        "inventory_errors": list(inventory_errors),
         "containers_checked": running_containers is not None,
         "running_containers": running_containers or [],
         "shortcut_checks": shortcut_checks,

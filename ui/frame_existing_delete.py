@@ -192,6 +192,9 @@ def _data_paths(frame, own, instance, folder, item):
     if not appid or not FIRST_SHORTCUT_ID <= appid < 1 << 32 or not frame.probe.get('containers_checked'):
         return []
     taken = {sc["appid"] for sc in frame.shortcuts if sc is not own}
+    if None in frame.probe['profile_claims'] or frame.probe['opaque_launchers']:
+        return []
+    taken.update(frame.probe['profile_claims'])
     taken.update(int(app['compat_id']) for app in frame.rows('lepton_compat'))
     taken.update(game.get('shortcut') for game in frame.rows('devkit'))
     for app in frame.rows("managed_android"):
@@ -248,6 +251,8 @@ def _find(item, frame):
             raise ConflictError('The Steam shortcut changed. Remove the reference and import again.')
     if own and not frame.steam_ready:
         raise ConflictError("Start Steam on the Frame and sign in first, so its Steam shortcut can go too.")
+    if any(not own or program != frame.exe(own) for program in frame.probe['opaque_launchers']):
+        raise ConflictError("Can't check all launcher scripts. Check them on the Frame first.")
 
     found = {'files': [], 'data': [], 'flatpak': None, 'shortcut': own}
 
@@ -375,7 +380,10 @@ def profile_dependencies(paths, mounted):
     visited = set()
     remaining = PROFILE_SCAN_LIMIT
     try:
-        for root in (COMPATDATA, os.path.join(STEAM, 'steamapps/shadercache'), os.path.join(HOME, '.var/app')):
+        selected = set(JOB['profile_roots'])
+        for root in selected | {COMPATDATA, os.path.join(STEAM, 'steamapps/shadercache'), os.path.join(HOME, '.var/app')}:
+            if root in selected:
+                shared.update(target for target in paths if _path_within(target, root))
             try:
                 os.lstat(root)
             except FileNotFoundError:
@@ -450,7 +458,7 @@ def look(want, mounted, manifest, *, data=False):
                     os.close(descriptor)
             if (name.endswith(('.appimage', '.desktop', '.flatpak', '.flatpakref', '.exe', '.app', '.appdir'))
                     or name in ('apprun', 'meta.json', '__main__.py', '__main__.pyc')
-                    or ('/' in relative and name in ('launch.sh', 'run-lepton.sh'))):
+                    or ('/' in relative and name in ('launch.sh', 'run-lepton.sh', 'package.json', 'index.js', 'index.node'))):
                 raise OSError('it may contain another app')
             if name.endswith('.apk') and ('/' in relative or not out['package']
                                          or (_apk_meta(current) or {}).get('package') != out['package']):
@@ -500,7 +508,9 @@ def users(paths):
                 fields = dict(line.split(b':', 1) for line in status if b':' in line)
             if str(os.getuid()).encode() not in fields[b'Uid'].split() or fields[b'State'].strip().startswith(b'Z'):
                 continue
-            used = [os.readlink(base + '/exe'), os.readlink(base + '/cwd')]
+            executable = os.readlink(base + '/exe')
+            cwd = os.readlink(base + '/cwd')
+            used = [executable, cwd]
             for fd in os.listdir(base + '/fd'):
                 try:
                     used.append(os.readlink(base + '/fd/' + fd))
@@ -514,9 +524,16 @@ def users(paths):
                 if any(not os.path.isabs(arg) and os.path.basename(arg) in programs for arg in argv):
                     return 'a running program'
                 used.extend(argv)
-                for arg in argv:
+                interpreter = re.fullmatch(r'python[.0-9]*|perl|ruby|node|(?:ba|da|a|k|z)?sh', os.path.basename(executable))
+                for index, arg in enumerate(argv):
                     if os.path.isabs(arg):
                         used.extend(_path_dependencies(arg))
+                    elif index and arg and not arg.startswith('-') and argv[index - 1] not in ('-c', '-e', '-m'):
+                        operand = os.path.join(cwd, arg)
+                        if interpreter and index == 1 and not os.path.exists(operand):
+                            return 'a running program'
+                        if os.path.lexists(operand) or '/' in arg:
+                            used.extend(_path_dependencies(operand))
             with open(base + '/maps', 'rb') as mappings:
                 for line in mappings:
                     if home in line:
@@ -573,8 +590,10 @@ def execute():
     else:
         return {'error': 'Reset custom artwork for this app first so Steam keeps your changes.'}
     targets = JOB['files'] + JOB['data']
-    if JOB['delete'] and collect_inventory()['inventory_token'] != JOB['inventory_token']:
-        return {'error': 'Apps or shortcuts on the Frame have changed.'}
+    if JOB['delete']:
+        inventory = collect_inventory()
+        if inventory['inventory_token'] != JOB['inventory_token']:
+            return {'error': 'Apps or shortcuts on the Frame have changed.'}
     mounted = mounts()
     manifests = [{} for target in targets]
     count = len(JOB['files'])
@@ -610,10 +629,19 @@ def execute():
             return {'failed': [{'path': app, 'data': False, 'error': 'Check Flatpak on the Frame.'}]}
     for index, (item, manifest) in enumerate(zip(seen, manifests)):
         try:
+            if app:
+                expected = [row for row in inventory['flatpaks'] if row['id'] != app]
+                if dict(collect_inventory(), inventory_token=None) != dict(inventory, inventory_token=None, flatpaks=expected):
+                    raise OSError('Apps or shortcuts on the Frame have changed.')
+            if index or app:
+                if profile_dependencies([item['path']], mounted):
+                    raise OSError('another app profile may use these files')
+                if users([item['path']]):
+                    raise OSError('in use on the Frame')
             if mounted != mounts():
                 raise OSError('Mounts changed during removal')
             remove(item['path'], manifest)
-        except OSError as exc:
+        except (OSError, ValueError, KeyError) as exc:
             return {'failed': [{'path': item['path'], 'data': index >= count, 'error': str(exc)}]}
     return {'failed': []}
 
@@ -627,9 +655,9 @@ finally:
 '''
 
 
-def _on_frame(item_id, headset_id, files, data, flatpak, inventory_token=None):
+def _on_frame(item_id, headset_id, files, data, flatpak, profile_roots, inventory_token=None):
     job = dict(id=item_id, headset_id=headset_id, files=files, data=data, flatpak=flatpak,
-               inventory_token=inventory_token, delete=inventory_token is not None)
+               profile_roots=profile_roots, inventory_token=inventory_token, delete=inventory_token is not None)
     source = frame_existing._build_probe_script(run=False)
     script = f'{source}\nJOB = json.loads({json.dumps(job)!r})\n{REMOTE}'
     raw = frame_android.ssh('python3 -', input=script, timeout=900 if job['delete'] else 180)
@@ -665,7 +693,7 @@ def _plan(item_id, device_id, import_ref):
     frame = _Frame(probe)
     found = _find(item, frame)
     seen = _on_frame(item_id, headset_id, found["files"], [{"path": p, "type": "dir"} for p in found["data"]],
-                     flatpak=found["flatpak"])
+                     flatpak=found["flatpak"], profile_roots=probe['profile_roots'])
     if seen["in_use"]:
         raise ConflictError(f"{item['name']} is in use on the Frame ({seen['in_use']}). Close it first.")
     for want, now in zip(found["files"], seen["files"]):
@@ -717,7 +745,7 @@ def delete(item_id, token, delete_data=False, device_id=None, *, import_ref):
         data = found["data"] if delete_data else []
         try:
             failed = _on_frame(item_id, headset_id, found['files'], data, found['flatpak'],
-                               frame.probe['inventory_token'])['failed']
+                               frame.probe['profile_roots'], frame.probe['inventory_token'])['failed']
         except ConflictError:
             raise
         except FrameError as exc:

@@ -621,11 +621,11 @@ sys.stdin.read()
         alias.symlink_to(self.game / 'moon.py')
         self.check_running_interpreter(alias)
 
-    def check_running_interpreter(self, command):
+    def check_running_interpreter(self, command, cwd=None):
         (self.game / 'moon.sh').unlink()
         program = self.write(self.game / 'moon.py', '#!/usr/bin/python3\nimport os\nos.chdir(os.environ["HOME"])\nprint("ready", flush=True)\ninput()\n')
         self.rows[0] = self.shortcut(GAME, 'Moon Lander', program)
-        with subprocess.Popen([command], cwd=self.game, env={'HOME': str(self.home)},
+        with subprocess.Popen([command], cwd=cwd or self.game, env={'HOME': str(self.home)},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
                 self.assertEqual(child.stdout.readline(), b'ready\n')
@@ -732,6 +732,149 @@ sys.stdin.read()
 
         self.check_new_dependency(relocate, 'Devkit')
         self.assertEqual(subprocess.check_output(argv, cwd=folder), b'x' * 5000)
+
+    def test_claim_running_relative_alias(self):
+        (self.home / 'play.py').symlink_to(self.game / 'moon.py')
+        self.check_running_interpreter('./play.py', self.home)
+
+    def test_claim_redirected_documents(self):
+        save = self.write(self.game / 'data/Editor/saved.txt', 'personal')
+        profile = self.home / 'OtherLibrary/Editor'
+        documents = profile / 'pfx/drive_c/users/steamuser/Documents'
+        documents.parent.mkdir(parents=True)
+        options = f'STEAM_COMPAT_DATA_PATH="{profile}" %command%'
+        self.rows.append(self.shortcut(3200000999, 'Editor', '/usr/bin/cat', options))
+        self.check_new_dependency(lambda: documents.symlink_to(self.game / 'data'), 'profile')
+        self.assertTrue(save.samefile(documents / 'Editor/saved.txt'))
+
+    def check_reader_claim(self, destination, via_bash):
+        reader = (self.home / 'Applications/Android/org.unlinked.reader').rename(self.home / destination)
+        launcher = reader / 'launch.sh'
+        shutil.copy(frame_android.LAUNCHER, launcher)
+        self.write(reader / 'instance.id', '2800002222')
+        if via_bash:
+            self.rows.append(self.shortcut(3200000999, 'Reader', '/bin/bash', 'launch.sh', reader))
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800002222/internal/data/media/0/Documents/reading', 'keep')
+        self.check_withheld(self.add('Quest Media Player'), save)
+        self.assertTrue(launcher.exists())
+
+    def test_claim_indirect_lepton(self):
+        self.check_reader_claim('SideQuestApps/Reader', True)
+
+    def test_claim_hidden_android(self):
+        self.check_reader_claim('Applications/Android/.reader', False)
+
+    def flatpak_with_data(self):
+        (self.home / '.local/share/applications/firefox-dup.desktop').unlink()
+        flatpak = self.hs['bin'] / 'flatpak'
+        flatpak.write_text(f'''#!{sys.executable}
+import pathlib, sys
+removed = pathlib.Path.home() / 'removed'
+if sys.argv[1] == 'list' and not removed.exists():
+    print('org.mozilla.firefox\\tFirefox\\t130.0\\tuser')
+if sys.argv[1] == 'uninstall':
+    removed.touch()
+''')
+        return self.write('.var/app/org.mozilla.firefox/notes', 'old')
+
+    def test_claim_free_flatpak_data(self):
+        notes = self.flatpak_with_data()
+        item_id = self.add('Firefox')
+        plan = self.act('delete-preview', id=item_id)
+        self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertFalse(notes.exists())
+        self.assertEqual(self.saved(), [])
+
+    def test_claim_profile_link_during_flatpak_uninstall(self):
+        notes = self.flatpak_with_data()
+        with (self.hs['bin'] / 'flatpak').open('a') as stub:
+            stub.write("    (removed.parent / '.var/app/linked').symlink_to(removed.parent / '.var/app/org.mozilla.firefox')\n")
+        item_id = self.add('Firefox')
+        plan = self.act('delete-preview', id=item_id)
+        with self.assertRaisesRegex(server.Failure, 'Could not delete all.*profile'):
+            self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertEqual(notes.read_text(), 'old')
+        self.assertFalse(self.shortcuts_removed)
+        self.assertIn('Firefox', self.saved())
+
+    def test_claim_unverified_flatpak_uninstall(self):
+        notes = self.flatpak_with_data()
+        with (self.hs['bin'] / 'flatpak').open('a') as stub:
+            stub.write("if sys.argv[1] == 'list' and removed.exists(): sys.exit(1)\n")
+        item_id = self.add('Firefox')
+        plan = self.act('delete-preview', id=item_id)
+        with self.assertRaisesRegex(server.Failure, 'Could not delete all'):
+            self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.assertEqual(notes.read_text(), 'old')
+        self.assertFalse(self.shortcuts_removed)
+
+    def test_claim_writer_during_flatpak_uninstall(self):
+        notes = self.flatpak_with_data()
+        writer = '''import socket, sys
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind('notify')
+    server.listen()
+    print('ready', flush=True)
+    connection, _ = server.accept()
+    with open('.var/app/org.mozilla.firefox/notes', 'a') as output:
+        connection.sendall(b'ok')
+        output.write(sys.stdin.read())
+'''
+        with (self.hs['bin'] / 'flatpak').open('a') as stub:
+            stub.write('''
+if sys.argv[1] == 'uninstall':
+    import socket
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(str(pathlib.Path.home() / 'notify'))
+        assert client.recv(2) == b'ok'
+''')
+        with subprocess.Popen([sys.executable, '-c', writer], cwd=self.home, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), 'ready\n')
+                self.track_process(child.pid)
+                item_id = self.add('Firefox')
+                plan = self.act('delete-preview', id=item_id)
+                self.assertTrue(plan['data'])
+                with self.assertRaisesRegex(server.Failure, 'Could not delete all.*in use'):
+                    self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+                child.communicate('new', timeout=5)
+                self.assertEqual(notes.read_text(), 'oldnew')
+                self.assertFalse(self.shortcuts_removed)
+                self.assertIn('Firefox', self.saved())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    def check_viewer_wrapper(self, wrapper):
+        script = self.write('Games/Viewer/view.sh', '#!/bin/sh\nexec cat "$HOME/Games/Moon Lander/data/levels.bin"\n')
+        if wrapper == 'env':
+            viewer = self.shortcut(3200000999, 'Viewer', '/usr/bin/env', './view.sh', script.parent)
+        else:
+            viewer = self.shortcut(3200000999, 'Viewer', self.write(script.parent / 'play.sh', '#!/bin/sh\nexec ./view.sh\n'))
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Viewer in Steam also uses|launcher')
+        command = ['/usr/bin/env', './view.sh'] if wrapper == 'env' else ['./play.sh']
+        self.assertEqual(subprocess.check_output(command, cwd=script.parent, env={'HOME': str(self.home)}), b'x' * 5000)
+
+    def test_claim_env_wrapper(self):
+        self.check_viewer_wrapper('env')
+
+    def test_claim_script_wrapper(self):
+        self.check_viewer_wrapper('script')
+
+    def test_claim_direct_python(self):
+        viewer = self.write('Games/Viewer/view.py', '#!/usr/bin/python3\nfrom pathlib import Path\n'
+                            'print((Path.home() / "Games/Moon Lander/data/levels.bin").read_text())\n')
+        self.check_new_dependency(lambda: self.rows.append(self.shortcut(3200000999, 'Viewer', viewer)), 'launcher')
+        self.assertEqual(subprocess.check_output([viewer], env={'HOME': str(self.home)}), b'x' * 5000 + b'\n')
+
+    def test_claim_nested_node_package(self):
+        saved = self.write(self.game / 'Reader/bookmarks', 'personal')
+        self.write(saved.parent / 'reader.js', "console.log(require('fs').readFileSync('bookmarks','utf8'))")
+        package = json.dumps({'name': 'reader', 'main': 'reader.js', 'scripts': {'start': 'node .'}})
+        self.check_new_dependency(lambda: self.write(saved.parent / 'package.json', package), 'another app')
+        self.assertEqual(subprocess.check_output(['node', '.'], cwd=saved.parent), b'personal\n')
 
     def test_exclusive_bind_source(self):
         alias = self.home / 'Games/Editor/data'
