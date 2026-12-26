@@ -136,3 +136,20 @@ test('a failed change re-checks instead of showing a guess; a reply for another 
   await settle();
   assert.equal(q.el('travelStatus').textContent, '');
 });
+
+test('reset retires the visible switch and any pending status until a fresh check', async () => {
+  let finish;
+  const p = page([{on:false,live:false}, new Promise(done => { finish = done; }), {on:true,live:true}]);
+  await settle();
+  const button = p.el('travelToggle'), old = p.ui.refresh();
+  p.win.connDevice = 'B';
+  p.ui.reset();
+  finish({on:false,live:false}); await old;
+  assert.equal(button.disabled, true);
+  assert.match(p.el('travelStatus').textContent, /Checking/);
+  await button.onclick();
+  assert.equal(p.calls.length, 2);
+  await p.ui.refresh();
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Turn travel mode off');
+});

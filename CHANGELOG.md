@@ -12,7 +12,8 @@
 
 - If the headset name arrives late, Frame Control clears the old app removal
   buttons, imported shortcuts, artwork dialog, desktop panel selection and
-  media list. Steam details keep your search and show fresh library actions
+  media list. Phone pairing, session cancellation and travel mode wait for
+  a fresh check. Steam details keep your search and show fresh library actions
   once the headset answers. Reopen VR mod to check the game again. A slow reply in Privacy
   no longer overwrites a saved choice or a contact email being edited.
 

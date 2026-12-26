@@ -4619,7 +4619,7 @@ api("/api/host").then(h => {
 <script src="/wireless-traffic.js"></script>
 <script src="/phone-ui.js"></script>
 <script>
-const phoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
+const phoneCard = window.framePhoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
 window.addEventListener("hashchange", () => phoneCard.refresh());
 phoneCard.refresh();
 </script>
@@ -4644,7 +4644,7 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
 });
 </script>
 <script src="/travel-ui.js"></script>
-<script>frameStart.then(() => window.FrameTravelUI?.attach({$, api, act}));</script>
+<script>frameStart.then(() => { window.frameTravelCard = window.FrameTravelUI?.attach({$, api, act}); });</script>
 <script src="/audio-routes.js"></script>
 <script src="/control-center.js"></script>
 <script>

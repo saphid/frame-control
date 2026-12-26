@@ -654,3 +654,58 @@ test('a wrong app or failed mod refresh cannot authorize another change', async 
   assert.equal(p.els.modRemove.hidden, true);
   assert.deepEqual(p.calls.filter(([a]) => a !== 'status'), [['uninstall', '7', 'B']]);
 });
+
+for (const from of [null, 'A']) test(`identifying B after ${from || 'fallback'} retires pending and visible session and phone controls`, async () => {
+  const p = latePage(), { connUI, window } = p.c;
+  if (from) p.on(from);
+  const resets = [];
+  window.framePhoneCard = { reset: () => resets.push('phone') };
+  window.frameTravelCard = { reset: () => resets.push('travel') };
+  const { sessionMinutes, sessionCancel, comfortStatus } = Object.assign(p.els, {
+    sessionMinutes: { value: '42', defaultValue: '30' }, sessionCancel: {}, comfortStatus: {}, sessionStart: {},
+  });
+  const session = { id: 'A', active: true, remaining: 600 };
+  connUI.renderComfort(session);
+  assert.equal(sessionCancel.disabled, false);
+  let reply;
+  const old = p.c.api;
+  p.c.api = (url, ...args) => url === '/api/comfort' ? new Promise(done => { reply = done; }) : old(url, ...args);
+  const stale = connUI.pollComfort(true);
+  const finishOld = reply;
+  p.on('B');
+  assert.equal(sessionCancel.disabled, true);
+  assert.deepEqual(resets, ['phone', 'travel']);
+  const fresh = connUI.pollComfort(true);
+  // Release the newer read first, then check that the old one cannot replace it.
+  reply({ ...session, id: 'B', remaining: 3600 });
+  await fresh;
+  assert.match(comfortStatus.textContent, /60 min/);
+  assert.equal(sessionCancel.disabled, false);
+  finishOld(session);
+  await stale;
+  assert.match(comfortStatus.textContent, /60 min/);
+});
+
+test('an inactive comfort draft survives late identification', () => {
+  const p = latePage();
+  p.els.sessionMinutes = { value: '42', defaultValue: '30' };
+  p.c.connUI.renderComfort({ active: false });
+  p.on('B');
+  assert.equal(p.els.sessionMinutes.value, '42');
+});
+
+test('fresh Installed status restores Steam detail actions without an owned-list read', async () => {
+  const p = latePage(), { connUI, window } = p.c, { els } = p;
+  Object.assign(els, { steamDetail: { open: true }, steamDetailOwnership: {}, steamDetailActions: {} });
+  const store = StoreUI.mount({ $: id => els[id], window, shared: connUI.shared, bind: false });
+  window.frameStoreUI = store;
+  p.hooks.dropStoreLists = store.dropLists;
+  store.gm.detail = { id: 7, name: 'Puzzle' };
+  p.on('B');
+  assert.doesNotMatch(els.steamDetailActions.innerHTML, /data-launch|data-mod/);
+  p.c.api = async () => ({ games: [{ appid: '7', name: 'Puzzle' }] });
+  await connUI.refresh();
+  assert.equal(els.steamDetailOwnership.textContent, 'Installed on Frame');
+  assert.match(els.steamDetailActions.innerHTML, /data-launch="7"/);
+  assert.match(els.steamDetailActions.innerHTML, /data-mod="7"/);
+});

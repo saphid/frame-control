@@ -465,7 +465,11 @@
       const g = gm.detail;
       if (!$("steamDetail")?.open || !g) return;
       if ($("steamDetailOwnership")) $("steamDetailOwnership").textContent = ownershipText(steamOwnership(g.id));
-      if ($("steamDetailActions")) $("steamDetailActions").innerHTML = gameButtons(g.id, g.name, g.free === true, true);
+      const actions = $("steamDetailActions");
+      if (actions) {
+        const buttons = gameButtons(g.id, g.name, g.free === true, true);
+        if (actions.innerHTML !== buttons) actions.innerHTML = buttons;
+      }
     }
 
     function renderChips() {
@@ -2162,7 +2166,7 @@
       openInstallChooser, installLinkRequest,
       loadOwned, renderChips, renderSteamTagOptions, renderSteamFilters,
       price: p => price(p, esc), regionalPriceText, steamArt: (g, extra) => steamArt(g, extra, esc),
-      steamType, steamPrice: g => steamPrice(g, esc), steamOwnership, gameButtons, moreGames, filterGames,
+      steamType, steamPrice: g => steamPrice(g, esc), steamOwnership, updateSteamOwnership, gameButtons, moreGames, filterGames,
       searchStore, setGameSource, stopSteamMedia, steamMedia, loadSteamHls, selectSteamMedia, steamMediaViewer, renderSteamDetail, openSteamDetail,
       loadSources, storeCard, storeRow, storeEmpty: m => storeEmpty(m, esc), renderCats, renderStore, storeChips, storeCategory, searchSources,
       currentOffer, renderAppDetail, renderAppDetailBody, updateInstall, openStoreApp, loadOfferDetails, installStoreApp,

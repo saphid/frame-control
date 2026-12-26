@@ -167,7 +167,7 @@
 
     let refreshing = null, pollTimer = null;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
-    let comfortRevision = 0, comfortChanging = 0;
+    let comfortRevision = 0, comfortChanging = 0, comfortEpoch = 0;
     let comfortGeneration = null;
     let comfortTimer = null;
     let retryInterval = null;
@@ -229,7 +229,11 @@
         reloadAll();
       }
       // The headset answered after not answering (or for the first time in this visit).
-      if (ok && was !== true && hooks.onOnline) hooks.onOnline();
+      if (ok && was !== true) {
+        hooks.onOnline?.();
+        win.framePhoneCard?.refresh();
+        win.frameTravelCard?.show();
+      }
     }
 
     function reloadAll() {
@@ -252,7 +256,10 @@
       schedule();
     }
 
-    function dropStatus() {
+    function dropStatus(keepDraft = false) {
+      win.framePhoneCard?.reset(keepDraft);
+      win.frameTravelCard?.reset();
+      resetComfort(keepDraft);
       hooks.dropMod?.();
       win.frameCustomArtwork?.close();
       shared.state = null;
@@ -267,7 +274,6 @@
     function invalidateStatus() {
       shared.devGen++;
       dropStatus();
-      resetComfort();
     }
 
     // What was read from another headset, all but its status. It's read again once this one, `name`, is connected.
@@ -339,6 +345,7 @@
           shared.stateReceivedAt = Date.now();
           shared.stateRead = { valid: true, error: null };
           renderStatus(shared.state);
+          win.frameStoreUI?.updateSteamOwnership?.();
           setConn(true, shared.state.hostname);
           setOnline(true);
           if (verify && link.s?.phase === 'connected' && route.attempt === link.s.attempt) {
@@ -448,6 +455,7 @@
     }
 
     async function changeComfort(label, body, button) {
+      if (button.disabled || (body.action === "cancel" && !comfortActive)) return;
       // A status request already in flight describes the state before this action.
       const revision = ++comfortRevision, generation = shared.devGen;
       comfortChanging++;
@@ -457,7 +465,11 @@
           renderComfort(result);
           scheduleComfortPoll();
         }
-      } finally { comfortChanging--; }
+      } finally {
+        comfortChanging--;
+        // act() releases its button even when the old headset answered after a reset.
+        if (revision !== comfortRevision) button.disabled = body.action === "cancel" ? !comfortActive : comfortActive;
+      }
     }
 
     function comfortViewOpen() {
@@ -500,7 +512,7 @@
         if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
       } else if (!comfortBusy && !comfortChanging) {
         comfortBusy = true;
-        const revision = comfortRevision, generation = shared.devGen;
+        const revision = comfortRevision, generation = shared.devGen, epoch = comfortEpoch;
         try {
           const result = await api("/api/comfort", { action: "status" });
           if (revision === comfortRevision && generation === shared.devGen) renderComfort(result);
@@ -510,14 +522,18 @@
             if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
           }
         } finally {
-          if (generation === shared.devGen) comfortBusy = false;
+          if (epoch === comfortEpoch) comfortBusy = false;
         }
-        if (generation !== shared.devGen) return;
+        if (epoch !== comfortEpoch || generation !== shared.devGen) return;
       }
       scheduleComfortPoll();
     }
 
-    function resetComfort() {
+    function resetComfort(keepDraft = false) {
+      comfortRevision++;
+      comfortEpoch++;
+      // Disabled fields describe a running session. Only editable fields are drafts.
+      const preserve = keepDraft && !comfortActive;
       if (comfortTimer) { clearTimer(comfortTimer); comfortTimer = null; }
       comfortBusy = false;
       comfortActive = false;
@@ -528,6 +544,7 @@
         const el = $(id);
         if (!el) continue;
         el.disabled = false;
+        if (preserve) continue;
         if (el.type === "checkbox") el.checked = el.defaultChecked; else el.value = el.defaultValue;
       }
       if ($("sessionStart")) $("sessionStart").disabled = false;
@@ -1088,7 +1105,7 @@
       } else if (link.device === null && devId && win.frameStart?.wentOn) {
         // Named only now, after the page went on without (frameStart in index.html): what it read may be another
         // headset's. Preserve drafts, but discard actions that rely on the old lists.
-        dropStatus();
+        dropStatus(true);
         if (hooks.dropStoreLists) hooks.dropStoreLists();
         dropLists(s.device.name);
       } else if (routeChanged || (refreshing && changed && win.frameSetupWizard?.state?.open)) {
