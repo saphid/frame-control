@@ -580,29 +580,42 @@ class ArtworkSettings(unittest.TestCase):
     """The settings panel's endpoints, with and without the page's X-Frame-UI key."""
 
     def test_settings_need_and_accept_the_ui_key(self):
-        with tempfile.TemporaryDirectory() as home:
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as log:
             port = free_port()
             env = {**os.environ, "FRAME_ALIAS": "frame-control-test.invalid", "PYTHONDONTWRITEBYTECODE": "1",
-                   "HOME": home, "APPDATA": home, "XDG_DATA_HOME": home}
+                   "HOME": home, "APPDATA": home, "XDG_DATA_HOME": home, "FRAME_CONTROL_DATA_DIR": home}
             for name in ("STEAMGRIDDB_API_KEY", "FRAME_STEAMGRIDDB_API_KEY", "FRAME_UI_KEY"):
                 env.pop(name, None)
             proc = subprocess.Popen([sys.executable, str(ROOT / "ui" / "server.py"), "--port", str(port)],
-                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    env=env, stdout=log, stderr=subprocess.STDOUT)
             try:
-                def request(method, path, body=None, headers=None):
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                    conn.request(method, path, body=json.dumps(body).encode() if body is not None else None,
-                                 headers=headers or {})
-                    r = conn.getresponse()
-                    payload = r.read()
-                    conn.close()
-                    return r.status, payload
-                for _ in range(100):
+                def request(method, path, body=None, headers=None, timeout=10):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
                     try:
-                        if request("GET", "/")[0] == 200:
+                        conn.request(method, path, body=json.dumps(body).encode() if body is not None else None,
+                                     headers=headers or {})
+                        r = conn.getresponse()
+                        return r.status, r.read()
+                    finally:
+                        conn.close()
+
+                deadline = time.monotonic() + 30
+                last = "no response"
+                while proc.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+                    try:
+                        status, _ = request("GET", "/", timeout=min(1, remaining))
+                        if status == 200:
                             break
-                    except OSError:
-                        time.sleep(0.05)
+                        last = f"HTTP {status}"
+                    except OSError as exc:
+                        last = str(exc)
+                    time.sleep(0.05)
+                else:
+                    reason = f"exited with code {proc.returncode}" if proc.returncode is not None else "timed out"
+                    log.seek(0)
+                    self.fail(f"Artwork settings server {reason} waiting for GET / ({last})\n"
+                              + log.read(4096).decode(errors="replace"))
+
                 key = {"X-Frame-UI": "1", "Content-Type": "application/json"}
                 self.assertEqual(request("GET", "/api/settings/artwork")[0], 403)
                 # The missing-key guard runs before reading a body. Leaving an
