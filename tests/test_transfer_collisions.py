@@ -84,18 +84,30 @@ class TransferCollisions(unittest.TestCase):
             self.skipTest('rsync lacks progress2')
         self.check_sends()
 
-    @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
+    def desktop_transport(self):
+        # A /dev/fd entry may describe the descriptor itself instead of the selected file.
+        with self.sources[0].open('rb') as src:
+            try:
+                pinned = Path(f'/dev/fd/{src.fileno()}').stat()
+            except OSError:
+                return 'sh'
+            return 'rsync' if os.path.samestat(pinned, os.fstat(src.fileno())) else 'sh'
+
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync required')
     def test_desktop_rsync_pins_the_open_file_but_does_not_publish_after_replacement(self):
         if not server._rsync_supports_progress2(shutil.which('rsync')):
             self.skipTest('rsync lacks progress2')
         source, replacement = self.sources
         chosen = source.stat()
+        expected = self.desktop_transport()
         launch = server.subprocess.Popen
 
         def swap(argv, **kwargs):
-            if argv[0] == 'rsync':
+            if argv[0] == 'rsync' or 'cat > "$part"' in argv[-1]:
+                self.assertEqual(argv[0], expected)
                 replacement.replace(source)
-                self.assertTrue(os.path.samestat(Path(argv[-2]).stat(), chosen))
+                if argv[0] == 'rsync':
+                    self.assertTrue(os.path.samestat(Path(argv[-2]).stat(), chosen))
             return launch(argv, **kwargs)
 
         with patch.object(server.subprocess, 'Popen', side_effect=swap):
@@ -108,6 +120,7 @@ class TransferCollisions(unittest.TestCase):
 
     def check_in_place_edit(self, rsync, restore_time=False, move=False):
         source = self.sources[0]
+        expected = self.desktop_transport() if rsync else 'sh'
         size = 2 * server._PUSH_STREAM_CHUNK
         source.write_bytes(b'A' * size)
         self.original.write_bytes(b'previous')
@@ -160,7 +173,7 @@ class TransferCollisions(unittest.TestCase):
             job = server.transfer_local({'action': 'copy-local', 'path': str(source), 'replace': True})['job']
             done = _wait_job(job)
         self.assertEqual(len(probes), 2)
-        self.assertEqual(transfers, ['rsync' if rsync else 'sh'])
+        self.assertEqual(transfers, [expected])
         self.assertEqual(self.original.read_bytes(), b'previous')
         self.assertEqual(list(self.downloads.iterdir()), [self.original])
         self.assertIn('changed', done['error'])
@@ -171,7 +184,7 @@ class TransferCollisions(unittest.TestCase):
     def test_resumed_stream_detects_edit_even_if_modification_time_is_restored(self):
         self.check_in_place_edit(False, restore_time=True)
 
-    @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync required')
     def test_resumed_rsync_discards_in_place_edit(self):
         if not server._rsync_supports_progress2(shutil.which('rsync')):
             self.skipTest('rsync lacks progress2')
@@ -180,7 +193,7 @@ class TransferCollisions(unittest.TestCase):
     def test_resumed_stream_discards_edit_with_restored_time_and_move(self):
         self.check_in_place_edit(False, restore_time=True, move=True)
 
-    @unittest.skipUnless(shutil.which('rsync') and Path('/dev/fd').exists(), 'rsync and /dev/fd required')
+    @unittest.skipUnless(shutil.which('rsync'), 'rsync required')
     def test_resumed_rsync_discards_edit_with_restored_time_and_move(self):
         if not server._rsync_supports_progress2(shutil.which('rsync')):
             self.skipTest('rsync lacks progress2')

@@ -95,6 +95,18 @@ class FakeStreamProc:
         self._finish()
 
 
+def _descriptor_paths(fd_stat=os.fstat):
+    """Model /dev/fd for fake rsync even where its entries have their own identity."""
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path.parent == Path("/dev/fd") and path.name.isdecimal():
+            return fd_stat(int(path.name))
+        return original_stat(path, *args, **kwargs)
+
+    return mock.patch.object(Path, "stat", stat)
+
+
 class FakeRsyncProc:
     """Fake Popen for rsync --info=progress2 streaming tests."""
 
@@ -179,7 +191,38 @@ class LargeTransfer(unittest.TestCase):
             with self.subTest(reason):
                 self.check_copy_recovery(reason, [0, 1])
 
-    @unittest.skipUnless(Path("/dev/fd").exists(), "rsync needs an inherited source descriptor")
+    def assert_pinned_rsync(self, argv, kwargs, source):
+        self.assertEqual(argv[0], "rsync")
+        fd, = kwargs["pass_fds"]
+        self.assertEqual(Path(argv[-2]), Path(f"/dev/fd/{fd}"))
+        self.assertTrue(os.path.samestat(os.fstat(fd), source.stat()))
+
+    def test_desktop_copy_streams_selected_bytes_if_descriptor_path_identifies_another_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"selected")
+            other = Path(tmp) / "other.bin"
+            other.write_bytes(b"unrelated")
+            descriptor = mock.Mock(return_value=other.stat())
+            proc = FakeStreamProc([])
+            with _descriptor_paths(descriptor), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.multiple(server, LINK=None, FRAME="sample-a", SSH=["ssh"]), \
+                    mock.patch.object(server.frame_host, "WINDOWS", False), \
+                    mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                    mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                    mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw:
+                                      "yes" if "command -v rsync" in cmd else "sample.bin\n") as commands, \
+                    mock.patch.object(server.subprocess, "Popen", return_value=proc) as send:
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+            self.assertIsNone(result["error"])
+            descriptor.assert_called_once()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0][0], "ssh")
+            self.assertNotIn("pass_fds", send.call_args.kwargs)
+            self.assertEqual(proc.received, b"selected")
+            self.assertEqual(sum("before_send" in c.kwargs for c in commands.call_args_list), 1)
+
     def test_rsync_identification_close_waits_quietly_then_saves_once(self):
         self.check_copy_recovery(_IDENTIFICATION_CLOSED, [0, 1], rsync=True)
 
@@ -199,7 +242,7 @@ class LargeTransfer(unittest.TestCase):
         def launch(argv, **kw):
             attempts.append(len(waits))
             if rsync:
-                self.assertEqual(argv[0], "rsync")
+                self.assert_pinned_rsync(argv, kw, source)
                 failed = len(attempts) < len(expected_attempts)
                 trailer = "\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\n"
                 return FakeRsyncProc(argv, [], returncode=255 if failed else 0, stderr=kw["stderr"],
@@ -210,7 +253,7 @@ class LargeTransfer(unittest.TestCase):
             return FakeStreamProc(argv)
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
-                mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
+                _descriptor_paths(), mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
                 mock.patch.object(server.shutil, "which", return_value="rsync"), \
                 mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
                 mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
@@ -231,12 +274,9 @@ class LargeTransfer(unittest.TestCase):
 
     def test_desktop_copy_does_not_replay_a_started_session(self):
         for rsync in (False, True):
-            if rsync and not Path("/dev/fd").exists():
-                continue
-
             def launch(argv, **kw):
                 if rsync:
-                    self.assertEqual(argv[0], "rsync")
+                    self.assert_pinned_rsync(argv, kw, source)
                     # Actual progress rules out a pre-command failure, regardless of stderr.
                     return FakeRsyncProc(argv, [b"\r  4  50%\r"], returncode=255, stderr=kw["stderr"],
                                          stderr_text=_IDENTIFICATION_CLOSED)
@@ -246,7 +286,7 @@ class LargeTransfer(unittest.TestCase):
             with self.subTest(rsync=rsync), tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
                     mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
-                    mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
+                    _descriptor_paths(), mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
                     mock.patch.object(server.shutil, "which", return_value="rsync"), \
                     mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
                     mock.patch.object(server, "ssh", return_value="yes") as commands, \
@@ -1073,7 +1113,6 @@ class LargeTransfer(unittest.TestCase):
             self.assertTrue(procs[0].terminated)
             self.assertTrue(any(cmd.startswith("rm -f -- ") and ".part" in cmd for cmd in ssh_cmds), ssh_cmds)
 
-    @unittest.skipUnless(Path("/dev/fd").exists(), "desktop rsync requires /dev/fd")
     def test_cancel_job_kills_rsync_and_cleans_remote_part(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "huge.bin"
@@ -1088,6 +1127,7 @@ class LargeTransfer(unittest.TestCase):
                 return "yes" if "command -v rsync" in cmd else ""
 
             def fake_popen(argv, **kw):
+                self.assert_pinned_rsync(argv, kw, source)
                 p = FakeRsyncProc(argv, [b"\r          1024  25%    1.00MB/s    0:00:03  \r"],
                                   stderr=kw.get("stderr"), gate=gate)
                 procs.append(p)
@@ -1103,7 +1143,7 @@ class LargeTransfer(unittest.TestCase):
 
             orig_push = server.push_file
             with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
-                 mock.patch.object(server.frame_host, "WINDOWS", False), \
+                 _descriptor_paths(), mock.patch.object(server.frame_host, "WINDOWS", False), \
                  mock.patch.object(server.shutil, "which", return_value="/usr/bin/rsync"), \
                  mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
                  mock.patch.object(server, "ensure_master"), \
