@@ -3598,6 +3598,7 @@ class Handler(BaseHTTPRequestHandler):
     def stream_video(self, query):
         """Raw H.264 of the headset view until the page disconnects (see stream_command)."""
         global _stream_proc
+        generation = LINK.gen if LINK else None
         remote = stream_command(query)
         ensure_master()
         # stderr goes to a file: nothing reads it while streaming, and a full
@@ -3624,6 +3625,11 @@ class Handler(BaseHTTPRequestHandler):
             # start still comes back as a JSON error.
             first = _next_chunk(chunks, 20)
             if not first:
+                if LINK and LINK.gen != generation:
+                    raise Failure("The headset connection changed. Start video again.", 409)
+                with _stream_lock:
+                    if _stream_proc is not proc:
+                        raise Failure("Video started in another view. Start it again to watch here.", 409)
                 try:
                     proc.kill()
                 except OSError:
@@ -3634,7 +3640,11 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 errors.seek(0)
                 err = strip_ansi(errors.read().decode(errors="replace")).strip()
-                raise Failure(err or "The Frame sent no video for 20 s")
+                if err:
+                    raise Failure(err)
+                if first is None:
+                    raise Failure("The Frame sent no video for 20 s")
+                raise Failure("The stream ended before video arrived. Try again.")
             chunk = first
             try:
                 self.send_response(200)
