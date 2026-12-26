@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 
 HOME = os.path.expanduser("~")
@@ -352,11 +353,11 @@ def performance():
     return out
 
 
-def status():
+def status(*, basic=False):
     procs = process_names()
     return {
         "time": time.time(),
-        "performance": performance(),
+        "performance": None if basic else performance(),
         "hostname": socket.gethostname(),
         "os": os_release(),
         "uptime": uptime(),
@@ -382,7 +383,7 @@ def status():
 
 
 def main():
-    print(json.dumps(status()))
+    print(json.dumps(status(basic=sys.argv[1:] == ["--basic"])))
 
 
 if __name__ == "__main__":
