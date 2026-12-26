@@ -527,6 +527,25 @@ class PreflightDiagnosticsTests(unittest.TestCase):
     setUp = BackupTests.setUp
     tearDown = StagingTests.tearDown
 
+    def test_newer_android_explains_installer_limit_and_allows_another_build(self):
+        request = {'action': 'inspect', 'paths': [str(self.apk)]}
+        with patch.object(backup.android, 'ssh') as ssh:
+            self.apk.write_bytes(apk({'AndroidManifest.xml': _manifest_reqs(min_sdk=32)}))
+            with self.assertRaises(server.Failure) as refused:
+                server.android_backup(request)
+            failure = refused.exception
+            self.assertEqual(failure.status, 400)
+            self.assertEqual(failure.apk, {'package': PKG, 'version_code': 210, 'blocker': str(failure)})
+            self.assertIn('needs Android API 32', str(failure))
+            self.assertIn('Frame Control targets Android 11 (API 30) on Lepton', str(failure))
+            self.assertIn('minimum API of 30 or lower', str(failure))
+            self.assertNotIn('cannot run on the Frame', str(failure))
+
+            self.apk.write_bytes(apk({'AndroidManifest.xml': _manifest_reqs(min_sdk=30, version_code=209)}))
+            retry = server.android_backup(request)
+            self.assertEqual(retry['plan']['version_code'], 209)
+            ssh.assert_not_called()
+
     def test_missing_base_apk_and_aab_give_actionable_diagnostics(self):
         split = self.root / 'config.arm64_v8a.apk'
         split.write_bytes(apk_bytes(PKG, split='config.arm64_v8a', version_code=210,
