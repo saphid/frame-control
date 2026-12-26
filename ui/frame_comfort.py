@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 
+import frame_drain
 from frame_steam import Page
 from frame_status import battery, thermal_alerts, activity_level
 
@@ -35,8 +36,10 @@ def boot():
 
 
 def validate(body):
-    if not isinstance(body, dict) or body.get('action') not in ('status', 'start', 'cancel'):
-        raise ValueError('Choose status, start or cancel')
+    if not isinstance(body, dict) or body.get('action') not in ('status', 'start', 'monitor', 'dismiss', 'cancel'):
+        raise ValueError('Choose status, start, monitor, dismiss or cancel')
+    if body['action'] == 'dismiss' and not isinstance(body.get('id'), str):
+        raise ValueError('Choose a battery warning to dismiss')
     if body['action'] == 'start':
         for key, low, high in (('minutes', 1, 240), ('breakMinutes', 0, 120), ('stillMinutes', 0, 240)):
             n = body.get(key)
@@ -49,6 +52,9 @@ def validate(body):
 
 
 def new_session(body, now, boot_id):
+    if body['action'] == 'monitor':
+        return {'id': uuid.uuid4().hex, 'boot': boot_id, 'active': True, 'monitor': True,
+                'started': now, 'events': [], 'options': {'batteryAlert': True}}
     return {'id': uuid.uuid4().hex, 'boot': boot_id, 'active': True,
             'options': {k: body[k] for k in ('minutes', 'breakMinutes', 'stillMinutes', 'batteryAlert', 'heatAlert')},
             'started': now, 'deadline': now + body['minutes'] * 60, 'lastSample': now,
@@ -109,6 +115,10 @@ def tick(s, now, sample, warn=notify, go_home=home, read_clock=clock):
         return
     o = s['options']
     s['heartbeat'] = now
+    if o['batteryAlert']:
+        frame_drain.sample(s, now, sample.get('battery'), sample.get('usbOnline'))
+    if s.get('monitor'):
+        return
     delta = max(0, min(30, now - s['lastSample']))
     s['lastSample'] = now
     level = sample.get('activity')
@@ -200,6 +210,8 @@ def current(s, now):
         s['active'] = False
         s['error'] = 'Headset restarted. Start a new session.'
     out = dict(s)
+    out.pop('drain', None)
+    out['drainWarning'] = frame_drain.warning(s, now)
     out['time'] = time.time()  # event age uses the Frame's clock, not the phone's
     deadline = _num(s.get('deadline'), now)
     warned = _num(s.get('warned'), None)
@@ -207,13 +219,15 @@ def current(s, now):
     out['remaining'] = max(0, end - now) if s.get('active') else 0
     beat = _num(s.get('heartbeat'), _num(s.get('started'), now))  # a hand-edited state may lack either
     if s.get('active') and now - beat > 90:
-        out['error'] = 'Session worker is not responding. Timer enforcement is unverified; cancel and start again.'
+        out['error'] = ('Battery monitor is not responding. Stop it and start again.' if s.get('monitor')
+                        else 'Session worker is not responding. Timer enforcement is unverified; cancel and start again.')
     return out
 
 
-def watch():
+def watch(worker_fd=None):
+    display = frame_drain.Display(VRCMD)
     try:
-        with locked('worker.lock', nonblocking=True) as worker:
+        with (os.fdopen(worker_fd, 'a') if worker_fd is not None else locked('worker.lock', nonblocking=True)):
             while True:
                 with locked():
                     s = read_state()
@@ -221,55 +235,88 @@ def watch():
                     current(s, now)
                     if not s.get('active'):
                         save(s)
-                        # Release ownership before state.lock: a concurrent start
-                        # cannot miss the gap between an old worker and its exit.
-                        import fcntl
-                        fcntl.flock(worker, fcntl.LOCK_UN)
                         return
                     try:
+                        activity = None if s.get('monitor') else activity_level()
+                        hot = None if s.get('monitor') else thermal_alerts()
+                        sampled = clock()
                         b = battery()
-                        hot = thermal_alerts()
+                        online = frame_drain.usb_online() if s['options']['batteryAlert'] else None
                         if b and b.get('health') == 'Overheat':
                             hot = (hot or []) + ['battery']
-                        tick(s, clock(), {'battery': b, 'thermal': hot, 'activity': activity_level()})
+                        tick(s, sampled, {'battery': b, 'usbOnline': online, 'thermal': hot, 'activity': activity})
+                        display.update(s, clock())
                         s['error'] = None
                     except Exception as e:
+                        display.close(s)
+                        s.get('drain', {}).pop('since', None)
                         error = str(e)
                         if s.get('error') != error:
                             event(s, 'error', 'Session action failed: ' + error)
                         s['error'] = error
                     save(s)
                 time.sleep(5)
-    except BlockingIOError:
-        pass  # another connection already started the single worker
+    finally:
+        display.close()
+
+
+@contextlib.contextmanager
+def reserve_worker():
+    # A cancelled worker (possibly from an older bundle) must see inactive state
+    # before we publish the next session. Leave state.lock free while it wakes.
+    with contextlib.ExitStack() as stack:
+        deadline = time.monotonic() + 7
+        while True:
+            try:
+                worker = stack.enter_context(locked('worker.lock', nonblocking=True))
+                break
+            except BlockingIOError:
+                with locked():
+                    if read_state().get('active'):
+                        raise ValueError('A session is already running. Cancel it before starting another.')
+                if time.monotonic() >= deadline:
+                    raise ValueError('Previous session worker is still stopping. Try again shortly.')
+                time.sleep(0.1)
+        yield worker
 
 
 def command(body):
     validate(body)
-    with locked():
+    starting = body['action'] in ('start', 'monitor')
+    with (reserve_worker() if starting else contextlib.nullcontext()) as worker, locked():
         s = read_state()
         now = clock()
         was_active = bool(s.get('active'))
         unreadable = bool(s.get('error')) and not (ROOT / 'session.json').exists()
         view = current(s, now)
         changed = (was_active and not s.get('active')) or unreadable
-        if body['action'] == 'start':
+        if starting:
             if s.get('active'):
                 raise ValueError('A session is already running. Cancel it before starting another.')
             s = new_session(body, now, boot())
-            event(s, 'started', 'Session started. Steam Home opens at the limit; games are not closed.')
+            if not s.get('monitor'):
+                event(s, 'started', 'Session started. Steam Home opens at the limit; games are not closed.')
             changed = True
+        elif body['action'] == 'dismiss':
+            if (view['drainWarning'] or {}).get('id') == body['id']:
+                s['drain']['dismissed'] = True
+                changed = True
         elif body['action'] == 'cancel':
+            if 'id' in body and body['id'] != s.get('id'):
+                return view  # a different session replaced the monitor
             s['active'] = False
             s['error'] = None
-            if s.get('id'):
+            if s.get('id') and not s.get('monitor'):
                 event(s, 'cancelled', 'Session timer and monitoring cancelled.')
             changed = True
         if changed:
             save(s)
-        if body['action'] == 'start':
+        if starting:
             try:
-                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--watch'],
+                # Pass ownership across exec so no other worker can adopt the new state.
+                fd = worker.fileno()
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--watch', str(fd)],
+                                 pass_fds=(fd,),
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True, close_fds=True)
             except OSError as e:
@@ -282,8 +329,8 @@ def command(body):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--watch']:
-        watch()
+    if len(sys.argv) == 3 and sys.argv[1] == '--watch':
+        watch(int(sys.argv[2]))
     else:
         try:
             if sys.argv[1:] == ['--home']:
