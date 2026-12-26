@@ -287,7 +287,7 @@ class ServerEndpointTests(unittest.TestCase):
         server.UI_KEY = 'test-ui-key'
         self.httpd = server.LoopbackServer(('127.0.0.1', 0), server.Handler)
         self.port = self.httpd.server_port
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(self._stop)
 
     def _stop(self):
