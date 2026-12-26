@@ -1126,12 +1126,17 @@ class Registry:
                 # Something else (e.g. a network change) was saved before the import.
                 recovery = self._recovery()
             if recovery is not None:
-                lost, _, state = recovery
-                remaining = lost.difference(d["alias"] for d in self.data["devices"])
+                lost, keys, state = recovery
+                # A lone candidate stays unresolved until its identity matches.
+                # Another alias may return in a later copy of the config.
+                remaining = lost.difference(
+                    d["alias"] for d in self.data["devices"]
+                    if state != "pending" or (isinstance(d.get("identity"), list) and any(f in keys for f in d["identity"]))
+                )
                 if lost:
                     self.data["lost"] = sorted(remaining)
                 if state == "pending" and lost and not remaining:
-                    self.data.pop("unassigned", None)  # imported the only possible match
+                    self.data.pop("unassigned", None)
                 elif state:
                     self.data["unassigned"] = state
         except (OSError, frame_host.CantReplace) as e:
@@ -1468,6 +1473,13 @@ class Registry:
             if d.get("identity") != fingerprints or not d.get("identity_established"):
                 d["identity"] = fingerprints
                 d["identity_established"] = True
+                if self.data.get("unassigned") == "pending" and self.data.get("lost") == [d["alias"]]:
+                    # Confirmation can settle the match after the initial import.
+                    with contextlib.suppress(OSError):  # otherwise leave recovery pending
+                        ids = self.left_over()
+                        if len(ids) == 1 and any(f in fingerprints for _, f in pinned_keys(ids[0])):
+                            self.data.pop("unassigned")
+                            self.data.pop("lost")
                 self.save()
 
     def undismiss(self, alias):

@@ -1905,20 +1905,29 @@ with open(sys.argv[1], 'a+') as lock:
         self.assertEqual(reg.recorded_keys("frame"), [])
 
     def test_restoring_the_config_in_stages_still_requires_confirmation(self):
+        self.check_staged_restore(first_has_key=True)
+
+    def test_restoring_an_unpinned_headset_first_doesnt_claim_the_only_saved_key(self):
+        self.check_staged_restore(first_has_key=False)
+
+    def check_staged_restore(self, first_has_key):
         fc = fs.frame_connect
         first = self.config.read_bytes()
         fs.write_managed_config("polar", "192.0.2.2", port=2222)
         both = self.config.read_bytes()
         self.reg.sync_from_config()
-        fd.pin_key(self.id, *KEY.split())
+        if first_has_key:
+            fd.pin_key(self.id, *KEY.split())
         fd.pin_key(self.reg.by_alias("polar")["id"], *OTHER.split())
         saved = {p: p.read_bytes() for p in fd.pin_dir().iterdir()}
-        for damage in ("missing", "damaged"):
+        for damage in ("missing", "damaged", "partial"):
             with self.subTest(damage=damage), mock.patch.multiple(fc, FRAME_ALIAS="polar", CONFIG=self.config), \
                     mock.patch.object(fc, "known_keys", return_value=[tuple(KEY.split())]), \
                     self.saved_address_key("[192.0.2.2]:2222", KEY):
                 if damage == "missing":
                     self.path.unlink()
+                elif damage == "partial":
+                    self.path.write_bytes(b'{"devices":[{"alias":"frame"},{"alias":"polar"}]}')
                 else:
                     self.path.write_bytes(b"{")
                 self.config.write_bytes(first)
@@ -1941,6 +1950,18 @@ with open(sys.argv[1], 'a+') as lock:
                 with contextlib.ExitStack() as stack, self.assertRaises(frame_link.MissingPin):
                     frame_link.checked_ssh(reg, ["ssh", *opts, "polar"], stack)
                 self.assertEqual({p: p.read_bytes() for p in fd.pin_dir().iterdir()}, saved)
+
+    def test_a_matching_import_accounts_for_the_saved_key(self):
+        fd.pin_key(self.id, *KEY.split())
+        self.path.unlink()
+        with self.saved_address_key("192.0.2.1", KEY):
+            self.assertTrue(fd.Registry().sync_from_config())
+            fs.write_managed_config("polar", "192.0.2.2")
+            reg = fd.Registry()
+            self.assertEqual(reg.recorded_keys("frame"), [fd.fingerprint(KEY.split()[1])])
+            self.assertIsNone(reg.recorded_keys("polar"))
+            self.assertTrue(reg.sync_from_config())
+            self.assertFalse(fd.identity_established(reg.by_alias("polar")))
 
     def test_saving_before_the_missing_block_returns_keeps_the_other_headset(self):
         first = self.config.read_bytes()
@@ -2212,15 +2233,18 @@ with open(sys.argv[1], 'a+') as lock:
                 self.assertNotEqual(device["id"], self.id)
                 self.assertTrue(fd.identity_established(device))
                 self.assertFalse(fd.pinned(device["id"]))
-        # One that's set up for the first time since is new.
-        fs.write_managed_config("frame-7", "192.0.2.77")
-        reg.sync_from_config()
-        self.assertFalse(fd.identity_established(reg.by_alias("frame-7")))
         # The page says that it was damaged until the user has changed something since.
         link = frame_link.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *_: None, explain=str)
         self.assertIn(frame_link.devices_view(link)["damagedCopy"], [p.name for p in self.dir.iterdir()])
         reg.update_device(device["id"], name="Mine")
         self.assertIsNone(frame_link.devices_view(link)["damagedCopy"])
+        # Confirming the original key lets the next headset pair for the first time.
+        kind, blob = KEY.split()
+        reg.trust_identity(device["id"], dict(type=kind, blob=blob, fingerprint=fd.fingerprint(blob),
+                                              user="deck", port=22, host="192.0.2.1"))
+        fs.write_managed_config("frame-7", "192.0.2.77")
+        reg.sync_from_config()
+        self.assertFalse(fd.identity_established(reg.by_alias("frame-7")))
 
     def test_pairing_that_cant_be_saved_says_so(self):
         """The list stops being readable, or can't be written, after the headset has approved."""
