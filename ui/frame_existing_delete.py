@@ -267,6 +267,8 @@ def _find(item, frame):
         for entry in frame.rows('desktop_dependencies'):
             if app in entry['exec']:
                 raise ConflictError(f"{entry['name']} also uses this app. Remove that desktop entry first.")
+        if app in frame.probe['indirect_flatpaks']:
+            raise ConflictError('Another launcher also uses this app. Check its shortcuts and scripts first.')
         path = f"{frame.home}/.var/app/{app}"
         frame.refuse_if_shared(path, own)
         found.update(flatpak=app, data=[path])
@@ -282,7 +284,7 @@ def _find(item, frame):
             raise ConflictError("Can't verify the imported Android package. Check its APK on the Frame.")
         frame.refuse_if_shared(folder["path"], None)
         found["files"] = [{"path": folder["path"], "type": "dir"}]
-        instance = folder.get("instance")
+        instance = folder.get('verified_instance')
     elif kind == "native_desktop":
         entry = next((d for d in frame.rows("desktop_entries") if d.get("file") == item.get("desktop_file")), None)
         if not entry or entry.get("is_symlink"):
@@ -304,7 +306,7 @@ def _find(item, frame):
         if kind == 'android_shortcut' and (not item.get('package') or hint.get('apk_count') != 1
                                            or (hint.get('apk') or {}).get('package') != item['package']):
             raise ConflictError("Can't verify the imported Android package. Check its APK on the Frame.")
-        instance = hint.get('instance')
+        instance = hint.get('verified_instance')
     else:
         raise ConflictError(f"Frame Control can't confirm which files belong to {name}.")
     if instance or kind in ('android_unlinked', 'android_shortcut'):
@@ -315,7 +317,9 @@ def _find(item, frame):
         instances = {str(instance), item.get('compat_id')}
         active = {container.removeprefix('lepton-steamlaunch-') for container in running
                   if container.startswith('lepton-steamlaunch-')}
-        if active and (not instance or instances & active):
+        if active and not instance:
+            raise ConflictError("Can't verify which Lepton instance is running. Close Android apps first.")
+        if instances & active:
             raise ConflictError(f'{name} is running. Close it on the Frame first.')
     found["data"] = _data_paths(frame, own, instance, found['files'][0]['path'], item)
     return found
@@ -445,7 +449,8 @@ def look(want, mounted, manifest, *, data=False):
                 finally:
                     os.close(descriptor)
             if (name.endswith(('.appimage', '.desktop', '.flatpak', '.flatpakref', '.exe', '.app', '.appdir'))
-                    or name in ('apprun', 'meta.json') or ('/' in relative and name in ('launch.sh', 'run-lepton.sh'))):
+                    or name in ('apprun', 'meta.json', '__main__.py', '__main__.pyc')
+                    or ('/' in relative and name in ('launch.sh', 'run-lepton.sh'))):
                 raise OSError('it may contain another app')
             if name.endswith('.apk') and ('/' in relative or not out['package']
                                          or (_apk_meta(current) or {}).get('package') != out['package']):
@@ -509,6 +514,9 @@ def users(paths):
                 if any(not os.path.isabs(arg) and os.path.basename(arg) in programs for arg in argv):
                     return 'a running program'
                 used.extend(argv)
+                for arg in argv:
+                    if os.path.isabs(arg):
+                        used.extend(_path_dependencies(arg))
             with open(base + '/maps', 'rb') as mappings:
                 for line in mappings:
                     if home in line:
@@ -583,7 +591,7 @@ def execute():
             return {'error': 'The files on the Frame have changed.'}
     try:
         in_use = users([item['path'] for item in seen if item and not item.get('problem')])
-    except (OSError, KeyError):
+    except (OSError, ValueError, KeyError):
         return {'error': "Can't check all running programs. Close them on the Frame or use Remove reference."}
     if app:
         active = subprocess.check_output(['flatpak', 'ps', '--columns=application'], text=True, timeout=10)

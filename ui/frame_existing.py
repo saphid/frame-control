@@ -392,7 +392,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
 )
 
 REMOTE_PROBE_BODY = r'''
-import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
+import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, stat, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
 HOME = os.path.realpath(RAW_HOME)
@@ -417,6 +417,7 @@ MAX_DESKTOP_ENTRIES = 2000
 MAX_DESKTOP_BYTES = 65536
 inventory_errors = []
 desktop_dependencies = []
+indirect_flatpaks = set()
 
 
 def _read_text(path, limit=65536):
@@ -832,28 +833,33 @@ def _launcher_instance(folder):
     if not os.path.isfile(path) or os.path.islink(path):
         return None
     text = _read_text(path, 64) or ''
-    if re.fullmatch(r'[0-9]{1,10}\n?', text) and 0 < int(text) < 1 << 32:
+    if re.fullmatch(r'[1-9][0-9]{0,9}\n?', text) and int(text) < 1 << 32:
         return int(text)
     return None
 
 
-def _unknown_instance(folder, instance):
-    if instance is not None:
-        return False
+def _verified_instance(folder, launcher, instance, raw=None):
+    apk = os.path.join(folder, 'app.apk')
+    if not instance or not os.path.isfile(apk) or os.path.islink(apk):
+        return None
     try:
-        os.lstat(os.path.join(folder, 'instance.id'))
-    except FileNotFoundError:
-        return False
+        if os.path.islink(launcher) or not os.path.isfile(launcher):
+            return None
+        if raw is None:
+            with open(launcher, 'rb') as source:
+                raw = source.read(MAX_SCRIPT_BYTES + 1)
+        if hashlib.sha256(raw).hexdigest() == LEPTON_LAUNCHER:
+            return instance
     except OSError:
-        return True
-    return True
+        pass
+    return None
 
 
 def _scan_android_dirs():
     managed = []
     unmanaged = []
     try:
-        if os.path.islink(ANDROID_DIR):
+        if os.path.realpath(ANDROID_DIR) != ANDROID_DIR:
             raise OSError('linked Android directory')
         names = sorted(os.listdir(ANDROID_DIR))
     except FileNotFoundError:
@@ -867,7 +873,7 @@ def _scan_android_dirs():
         full = os.path.join(ANDROID_DIR, name)
         is_link = os.path.islink(full)
         escapes = not _inside_home(full)
-        if not os.path.isdir(full):
+        if not is_link and not os.path.isdir(full):
             continue
         meta_path = os.path.join(full, "meta.json")
         meta = None
@@ -884,6 +890,8 @@ def _scan_android_dirs():
             except ValueError:
                 meta = None
         inst = _launcher_instance(full) if not escapes and not is_link else None
+        launcher = os.path.join(full, 'launch.sh')
+        verified = _verified_instance(full, launcher, inst)
         if meta is not None:
             sc = meta.get("shortcut")
             managed.append({
@@ -891,7 +899,7 @@ def _scan_android_dirs():
                 "package": meta["package"],
                 "label": str(meta.get("label") or meta["package"]),
                 "instance": int(meta["instance"]),
-                "launcher_instance": inst,
+                "launcher_instance": verified,
                 "shortcut": int(sc) if isinstance(sc, int) and sc > 0 else None,
                 "path": full,
             })
@@ -907,7 +915,10 @@ def _scan_android_dirs():
             "apk_count": len(apk_candidates),
             "apk": apk_info,
             "instance": inst,
-            "unknown_instance": not is_link and not escapes and _unknown_instance(full, inst),
+            "verified_instance": verified,
+            "unknown_instance": is_link or escapes or (not verified and (
+                not os.access(full, os.R_OK | os.X_OK) or os.path.lexists(launcher)
+                or os.path.lexists(os.path.join(full, 'instance.id')))),
             "has_launch_sh": (not escapes) and os.path.isfile(os.path.join(full, "launch.sh")),
             "has_flatscreen_marker": (not escapes) and os.path.exists(os.path.join(full, "lepton-show-flatscreen")),
             "has_invalid_meta": (not escapes) and os.path.exists(meta_path),
@@ -1098,11 +1109,14 @@ def _check_devkit_target(game_dir, raw_target):
 
 def _scan_devkit():
     out = []
-    if not os.path.isdir(DEVKIT_DIR) or os.path.islink(DEVKIT_DIR):
-        return out
     try:
+        if os.path.islink(DEVKIT_DIR):
+            raise OSError('linked Devkit folder')
         entries = sorted(os.listdir(DEVKIT_DIR))
+    except FileNotFoundError:
+        return out
     except OSError:
+        inventory_errors.append('Devkit folders')
         return out
     for d in entries:
         if d.startswith("."):
@@ -1156,7 +1170,7 @@ def _scan_devkit():
             "target_exists": bool(target_check["exists"]) if target_check else False,
             "target_escapes_home": bool(target_check["escapes_home"]) if target_check else False,
             "target_resolved": target_check["resolved"] if target_check else "",
-            "argument_paths": _argument_paths(argv or [], full) + _script_paths((target_check or {}).get('resolved'), full),
+            "argument_paths": _argument_paths(argv or [], full, indirect=True) + _script_paths((target_check or {}).get('resolved'), full),
             "target_display": target_check["display_resolved"] if target_check else "",
         })
     return out
@@ -1303,7 +1317,7 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                     if re.search(r"(?:lepton|lepton-steamlaunch|\.apk\b|applications/android/|steam_compat_install_path)", text, re.I):
                         parent = os.path.dirname(resolved or candidate)
                         apk_info, apk_count, inst, flat_marker, apks = _inspect_apk_dir(parent)
-                        unknown_instance = _unknown_instance(parent, inst)
+                        verified = _verified_instance(parent, candidate, inst, head)
                         if expanded_start_dir and os.path.isdir(expanded_start_dir) and _inside_home(expanded_start_dir):
                             try:
                                 real_parent = os.path.realpath(parent)
@@ -1312,7 +1326,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                                 real_parent, real_start = parent, expanded_start_dir
                             if real_start != real_parent:
                                 apk_info2, apk_count2, inst2, flat2, apks2 = _inspect_apk_dir(real_start)
-                                unknown_instance |= _unknown_instance(real_start, inst2) or bool(inst and inst2 and inst != inst2)
+                                if os.path.lexists(os.path.join(real_start, 'instance.id')) and inst2 != inst:
+                                    verified = None
                                 combined = []
                                 seen_apks = set()
                                 for p in apks + apks2:
@@ -1337,7 +1352,8 @@ def _resolve_exec_check(raw_exe, start_dir=""):
                             "display_parent": _display_path(parent),
                             "has_flatscreen_marker": flat_marker,
                             "instance": inst,
-                            "unknown_instance": unknown_instance,
+                            "verified_instance": verified,
+                            "unknown_instance": not verified,
                             "apk_count": apk_count,
                             "apk": apk_info,
                         }
@@ -1373,7 +1389,11 @@ def _path_dependencies(path):
             current = os.path.dirname(current)
             continue
         current = os.path.join(current, part)
-        if not os.path.islink(current):
+        try:
+            linked = stat.S_ISLNK(os.lstat(current).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not linked:
             continue
         links.add(current)
         dest = os.readlink(current)
@@ -1382,7 +1402,35 @@ def _path_dependencies(path):
     raise OSError('Too many path components')
 
 
-def _argument_paths(command, start_dir, program=''):
+def _argument_path(value, base):
+    value = value.replace('${HOME}', HOME).replace('$HOME', HOME).replace('${PWD}', base).replace('$PWD', base)
+    return os.path.join(base, os.path.expanduser(value))
+
+
+def _interpreter_paths(words, start_dir, base, nested):
+    while words and (os.path.basename(words[0]) in ('env', 'exec', '%command%') or re.match(r'^\w+=', words[0])):
+        words = words[1:]
+        if words and words[0].startswith('-'):
+            raise ValueError
+    if len(words) < 2:
+        return []
+    program = os.path.basename(words[0])
+    if re.fullmatch(r'python[.0-9]*|perl|ruby|node', program):
+        raise ValueError
+    if program not in ('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'fish'):
+        return []
+    args = words[1:]
+    if args[0] == '--':
+        args = args[1:]
+    if nested or not args or args[0].startswith('-') or (not start_dir and not os.path.isabs(args[0])):
+        raise ValueError
+    script = os.path.realpath(_argument_path(args[0], base), strict=True)
+    if not _path_within(script, HOME) or not os.path.isfile(script):
+        raise ValueError
+    return _script_paths(script, start_dir, shell_input=True)
+
+
+def _argument_paths(command, start_dir, program='', *, indirect=False, nested=False):
     try:
         if len(command) > MAX_DESKTOP_BYTES or '\x00' in start_dir:
             raise ValueError
@@ -1391,40 +1439,38 @@ def _argument_paths(command, start_dir, program=''):
             raise ValueError
         base = os.path.join(HOME, os.path.expanduser(start_dir))
         paths = _path_dependencies(base) if start_dir else set()
-        interpreter = os.path.basename(program)
+        paths.update(_interpreter_paths(([program] if program else []) + words, start_dir, base, nested))
         for word in words:
             if '\x00' in word:
                 raise ValueError
-            if re.fullmatch(r'(?:[a-z]*sh|python[.0-9]*|perl|ruby|node)', interpreter) and (
-                    re.fullmatch(r'-[a-zA-Z]*[ce][a-zA-Z]*', word) or word.partition('=')[0] in ('--command', '--eval')):
-                raise ValueError
-            if not interpreter or interpreter in ('env', 'exec', '%command%'):
-                if '=' not in word and not word.startswith('-'):
-                    interpreter = os.path.basename(word)
+            if indirect:
+                indirect_flatpaks.update(re.findall(r'(?<![\w-])[\w-]+(?:\.[\w-]+){2,}', word, re.ASCII))
             value = word.partition('=')[2] if re.match(r'^[\w-]+=', word) else word
             if value.startswith('file:///'):
                 value = urllib.request.url2pathname(value[7:])
             if not value or '://' in value:
                 continue
-            if re.match(r'^-[a-zA-Z].', value):
-                value = value[2:]
-            elif value.startswith('-'):
-                continue
-            value = value.replace('${HOME}', HOME).replace('$HOME', HOME).replace('${PWD}', base).replace('$PWD', base)
-            paths.update(_path_dependencies(os.path.join(base, os.path.expanduser(value))))
+            if value.startswith('-'):
+                flags = re.match(r'^-[a-zA-Z]*', value).end()
+                if flags > 33:
+                    raise ValueError
+                for offset in range(2, min(flags + 1, len(value))):
+                    paths.update(_path_dependencies(_argument_path(value[offset:], base)))
+            else:
+                paths.update(_path_dependencies(_argument_path(value, base)))
         return sorted(paths)
     except (OSError, ValueError):
         inventory_errors.append('launcher arguments')
         return []
 
 
-def _script_paths(program, start_dir):
+def _script_paths(program, start_dir, *, shell_input=False):
     if not _path_within(program, HOME) or not os.path.isfile(program):
         return []
     try:
         with open(program, 'rb') as source:
             raw = source.read(MAX_SCRIPT_BYTES + 1)
-        if not re.match(rb'^#![^\n]*\b[a-z]*sh\b', raw) and not program.endswith('.sh'):
+        if not shell_input and not re.match(rb'^#![^\n]*\b[a-z]*sh\b', raw) and not program.endswith('.sh'):
             return []
         if len(raw) > MAX_SCRIPT_BYTES:
             raise ValueError
@@ -1442,7 +1488,7 @@ def _script_paths(program, start_dir):
             if words[0] in ('cd', 'eval', 'source', '.') or any(
                     re.search(r'[;&|<>`*?]|\$(?!(?:HOME|PWD)\b|\{(?:HOME|PWD)\})', word) for word in words):
                 raise ValueError
-            paths.update(_argument_paths(words, start_dir))
+            paths.update(_argument_paths(words, start_dir, indirect=True, nested=True))
         return sorted(path for path in paths if os.path.lexists(path))
     except (OSError, ValueError):
         inventory_errors.append('launcher scripts')
@@ -1519,7 +1565,7 @@ def _scan_desktop_entries(root=DESKTOP_DIR):
             if sep and key.strip() in ('Exec', 'TryExec', 'Path', 'X-Flatpak', 'Icon'):
                 working = fields.get('Path', '')
                 resolved = _resolve_exec_check(value, working)['resolved']
-                paths = _argument_paths(value, working)
+                paths = _argument_paths(value, working, indirect=True)
                 if key.strip() in ('Exec', 'TryExec'):
                     paths.extend(_script_paths(resolved, working))
                 desktop_dependencies.append({'file': fn if root == DESKTOP_DIR else full, 'name': fields.get('Name') or fn,
@@ -1567,10 +1613,12 @@ def _inspect_shortcuts(cef, vdf_by_account):
         if key not in inspected:
             inspected[key] = _resolve_exec_check(exe, sdir)
         arguments = row.get('launch_options') or ''
-        if _normalize_shortcut_exe(exe) != inspected[key]['token']:
+        program = inspected[key]['token']
+        if _normalize_shortcut_exe(exe) != program:
             arguments = exe + ' ' + arguments
+            program = ''
         check = inspected[key]
-        paths = _argument_paths(arguments, sdir, check['token'])
+        paths = _argument_paths(arguments, sdir, program)
         if '/' in check['token']:
             paths.extend(_argument_paths([check['token']], sdir))
         row['argument_paths'] = paths + _script_paths(check['resolved'], sdir)
@@ -1608,6 +1656,7 @@ def collect_inventory():
         "flatpaks": flatpaks,
         "desktop_entries": desktop_entries,
         "desktop_dependencies": desktop_dependencies,
+        "indirect_flatpaks": sorted(indirect_flatpaks.intersection(app['id'] for app in flatpaks)),
         "inventory_errors": inventory_errors,
         "containers_checked": running_containers is not None,
         "running_containers": running_containers or [],

@@ -38,6 +38,14 @@ class DeleteImportedAppTests(unittest.TestCase):
         data_dir.mkdir()
         self.hs = make_synthetic_headset(root / "headset")
         self.home = self.hs["home"]
+        android = self.home / 'Applications/Android'
+        (android / 'org.escape.link').unlink()
+        for package in ('org.fc.managed', 'org.external.vrgame'):
+            shutil.copyfile(frame_android.LAUNCHER, android / package / 'launch.sh')
+        self.write(android / 'org.external.vrgame/instance.id', '2800002223')
+        player = self.hs['ext_and_dir']
+        (player / 'player.apk').rename(player / 'app.apk')
+        shutil.copyfile(frame_android.LAUNCHER, player / 'run-lepton.sh')
         self.steam = {"running": True, "active_account": ACCOUNT, "running_appids": []}
         self.commands = []
         self.shortcuts_removed = []
@@ -606,10 +614,18 @@ sys.stdin.read()
         self.assertEqual(subprocess.check_output([sys.executable, 'reader.pyz'], cwd=saved.parent), b'work\n')
 
     def test_revision_running_relative_interpreter(self):
+        self.check_running_interpreter('./moon.py')
+
+    def test_ownership_running_absolute_alias(self):
+        alias = self.home / 'play.py'
+        alias.symlink_to(self.game / 'moon.py')
+        self.check_running_interpreter(alias)
+
+    def check_running_interpreter(self, command):
         (self.game / 'moon.sh').unlink()
         program = self.write(self.game / 'moon.py', '#!/usr/bin/python3\nimport os\nos.chdir(os.environ["HOME"])\nprint("ready", flush=True)\ninput()\n')
         self.rows[0] = self.shortcut(GAME, 'Moon Lander', program)
-        with subprocess.Popen(['./moon.py'], cwd=self.game, env={'HOME': str(self.home)},
+        with subprocess.Popen([command], cwd=self.game, env={'HOME': str(self.home)},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
                 self.assertEqual(child.stdout.readline(), b'ready\n')
@@ -618,6 +634,104 @@ sys.stdin.read()
                 self.assertTrue(program.exists())
             finally:
                 child.communicate(b'done\n')
+
+    def test_ownership_relocated_android(self):
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800002222/internal/data/media/0/Documents/reading', 'keep')
+        item_id = self.add('Quest Media Player')
+        plan = self.act('delete-preview', id=item_id)
+        self.assertTrue(plan['data'])
+        reader = self.home / 'Applications/Android/org.unlinked.reader'
+
+        def relocate():
+            shutil.copyfile(frame_android.LAUNCHER, reader / 'launch.sh')
+            self.write(reader / 'instance.id', '2800002222')
+            reader.symlink_to(reader.rename(self.home / 'Reader'))
+
+        self.before_delete = relocate
+        with self.assertRaises(server.Failure):
+            self.act('delete', id=item_id, token=plan['token'], delete_data=True)
+        self.before_delete = None
+        self.check_withheld(item_id, save)
+        self.assertTrue((reader / 'launch.sh').exists())
+
+    def test_ownership_stale_android_instance(self):
+        player = self.hs['ext_and_dir']
+        item_id = self.add('Quest Media Player')
+        root = '.local/share/Steam/steamapps/compatdata'
+        stale = self.write(f'{root}/2800002222/data/reading', 'keep')
+        live = self.write(f'{root}/2800003333/data/reading', 'work')
+        self.write(player / 'run-lepton.sh', '#!/bin/sh\nexport SteamAppId=2800003333\n'
+                   f'export STEAM_COMPAT_DATA_PATH="$HOME/{root}/2800003333"\nexec lepton -- "$PWD/app.apk"\n')
+        podman = self.hs['bin'] / 'podman'
+        podman.write_text('#!/bin/sh\necho lepton-steamlaunch-2800003333\n')
+        self.check_blocked(item_id, 'running|Lepton')
+        podman.write_text('#!/bin/sh\n')
+        self.check_withheld(item_id, stale)
+        self.assertEqual(live.read_text(), 'work')
+
+    def test_ownership_unknown_android_claimants(self):
+        save = self.write('.local/share/Steam/steamapps/compatdata/2800002222/data/reading', 'keep')
+        item_id = self.add('Quest Media Player')
+        link = self.home / 'Applications/Android/org.escape.link'
+        link.symlink_to(self.home.parent / 'outside')
+        self.assertEqual(self.act('delete-preview', id=item_id)['data'], [])
+        link.unlink()
+        self.write(self.hs['ext_and_dir'] / 'run-lepton.sh', '#!/bin/sh\nexec lepton -- "$PWD/app.apk"\n')
+        self.check_withheld(item_id, save)
+
+    def test_ownership_nested_python_app(self):
+        saved = self.write(self.game / 'Reader/bookmarks', 'personal')
+        self.check_new_dependency(lambda: self.write(saved.parent / '__main__.py', "print(open('bookmarks').read())"),
+                                  'another app')
+        self.assertEqual(subprocess.check_output([sys.executable, '.'], cwd=saved.parent), b'personal\n')
+
+    def test_ownership_shell_input(self):
+        script = self.write('Games/Viewer/view.sh', 'echo viewer\n')
+        self.rows.append(self.shortcut(3200000999, 'Viewer', '/bin/sh', 'view.sh', script.parent))
+        self.check_new_dependency(lambda: script.write_text('#!/bin/sh\nexec cat "$HOME/Games/Moon Lander/data/levels.bin"\n'),
+                                  'Viewer in Steam also uses')
+        self.assertEqual(subprocess.check_output(['/bin/sh', 'view.sh'], cwd=script.parent,
+                                                 env={'HOME': str(self.home)}), b'x' * 5000)
+
+    def test_ownership_grouped_option(self):
+        (self.home / 'Levels').symlink_to(self.game / 'data')
+        self.write(self.game / 'data/patterns', 'hello')
+        viewer = self.shortcut(3200000999, 'Filter', '/usr/bin/grep', '-ifLevels/patterns', self.home)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'Filter in Steam also uses')
+        self.assertEqual(subprocess.check_output(['grep', '-ifLevels/patterns'], cwd=self.home, input=b'HELLO\n'), b'HELLO\n')
+
+    def test_ownership_flatpak_script(self):
+        (self.home / '.local/share/applications/firefox-dup.desktop').unlink()
+        films = self.write('Games/Films/films.sh', '#!/bin/sh\nexec flatpak run org.videolan.VLC\n')
+        self.rows.append(self.shortcut(3200000999, 'Films', films))
+        self.check_new_dependency(lambda: films.write_text('#!/bin/sh\nexec flatpak run org.mozilla.firefox https://films.example\n'),
+                                  'also uses', 'Firefox')
+        self.assertNotIn('uninstall', self.hs['log'].read_text() if self.hs['log'].exists() else '')
+
+    def test_ownership_desktop_shell_input(self):
+        script = self.write('Games/Viewer/view', 'cat "$HOME/Games/Moon Lander/data/levels.bin"\n')
+        entry = f'[Desktop Entry]\nType=Application\nName=Viewer\nPath={script.parent}\nExec=env sh view\n'
+        self.check_new_dependency(lambda: self.write('Desktop/Viewer.desktop', entry), 'Viewer also uses')
+
+    def test_ownership_opaque_interpreter(self):
+        script = self.write('Games/Viewer/view.py', "print(open('../Moon Lander/data/levels.bin').read())")
+        viewer = self.shortcut(3200000999, 'Viewer', sys.executable, script.name, script.parent)
+        self.check_new_dependency(lambda: self.rows.append(viewer), 'launcher arguments')
+
+    def test_ownership_relocated_devkit(self):
+        root = self.home / 'devkit-game'
+        folder = root / 'Editor'
+        folder.mkdir()
+        shutil.copy('/usr/bin/cat', folder / 'cat')
+        argv = ['./cat', str(self.game / 'data/levels.bin')]
+
+        def relocate():
+            self.write(root / 'Editor-settings.json', '{"compat_tool":"native"}')
+            self.write(root / 'Editor-argv.json', json.dumps(argv))
+            root.symlink_to(root.rename(self.home / 'Elsewhere'))
+
+        self.check_new_dependency(relocate, 'Devkit')
+        self.assertEqual(subprocess.check_output(argv, cwd=folder), b'x' * 5000)
 
     def test_exclusive_bind_source(self):
         alias = self.home / 'Games/Editor/data'

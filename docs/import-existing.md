@@ -50,8 +50,9 @@ deletes nothing until you confirm:
 - Only the listed external saves and app data, and only if you tick the box.
   Frame Control leaves out profiles it can't verify, including shared or
   relocated Steam profiles. It won't offer Proton saves for an Android app,
-  or Lepton data if the instance ID has changed, the launcher and metadata
-  disagree, or the environment contains installed Android packages.
+  or Lepton data unless the bundled launcher uses the same instance ID as
+  when you imported the app. A linked Android folder, a custom launcher or
+  other packages in the same environment can also keep saves off the list.
   **Saves inside the app folder go with it.** Copy anything you want to keep
   out of that folder first.
 
@@ -62,7 +63,8 @@ You can't undo it. Frame Control won't delete an app, and says why, when:
   alone doesn't establish which files belong to the app. For ordinary programs,
   look for a dedicated app folder under `Games`, `Apps`, `Applications` or
   `SideQuestApps`, named for the app or its desktop entry. A second executable,
-  script or ZIP package can block deletion, even if it's part of the same app.
+  script, Python directory app or ZIP package can block deletion, even if
+  it's part of the same app.
 - Another shortcut, desktop or login launcher, or Devkit game uses the same
   files. This includes folders shared through a bind mount or linked from
   another game's save profile, even if you leave the saves box unchecked.
@@ -75,8 +77,9 @@ You can't undo it. Frame Control won't delete an app, and says why, when:
   or a Devkit game. Steam's Devkit removal tool can affect other games.
 - Frame Control couldn't check all launchers or running programs, or the files
   are in use. Close the app and any programs using its files, then try again.
-  A launcher with a shell command, an inaccessible profile, or too many
-  files to check can also prevent verification. **Remove
+  A script Frame Control can't interpret, a linked Devkit library, a profile
+  pointing outside the home folder, or too many files to check can also
+  prevent verification. **Remove
   reference…** still works without deleting any files.
 - It's running, belongs to a different Steam account, or its status isn't
   **Ready to open** or **Reference only**.
