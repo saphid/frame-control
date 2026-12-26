@@ -110,7 +110,7 @@
     let obsState = { state: "idle" };
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
     const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0 };
-    const autoSync = { s: null, copied: null, revision: 0, saving: false, retry: false };
+    const autoSync = { s: null, copied: null };
     const rec = { state: "idle", timer: null };
     const clipsState = { list: [], gen: 0, exporting: new Set() };
     let shotsPollInterval = null;
@@ -659,10 +659,13 @@
     }
 
     // ---- Auto-sync ----
+    let syncRevision = 0, syncSaving = false, syncRetry = false;
+    const unconfirmed = new Set();
     function renderAutoSync(s) {
       autoSync.s = s;
-      autoSync.retry = false;
-      for (const id of ["syncShots", "syncClips"]) if ($(id)) $(id).indeterminate = $(id).disabled = false;
+      syncRetry = false;
+      for (const box of unconfirmed) box.indeterminate = box.disabled = false;
+      unconfirmed.clear();
       if ($("syncShots")) $("syncShots").checked = s.screenshots;
       if ($("syncClips")) $("syncClips").checked = s.clips;
       if ($("syncResume")) $("syncResume").hidden = !(s.paused || s.error);
@@ -696,26 +699,32 @@
     }
 
     async function loadAutoSync(retrySwitch = true) {
-      if (autoSync.saving) return;
-      const revision = ++autoSync.revision;
+      if (syncSaving) return;
+      const revision = ++syncRevision;
       try {
         const state = await api("/api/autosync");
-        if (revision !== autoSync.revision) return;
+        if (revision !== syncRevision) return;
         renderAutoSync(state);
       } catch (e) {
-        if (revision !== autoSync.revision) return;
+        if (revision !== syncRevision) return;
         if (retrySwitch && e.stale) return loadAutoSync(false);
-        autoSync.retry = e.status !== 400;
+        syncRetry = e.status !== 400;
         for (const id of ["shotsSyncNote", "clipsSyncNote", "syncResume"]) if ($(id)) $(id).hidden = true;
         if ($("syncStatus")) $("syncStatus").textContent = "Couldn’t confirm automatic copying settings.";
-        for (const id of ["syncShots", "syncClips"]) if ($(id)) $(id).indeterminate = $(id).disabled = true;
+        for (const id of ["syncShots", "syncClips"]) {
+          const box = $(id);
+          if (box && !box.disabled) {
+            unconfirmed.add(box);
+            box.indeterminate = box.disabled = true;
+          }
+        }
       }
     }
 
     async function setAutoSync(body, label, button) {
-      if (autoSync.saving) return;
-      ++autoSync.revision;  // retire a read started before this choice
-      autoSync.saving = true;
+      if (syncSaving) return;
+      ++syncRevision;  // retire a read started before this choice
+      syncSaving = true;
       const controls = ["syncShots", "syncClips", "syncNow", "syncResume"].map(id => $(id)).filter(el => el && !el.disabled);
       for (const el of controls) el.disabled = true;
       const send = () => api("/api/autosync", body);
@@ -723,7 +732,7 @@
       try { state = button ? await act(label, send, button) : await send(); }
       catch (e) { toast(`${label} failed: ${e.message}`, true); }
       finally {
-        autoSync.saving = false;
+        syncSaving = false;
         for (const el of controls) el.disabled = false;
       }
       if (state) renderAutoSync(state);
@@ -1093,7 +1102,7 @@
         shotsPollInterval = setInt(() => { if (shouldPollShots()) loadShots(true); }, SHOTS_POLL_MS);
         autoSyncInterval = setInt(() => {
           const s = autoSync.s;
-          if (!(doc && doc.hidden) && (autoSync.retry || s && (s.screenshots || s.clips || s.pending || s.running))) loadAutoSync();
+          if (!(doc && doc.hidden) && (syncRetry || s && (s.screenshots || s.clips || s.pending || s.running))) loadAutoSync();
         }, 20000);
         if (shotsPollInterval && typeof shotsPollInterval.unref === "function") shotsPollInterval.unref();
         if (autoSyncInterval && typeof autoSyncInterval.unref === "function") autoSyncInterval.unref();
