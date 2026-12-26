@@ -54,9 +54,13 @@ class ImportedArtwork(unittest.TestCase):
         self.addCleanup(frame_existing.clear_scans)
         report = frame_existing.scan()
         self.id = next(c["id"] for c in report["candidates"] if c["name"] == "Quest Media Player")
-        frame_existing.import_selected(report["scan_token"], [self.id])
-        self.query = f"kind=imported&id={self.id}&headset={self.hid}"
+        result = frame_existing.import_selected(report["scan_token"], [self.id])
+        self.select_reference(result["imported"][0])
         self.art = self.hs["home"] / ".local/share/frame-control/imported-artwork" / self.id
+
+    def select_reference(self, item):
+        self.ref = item['import_ref']
+        self.query = f"kind=imported&id={self.id}&headset={self.hid}&import_ref={self.ref}"
 
     def ssh(self, cmd, input, timeout):
         self.assertEqual(cmd, "python3 -")
@@ -93,11 +97,11 @@ class ImportedArtwork(unittest.TestCase):
                 path.unlink()
 
     def upload(self, slot, raw=PNG):
-        return server.custom_artwork_upload("imported", self.id, slot, raw, self.hid)
+        return server.custom_artwork_upload("imported", self.id, slot, raw, self.hid, self.ref)
 
     def reset(self, slot="all"):
         return server.custom_artwork_post({"kind": "imported", "id": self.id, "headset": self.hid,
-                                           "action": "reset", "slot": slot})
+                                           "import_ref": self.ref, "action": "reset", "slot": slot})
 
     def test_all_slots_preview_replace_and_restore(self):
         initial = server.custom_artwork_status(self.query)
@@ -126,7 +130,7 @@ class ImportedArtwork(unittest.TestCase):
         (self.grid / f"{APP}_hero.png").unlink()
         self.icon = "new icon in Steam"
         self.refresh_probe()
-        frame_existing.remove_reference(self.id, headset=self.hid)
+        frame_existing.remove_reference(self.id, headset=self.hid, import_ref=self.ref)
         self.assertEqual(self.cover.read_bytes(), PNG + b"newer")
         self.assertEqual(list(self.grid.iterdir()), [self.cover])
         self.assertEqual(self.icon, "new icon in Steam")
@@ -136,9 +140,9 @@ class ImportedArtwork(unittest.TestCase):
 
     def test_wrong_target_and_linked_paths_do_not_write(self):
         with self.assertRaises(server.Failure):
-            server.custom_artwork_upload("imported", self.id, "grid", PNG, "a" * 16)
+            server.custom_artwork_upload("imported", self.id, "grid", PNG, "a" * 16, self.ref)
         with self.assertRaises(server.Failure):
-            server.custom_artwork_upload("imported", self.id, "grid", PNG)
+            server.custom_artwork_upload("imported", self.id, "grid", PNG, import_ref=self.ref)
         self.probe["cef"]["active_account"] = "222222"
         with self.assertRaises(server.Failure):
             self.upload("grid")
@@ -175,10 +179,10 @@ class ImportedArtwork(unittest.TestCase):
 
         with patch.object(self, "evaluate", side_effect=unavailable):
             with self.assertRaisesRegex(frame_android.FrameError, "Steam is unavailable"):
-                frame_existing.remove_reference(self.id, headset=self.hid)
+                frame_existing.remove_reference(self.id, headset=self.hid, import_ref=self.ref)
         self.assertTrue(self.art.exists())
         self.assertTrue(frame_existing.saved_items_for(headset_id=self.hid))
-        frame_existing.remove_reference(self.id, headset=self.hid)
+        frame_existing.remove_reference(self.id, headset=self.hid, import_ref=self.ref)
         self.assertEqual(self.cover.read_bytes(), PNG)
         self.assertFalse(self.art.exists())
 
@@ -211,7 +215,7 @@ class ImportedArtwork(unittest.TestCase):
 
     def remove(self, **options):
         self.probe["artwork_ids"] = [self.id]
-        return server.imported_action({"action": "remove", "id": self.id, **options})
+        return server.imported_action({"action": "remove", "id": self.id, "import_ref": self.ref, **options})
 
     def test_removal_requires_the_details_headset(self):
         self.upload("grid", JPG)
@@ -386,6 +390,7 @@ class ImportedArtwork(unittest.TestCase):
         report = frame_existing.scan()
         result = frame_existing.import_selected(report["scan_token"], [self.id])
         self.assertEqual(result["imported"][0]["id"], self.id)
+        self.select_reference(result["imported"][0])
         self.refresh_probe()
         self.assertEqual(server.custom_artwork_status(self.query)["custom_slots"], [])
         self.assertFalse(result["items"][0].get("can_forget"))
@@ -394,7 +399,7 @@ class ImportedArtwork(unittest.TestCase):
         self.upload("icon", PNG + b"new")
         self.refresh_probe()
         self.assertEqual(set(server.custom_artwork_status(self.query)["custom_slots"]), {"hero", "grid", "icon"})
-        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
         self.assertEqual(self.cover.with_suffix(".jpg").read_bytes(), JPG)
         self.assertFalse(self.cover.exists())
@@ -414,6 +419,7 @@ class ImportedArtwork(unittest.TestCase):
 
         with patch.object(self, 'evaluate', side_effect=corrupt), self.assertRaises(server.Failure):
             self.upload('grid', PNG + b'replacement')
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], ['grid'])
         with self.assertRaises(server.Failure):
             self.remove(headset=self.hid)
         self.assertTrue((self.art / 'grid.original').exists())
@@ -531,7 +537,7 @@ class ImportedArtwork(unittest.TestCase):
         saved = snapshot_tree(moved)
         storage.symlink_to(moved, target_is_directory=True)
         self.refresh_probe()
-        request = {"action": "remove", "id": self.id, "headset": self.hid}
+        request = {"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref}
         with self.assertRaisesRegex(server.Failure, "artwork"):
             server.imported_action(request)
         self.assertEqual(snapshot_tree(moved), saved)
@@ -563,7 +569,7 @@ class ImportedArtwork(unittest.TestCase):
             self.reset("icon")
             self.assertEqual(self.icon, self.old_icon)
             self.refresh_probe()
-            server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+            server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertEqual(len(attempts), 3)
         self.assertFalse(self.art.exists())
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
@@ -593,7 +599,7 @@ class ImportedArtwork(unittest.TestCase):
 
     def test_steam_edit_after_rejected_first_upload_survives_removal(self):
         jpeg, newer = self.edit_in_steam_after_rejected_empty_cover()
-        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertEqual(jpeg.read_bytes(), newer)
         self.assertFalse(self.art.exists())
         self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
@@ -622,7 +628,7 @@ class ImportedArtwork(unittest.TestCase):
         self.refresh_probe()
         self.assertEqual(self.reset("grid")["custom_slots"], [])
         self.refresh_probe()
-        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertEqual(jpeg.read_bytes(), newer)
         self.assertFalse(self.art.exists())
 
@@ -634,7 +640,7 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(jpeg.read_bytes(), JPG)
         jpeg.unlink()
         self.refresh_probe()
-        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertFalse(jpeg.exists())
         self.assertFalse(self.art.exists())
 
@@ -644,7 +650,7 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(self.cover.read_bytes(), PNG)
         self.cover.write_bytes(PNG + b"newer")
         self.refresh_probe()
-        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid})
+        server.imported_action({"action": "remove", "id": self.id, "headset": self.hid, "import_ref": self.ref})
         self.assertEqual(self.cover.read_bytes(), PNG + b"newer")
         self.assertFalse(self.cover.with_suffix(".jpg").exists())
         self.assertFalse(self.art.exists())
@@ -658,3 +664,139 @@ class ImportedArtwork(unittest.TestCase):
         self.assertEqual(jpeg.read_bytes(), JPG)
         self.assertFalse(self.cover.exists())
         self.assertFalse(self.art.exists())
+
+    def test_old_picker_and_details_cannot_act_on_a_reused_import_id(self):
+        from test_frame_existing import make_test_apk
+        self.upload('grid', JPG)
+        self.refresh_probe()
+        first = server.custom_artwork_status(self.query)
+        old_query = self.query
+        target = {'id': self.id, 'headset': self.hid, 'import_ref': first['import_ref']}
+        other = self.hs['ext_and_dir'].parent / 'OtherPlayer'
+        other.mkdir()
+        script = other / 'run-lepton.sh'
+        script.write_bytes((self.hs['ext_and_dir'] / script.name).read_bytes())
+        script.chmod(0o755)
+        (other / 'player.apk').write_bytes(make_test_apk('org.external.otherplayer'))
+        self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([{
+            'appid': APP, 'name': 'Other Player', 'exe': f'"{script}"', 'start_dir': f'"{other}"',
+        }]))
+        self.refresh_probe()
+        self.remove(headset=self.hid, forget_only=True)
+        saved = snapshot_tree(self.art)
+        self.refresh_probe()
+        report = frame_existing.scan()
+        result = frame_existing.import_selected(report['scan_token'], [self.id])
+        current = result['items'][0]
+        self.assertEqual((current['name'], current['status']), ('Other Player', 'ready'))
+        self.assertTrue(current['artwork_variant'])
+        self.refresh_probe()
+        self.select_reference(current)
+        self.upload('hero', JPG)
+        self.refresh_probe()
+        stale = [
+            lambda: server.custom_artwork_status(old_query),
+            lambda: server.custom_artwork_image(old_query + '&slot=hero'),
+            lambda: server.custom_artwork_post(dict(target, kind='imported', action='reset', all=True)),
+            lambda: server.custom_artwork_post(dict(target, kind='imported', action='upload', slot='logo',
+                                                    data=base64.b64encode(PNG).decode())),
+            lambda: server.imported_action(dict(target, action='remove')),
+            lambda: server.imported_action(dict(target, action='remove', forget_only=True)),
+            lambda: server.imported_action(dict(target, action='launch')),
+        ]
+        frame_android.ssh.reset_mock()
+        for index, operation in enumerate(stale):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(server.Failure, 'imported app changed') as failure:
+                    operation()
+                self.assertEqual(failure.exception.status, 409)
+        frame_android.ssh.assert_not_called()
+        self.assertNotEqual(first['import_ref'], self.ref)
+        self.assertEqual(snapshot_tree(self.art), saved)
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], ['hero'])
+        self.assertEqual(server.custom_artwork_image(self.query + '&slot=hero'), (JPG, 'image/jpeg'))
+        self.reset('hero')
+        server.imported_action(dict(target, action='remove', import_ref=self.ref))
+        self.assertFalse(frame_existing.saved_items_for(headset_id=self.hid))
+
+    def delayed_logo(self, raise_timeout):
+        evaluate, queued = self.evaluate, []
+
+        def delay(js, timeout=None):
+            if 'SetCustomArtworkForApp' in js:
+                queued.append(js)
+                if raise_timeout:
+                    raise TimeoutError()
+                return
+            return evaluate(js, timeout)
+
+        with patch.object(self, 'evaluate', side_effect=delay), self.assertRaises(server.Failure):
+            self.upload('logo', PNG)
+        evaluate(queued[0])
+        self.refresh_probe()
+        logo = self.grid / f'{APP}_logo.png'
+        self.assertEqual(logo.read_bytes(), PNG)
+        return logo
+
+    def test_late_write_after_timeout_then_new_format_survives_reset(self):
+        logo = self.delayed_logo(True)
+        self.assertEqual(server.custom_artwork_image(self.query + '&slot=logo'), (PNG, 'image/png'))
+        logo.with_suffix('.jpg').write_bytes(JPG)
+        self.reset('logo')
+        self.assertFalse(logo.exists())
+        self.assertEqual(server.custom_artwork_image(self.query + '&slot=logo'), (JPG, 'image/jpeg'))
+
+    def test_late_write_with_new_format_survives_removal_without_preview(self):
+        logo = self.delayed_logo(False)
+        logo.with_suffix('.jpg').write_bytes(JPG)
+        self.remove(headset=self.hid)
+        self.assertFalse(logo.exists())
+        self.assertEqual(logo.with_suffix('.jpg').read_bytes(), JPG)
+
+    def interrupted_grid_upload(self):
+        self.cover.unlink()
+        self.cover.with_suffix('.jpg').write_bytes(JPG + b'original')
+        evaluate = self.evaluate
+
+        def stop(js, timeout=None):
+            result = evaluate(js, timeout)
+            if 'SetCustomArtworkForApp' in js:
+                raise KeyboardInterrupt  # Escape the setter's error handling before it checkpoints.
+            return result
+
+        with patch.object(self, 'evaluate', side_effect=stop), self.assertRaises(KeyboardInterrupt):
+            self.upload('grid', JPG)
+        self.refresh_probe()
+        return self.cover.with_suffix('.jpg')
+
+    def test_status_recovers_interrupted_complete_write_before_steam_edit(self):
+        jpeg = self.interrupted_grid_upload()
+        self.assertEqual(server.custom_artwork_status(self.query)['custom_slots'], ['grid'])
+        newer = JPG[:2] + b'\xff\xfe\x00\x07Steam' + JPG[2:]
+        jpeg.write_bytes(newer)
+        self.reset('grid')
+        self.assertEqual(jpeg.read_bytes(), newer)
+        self.assertFalse(self.art.exists())
+
+    def test_preview_recovers_interrupted_complete_write_before_steam_clear(self):
+        jpeg = self.interrupted_grid_upload()
+        self.assertEqual(server.custom_artwork_image(self.query + '&slot=grid'), (JPG, 'image/jpeg'))
+        jpeg.unlink()
+        self.remove(headset=self.hid)
+        self.assertFalse(jpeg.exists())
+        self.assertFalse(self.art.exists())
+
+    def test_reimport_without_artwork_also_invalidates_old_details(self):
+        old = {"id": self.id, "headset": self.hid, "import_ref": self.ref, "action": "remove"}
+        server.imported_action(old)
+        report = frame_existing.scan()
+        fresh = frame_existing.import_selected(report["scan_token"], [self.id])["items"][0]
+        self.assertNotEqual(self.ref, fresh["import_ref"])
+        with self.assertRaisesRegex(server.Failure, "imported app changed"):
+            server.imported_action(old)
+        with self.assertRaisesRegex(server.Failure, "imported app changed"):
+            server.custom_artwork_upload("imported", self.id, "grid", JPG, self.hid, self.ref)
+        self.select_reference(fresh)
+        self.upload("grid", JPG)
+        self.reset()
+        self.assertEqual(self.cover.read_bytes(), PNG)

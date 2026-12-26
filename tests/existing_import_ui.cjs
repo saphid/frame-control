@@ -428,26 +428,26 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
 
 test('an imported Steam shortcut opens the shared artwork picker', async () => {
   const {f, storeUI} = setup();
-  const id = 'imp_cccccccccccccccc', name = 'Moon Lander';
-  storeUI.importedApps = [{id, name, status: 'ready', launch_supported: true,
+  const id = 'imp_cccccccccccccccc', name = 'Moon Lander', import_ref = '1'.repeat(32);
+  storeUI.importedApps = [{id, name, import_ref, status: 'ready', launch_supported: true,
     launcher: {method: 'steam_shortcut', appid: 3200000201}}];
   storeUI.openInstalledImported(id);
   let opened;
   f.context.window.frameCustomArtwork = {open: options => { opened = options; }};
-  assert.match(f.el('installedDetailBody').innerHTML, /data-imp="artwork".*Custom artwork…/);
+  assert.match(f.el('installedDetailBody').innerHTML, /data-imp="artwork".*data-import-ref="1{32}".*Custom artwork…/);
   await f.listeners['body-click']({target: {
-    dataset: {imp: 'artwork', impId: id, name},
+    dataset: {imp: 'artwork', impId: id, name, importRef: import_ref},
     closest(sel) { return sel === '[data-imp]' ? this : null; },
   }});
-  assert.deepEqual(opened, {kind: 'imported', id, name, headset: undefined});
+  assert.deepEqual(opened, {kind: 'imported', id, name, import_ref, headset: undefined});
 });
 
 test('forgetting a missing shortcut keeps artwork and names the Frame from details', async () => {
-  const id = 'imp_1234567890abcdef', headset = 'aaaaaaaaaaaaaaaa';
+  const id = 'imp_1234567890abcdef', headset = 'aaaaaaaaaaaaaaaa', import_ref = '2'.repeat(32);
   let request, prompt;
   const {f, storeUI} = setup(async (_, body) => {
     if (body) { request = body; return {message: 'Forgotten'}; }
-    return {target: {headset_id: headset}, items: [{id, name: 'Player', status: 'missing', can_forget: true}]};
+    return {target: {headset_id: headset}, items: [{id, import_ref, name: 'Player', status: 'missing', can_forget: true}]};
   }, message => { prompt = message; return true; });
   await storeUI.loadImported();
   storeUI.openInstalledImported(id);
@@ -455,9 +455,9 @@ test('forgetting a missing shortcut keeps artwork and names the Frame from detai
   assert.match(html, /data-imp="remove" data-headset="aaaaaaaaaaaaaaaa"/);
   assert.match(html, /data-forget-only="1" data-headset="aaaaaaaaaaaaaaaa"/);
   await f.listeners['body-click']({target: {
-    dataset: {imp: 'remove', impId: id, name: 'Player', headset, forgetOnly: '1'},
+    dataset: {imp: 'remove', impId: id, name: 'Player', headset, importRef: import_ref, forgetOnly: '1'},
     closest(sel) { return sel === '[data-imp]' ? this : null; },
   }});
   assert.match(prompt, /without restoring artwork/);
-  assert.deepEqual(request, {action: 'remove', id, headset, forget_only: true});
+  assert.deepEqual(request, {action: 'remove', id, headset, import_ref, forget_only: true});
 });

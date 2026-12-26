@@ -230,26 +230,33 @@ test('a file chosen after switching Frames cannot upload or reset on the new Fra
 test('imported uploads, previews and resets name the headset returned by status', async () => {
   const dom = fakeDom();
   const headset = 'aaaaaaaaaaaaaaaa';
-  const status = {...sampleStatus(['grid']), kind: 'imported', headset_id: headset};
+  const ref = '1'.repeat(32);
+  const status = {...sampleStatus(['grid']), kind: 'imported', headset_id: headset, import_ref: ref};
   const requests = [];
   let reset;
   const ctrl = ui.mount({
     document: dom.document,
     getContext: () => ({generation: 1, device: 'dev-a'}),
-    api: async (path, body) => { reset = body; return status; },
+    api: async (path, body) => {
+      if (!body) assert.ok(path.includes('import_ref=' + ref));
+      reset = body;
+      return status;
+    },
     fetchRaw: async (path, opts) => {
       requests.push([path, opts.device]);
       return {ok: true, blob: async () => new Blob(), json: async () => status};
     },
   });
-  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc'});
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc', import_ref: ref});
   assert.match(dom.get('customArtSummary').textContent, /original artwork/);
   assert.ok(await ctrl.uploadSlot('grid', {size: 2048, type: 'image/png', name: 'cover.png'}));
   assert.ok(await ctrl.resetSlot('grid'));
   assert.equal(reset.headset, headset);
+  assert.equal(reset.import_ref, ref);
   assert.ok(requests.length > 5);
   for (const [path, device] of requests) {
     assert.ok(path.includes('headset=' + headset));
+    assert.ok(path.includes('import_ref=' + ref));
     assert.equal(device, 'dev-a');
   }
   ctrl.close();

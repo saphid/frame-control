@@ -1513,9 +1513,9 @@ def imported_action(body):
         if action == "refresh":
             return frame_existing.list_imported(device_id=dev_id, force_probe=True)
         if action == "launch":
-            return frame_existing.launch_imported(body["id"], device_id=dev_id)
+            return frame_existing.launch_imported(body["id"], device_id=dev_id, import_ref=body.get("import_ref"))
         return frame_existing.remove_reference(body["id"], device_id=dev_id, headset=body.get("headset"),
-                                               forget_only=body.get("forget_only") is True)
+                                               import_ref=body.get("import_ref"), forget_only=body.get("forget_only") is True)
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e
     except frame_existing.NotFoundError as e:
@@ -1933,7 +1933,7 @@ def title_job(query):
 
 # ---- Custom Steam artwork for sideloaded titles & installed Android apps ----
 
-def _custom_artwork_target(kind, item_id, headset=None):
+def _custom_artwork_target(kind, item_id, headset=None, import_ref=None):
     if kind not in ("title", "android", "imported"):
         raise Failure("artwork kind must be 'title', 'android' or 'imported'", 400)
     if not isinstance(item_id, str) or not item_id:
@@ -1943,7 +1943,7 @@ def _custom_artwork_target(kind, item_id, headset=None):
             raise Failure("Invalid imported app ID.", 400)
         if headset is not None and not frame_existing._valid_headset_id(headset):
             raise Failure("Open artwork again on this Frame.", 409)
-        return frame_existing, (item_id, headset)
+        return frame_existing, (item_id, headset, import_ref)
     if kind == "title":
         if not frame_titles.ID_RE.fullmatch(item_id) or item_id.lower() in frame_titles.RESERVED_IDS:
             raise Failure("bad title id", 400)
@@ -1957,10 +1957,13 @@ def custom_artwork_status(query):
     args = parse_qs(query)
     kind = (args.get("kind") or [""])[0]
     item_id = (args.get("id") or [""])[0]
-    mod, target = _custom_artwork_target(kind, item_id, (args.get("headset") or [None])[0])
+    mod, target = _custom_artwork_target(kind, item_id, (args.get("headset") or [None])[0],
+                                         (args.get("import_ref") or [None])[0])
     ensure_master()
     try:
         return mod.artwork_status(target)
+    except frame_existing.ConflictError as e:
+        raise Failure(str(e), 409) from e
     except frame_android.FrameError as e:
         raise Failure(str(e)) from e
 
@@ -1970,7 +1973,8 @@ def custom_artwork_image(query):
     kind = (args.get("kind") or [""])[0]
     item_id = (args.get("id") or [""])[0]
     slot = (args.get("slot") or [""])[0]
-    mod, target = _custom_artwork_target(kind, item_id, (args.get("headset") or [None])[0])
+    mod, target = _custom_artwork_target(kind, item_id, (args.get("headset") or [None])[0],
+                                         (args.get("import_ref") or [None])[0])
     try:
         frame_artwork.validate_slot(slot)
     except ValueError as e:
@@ -1978,6 +1982,8 @@ def custom_artwork_image(query):
     ensure_master()
     try:
         found = mod.artwork_image(target, slot)
+    except frame_existing.ConflictError as e:
+        raise Failure(str(e), 409) from e
     except frame_android.FrameError as e:
         raise Failure(str(e)) from e
     if not found:
@@ -1985,8 +1991,8 @@ def custom_artwork_image(query):
     return found
 
 
-def custom_artwork_upload(kind, item_id, slot, raw, headset=None):
-    mod, target = _custom_artwork_target(kind, item_id, headset)
+def custom_artwork_upload(kind, item_id, slot, raw, headset=None, import_ref=None):
+    mod, target = _custom_artwork_target(kind, item_id, headset, import_ref)
     try:
         slot = frame_artwork.validate_slot(slot)
     except ValueError as e:
@@ -2003,6 +2009,8 @@ def custom_artwork_upload(kind, item_id, slot, raw, headset=None):
         result = mod.set_custom_artwork(target, slot, raw)
     except ValueError as e:
         raise Failure(str(e), 400) from e
+    except frame_existing.ConflictError as e:
+        raise Failure(str(e), 409) from e
     except frame_android.FrameError as e:
         raise Failure(str(e)) from e
     label = frame_artwork.SLOT_INFO[slot]["label"]
@@ -2028,9 +2036,9 @@ def custom_artwork_post(body):
             raw = base64.b64decode(encoded, validate=True)
         except ValueError as e:
             raise Failure("Invalid base64 image data", 400) from e
-        return custom_artwork_upload(kind, item_id, slot, raw, body.get("headset"))
+        return custom_artwork_upload(kind, item_id, slot, raw, body.get("headset"), body.get("import_ref"))
     if action == "reset":
-        mod, target = _custom_artwork_target(kind, item_id, body.get("headset"))
+        mod, target = _custom_artwork_target(kind, item_id, body.get("headset"), body.get("import_ref"))
         reset_all = bool(body.get("all")) or body.get("slot") == "all"
         slot = None
         if not reset_all:
@@ -2043,6 +2051,8 @@ def custom_artwork_post(body):
             result = mod.reset_custom_artwork(target, slot)
         except ValueError as e:
             raise Failure(str(e), 400) from e
+        except frame_existing.ConflictError as e:
+            raise Failure(str(e), 409) from e
         except frame_android.FrameError as e:
             raise Failure(str(e)) from e
         if slot is None:
@@ -3538,7 +3548,8 @@ class Handler(BaseHTTPRequestHandler):
                 if len(raw) != length:
                     raise Failure("upload interrupted", 400)
                 with working(meant):
-                    self.send_json(custom_artwork_upload(kind, item_id, slot, raw, (args.get("headset") or [None])[0]))
+                    self.send_json(custom_artwork_upload(kind, item_id, slot, raw, (args.get("headset") or [None])[0],
+                                                         (args.get("import_ref") or [None])[0]))
                 return
             handler = POST.get(path)
             if not handler:

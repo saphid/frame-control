@@ -133,6 +133,29 @@ class Artwork:
     def hashes(images):
         return {ext: digest(data.encode()) for ext, data in images.items()}
 
+    def recover_journal(self, slot, record, images=None):
+        if not record.exists():
+            return {}
+        state = json.loads(read(record, 2 * steam.MAX_ART))
+        if slot == "icon":
+            return state
+        # A setter can finish after its reply times out, or outlive the
+        # process that called it. Verify just that format under the lock.
+        # Other formats may already contain a newer choice made in Steam.
+        ext = state.get("awaiting") or next(iter(state.get("writing", {})), None)
+        if ext:
+            saved = self.grid_data(self.files(slot)[ext]) if images is None else images.get(ext)
+            if saved is not None and digest(saved.encode()) == state["after"][ext]:
+                if state["restoring"]:
+                    state["owned"].pop(ext, None)
+                else:
+                    state["owned"][ext] = state["after"][ext]
+                state["before"] = state["after"]
+                state.pop("awaiting", None)
+                state.pop("writing", None)
+                write(record, json.dumps(state).encode())
+        return state
+
     def change_grid(self, slot, record, state, before, after, restoring):
         live = self.hashes(before)
         owned = state.get("owned", {})
@@ -144,8 +167,6 @@ class Artwork:
                 if ext not in before or not base64.b64decode(data).startswith(base64.b64decode(before[ext])):
                     sys.exit("Steam didn't finish saving the artwork. Check it in Steam before trying again.")
                 known.append({**state["before"], ext: live[ext]})
-            if not state["restoring"] and live.get(ext) == state["after"][ext]:
-                owned[ext] = live[ext]
         files = self.files(slot)
         if state and live not in known:
             if not restoring:
@@ -161,9 +182,9 @@ class Artwork:
         kind = steam.ASSETS[slot]
         # Journal each transition before touching Steam. Either side is a
         # valid retry point, including mixed original/override formats.
-        def checkpoint(next_live, writing=None):
+        def checkpoint(next_live, writing=None, awaiting=None):
             write(record, json.dumps({"owned": owned, "before": live, "after": next_live,
-                                      "writing": writing or {}, "restoring": restoring}).encode())
+                                      "writing": writing or {}, "awaiting": awaiting, "restoring": restoring}).encode())
 
         for ext, data in after.items():
             if before.get(ext) == data:
@@ -178,18 +199,13 @@ class Artwork:
                 if self.hashes(self.current(slot)) != next_live:
                     sys.exit("Steam hasn't saved the artwork. Check it on the Frame and try again.")
             except (SystemExit, OSError, EOFError, ValueError):
-                # A lost reply can follow a complete write. Only keep a
-                # pending write when neither endpoint can be verified.
+                # For an unchanged destination retain the attempted digest
+                # without treating a later unrelated edit as a partial write.
                 saved = self.grid_data(files[ext])
-                if saved == data:
-                    live = next_live
-                    if restoring:
-                        owned.pop(ext, None)
-                    else:
-                        owned[ext] = live[ext]
-                    checkpoint(live)
-                elif saved == before.get(ext):
-                    checkpoint(next_live)
+                if saved == before.get(ext):
+                    checkpoint(next_live, awaiting=ext)
+                else:
+                    self.recover_journal(slot, record, {ext: saved})
                 raise
             live = next_live
             if not restoring:
@@ -289,8 +305,8 @@ class Artwork:
             return
         if restoring and not original.exists():
             return
-        state = json.loads(read(record, 2 * steam.MAX_ART)) if record.exists() else {}
         before = self.icon() if slot == "icon" else self.current(slot)
+        state = self.recover_journal(slot, record, before)
         if not original.exists():
             write(original, json.dumps(before).encode())
         after = json.loads(read(original, 5 * steam.MAX_ART)) if restoring else image
@@ -311,6 +327,7 @@ class Artwork:
             if ext not in ("png", "jpg", "jpeg", "gif") or path.stat().st_size > steam.MAX_ART:
                 return None
         else:
+            self.recover_journal(slot, self.root / (slot + ".json"))
             for ext, path in self.files(slot).items():
                 if path.is_file():
                     break

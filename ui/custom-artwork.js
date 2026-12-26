@@ -178,7 +178,9 @@
 
     function targetQuery() {
       const query = `kind=${encodeURIComponent(state.kind)}&id=${encodeURIComponent(state.id)}`;
-      return state.headset ? `${query}&headset=${encodeURIComponent(state.headset)}` : query;
+      const headset = state.headset ? `&headset=${encodeURIComponent(state.headset)}` : '';
+      const ref = state.importRef ? `&import_ref=${encodeURIComponent(state.importRef)}` : '';
+      return query + headset + ref;
     }
 
     function revokePreviews() {
@@ -325,6 +327,7 @@
           ? {action: 'reset', kind: state.kind, id: state.id, all: true}
           : {action: 'reset', kind: state.kind, id: state.id, slot};
         if (state.headset) body.headset = state.headset;
+        if (state.importRef) body.import_ref = state.importRef;
         const payload = await api('/api/artwork/custom', body, ctx.device);
         if (!current(ctx)) return false;
         state.data = payload;
@@ -349,7 +352,8 @@
       }
     }
 
-    async function open({kind, id, name = '', headset}) {
+    async function open({kind, id, name = '', headset, import_ref}) {
+      state.importRef = import_ref;
       state.headset = headset;
       state.context = {...getContext()};
       state.kind = kind;

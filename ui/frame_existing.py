@@ -292,6 +292,11 @@ def _normalize_saved_item(raw):
         location = ""
     launcher = _normalize_launcher(raw.get("launcher"))
     steam_account = _valid_steam_account(raw.get("steam_account")) or launcher.get("steam_account")
+    # Earlier stores have no per-import ID. Their first reimport always
+    # replaces this stable legacy value, even within the same second.
+    import_ref = raw.get("import_ref")
+    if not isinstance(import_ref, str) or not re.fullmatch(r"[0-9a-f]{32}", import_ref):
+        import_ref = "legacy"
     variant = raw.get("artwork_variant")
     if not isinstance(variant, str) or not re.fullmatch(r"[0-9a-f]{64}", variant):
         variant = None
@@ -302,6 +307,7 @@ def _normalize_saved_item(raw):
     ][:6]
     return {
         "id": item_id,
+        "import_ref": import_ref,
         "kind": kind,
         "category": category,
         "name": name,
@@ -3615,7 +3621,7 @@ def import_selected(scan_token, ids, device_id=None):
             if not live_cand or not _candidate_identity_matches(cand, live_cand):
                 skipped.append({"id": item_id, "name": cand["name"], "reason": "App or launcher changed since scanning. Scan again before importing."})
                 continue
-            record = _normalize_saved_item({**live_cand, "imported_at": now})
+            record = _normalize_saved_item({**live_cand, "imported_at": now, "import_ref": secrets.token_hex(16)})
             live_method = live_cand.get("launcher", {}).get("method", "none") if isinstance(live_cand.get("launcher"), dict) else "none"
             if not record or (live_method != "none" and record["launcher"].get("method") == "none"):
                 skipped.append({"id": item_id, "name": live_cand.get("name"), "reason": "Unsupported entry."})
@@ -3646,7 +3652,12 @@ def import_selected(scan_token, ids, device_id=None):
     }
 
 
-def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False):
+def _check_import_ref(item, import_ref):
+    if item["import_ref"] != import_ref:
+        raise ConflictError("This imported app changed. Refresh the list and open its details again.")
+
+
+def remove_reference(item_id, device_id=None, *, headset=None, import_ref=None, forget_only=False):
     """Restore artwork we still own before dropping the local reference."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
@@ -3659,9 +3670,15 @@ def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False
             raise ConflictError("Can't check the saved artwork. Restore the imported-artwork folder on the Frame "
                                 "without links, check its permissions and try again.")
         saved = saved_items_for(headset_id=live, device_id=device_id)
-        if forget_only or any(item["id"] == item_id and _artwork_key(item) in probe.get("artwork_ids", ())
-                              for item in saved):
-            _artwork((item_id, headset), "forget" if forget_only else "remove", probe=probe)
+        item = next((item for item in saved if item["id"] == item_id), None)
+        if not item:
+            raise NotFoundError("That imported reference was not found for this Frame.")
+        # Older clients remove plain references by ID alone. A details
+        # action or an artwork operation must name the exact import.
+        if headset is not None or import_ref is not None or item.get("artwork_variant"):
+            _check_import_ref(item, import_ref)
+        if forget_only or _artwork_key(item) in probe.get("artwork_ids", ()):
+            _artwork((item_id, headset, import_ref), "forget" if forget_only else "remove", probe=probe)
         resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
         with _store_lock:
@@ -3673,6 +3690,7 @@ def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False
             removed = next((item for item in bucket["items"] if item["id"] == item_id), None)
             if not removed:
                 raise NotFoundError("That imported reference was not found for this Frame.")
+            _check_import_ref(removed, item["import_ref"])
             bucket["items"] = [item for item in bucket["items"] if item["id"] != item_id]
             bucket["updated_at"] = int(time.time())
             if len(bucket["items"]) != before:
@@ -3684,7 +3702,7 @@ def remove_reference(item_id, device_id=None, *, headset=None, forget_only=False
     }
 
 
-def launch_imported(item_id, device_id=None):
+def launch_imported(item_id, device_id=None, *, import_ref=None):
     """Safely open an imported reference using ONLY its verified trusted launcher identity."""
     if not isinstance(item_id, str) or not IMPORT_ID_RE.fullmatch(item_id):
         raise FrameError("Invalid imported app ID.")
@@ -3696,6 +3714,8 @@ def launch_imported(item_id, device_id=None):
     item = next((x for x in reconciled if x["id"] == item_id), None)
     if not item:
         raise NotFoundError("That imported app is not registered for this Frame.")
+    if import_ref is not None or item.get("artwork_variant"):
+        _check_import_ref(item, import_ref)
     if not item.get("launch_supported") or item.get("status") != "ready":
         raise ConflictError(item.get("status_detail") or f"Cannot safely open {item['name']} right now.")
 
@@ -3749,7 +3769,7 @@ steam = types.ModuleType("steam_shortcuts")
 
 
 def _artwork(target, action, slot=None, image=None, probe=None):
-    item_id, expected = target
+    item_id, expected, import_ref = target
     if action != "status" and not expected:
         raise ConflictError("Open artwork again on this Frame.")
     if slot is not None:
@@ -3762,6 +3782,7 @@ def _artwork(target, action, slot=None, image=None, probe=None):
     item = next((i for i in reconcile_items(saved, probe) if i["id"] == item_id), None)
     if not item:
         raise NotFoundError("That imported app is no longer on this Frame.")
+    _check_import_ref(item, import_ref)
     account, state, _, _ = _determine_steam_account(probe)
     if state != "active" or account != _saved_account_of(item):
         raise ConflictError("Sign in to the shortcut's Steam account and refresh this app's status first.")
@@ -3782,6 +3803,7 @@ def _artwork(target, action, slot=None, image=None, probe=None):
         return result
     slots = [{**frame_artwork.SLOT_INFO[key], **result[key]} for key in frame_artwork.SLOT_ORDER]
     return {"kind": "imported", "id": item_id, "name": item["name"], "headset_id": headset,
+            "import_ref": import_ref,
             "slots": slots, "custom_slots": [s["slot"] for s in slots if s["source"] == "custom"],
             "limits": {"max_bytes": frame_artwork.MAX_IMAGE, "formats": ["png", "jpg", "gif"]}}
 
