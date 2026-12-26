@@ -1053,6 +1053,7 @@
         const disp = hooks.getDisp ? hooks.getDisp() : null;
         if (disp) { disp.list = []; disp.port = null; disp.seq++; }
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
+        hooks.parkReport?.();
         win.frameCustomArtwork?.close();
         if (hooks.resetShots) hooks.resetShots();
         if (hooks.resetClips) hooks.resetClips();
