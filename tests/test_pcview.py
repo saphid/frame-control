@@ -313,6 +313,213 @@ class UpgradeCleanupTests(unittest.TestCase):
                          (12, 34, 1920, 1080, 100, 3))
 
 
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.screens = [dict(src='display:4', name='Private A', x=0, y=0, w=1920, h=1080),
+                        dict(src='display:9', name='Private B', x=-2160, y=-800, w=2160, h=3840)]
+        self.windows = mock.Mock()
+        self.windows.sources.side_effect = lambda: ([], self.screens)
+        self.windows.displays.side_effect = lambda: self.screens
+        with mock.patch.object(agent.sys, 'platform', 'win32'), \
+                mock.patch.object(agent, 'Windows', return_value=self.windows):
+            self.host = agent.Agent(mock.Mock(), 'master', ROOT/'ui/mac-view.html')
+
+    def request(self, path):
+        output = io.BytesIO()
+        UpgradeCleanupTests.request(self, self.host, output, path=path)
+        return output.getvalue()
+
+    def test_switch_requires_its_own_panel_grant(self):
+        ticket = self.host.grants.ticket('display:4')
+        self.assertIn(b'403', self.request('/stream?src=display:all&t='+ticket))
+        self.assertIn(b'403', self.request('/displays?t='+ticket))
+        with mock.patch.object(agent.Session, 'start', autospec=True) as start:
+            self.request('/stream?src=display:4&monitor=display:9&t='+ticket)
+            session = start.call_args.args[0]
+            self.assertEqual(session.source['src'], 'display:4')
+            self.assertNotIn('monitors', session.source)
+        self.assertIn(b'display:all', self.request('/displays?k=master'))
+        self.screens.pop()
+        self.assertNotIn(b'display:all', self.request('/displays?k=master'))
+
+    def test_reconnect_changes_capture_and_input_and_survives_unplug(self):
+        ticket = self.host.grants.ticket('display:all')
+        with mock.patch.object(agent.Session, 'start', autospec=True) as start:
+            self.assertIn(b'101 Switching', self.request('/stream?src=display:all&t='+ticket))
+            first = start.call_args.args[0]
+            self.assertEqual(first.source['src'], 'display:4')
+            self.host.grants.ack(first.key)
+            path = '/stream?src=display:all&monitor=display:9&r='+first.key
+            self.request(path)
+            second = start.call_args.args[0]
+            self.assertEqual((second.src, second.w, second.h), ('display:all', 1080, 1920))
+            self.assertIn('monitor-handle=9', capture.pipeline(second.source, 'win32', 'mfh264enc',
+                                                               second.w, second.h, 60, second.bitrate))
+            self.windows.user.GetSystemMetrics.side_effect = [-2160, -800, 4080, 3840]
+            self.windows.user.MonitorFromWindow.return_value = 9
+            second.input.handle(dict(t='m', e='down', x=.5, y=.5))
+            self.assertEqual(self.windows.send.call_args_list[0],
+                             mock.call(mouse=(round(1079.5*65535/4079), 32768, 0, 0xc001)))
+            second.input.handle(dict(t='k', e='down', code='KeyA'))
+            self.windows.send.assert_called_with(key=(65, 0, 0))
+            self.screens.pop()
+            self.assertTrue(second.monitors_changed())
+            self.request(path)
+            fallback = start.call_args.args[0]
+            self.assertEqual(fallback.source['src'], 'display:4')
+            self.assertTrue(fallback.source['fallback'])
+            self.host.stop('display:all')
+            self.assertIn(b'403', self.request(path))
+
+    def test_switch_panel_stays_stoppable_between_connections(self):
+        ticket = self.host.grants.ticket('display:all')
+        key = self.host.grants.redeem('display:all', {'t': ticket})
+        self.host.grants.ack(key)
+        self.screens.pop(0)
+        view = frame_pcview.PCView([], mock.Mock(), 'fixture')
+        view.shown.add('display:all')
+        view.unavailable = lambda: None
+        view.call = lambda path: json.loads(self.request(path+'?k=master').split(b'\r\n\r\n')[1])
+        state = view.state()
+        self.assertEqual(state['streams'], [])
+        self.assertIn('display:all', [d['src'] for d in state['displays'] if d.get('authorized')])
+        self.host.stop('display:all')
+        self.assertEqual([d['src'] for d in view.state()['displays']], ['display:9'])
+        self.assertIn(b'403', self.request('/stream?src=display:all&r='+key))
+
+    def test_numbered_offer_and_keyboard_follow_the_selected_screen(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all', 'display:9'), {})
+        session.produce = lambda: None
+        self.windows.user.MonitorFromWindow.side_effect = [4, 4, 9]
+        ws.receive.side_effect = [
+            dict(t='text', s='off screen'), dict(t='k', e='down', code='KeyA'),
+            dict(t='k', e='up', code='KeyA'), dict(t='k', e='down', code='KeyB'),
+            ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        ws.send.assert_any_call(dict(t='monitors', screens=['display:4', 'display:9'],
+                                     active='display:9', fallback=False))
+        self.assertNotIn('Private', repr(ws.send.call_args_list))
+        ws.send.assert_any_call(dict(t='focus-screen'))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(66, 0, 0)), mock.call(key=(66, 0, 2))])
+
+    def test_layout_change_stops_input_before_stale_click(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all'), {})
+        session.produce = lambda: None
+        self.screens[0]['x'] = 500
+        ws.receive.side_effect = [dict(t='m', e='down', x=.25, y=.5)]
+        session.start()
+        self.windows.send.assert_not_called()
+        ws.close.assert_called()
+
+    def test_rejected_shift_cannot_turn_shift_enter_into_enter(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all', 'display:9'), {})
+        session.produce = lambda: None
+        # Only the first Shift down lands while focus is on the other display.
+        self.windows.user.MonitorFromWindow.side_effect = [4, 9, 9, 9, 9]
+        chord = [dict(t='k', e='down', code='ShiftLeft', mods=['shift']),
+                 dict(t='k', e='down', code='Enter', mods=['shift']),
+                 dict(t='k', e='up', code='Enter', mods=['shift']),
+                 dict(t='k', e='up', code='ShiftLeft', mods=[])]
+        # Releasing Shift while still holding Enter must not resurrect the
+        # rejected Enter as a bare repeat. A fresh chord should work.
+        ws.receive.side_effect = [chord[0], chord[1], chord[3], dict(chord[1], repeat=True, mods=[]),
+                                  dict(chord[2], mods=[]), *chord, ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        ws.send.assert_any_call(dict(t='focus-screen'))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(160, 0, 0)), mock.call(key=(13, 0, 0)),
+            mock.call(key=(13, 0, 2)), mock.call(key=(160, 0, 2))])
+
+    def test_rejected_shortcut_cannot_repeat_as_punctuation_after_focus_returns(self):
+        for code, mod, key in [('ControlLeft', 'ctrl', '/'), ('ShiftLeft', 'shift', '?')]:
+            with self.subTest(mod=mod):
+                self.windows.send.reset_mock()
+                ws = mock.Mock()
+                session = agent.Session(self.host, ws, 'resume', self.host.source('display:all', 'display:9'), {})
+                session.produce = lambda: None
+                self.windows.user.MonitorFromWindow.side_effect = [4, 9, 9]
+                ws.receive.side_effect = [
+                    dict(t='k', e='down', code=code, mods=[mod]),
+                    dict(t='k', e='down', code='Slash', key=key, mods=[mod]),
+                    dict(t='k', e='up', code=code, mods=[]),
+                    dict(t='k', e='down', code='Slash', key='/', mods=[], repeat=True),
+                    dict(t='k', e='up', code='Slash', key='/', mods=[]), ConnectionError('closed')]
+                with self.assertRaises(ConnectionError):
+                    session.start()
+                ws.send.assert_any_call(dict(t='focus-screen'))
+                self.windows.send.assert_not_called()
+
+    def test_punctuation_repeats_only_while_its_own_press_is_held(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all'))
+        slash = dict(t='k', e='down', code='Slash', key='/')
+        repeat = dict(slash, repeat=True)
+        pair = [mock.call(key=(0, ord('/'), 4)), mock.call(key=(0, ord('/'), 6))]
+        target.handle(slash)
+        target.handle(dict(repeat, code='NumpadDivide'))
+        self.assertEqual(self.windows.send.call_args_list, pair)
+        target.handle(repeat)
+        self.assertEqual(self.windows.send.call_args_list, pair * 2)
+        target.handle(dict(slash, e='up'))
+        target.handle(repeat)
+        self.assertEqual(self.windows.send.call_args_list, pair * 2)
+        target.handle(slash)
+        target.release()
+        target.handle(repeat)
+        self.assertEqual(self.windows.send.call_args_list, pair * 3)
+
+    def test_modifier_checks_use_held_keys_and_never_block_release(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all'))
+        target.handle(dict(t='k', e='down', code='ControlRight', mods=['ctrl']))
+        target.handle(dict(t='k', e='down', code='Enter', mods=['ctrl', 'alt']))
+        target.handle(dict(t='k', e='up', code='ControlRight', mods=['alt']))
+        target.handle(dict(t='k', e='down', code='MetaLeft', mods=['meta']))
+        target.release()
+        target.handle(dict(t='k', e='down', code='Enter', mods=['meta']))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(163, 0, 1)), mock.call(key=(163, 0, 3)),
+            mock.call(key=(91, 0, 1)), mock.call(key=(91, 0, 3))])
+
+    def test_fresh_right_hand_modifiers_allow_a_held_chord(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all'))
+        target.handle(dict(t='k', e='down', code='ControlRight', mods=['ctrl']))
+        target.handle(dict(t='k', e='down', code='ShiftRight', mods=['ctrl', 'shift']))
+        enter = dict(t='k', e='down', code='Enter', mods=['shift', 'ctrl'])
+        target.handle(enter)
+        target.handle(dict(enter, repeat=True))
+        target.handle(dict(enter, e='up'))
+        target.release()
+        self.assertEqual(self.windows.send.call_args_list[:5], [
+            mock.call(key=(163, 0, 1)), mock.call(key=(161, 0, 0)), mock.call(key=(13, 0, 0)),
+            mock.call(key=(13, 0, 0)), mock.call(key=(13, 0, 2))])
+        self.assertCountEqual(self.windows.send.call_args_list[5:], [
+            mock.call(key=(163, 0, 3)), mock.call(key=(161, 0, 2))])
+
+    def test_window_shortcut_is_one_focus_checked_action(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all'), {})
+        session.produce = lambda: None
+        self.windows.user.MonitorFromWindow.side_effect = [9, 4]
+        ws.receive.side_effect = [dict(t='switch-window'), dict(t='switch-window'), ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        ws.send.assert_any_call(dict(t='focus-screen'))
+        self.assertEqual(self.windows.send.call_args_list, [
+            mock.call(key=(164, 0, 0)), mock.call(key=(9, 0, 0)),
+            mock.call(key=(9, 0, 2)), mock.call(key=(164, 0, 2))])
+
+    def test_unmatched_release_cannot_move_the_pointer(self):
+        target = capture.WindowsInput(self.windows, self.host.source('display:all', 'display:9'))
+        self.windows.user.GetSystemMetrics.side_effect = [-2160, -800, 4080, 3840]
+        target.handle(dict(t='m', e='up', b=0, x=.75, y=.5))
+        self.windows.send.assert_not_called()
+
+
 class AdapterTests(unittest.TestCase):
     def test_dxgi_only_bundle_captures_displays_without_optional_wgc_properties(self):
         p = capture.pipeline(dict(src='display:65537', capture_api='dxgi'), 'win32', 'mfh264enc', 640, 360, 30, 1000000)

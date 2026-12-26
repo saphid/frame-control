@@ -262,6 +262,8 @@ class Windows:
         self.user.SetForegroundWindow.argtypes = [W.HWND]
         self.user.GetForegroundWindow.argtypes = []
         self.user.GetForegroundWindow.restype = W.HWND
+        self.user.MonitorFromWindow.argtypes = [W.HWND, W.DWORD]
+        self.user.MonitorFromWindow.restype = W.HMONITOR
         self.dwm.DwmGetWindowAttribute.argtypes = [W.HWND, W.DWORD, C.c_void_p, W.DWORD]
         self.callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
         self.monitor_callback = C.WINFUNCTYPE(W.BOOL, W.HMONITOR, W.HDC, C.POINTER(W.RECT), W.LPARAM)
@@ -291,7 +293,7 @@ class Windows:
         return r.left, r.top, r.right - r.left, r.bottom - r.top
 
     def sources(self):
-        windows, displays = [], []
+        windows = []
         def window(hwnd, _):
             if not self.user.IsWindowVisible(hwnd) or self.user.IsIconic(hwnd):
                 return True
@@ -307,14 +309,18 @@ class Windows:
                 except RuntimeError:
                     pass
             return True
+        self.user.EnumWindows(self.callback(window), 0)
+        return windows, self.displays()
+
+    def displays(self):
+        displays = []
         def monitor(handle, dc, rect, data):
             r = rect.contents
             displays.append(dict(src='display:%d' % handle, name='Display %d' % (len(displays) + 1),
                                  x=r.left, y=r.top, w=r.right-r.left, h=r.bottom-r.top))
             return True
-        self.user.EnumWindows(self.callback(window), 0)
         self.user.EnumDisplayMonitors(None, None, self.monitor_callback(monitor), 0)
-        return windows, displays
+        return displays
 
     def send(self, mouse=None, key=None):
         inp = self.Input()
@@ -328,11 +334,17 @@ class Windows:
 
 
 class WindowsInput:
+    MODIFIERS = {'shift': (160, 161), 'ctrl': (162, 163), 'alt': (164, 165), 'meta': (91, 92)}
+
     def __init__(self, host, source):
         self.host, self.source = host, source
         self.buttons, self.keys = set(), set()
+        # Unicode input sends down and up together. Keep the physical code
+        # until keyup so only a press accepted here can repeat as text.
+        self.text_codes = set()
 
     def release(self):
+        self.text_codes.clear()
         error = None
         for button in list(self.buttons):
             try:
@@ -350,6 +362,11 @@ class WindowsInput:
         if error:
             raise error
 
+    def screen_focused(self):
+        user = self.host.user
+        focused = user.MonitorFromWindow(user.GetForegroundWindow(), 0)
+        return self.source['src'] == f'display:{focused}'
+
     def focus(self):
         if not self.source['src'].startswith('window:'):
             return
@@ -364,6 +381,16 @@ class WindowsInput:
         t, u = m['t'], self.host.user
         if t == 'release':
             return self.release()
+        if t == 'switch-window':
+            # The session holds its input lock throughout. Reuse normal key
+            # tracking so an injection failure still releases held keys.
+            for code, event in (('AltLeft', 'down'), ('Tab', 'down'), ('Tab', 'up'), ('AltLeft', 'up')):
+                self.handle(dict(t='k', code=code, e=event))
+            return
+        if t == 'm' and m.get('e') == 'up' and 'monitors' in self.source:
+            button = m.get('b', 0)
+            if type(button) is not int or button not in self.buttons:
+                return  # reject before moving the cursor
         if t in ('m', 'wheel'):
             nx, ny = (max(0, min(1, _finite_float(m.get(k, 0)))) for k in ('x', 'y'))
             source = self.source
@@ -401,12 +428,31 @@ class WindowsInput:
             vk = special.get(code, 0)
             if re.fullmatch(r'Key[A-Z]', code) or re.fullmatch(r'Digit[0-9]', code):
                 vk = ord(code[-1])
+            if down and 'monitors' in self.source:
+                # Focus may have rejected a press that the viewer sent. Only
+                # injected keys count, plus the modifier being pressed now.
+                held = vk in self.keys if vk else code in self.text_codes
+                if m.get('repeat') and not held:
+                    return
+                mods = m.get('mods', [])
+                if not isinstance(mods, list):
+                    return
+                for mod in mods:
+                    pair = self.MODIFIERS.get(mod, ()) if isinstance(mod, str) else ()
+                    if vk not in pair and self.keys.isdisjoint(pair):
+                        return
             if vk:
+                if 'monitors' in self.source and not down and vk not in self.keys:
+                    return  # its press was blocked or belonged to the previous screen
                 extended = 1 if vk in (33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 91, 92, 163, 165) else 0
                 self.host.send(key=(vk, 0, extended | (0 if down else 2)))
                 (self.keys.add if down else self.keys.discard)(vk)
             elif down and len(str(m.get('key', ''))) == 1:
                 self.handle({'t': 'text', 's': m['key']})
+                if 'monitors' in self.source and code:
+                    self.text_codes.add(code)
+            elif not down:
+                self.text_codes.discard(code)
         elif t == 'text':
             self.focus()
             raw = str(m.get('s', ''))[:4096].encode('utf-16-le')

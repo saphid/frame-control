@@ -8,6 +8,11 @@
   other entries. If the file can't be read, or something else is between the marks of
   Frame Control's own block, nothing is changed in it now, and setup says why.
 
+- **PC in the headset** on Windows lets you switch monitors without taking
+  off the headset. Choose **Show** beside **Switch screens in VR**, then
+  pick a numbered display in the panel. If that screen disconnects, the
+  panel tells you which one it switched to. You can still share just one screen.
+
 - **Decky**, the **VR panel** and **Optional VR software** follow you when you
   switch headsets. They used to keep the old headset's details and the box you
   had ticked, so **Remove**, **Install** and the other buttons could then act on

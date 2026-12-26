@@ -16,6 +16,9 @@
           font: 15px/1.4 system-ui, sans-serif; color: #eee; background: rgba(20,22,26,.88);
           padding: 8px 14px; border-radius: 10px; pointer-events: none; transition: opacity .4s; }
   #note[hidden] { display: block; opacity: 0; }
+  #monitors { position: fixed; top: 12px; right: 12px; max-width: 45vw; max-height: 50vh; overflow: auto; text-align: right; }
+  #monitors button { margin: 0 0 6px 6px; }
+  #monitors button:disabled { opacity: 1; background: #145477; border-color: #8cd8ff; }
   #hud { position: fixed; left: 8px; top: 8px; font: 12px/1.35 ui-monospace, monospace; color: #dfe;
          background: rgba(0,0,0,.72); padding: 6px 9px; border-radius: 6px; pointer-events: none; white-space: pre; }
   #switchWindow, #castTools { position: fixed; right: 12px; bottom: 12px; z-index: 2; }
@@ -30,6 +33,7 @@
 </head>
 <body>
 <canvas id="c" width="16" height="9"></canvas>
+<div id="monitors" role="group" aria-label="PC screens" hidden></div>
 <button id="switchWindow" type="button" hidden>Switch window</button>
 <div id="castTools" hidden>
   <button id="castSound" type="button" hidden>Play audio</button>
@@ -145,7 +149,51 @@ function show(text, ms) {
   if (ms) noteTimer = setTimeout(() => { note.hidden = true; }, ms);
 }
 
-function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+const monitors = document.getElementById("monitors");
+const canSwitch = host === "windows" && src === "display:all";
+let monitor = "", switching = false, waitingForPicture = canSwitch;
+const pressedKeys = new Set(), pressedPointers = new Map();
+const modifierCodes = {
+  shift: ["ShiftLeft", "ShiftRight"], ctrl: ["ControlLeft", "ControlRight"],
+  alt: ["AltLeft", "AltRight"], meta: ["MetaLeft", "MetaRight"],
+};
+function forgetPresses() {
+  pressedKeys.clear();
+  pressedPointers.clear();
+  pendingMove = null;
+}
+function send(obj) {
+  if (canSwitch && obj.t === "release") forgetPresses();
+  if (waitingForPicture && ["m", "wheel", "k", "text"].includes(obj.t)) return;
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+// Keep the panel ticket and Stop target fixed. A fresh socket gives the
+// selected screen its own decoder, input bounds and held-key lifetime.
+for (const type of ["pointermove", "pointerdown", "pointerup", "wheel", "keydown", "keyup"])
+  monitors.addEventListener(type, e => e.stopPropagation());
+function showMonitors(m) {
+  monitor = m.active;
+  monitors.hidden = m.screens.length < 2;
+  monitors.replaceChildren(...m.screens.map((id, i) => {
+    const button = document.createElement("button");
+    button.textContent = `Display ${i + 1}`;
+    button.disabled = id === monitor;
+    button.addEventListener("click", () => {
+      if (switching || switchButton.disabled || !ws || ws.readyState !== 1) return;
+      send({ t: "release" });
+      monitor = id;
+      switching = waitingForPicture = true;
+      show("Switching screens…");
+      ws.close();
+    });
+    return button;
+  }));
+  if (m.fallback) {
+    hideNoteOnFrame = false;
+    show(`Screen disconnected. Showing Display ${m.screens.indexOf(monitor) + 1}.`, 6000);
+  }
+}
 
 // Control belongs to one viewer connection. A new offer, lost focus or
 // reconnect always requires a fresh click inside this viewer.
@@ -247,14 +295,23 @@ function windowSwitchEvents(hostName) {
 }
 switchButton.addEventListener("click", () => {
   if (!ws || ws.readyState !== 1) return show("Connect to your computer before switching windows.", 4000);
+  if (waitingForPicture) return;
+  // The switching panel can reconnect mid-chord. Send one request so
+  // the host checks focus once and completes it on the original session.
+  if (canSwitch) return send(stamp({ t: "switch-window" }));
   const events = windowSwitchEvents(host);
   if (!events.length) return;
+  const socket = ws;
   switchButton.disabled = true;
   send(stamp(events[0]));
   setTimeout(() => {
+    if (ws !== socket) { switchButton.disabled = false; return; }
     send(stamp(events[1]));
     send(events[2]);
-    setTimeout(() => { send(events[3]); switchButton.disabled = false; }, 60);
+    setTimeout(() => {
+      if (ws === socket) send(events[3]);
+      switchButton.disabled = false;
+    }, 60);
   }, 40);
 });
 let lastKeyAsk = 0;
@@ -269,6 +326,7 @@ let hideNoteOnFrame = true;  // "Connecting…"/"Reconnecting…" go once video 
 function drawFrame(img, w, h, seq, decodedAt) {
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   ctx.drawImage(img, 0, 0);
+  waitingForPicture = false;
   shown(seq, decodedAt, performance.now());
   stats.frames++;
   if (hideNoteOnFrame) { hideNoteOnFrame = false; note.hidden = true; }
@@ -288,10 +346,14 @@ function spsCodec(au) {
 function makeDecoder() {
   if (dec) try { dec.close(); } catch (e) {}
   codecString = "";
-  dec = new VideoDecoder({
+  const decoder = dec = new VideoDecoder({
     // The chunk's timestamp is the Mac's sequence number, to match reports up.
-    output: frame => { drawFrame(frame, frame.displayWidth, frame.displayHeight, frame.timestamp, performance.now()); frame.close(); },
+    output: frame => {
+      if (decoder === dec) drawFrame(frame, frame.displayWidth, frame.displayHeight, frame.timestamp, performance.now());
+      frame.close();
+    },
     error: e => {
+      if (decoder !== dec) return;
       stats.errors.push(String(e.message || e));
       needKey = true;
       makeDecoder();
@@ -319,14 +381,17 @@ function onH264(isKey, seq, au) {
 }
 
 // ---- JPEG ----
-let jpegBusy = false;
+let jpegSocket = null;
 function onJPEG(seq, data) {
-  if (jpegBusy) { dropped(); return; }
-  jpegBusy = true;
+  if (jpegSocket === ws) { dropped(); return; }
+  const socket = ws;
+  jpegSocket = socket;
   createImageBitmap(new Blob([data], { type: "image/jpeg" })).then(bmp => {
-    drawFrame(bmp, bmp.width, bmp.height, seq, performance.now());
+    if (socket === ws) drawFrame(bmp, bmp.width, bmp.height, seq, performance.now());
     bmp.close();
-  }).catch(e => stats.errors.push(String(e))).finally(() => { jpegBusy = false; });
+  }).catch(e => stats.errors.push(String(e))).finally(() => {
+    if (jpegSocket === socket) jpegSocket = null;
+  });
 }
 
 async function pickCodec() {
@@ -351,6 +416,7 @@ async function connect() {
   needKey = true;
   const p = new URLSearchParams({ src, codec, max: q.get("max") || "1920", fps: q.get("fps") || "60" });
   if (reconnectKey) p.set("r", reconnectKey); else p.set("t", ticket);
+  if (canSwitch && monitor) p.set("monitor", monitor);
   if (q.get("bpp")) p.set("bpp", q.get("bpp"));
   ws = new WebSocket(`ws://${location.host}/stream?${p}`);
   ws.binaryType = "arraybuffer";
@@ -369,6 +435,16 @@ async function connect() {
   };
   ws.onclose = () => {
     dropWheelCarry();
+    if (canSwitch) {
+      forgetPresses();
+      shownPending = null;
+      reports = [];
+      waitingForPicture = true;
+      monitors.hidden = true;
+      if (dec && dec.state !== "closed") dec.close();
+      dec = null;
+      ctx.clearRect(0, 0, c.width, c.height);
+    }
     ws = null;
     if (casting) {
       stopControl();
@@ -385,6 +461,10 @@ async function connect() {
       return;
     }
     hideNoteOnFrame = true;
+    if (switching) {
+      switching = false;
+      return connect();
+    }
     // The Mac may be asleep or the tunnel restarting: keep trying.
     retry = Math.min(retry + 1, 6);
     // Keep the Mac's reason (a missing permission, a closed window) on screen.
@@ -398,6 +478,8 @@ function control(m) {
   if (m.t === "stats") return onStats(m);
   if (m.t === "bench" && !casting) return bench(m);
   if (casting && m.t === "uibc") return castOffer(m);
+  if (canSwitch && m.t === "monitors") return showMonitors(m);
+  if (canSwitch && m.t === "focus-screen") return show("Click a window on this screen before typing.", 4000);
   if (casting && m.t === "lpcm") {
     muteCast();
     castSound.hidden = !m.enabled;
@@ -482,7 +564,8 @@ function ignorePointer(e) {
     !(devices.includes("mouse") || devices.includes("singletouch"));
 }
 addEventListener("pointermove", e => {
-  if (ignorePointer(e)) return;
+  if (waitingForPicture || ignorePointer(e)) return;
+  if (canSwitch && e.buttons && !pressedPointers.has(e.pointerId)) return;
   const p = toPicture(e);
   if (!p.inside && !e.buttons) return;
   pendingMove = { t: "m", e: "move", x: p.x, y: p.y };
@@ -493,19 +576,24 @@ addEventListener("pointermove", e => {
   setTimeout(flushMove, wait);
 });
 addEventListener("pointerdown", e => {
-  if (ignorePointer(e)) return;
+  if (waitingForPicture || ignorePointer(e)) return;
   const p = toPicture(e);
   if (!p.inside) return;
   if (casting) c.focus();
   if (e.pointerId !== undefined) try { c.setPointerCapture(e.pointerId); } catch (err) {}
   pendingMove = null;
-  send(stamp({ t: "m", e: "down", b: e.button < 0 ? 0 : e.button, x: p.x, y: p.y }, e));
+  const b = e.button < 0 ? 0 : e.button;
+  if (canSwitch) pressedPointers.set(e.pointerId, b);
+  send(stamp({ t: "m", e: "down", b, x: p.x, y: p.y }, e));
   e.preventDefault();
 });
 addEventListener("pointerup", e => {
   if (ignorePointer(e)) return;
+  const b = e.button < 0 ? 0 : e.button;
+  if (canSwitch && pressedPointers.get(e.pointerId) !== b) return;
+  pressedPointers.delete(e.pointerId);
   const p = toPicture(e);
-  send({ t: "m", e: "up", b: e.button < 0 ? 0 : e.button, x: p.x, y: p.y });
+  send({ t: "m", e: "up", b, x: p.x, y: p.y });
 });
 // Let go of any held button where the pointer is on the Mac, not at a corner.
 addEventListener("pointercancel", () => send({ t: "release" }));
@@ -522,7 +610,7 @@ const wheelCarry = { x: 0, y: 0 };
 // A leftover fraction belongs to the gesture in progress, not the next one.
 function dropWheelCarry() { wheelCarry.x = wheelCarry.y = 0; }
 addEventListener("wheel", e => {
-  if (ignorePointer(e) || (casting && !devices.includes("mouse"))) return;
+  if (waitingForPicture || ignorePointer(e) || (casting && !devices.includes("mouse"))) return;
   const p = toPicture(e), unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
   // CGEvent's pixel wheel fields are integers. SteamVR's thumbstick sends
   // smaller smooth deltas, so keep them until they add up to a real pixel.
@@ -551,6 +639,17 @@ function onKey(e, down) {
     return e.preventDefault();
   }
   const m = { t: "k", e: down ? "down" : "up", code: e.code, key: e.key, mods: mods(e) };
+  if (canSwitch) {
+    if (waitingForPicture || ((!down || e.repeat) && !pressedKeys.has(e.code))) return e.preventDefault();
+    // Modifier flags can outlive a connection. A modifier's own keydown
+    // already includes its flag, even before we record that press.
+    if (down) {
+      const held = mod => modifierCodes[mod].some(code => code === e.code || pressedKeys.has(code));
+      if (!m.mods.every(held)) return e.preventDefault();
+      pressedKeys.add(e.code);
+    } else pressedKeys.delete(e.code);
+    if (e.repeat) m.repeat = true;
+  }
   send(down ? stamp(m, e) : m);
   e.preventDefault();
 }
@@ -562,19 +661,22 @@ function keyCode(ch) {
   return { " ": "Space", "\n": "Enter", ".": "Period", ",": "Comma" }[ch] || "";
 }
 function bench(m) {
+  const socket = ws;
   if (m.action === "overlay") return showHud(m.on !== 0 && m.on !== "0");
+  if (waitingForPicture) return;
   if (m.action === "click") {
     const at = { x: +m.x || 0.5, y: +m.y || 0.5 };
     send(stamp({ t: "m", e: "down", b: 0, ...at }));
-    setTimeout(() => send({ t: "m", e: "up", b: 0, ...at }), 40);
+    setTimeout(() => { if (ws === socket) send({ t: "m", e: "up", b: 0, ...at }); }, 40);
   } else if (m.action === "type") {
     const text = String(m.text || ""), gap = +m.interval || 150;
     [...text].forEach((ch, n) => setTimeout(() => {
+      if (ws !== socket) return;
       const code = keyCode(ch);
       if (!code) return send(stamp({ t: "text", s: ch }));
       const mods = ch !== ch.toLowerCase() ? ["shift"] : [];
       send(stamp({ t: "k", e: "down", code, key: ch, mods }));
-      setTimeout(() => send({ t: "k", e: "up", code, key: ch, mods }), 30);
+      setTimeout(() => { if (ws === socket) send({ t: "k", e: "up", code, key: ch, mods }); }, 30);
     }, n * gap));
   }
 }
