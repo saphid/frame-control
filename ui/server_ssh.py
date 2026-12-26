@@ -1397,9 +1397,23 @@ class Download:
     selected: Optional[str] = None
 
 
+def _source_stat(path):
+    info = path.stat()
+    # On Windows Python 3.12, stat(path) reports creation time as ctime
+    # while fstat can report change time. Use handle times throughout.
+    if hasattr(info, "st_file_attributes") and hasattr(info, "st_birthtime_ns") and stat.S_ISREG(info.st_mode):
+        with path.open("rb") as src:
+            opened = os.fstat(src.fileno())
+        if not os.path.samestat(info, opened):
+            raise Failure("The file changed. Choose it again.", 409)
+        return opened
+    return info
+
+
 def _selection(info):
     # Keep file IDs and nanosecond times exact across the JSON round trip.
-    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    key = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    return f"{key}:{info.st_birthtime_ns}" if hasattr(info, "st_birthtime_ns") else key
 
 
 @dataclass(frozen=True)
@@ -1413,7 +1427,7 @@ class _CopySource:
         # mtime. Require both the open file and the chosen name to still match.
         try:
             selected = _selection(self.original)
-            if _selection(os.fstat(self.fd)) == selected and _selection(self.path.stat()) == selected:
+            if _selection(os.fstat(self.fd)) == selected and _selection(_source_stat(self.path)) == selected:
                 return
         except OSError:
             pass
@@ -1498,7 +1512,7 @@ def _local_file_info(body, *, allow_title=False):
     if any(ord(c) < 32 or ord(c) == 127 for c in path.name):
         raise Failure("Choose a file whose name has no control characters", 400)
     try:
-        info = path.stat()
+        info = _source_stat(path)
     except OSError:
         raise Failure("That file is no longer available on this computer", 400) from None
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
@@ -1605,7 +1619,7 @@ def transfer_local(body):
                 raise Failure("The headset changed. Choose the file again.", 409)
             if attempt:
                 try:
-                    current = source.stat()
+                    current = _source_stat(source)
                 except OSError:
                     raise Failure("The file is no longer available. Choose it again.", 400) from None
                 if _selection(current) != selected:

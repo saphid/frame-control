@@ -174,10 +174,11 @@ _HANDSHAKE_ERRORS = (
     "Connection timed out during banner exchange",
     "kex_exchange_identification: read: Connection reset by peer",
 )
+_BANNER_REFUSED = "banner exchange: Connection to UNKNOWN port -1: Connection refused"
 _WINDOWS_CONNECT_ERRORS = (
     *_HANDSHAKE_ERRORS,
     "ssh: connect to host 192.0.2.1 port 22: Unknown error",
-    "banner exchange: Connection to UNKNOWN port -1: Connection refused",
+    _BANNER_REFUSED,
 )
 
 
@@ -190,6 +191,72 @@ class LargeTransfer(unittest.TestCase):
         for reason in _WINDOWS_CONNECT_ERRORS:
             with self.subTest(reason):
                 self.check_copy_recovery(reason, [0, 1])
+
+    def test_windows_reconnect_checks_handle_change_time_even_when_path_reports_creation(self):
+        for edit in (False, True):
+            with self.subTest(edit=edit), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                info = source.stat()
+                # CPython 3.12 on Windows can expose creation time as ctime by
+                # name but the actual change time by handle, even before a retry.
+                created = info.st_mtime_ns - 100
+                fields = dict(st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+                              st_mode=info.st_mode, st_mtime_ns=info.st_mtime_ns,
+                              st_file_attributes=0, st_birthtime_ns=created)
+                named = SimpleNamespace(**fields, st_ctime_ns=created)
+                changed = info.st_mtime_ns
+                path_stat, fstat = Path.stat, os.fstat
+
+                def by_name(path, *args, **kwargs):
+                    return named if path == source else path_stat(path, *args, **kwargs)
+
+                def by_handle(fd):
+                    actual = fstat(fd)
+                    if os.path.samestat(actual, info):
+                        return SimpleNamespace(**fields, st_ctime_ns=changed)
+                    return actual
+
+                def reconnect(seconds):
+                    nonlocal changed
+                    if edit:
+                        source.write_bytes(b"changed")
+                        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+                        changed += 100
+
+                streams = []
+
+                def launch(argv, **kw):
+                    if not streams:
+                        proc = FakeStreamProc(argv, returncode=255, fail_on_write=True, stderr=kw["stderr"],
+                                              stderr_text=_BANNER_REFUSED)
+                    else:
+                        proc = FakeStreamProc(argv)
+                    streams.append(proc)
+                    return proc
+
+                with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                        mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                        mock.patch.object(server, "ensure_master"), \
+                        mock.patch.object(server.frame_host, "WINDOWS", True), \
+                        mock.patch.object(Path, "stat", by_name), mock.patch.object(os, "fstat", by_handle), \
+                        mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect) as wait, \
+                        mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send, \
+                        mock.patch.object(server, "ssh", return_value="sample.bin\n") as commands:
+                    file = {"path": str(source), "size": info.st_size, "modified": info.st_mtime_ns // 1_000_000}
+                    selection, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+                    request = {"action": "copy-local", "path": str(source), "selection": selection}
+                    result = _wait_job(server.transfer_local(request)["job"])
+                if edit:
+                    self.assertIn("changed", result["error"])
+                    send.assert_called_once()
+                    commands.assert_not_called()
+                else:
+                    self.assertIsNone(result["error"])
+                    self.assertEqual(send.call_count, 2)
+                    self.assertEqual(streams[1].received, b"payload")
+                    commands.assert_called_once()
+                wait.assert_called_once()
 
     def assert_pinned_rsync(self, argv, kwargs, source):
         self.assertEqual(argv[0], "rsync")
