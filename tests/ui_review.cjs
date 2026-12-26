@@ -74,6 +74,39 @@ test('a late input failure cannot replay A keystrokes on B',async()=>{
   f.ui.destroy();
 });
 
+test('switching headsets closes the Android preview and disarms its install button', async () => {
+  const f = connectionFixture(), c = f.context, requests = [];
+  const dlg = f.el('androidImportDlg'), go = f.el('androidImportGo');
+  dlg.close = () => { dlg.open = false; f.listeners['androidImportDlg-close'](); };
+  c.AbortController = AbortController;
+  c.window.frameApp = { pathForFile: file => '/tmp/' + file.name };
+  c.fetch = async (_, opts) => {
+    const { action } = JSON.parse(opts.body), device = opts.headers['X-Frame-Device'];
+    requests.push([action, device]);
+    return { ok: true, json: async () => ({ token: 'preview', plan: {
+      label: 'Game A', apk: 'game-a.apk', obb: [], runtime: { name: 'Lepton A', api: 30 },
+    } }) };
+  };
+  f.run(pick(html, 'async function importAndroidFiles(', '// ---- sideloaded titles'));
+  const pending = c.importAndroidFiles([{ name: 'game-a.apk' }], 'a');
+  await tick();
+  assert.match(f.el('androidImportWarnings').textContent, /Lepton A ready .*API 30/);
+  assert.equal(go.disabled, false);
+  f.ui.onConnection({ phase: 'connected', device: { id: 'a', name: 'A' }, devices_rev: 0, now: 0 });
+  assert.equal(dlg.open, true);
+  f.ui.onConnection({ phase: 'connected', device: { id: 'b', name: 'B' }, devices_rev: 1, now: 0 });
+  assert.equal(dlg.open, false);
+  assert.equal(go.disabled, true);
+  assert.equal(go.onclick, null);
+  for (const id of ['androidImportWarnings', 'androidImportName', 'androidImportFiles']) {
+    assert.equal(f.el(id).textContent, '');
+  }
+  go.click();
+  await pending;
+  assert.deepEqual(requests, [['inspect', 'a'], ['discard', 'a']]);
+  f.ui.destroy();
+});
+
 test('a device switch discards completed install results and the open detail',()=>{
   const f=connectionFixture();
   f.storeUI.sourceState.jobs.set('test:one',{done:true,result:{package:'app.on.a',game_data:true}});
