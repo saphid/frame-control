@@ -22,6 +22,7 @@ APPID = 2001947813
 OVERLAY = f'valve.steam.desktopgame.{APPID}'
 VRCMD = '/opt/steamvr/bin/linuxarm64/vrcmd'
 TITLE = '[fc-headset]'
+UNGOOGLED = 'io.github.ungoogled_software.ungoogled_chromium'
 
 
 class RuntimeError_(RuntimeError):
@@ -40,8 +41,10 @@ def check_browser():
                               text=True, encoding='utf-8', errors='replace', timeout=10, check=True)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError_("Couldn't check for Chromium on the Frame. Try again.") from exc
-    if 'org.chromium.Chromium' in apps.stdout.splitlines():
-        return ['flatpak', 'run', 'org.chromium.Chromium']
+    installed = apps.stdout.splitlines()
+    for app in ('org.chromium.Chromium', UNGOOGLED):
+        if app in installed:
+            return ['flatpak', 'run', app]
     return None
 
 
@@ -50,6 +53,12 @@ def browser_command():
     if browser is None:
         raise RuntimeError_('Chromium is needed on the Frame to show the headset panel')
     return browser
+
+
+def browser_profile(browser):
+    if browser == ['flatpak', 'run', UNGOOGLED]:
+        return Path.home() / '.var/app' / UNGOOGLED / 'data/frame-headset'
+    return BASE / 'profile'
 
 
 def command(*args):
@@ -133,8 +142,9 @@ def serve():
                                        '--port', str(PORT)], env=env, stdin=subprocess.DEVNULL,
                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         wait_for_server(server)
-        browser = subprocess.Popen([*browser_command(), '--ozone-platform=x11',
-                                    '--user-data-dir=' + str(BASE / 'profile'),
+        launch = browser_command()
+        browser = subprocess.Popen([*launch, '--ozone-platform=x11',
+                                    '--user-data-dir=' + str(browser_profile(launch)),
                                     '--no-first-run', '--no-default-browser-check',
                                     '--password-store=basic', '--disable-session-crashed-bubble',
                                     '--noerrdialogs', '--window-size=1200,800',

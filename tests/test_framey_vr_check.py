@@ -129,4 +129,4 @@ class Safety(unittest.TestCase):
             source=archive.extractfile('ui/frame_headset_runtime.py').read().decode()
         self.assertIn("'--remote-debugging-port=0'", source)
         self.assertIn("'/tmp/owned-profile'", source)
-        self.assertNotIn("str(BASE / 'profile')", source)
+        self.assertNotIn('str(browser_profile(launch))', source)

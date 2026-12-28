@@ -152,9 +152,9 @@ with reordered responses; they do not verify worn-headset selection or visibilit
 
 This is our own Python/HTML implementation (`ui/frame_panels.py`), using the
 Frame's shipped `vrcmd` OpenVR client and gamescope. The headset page uses
-Chromium (Chromium XR when present, then system Chromium, then the existing
-Chromium Flatpak). No XSOverlay, OVR Toolkit, WayVR or other overlay application
-is needed. This dependency boundary also applies to future layout and panel
+Chromium (Chromium XR when present, then system Chromium, then the Chromium
+Flatpak, then the Ungoogled Chromium Flatpak). No XSOverlay, OVR Toolkit, WayVR
+or other overlay application is needed. This dependency boundary also applies to future layout and panel
 persistence work: platform APIs and bundled libraries are fine; another app
 must not implement the feature for us.
 

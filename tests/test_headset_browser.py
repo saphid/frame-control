@@ -16,11 +16,15 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ui'))
 import frame_headset
+import frame_headset_runtime
+import frame_macview
+import frame_panels
 import server
 
 READS = ['python3 -', 'python3 - --check-browser']
 INSTALL = 'flatpak install --user -y --noninteractive flathub org.chromium.Chromium'
 OVERLAY = "'valve.steam.desktopgame.2001947813'"
+UNGOOGLED = 'io.github.ungoogled_software.ungoogled_chromium'
 
 
 @unittest.skipIf(os.name == 'nt', 'the checks run on the Frame (Linux)')
@@ -40,6 +44,7 @@ class HeadsetBrowser(unittest.TestCase):
 case "$1" in
     list)
         [ "$*" = "list --app --columns=application" ] || exit 2
+        if [ -e "$HOME/ungoogled" ]; then echo io.github.ungoogled_software.ungoogled_chromium; fi
         if [ -e "$HOME/flatpak-chromium" ]; then echo org.chromium.Chromium; fi ;;
     remote-add) exit 0 ;;
     remote-info)
@@ -58,6 +63,9 @@ esac''')
         path.chmod(0o755)
 
     def add_browser(self, which):
+        if which == 'ungoogled':
+            (self.home / 'ungoogled').touch()
+            return ['flatpak', 'run', UNGOOGLED]
         if which == 'xr':
             self.tool('chromium-xr/chrome', 'exit 0')
             return [str(self.home / 'chromium-xr/chrome')]
@@ -67,10 +75,13 @@ esac''')
         (self.home / 'flatpak-chromium').touch()
         return ['flatpak', 'run', 'org.chromium.Chromium']
 
-    def add_installation(self):
+    def add_installation(self, *, supports_ungoogled=True):
         base = self.home / '.local/share/frame-control/headset'
         unit = self.home / '.config/systemd/user/frame-control-headset.service'
-        for path, text in ((base / 'receipt.json', '{"managedBy": "Frame Control", "version": "old"}'),
+        receipt = {'managedBy': 'Frame Control', 'version': 'old'}
+        if supports_ungoogled:
+            receipt['supportsUngoogled'] = True
+        for path, text in ((base / 'receipt.json', json.dumps(receipt)),
                            (base / 'bundle/ui/server.py', '# the installed version'),
                            (base / 'bundle/ui/frame_headset_runtime.py', '# the installed runtime'),
                            (base / 'profile/Preferences', '{}'), (unit, '[Unit]')):
@@ -227,10 +238,41 @@ esac''')
                 self.assertEqual(self.calls, READS[:1])
                 self.assertIn('Headset panel files already exist', job['error'])
 
+    def test_ungoogled_avoids_install_for_all_panel_starts(self):
+        browser = self.add_browser('ungoogled')
+        for action in ('install', 'update', 'open'):
+            with self.subTest(action=action):
+                (self.home / 'flatpak-chromium').unlink(missing_ok=True)
+                if action != 'install':
+                    self.add_installation()
+                self.calls.clear()
+                job, stages, finished, _ = self.run_job(action)
+                self.assertNotIn(INSTALL, self.calls)
+                self.assertIsNone(job['error'])
+                self.assertEqual(stages, [])
+                finished.assert_not_called()
+        with patch.object(Path, 'home', return_value=self.home):
+            self.assertEqual(frame_headset_runtime.browser_profile(browser),
+                             self.home / '.var/app' / UNGOOGLED / 'data/frame-headset')
+
+    def test_ungoogled_on_an_older_panel_needs_update_not_another_browser(self):
+        self.add_browser('ungoogled')
+        self.add_installation(supports_ungoogled=False)
+        job, _, _, _ = self.run_job('open')
+        self.assertEqual(self.calls, READS)
+        self.assertIn('Update', job['error'])
+        job, _, _, _ = self.run_job('update')
+        self.assertIsNone(job['error'])
+        self.assertNotIn(INSTALL, self.calls)
+
+    def test_ungoogled_requires_an_exact_installed_id(self):
+        self.tool('tools/flatpak', f'echo {UNGOOGLED}.Debug; echo other.{UNGOOGLED}')
+        self.assertIsNone(frame_headset.find_browser(self.ssh))
+
     def test_failed_browser_lookup_never_starts_an_install(self):
         self.add_installation()
         self.add_browser('flatpak')
-        self.tool('tools/flatpak', 'echo "Cannot read installation" >&2; exit 1')
+        self.tool('tools/flatpak', f'echo {UNGOOGLED}; echo "Cannot read installation" >&2; exit 1')
         job, _, _, _ = self.run_job('open')
         self.assertEqual(self.calls, READS)
         self.assertIn('Chromium', job['error'])
@@ -258,7 +300,7 @@ esac''')
     def test_each_browser_the_service_can_use_is_enough(self):
         runtime = (frame_headset.ROOT / 'ui/frame_headset_runtime.py').read_text(encoding='utf-8')
         # Last first: each one added is looked for before the ones already there.
-        for which in ('flatpak', 'system', 'xr'):
+        for which in ('ungoogled', 'flatpak', 'system', 'xr'):
             found = self.add_browser(which)
             with self.subTest(which=which), patch.object(frame_headset, 'bundle', return_value=b'bundle'):
                 self.calls.clear()
@@ -266,6 +308,47 @@ esac''')
                 self.assertEqual(self.calls[:2], READS)
                 self.assertTrue(any(c.startswith('python3 - install ') for c in self.calls), self.calls)
                 self.assertEqual(json.loads(self.ssh(READS[1], stdin=runtime)), {'browser': found})
+
+    def test_switcher_uses_the_selected_flatpaks_own_profile(self):
+        for apps, selected in (([UNGOOGLED], UNGOOGLED), ([UNGOOGLED, 'org.chromium.Chromium'], 'org.chromium.Chromium'),
+                               ([UNGOOGLED + '.Debug'], None)):
+            inventory = subprocess.CompletedProcess([], 0, '\n'.join(apps), '')
+            with self.subTest(apps=apps), patch.object(Path, 'home', return_value=self.home), \
+                    patch.object(Path, 'is_file', return_value=False), \
+                    patch.object(frame_panels.subprocess, 'run', return_value=inventory), \
+                    patch.object(frame_panels, 'HTTPServer'), \
+                    patch.object(frame_panels.subprocess, 'Popen', side_effect=OSError('stop')) as launch:
+                if not selected:
+                    with self.assertRaises(frame_panels.MissingPrerequisite):
+                        frame_panels.serve()
+                    launch.assert_not_called()
+                    continue
+                with self.assertRaisesRegex(OSError, 'stop'):
+                    frame_panels.serve()
+                args = launch.call_args.args[0]
+                self.assertEqual(args[:3], ['flatpak', 'run', selected])
+                self.assertIn(f'--user-data-dir={self.home}/.var/app/{selected}/data/frame-panel-switcher', args)
+
+    def test_viewer_uses_exact_id_and_its_own_profile(self):
+        self.tool('tools/xprop', 'exit 0')
+        select, marker, _ = frame_macview.LAUNCH.partition('log=/tmp/')
+        self.assertTrue(marker)
+        select += 'printf "%s\\n" "${cmd[@]}"'
+        for inventory, selected in ((f'echo {UNGOOGLED}', UNGOOGLED),
+                                    (f'echo {UNGOOGLED}; echo org.chromium.Chromium', 'org.chromium.Chromium'),
+                                    (f'echo {UNGOOGLED}.Debug', None), (f'echo {UNGOOGLED}; exit 1', None)):
+            with self.subTest(inventory=inventory):
+                self.tool('tools/flatpak', '[ "$*" = "list --app --columns=application" ] || exit 1\n' + inventory)
+                result = subprocess.run(['bash', '-s', '--', '1', 'about:blank', '800', '600', 'tag', 'mac-view'],
+                                        input=select, text=True, capture_output=True, timeout=5,
+                                        env={'HOME': str(self.home), 'PATH': f'{self.tools}:{os.defpath}'})
+                if not selected:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('--user-data-dir', result.stdout)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[:4], ['flatpak', 'run', selected,
+                                 f'--user-data-dir={self.home}/.var/app/{selected}/data/frame-mac-view'])
 
     def test_an_open_panel_and_close_and_remove_need_no_browser_check(self):
         base = self.add_installation()

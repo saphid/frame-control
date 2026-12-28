@@ -87,17 +87,19 @@ class Panels(unittest.TestCase):
     def test_serve_handles_missing_flatpak_and_closes_server_if_browser_popen_fails(self):
         with tempfile.TemporaryDirectory() as home:
             home_path = Path(home)
-            for err in (FileNotFoundError('no flatpak'), subprocess.TimeoutExpired(['flatpak'], 10)):
+            for err, message in ((FileNotFoundError('no flatpak'), 'needs Chromium'),
+                                 (subprocess.TimeoutExpired(['flatpak'], 10), "Couldn't check"),
+                                 (subprocess.CalledProcessError(1, ['flatpak']), "Couldn't check")):
                 with patch.object(panels.Path, 'home', return_value=home_path), \
                      patch.object(panels.Path, 'is_file', return_value=False), \
                      patch.object(panels.subprocess, 'run', side_effect=err):
-                    with self.assertRaisesRegex(panels.PanelError, 'needs Chromium'):
+                    with self.assertRaisesRegex(panels.PanelError, message):
                         panels.serve()
 
             # Missing Chromium is a prerequisite to install, marked as such through both helper hops.
             with patch.object(panels.Path, 'home', return_value=home_path), \
                  patch.object(panels.Path, 'is_file', return_value=False), \
-                 patch.object(panels.subprocess, 'run', return_value=Mock(returncode=1)), \
+                 patch.object(panels.subprocess, 'run', return_value=Mock(returncode=0, stdout='')), \
                  patch.object(sys, 'argv', ['frame_panels.py', '--serve']), \
                  patch('sys.stdout', new_callable=io.StringIO) as out:
                 self.assertEqual(panels.main(), 1)

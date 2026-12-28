@@ -198,14 +198,18 @@ def serve():
             profile = folder / 'chromium'
         else:
             try:
-                has_flatpak = subprocess.run(['flatpak', 'info', 'org.chromium.Chromium'],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                             timeout=10).returncode == 0
-            except (OSError, subprocess.TimeoutExpired):
-                has_flatpak = False
-            if has_flatpak:
-                command = ['flatpak', 'run', 'org.chromium.Chromium']
-                profile = Path.home() / '.var/app/org.chromium.Chromium/data/frame-panel-switcher'
+                apps = subprocess.run(['flatpak', 'list', '--app', '--columns=application'], capture_output=True,
+                                      text=True, encoding='utf-8', errors='replace', timeout=10, check=True)
+                installed = apps.stdout.splitlines()
+            except FileNotFoundError:
+                installed = []
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise PanelError("Couldn't check for Chromium on the Frame. Try again.") from exc
+            for app in ('org.chromium.Chromium', 'io.github.ungoogled_software.ungoogled_chromium'):
+                if app in installed:
+                    command = ['flatpak', 'run', app]
+                    profile = Path.home() / '.var/app' / app / 'data/frame-panel-switcher'
+                    break
             else:
                 raise MissingPrerequisite('The headset switcher needs Chromium on the headset: install Chromium '
                                           '(org.chromium.Chromium) from Linux apps, then try again. '

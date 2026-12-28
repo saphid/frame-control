@@ -6,11 +6,17 @@ the headset, independent of Decky's Quick Access Menu. The panel starts only
 after you opt in; its server binds to `127.0.0.1` and it uses a normal user
 service. Installation leaves the root filesystem and Steam client unchanged.
 
-**The panel needs Chromium on the Frame.** If it isn't there, **Install & open**,
-**Update** and **Show in SteamVR** first install it from Flathub for the Frame's
+**The panel needs Chromium on the Frame.** It looks for Chromium XR in
+`~/chromium-xr`, system Chromium, the Chromium Flatpak, then the Ungoogled
+Chromium Flatpak (`io.github.ungoogled_software.ungoogled_chromium`), in that
+order. If you already have Ungoogled Chromium, choose **Update** once for
+an older panel. You don't need to install a second browser.
+
+If none of those browsers is installed, **Install & open**,
+**Update** and **Show in SteamVR** first install Chromium from Flathub for the Frame's
 user, without `sudo`. With the runtime it needs, that can download about 500 MB,
-use about 1.7 GB of storage and take several minutes. If it fails, the app says why and leaves the panel as it was. Chromium XR
-in `~/chromium-xr` or a system Chromium works too, and then nothing is installed.
+use about 1.7 GB of storage and take several minutes. If it fails, the app says
+why and leaves the panel as it was.
 **Remove** keeps Chromium; you can uninstall it from **Apps → Linux apps**.
 
 [Android phone screen](phone-screen.md) mirrors an Android 11+ phone over
@@ -138,7 +144,8 @@ ssh frame 'systemctl --user stop frame-control-headset.service; rm -f ~/.config/
 ```
 
 That command removes only Frame Control's managed panel code. The Chromium
-profile remains in `~/.local/share/frame-control/headset/profile` so local
-extension data is not discarded. Inspect and delete that folder separately if
+profile remains in `~/.local/share/frame-control/headset/profile`, or in
+`~/.var/app/io.github.ungoogled_software.ungoogled_chromium/data/frame-headset`
+for Ungoogled Chromium. Inspect and delete that folder separately if
 you no longer want it. Third-party extensions are in
 `~/.local/share/frame-control/extensions` and are never removed by this tool.

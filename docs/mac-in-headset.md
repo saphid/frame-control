@@ -183,7 +183,8 @@ ScreenCaptureKit (one window or display)
     list (inferred, not checked).
 - **The viewer** is `ui/mac-view.html`, served by the agent. It opens on the
   Frame as a Chromium app window, preferring Chromium XR (`~/chromium-xr`,
-  built with H.264) over Flathub Chromium.
+  built with H.264) over the Chromium Flatpak, then the Ungoogled Chromium
+  Flatpak. Browser detection alone doesn't verify H.264 playback.
   - The page puts `[fcNNNNN]` in its title. The launcher finds the window by
     that tag and sets `STEAM_GAME` to a stable id per source, which gives it
     its own panel (see [panels.md](panels.md)). The same Mac window gets the

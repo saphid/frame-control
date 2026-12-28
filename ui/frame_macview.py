@@ -12,7 +12,7 @@ Runs on the Mac, inside Frame Control's server. The pieces:
 - A Chromium app window on the Frame per stream, on gamescope's X display
   with its own STEAM_GAME id, which makes it its own SteamVR panel (see
   docs/panels.md). Chromium XR (~/chromium-xr) is preferred because it's
-  built with H.264; Flathub Chromium is the fallback.
+  built with H.264; the Chromium and Ungoogled Chromium Flatpaks are fallbacks.
 
 Stdlib only. MacView gets a plain ssh argv for the tunnel (its own
 connection) and the server's `run(remote, stdin=, timeout=)` for commands.
@@ -76,12 +76,22 @@ common=(--ozone-platform=x11 --force-device-scale-factor=1 --no-first-run --no-d
   "--window-size=$w,$h" "$@" "--app=$url")
 if [ -x "$HOME/chromium-xr/chrome" ]; then
   cmd=("$HOME/chromium-xr/chrome" "--user-data-dir=$HOME/.local/share/frame-control/$profile" "${common[@]}")
-elif flatpak info org.chromium.Chromium >/dev/null 2>&1; then
-  cmd=(flatpak run org.chromium.Chromium
-    "--user-data-dir=$HOME/.var/app/org.chromium.Chromium/data/frame-$profile" "${common[@]}")
 else
-  echo "NO_BROWSER"
-  exit 3
+  if ! installed=$(flatpak list --app --columns=application 2>/dev/null); then
+    echo "Couldn't check for Chromium on the Frame. Try again." >&2
+    exit 2
+  fi
+  cmd=()
+  for app in org.chromium.Chromium io.github.ungoogled_software.ungoogled_chromium; do
+    if grep -Fxq "$app" <<<"$installed"; then
+      cmd=(flatpak run "$app" "--user-data-dir=$HOME/.var/app/$app/data/frame-$profile" "${common[@]}")
+      break
+    fi
+  done
+  if [ "${#cmd[@]}" -eq 0 ]; then
+    echo "NO_BROWSER"
+    exit 3
+  fi
 fi
 log=/tmp/frame-$profile.log
 setsid nohup "${cmd[@]}" >>"$log" 2>&1 </dev/null &

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Ungoogled Chromium** is now an option for Frame Control in VR, the panel
+  switcher and the headset viewer for Mac and PC. If its Flatpak is already
+  installed, Frame Control in VR won't download a second browser. Choose
+  **Update** once for an older panel. Tested with a simulated headset.
+
 - **Frame Control in VR** installs Chromium, which the panel needs, when the Frame
   doesn't have it. Before, **Install & open**, **Update** and **Show in SteamVR**
   waited 45 seconds and then showed a Python traceback. It comes from Flathub, can

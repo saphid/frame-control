@@ -144,10 +144,11 @@ def debug_bundle(original, profile):
             if item.name == 'ui/frame_headset_runtime.py':
                 code = data.decode()
                 needle = "'--noerrdialogs', '--window-size=1200,800',"
-                if needle not in code:
+                profile_expr = 'str(browser_profile(launch))'
+                if needle not in code or profile_expr not in code:
                     raise RuntimeError('Runtime changed; review test browser setup')
                 code = code.replace(needle, "'--noerrdialogs', '--remote-debugging-port=0', '--window-size=1200,800',")
-                code = code.replace("str(BASE / 'profile')", repr(profile))
+                code = code.replace(profile_expr, repr(profile))
                 data = code.encode()
             item.size = len(data)
             dst.addfile(item, io.BytesIO(data))

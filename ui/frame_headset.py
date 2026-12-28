@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import tarfile
 
+from frame_headset_runtime import UNGOOGLED
 from frame_panels import MissingPrerequisite
 
 
@@ -125,6 +126,7 @@ print(json.dumps({'arch':platform.machine(),'variant':release.get('VARIANT_ID'),
     'managed':unit.is_file() and receipt.get('managedBy') == 'Frame Control',
     'panelFilesExist':unit.exists() or (base/'receipt.json').exists() or bundle.exists(),
     'bundlePresent':bundle.is_dir(),'runtimeReady':runtime_ready(bundle),
+    'supportsUngoogled':receipt.get('supportsUngoogled') is True,
     'version':receipt.get('version'),'running':active,'overlayRegistered':registered,
     'window':state.get('window') if active else None,
     'extensionsFolder':str(home/'.local/share/frame-control/extensions')}))
@@ -218,7 +220,7 @@ try:
             unit.write_text('[Unit]\nDescription=Frame Control headset panel\nAfter=gamescope-session.target steamvr.service\n'
               '[Service]\nType=simple\nExecStart=/usr/bin/python3 -I -u '+str(bundle/'ui/frame_headset_runtime.py')+'\n'
               'Restart=no\nKillMode=control-group\nTimeoutStopSec=45\n')
-            receipt.write_text(json.dumps({'managedBy':'Frame Control','version':digest[:16]})+'\n')
+            receipt.write_text(json.dumps({'managedBy':'Frame Control','version':digest[:16],'supportsUngoogled':True})+'\n')
             systemd('daemon-reload')
             systemd('start','frame-control-headset.service')
             result = show()
@@ -295,22 +297,25 @@ def status(ssh):
     return _parse_reply(ssh('python3 -', stdin=PROBE, timeout=15), 'headset status response')
 
 
-def has_browser(ssh):
-    """Whether the panel's service would find a browser on the Frame. Changes nothing there."""
+def find_browser(ssh):
+    """The browser the current runtime would use on the Frame. Changes nothing there."""
     runtime = Path(__file__).with_name('frame_headset_runtime.py').read_text(encoding='utf-8')
     reply = _parse_reply(ssh('python3 - --check-browser', stdin=runtime, timeout=20), 'headset browser check')
-    return bool(reply['browser'])
+    return reply['browser']
 
 
-def ensure_browser(ssh, install_chromium):
+def ensure_browser(ssh, install_chromium, *, supports_ungoogled):
     """Install Chromium if the panel's service would find no browser. True if it was installed."""
-    if has_browser(ssh):
+    browser = find_browser(ssh)
+    if not supports_ungoogled and browser == ['flatpak', 'run', UNGOOGLED]:
+        raise MissingPrerequisite('Choose Update so the headset panel can use Ungoogled Chromium.', 'headset')
+    if browser:
         return False
     if install_chromium is None:
         raise MissingPrerequisite('The panel needs Chromium on the Frame. Install it from Apps → Linux apps → Chromium, '
                                   'then try again.', 'chromium')
     install_chromium()
-    if not has_browser(ssh):
+    if not find_browser(ssh):
         raise MissingPrerequisite("Chromium was installed, but the panel can't find it on the Frame. Check it's in Apps → "
                                   "Linux apps, then try again. The panel wasn't changed.", 'chromium')
     return True
@@ -334,7 +339,8 @@ def change(ssh, action, install_chromium=None):
     if start_existing and action == 'open' and not current.get('runtimeReady'):
         raise MissingPrerequisite('The headset panel is incomplete. Choose Update to repair it.', 'headset')
     data = bundle() if action in ('install', 'update') else None
-    added = (action == 'install' or start_existing) and ensure_browser(ssh, install_chromium)
+    added = (action == 'install' or start_existing) and ensure_browser(
+        ssh, install_chromium, supports_ungoogled=action != 'open' or current.get('supportsUngoogled'))
     digest = hashlib.sha256(data or b'').hexdigest()
     token = secrets.token_hex(12)
     remote = '/tmp/frame-control-headset-' + token
