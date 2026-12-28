@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Frame Control in VR** installs Chromium, which the panel needs, when the Frame
+  doesn't have it. Before, **Install & open**, **Update** and **Show in SteamVR**
+  waited 45 seconds and then showed a Python traceback. It comes from Flathub, can
+  use about 1.7 GB of storage and takes several minutes the first time. If it can't be
+  installed, the app says why and a panel you already have stays as it was. Tested
+  with a simulated headset.
+
 - **Show Server Log** keeps recent diagnostics without carrying the entire log
   from one desktop session to the next. When the server starts and its log is
   over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.

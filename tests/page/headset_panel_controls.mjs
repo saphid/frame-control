@@ -38,9 +38,9 @@ const ctx = vm.createContext({
     postedBodies.push(body);
     return Promise.resolve({job: `headset-${body.action}`});
   },
-  runJob: (_title, kind, send) => {
+  runJob: (_title, kind, send, onProgress) => {
     assert.equal(kind, 'headset-panel');
-    return new Promise((resolve, reject) => jobQueue.push({resolve, reject, send}));
+    return new Promise((resolve, reject) => jobQueue.push({resolve, reject, send, onProgress}));
   },
 });
 
@@ -155,6 +155,14 @@ $('headsetAck').onchange();
 assert.ok(allDisabled(), 'acknowledgement toggle must not unlock during a job');
 await load();
 assert.ok(allDisabled(), 'manual refresh must not unlock during a job');
+
+// A first start can spend minutes installing Chromium: the panel says so, but never on another headset's status.
+jobQueue[0].onProgress({stage: 'Installing Chromium', done: false});
+assert.equal($('headsetState').textContent, 'Installing Chromium…');
+ctx.headsetSwitches++;
+jobQueue[0].onProgress({stage: 'Starting the panel', done: false});
+assert.equal($('headsetState').textContent, 'Installing Chromium…');
+ctx.headsetSwitches--;
 
 // Job sends expected payload and stays locked through trailing status refresh.
 await jobQueue[0].send();

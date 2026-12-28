@@ -28,19 +28,28 @@ class RuntimeError_(RuntimeError):
     pass
 
 
-def browser_command():
+def check_browser():
+    """Return a launch command, or None only when Chromium is absent."""
     chrome = Path.home() / 'chromium-xr/chrome'
     if chrome.is_file() and os.access(chrome, os.X_OK):
         return [str(chrome)]
     if Path('/usr/bin/chromium').is_file():
         return ['/usr/bin/chromium']
     try:
-        if subprocess.run(['flatpak', 'info', 'org.chromium.Chromium'],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0:
-            return ['flatpak', 'run', 'org.chromium.Chromium']
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    raise RuntimeError_('Chromium is needed on the Frame to show the headset panel')
+        apps = subprocess.run(['flatpak', 'list', '--app', '--columns=application'], capture_output=True,
+                              text=True, encoding='utf-8', errors='replace', timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError_("Couldn't check for Chromium on the Frame. Try again.") from exc
+    if 'org.chromium.Chromium' in apps.stdout.splitlines():
+        return ['flatpak', 'run', 'org.chromium.Chromium']
+    return None
+
+
+def browser_command():
+    browser = check_browser()
+    if browser is None:
+        raise RuntimeError_('Chromium is needed on the Frame to show the headset panel')
+    return browser
 
 
 def command(*args):
@@ -163,7 +172,10 @@ def serve():
 
 if __name__ == '__main__':
     try:
-        serve()
+        if sys.argv[1:] == ['--check-browser']:
+            print(json.dumps({'browser': check_browser()}))
+        else:
+            serve()
     except (OSError, RuntimeError_, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)

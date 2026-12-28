@@ -158,6 +158,12 @@ class HeadsetWindow(unittest.TestCase):
             self.assertNotEqual(apply.returncode, 0)
             self.assertIn('No Frame Control managed', apply.stderr)
 
+    def test_browser_timeout_is_not_a_missing_browser(self):
+        with patch.object(Path, 'is_file', return_value=False), \
+                patch.object(frame_headset_runtime.subprocess, 'run', side_effect=subprocess.TimeoutExpired('flatpak', 10)):
+            with self.assertRaisesRegex(frame_headset_runtime.RuntimeError_, 'Chromium'):
+                frame_headset_runtime.check_browser()
+
     def test_browser_command_wraps_missing_flatpak(self):
         with patch.object(Path, 'is_file', return_value=False), \
                 patch.object(frame_headset_runtime.subprocess, 'run', side_effect=FileNotFoundError('no flatpak')):
