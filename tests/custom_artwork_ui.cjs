@@ -203,3 +203,167 @@ test('open loads metadata and previews, upload posts raw image, reset reverts, c
   assert.equal(dom.get('customArtDlg').open, false);
   assert.ok(revokedUrls.length > beforeCloseRevoked);
 });
+
+test('a file chosen after switching Frames cannot upload or reset on the new Frame', async () => {
+  const dom = fakeDom();
+  let context = {generation: 1, device: 'dev-a'};
+  const writes = [];
+  const ctrl = ui.mount({
+    document: dom.document, getContext: () => context,
+    api: async (path, body, device) => {
+      if (body) writes.push(device);
+      return {...sampleStatus(['grid']), kind: 'imported', headset_id: 'aaaaaaaaaaaaaaaa'};
+    },
+    fetchRaw: async (path, opts) => {
+      if (opts.method === 'POST') writes.push(opts.device);
+      return {ok: true, blob: async () => new Blob(), json: async () => sampleStatus()};
+    },
+  });
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc'});
+  context = {generation: 2, device: 'dev-b'};
+  await ctrl.uploadSlot('grid', {size: 2048, type: 'image/png', name: 'cover.png'});
+  await ctrl.resetSlot('grid');
+  assert.deepEqual(writes, []);
+  ctrl.close();
+});
+
+test('imported uploads, previews and resets name the headset returned by status', async () => {
+  const dom = fakeDom();
+  const headset = 'aaaaaaaaaaaaaaaa';
+  const ref = '1'.repeat(32);
+  const status = {...sampleStatus(['grid']), kind: 'imported', headset_id: headset, import_ref: ref};
+  const requests = [];
+  let reset;
+  const ctrl = ui.mount({
+    document: dom.document,
+    getContext: () => ({generation: 1, device: 'dev-a'}),
+    api: async (path, body) => {
+      if (!body) assert.ok(path.includes('import_ref=' + ref));
+      reset = body;
+      return status;
+    },
+    fetchRaw: async (path, opts) => {
+      requests.push([path, opts.device]);
+      return {ok: true, blob: async () => new Blob(), json: async () => status};
+    },
+  });
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc', import_ref: ref});
+  assert.match(dom.get('customArtSummary').textContent, /original artwork/);
+  assert.ok(await ctrl.uploadSlot('grid', {size: 2048, type: 'image/png', name: 'cover.png'}));
+  assert.ok(await ctrl.resetSlot('grid'));
+  assert.equal(reset.headset, headset);
+  assert.equal(reset.import_ref, ref);
+  assert.ok(requests.length > 5);
+  for (const [path, device] of requests) {
+    assert.ok(path.includes('headset=' + headset));
+    assert.ok(path.includes('import_ref=' + ref));
+    assert.equal(device, 'dev-a');
+  }
+  ctrl.close();
+});
+
+test('keep current artwork needs confirmation and names just the interrupted slot and import', async () => {
+  const dom = fakeDom();
+  const target = {kind: 'imported', id: 'imp_cccccccccccccccc', headset: 'a'.repeat(16), import_ref: '1'.repeat(32)};
+  const status = {...sampleStatus(['grid']), ...target, headset_id: target.headset};
+  const revision = 'c'.repeat(64);
+  Object.assign(status.slots.find(s => s.slot === 'grid'), {can_keep: true, keep_revision: revision});
+  const requests = [];
+  let approved = false;
+  const ctrl = ui.mount({
+    document: dom.document,
+    getContext: () => ({generation: 1, device: 'dev-a'}),
+    confirm: message => { assert.match(message, /original/i); return approved; },
+    api: async (path, body) => {
+      if (body) requests.push(body);
+      return status;
+    },
+    fetchRaw: async () => ({ok: false}),
+  });
+  await ctrl.open(target);
+  const markup = dom.get('customArtGrid').innerHTML;
+  assert.match(markup, /data-art-keep="grid"/);
+  assert.doesNotMatch(markup, /data-art-keep="hero"/);
+  const click = dom.listeners.get('customArtGrid').get('click');
+  const event = {target: {closest: sel => sel === '[data-art-keep]' ? {dataset: {artKeep: 'grid'}} : null}};
+  await click(event);
+  assert.equal(requests.length, 0);
+  approved = true;
+  await click(event);
+  assert.deepEqual(requests, [{...target, action: 'keep', slot: 'grid', keep_revision: revision}]);
+  ctrl.close();
+});
+
+test('an imported upload with a lost reply refreshes the reset buttons on the original Frame', async () => {
+  const dom = fakeDom();
+  const headset = 'aaaaaaaaaaaaaaaa';
+  let saved = false;
+  const ctrl = ui.mount({
+    document: dom.document,
+    getContext: () => ({generation: 1, device: 'dev-a'}),
+    api: async (path, body, device) => {
+      assert.equal(device, 'dev-a');
+      assert.ok(path.includes('headset=' + headset));
+      return {...sampleStatus(saved ? ['hero'] : []), kind: 'imported', headset_id: headset};
+    },
+    fetchRaw: async (path, opts) => {
+      if (opts.method === 'POST') {
+        saved = true;
+        throw new Error('Lost reply');
+      }
+      return {ok: true, blob: async () => new Blob()};
+    },
+  });
+  await ctrl.open({kind: 'imported', id: 'imp_cccccccccccccccc', headset});
+  assert.equal(dom.get('customArtResetAll').disabled, true);
+  assert.equal(await ctrl.uploadSlot('hero', {size: 1024, type: 'image/jpeg', name: 'hero.jpg'}), false);
+  assert.equal(dom.get('customArtStatus').textContent, 'Lost reply');
+  assert.equal(dom.get('customArtResetAll').disabled, false);
+  assert.doesNotMatch(dom.get('customArtGrid').innerHTML, /data-art-reset="hero" disabled/);
+  ctrl.close();
+});
+
+for (const transition of ['first identification during load', 'first identification after load', 'same-device route change']) {
+  test(`imported artwork closes on ${transition} and requires a fresh open`, async t => {
+    const f = require('./workspace_fixture.cjs').workspaceFixture();
+    t.after(() => f.connUI.destroy());
+    const dom = fakeDom(), win = f.context.window;
+    const event = {phase: 'connected', device: {id: 'a', name: 'A'}, route_generation: 1, devices_rev: 1, now: 0};
+    if (transition === 'same-device route change') f.connUI.onConnection(event);
+    const target = {kind: 'imported', id: 'imp_cccccccccccccccc', headset: 'aaaaaaaaaaaaaaaa'};
+    const status = {...sampleStatus(['grid']), kind: target.kind, headset_id: target.headset};
+    const writes = [];
+    let resolve;
+    const pending = new Promise(done => { resolve = done; });
+    const ctrl = win.frameCustomArtwork = ui.mount({
+      document: dom.document,
+      getContext: () => ({generation: f.shared.devGen, device: win.connDevice}),
+      api: async (path, body, device) => {
+        if (body) writes.push(device);
+        return pending;
+      },
+      fetchRaw: async (path, opts) => {
+        if (opts.method === 'POST') writes.push(opts.device);
+        return {ok: true, blob: async () => new Blob(), json: async () => status};
+      },
+    });
+    const opening = ctrl.open(target);
+    if (transition !== 'first identification during load') {
+      resolve(status);
+      await opening;
+    }
+    assert.equal(dom.get('customArtDlg').open, true);
+    f.connUI.onConnection({...event, route_generation: 2});
+    resolve(status);
+    await opening;
+    assert.equal(dom.get('customArtDlg').open, false);
+    await ctrl.uploadSlot('grid', {size: 1024, type: 'image/png', name: 'cover.png'});
+    await ctrl.resetSlot('grid');
+    assert.deepEqual(writes, []);
+    await ctrl.open(target);
+    f.connUI.onConnection({...event, route_generation: 2});
+    assert.equal(await ctrl.resetSlot('grid'), true);
+    assert.deepEqual(writes, ['a']);
+    ctrl.close();
+  });
+}

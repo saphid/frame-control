@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Custom artwork…** is now available for apps added with **Import existing…**
+  that have a Steam shortcut. Change the cover, banner, background, logo or
+  icon in the app's details. **Reset to Auto** and **Remove reference…** restore
+  the original artwork and keep any newer changes you made in Steam.
+  [How it works](docs/import-existing.md#custom-artwork).
+
 - **Show Server Log** keeps recent diagnostics without carrying the entire log
   from one desktop session to the next. When the server starts and its log is
   over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.

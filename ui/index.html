@@ -4504,7 +4504,7 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
     return fetch(url, {method, headers, ...(body !== undefined ? {body} : {})});
   },
   getContext: () => ({generation: devGen, device: window.connDevice}),
-  onUpdated: kind => { if (kind === "android") loadAndroid(); else loadTitles(); },
+  onUpdated: kind => { if (kind === "android" || kind === "imported") loadAndroid(); else loadTitles(); },
   confirm: text => confirm(text),
   toast,
 });

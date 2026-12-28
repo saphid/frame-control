@@ -1029,6 +1029,8 @@
       const routeChanged = prev && s.route_generation !== prev.route_generation;
       const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
       const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
+      // The picker can lose its opening context even without a headset switch.
+      if ((link.device === null && devId) || (routeChanged && devId === link.device)) win.frameCustomArtwork?.close();
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
       if (link.device !== null && devId !== link.device) {

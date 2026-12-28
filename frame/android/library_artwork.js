@@ -92,6 +92,7 @@ async function renderLibraryArtwork(input) {
   }
   const result={};
   for (const [slot,[w,h]] of Object.entries(sizes)) {
+    if (input.only && slot !== input.only) continue;
     const canvas=document.createElement('canvas'); canvas.width=w; canvas.height=h;
     const ctx=canvas.getContext('2d'); ctx.imageSmoothingQuality='high';
     const direct=images[slot];

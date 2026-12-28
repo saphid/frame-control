@@ -36,6 +36,56 @@ Lepton containers stay untouched.
 5. Open an imported app's details view (**Details** or **⋯**) to check its live
    status, run **Refresh status**, or choose **Remove reference…**.
 
+## Custom artwork
+
+Open the imported app's details and choose **Custom artwork…**. You can
+preview or replace its cover, banner, background, logo and icon. Sign in to
+the Steam account that owns the shortcut and choose **Refresh status** if
+needed. An import without a Steam shortcut has no library artwork to edit.
+If you change which game a shortcut opens, remove the old reference and
+import the new game before choosing artwork, even for the first upload.
+
+**Reset to Auto** restores what was there before the first upload for that
+slot, including a picture you chose yourself or an empty slot. **Remove
+reference…** does this for all five slots. Any newer edits or clears in
+Steam take precedence. If Steam can't restore the artwork, the reference
+stays so you can try again. If the original shortcut is missing or has
+changed, refresh the app's status and choose **Forget without restoring
+artwork…** to remove just the local entry. This leaves the shortcut and
+saved originals on the Frame. If you import the changed shortcut again,
+Frame Control keeps its artwork separate from the old originals. This also
+applies when a different Android package uses the same launcher or a link
+now points to a different executable.
+
+If any Steam shortcut uses a cover, logo, banner or background as its icon,
+Frame Control stops before changing that file. Choose a separate icon for
+that shortcut in Steam, let Steam save it and try again. Frame Control keeps
+icon files that another shortcut or a saved original still needs. If Steam
+can't confirm which icons are in use, Frame Control leaves the files in
+place. Open the shortcut in Steam and try again. Frame Control needs the
+current icon path from Steam before it can replace or restore an icon.
+
+If a saved original points to a library image that Steam no longer uses as
+an icon, Frame Control copies that image before replacing or clearing it.
+Even if you forgot the shortcut on one device, another device can still
+restore its icon from this copy when the original path has changed.
+
+Frame Control saves the original library images and the shortcut's original
+icon path under `~/.local/share/frame-control/imported-artwork/` on the Frame.
+The app's own folder and original icon file stay untouched. Keep the saved
+artwork folder in place. If Steam rejected an icon upload, retry
+with the same image before resetting it or removing the reference.
+
+If a save was interrupted, wait for Steam to finish and reopen **Custom
+artwork…**. If Frame Control still can't confirm the change and you want
+the picture now in Steam, choose **Keep current artwork…** for that slot.
+This leaves Steam untouched and archives the original in a `kept-` folder
+on the Frame. If the archived icon points to a library image, Frame Control
+saves a separate copy before replacing or removing that image. The next
+upload will use the current picture as its original.
+If someone edits the picture or starts another upload, reopen the picker
+and check the artwork again before confirming.
+
 ## What is discovered
 
 | Source on the Frame | Kind | Safe Open in Frame Control |
@@ -95,15 +145,15 @@ Lepton containers stay untouched.
   - If you intentionally changed the launcher target, open the entry's details
     (**Details** or **⋯**), choose **Remove reference…**, and then run
     **Import existing…** again to track the updated shortcut.
-- **Reference-only removal**: **Remove reference…** deletes only the entry from
-  Frame Control's local `imported-apps.json`. The app, its original launcher,
-  Steam shortcut, and saves remain untouched on the Frame.
+- **Reference removal**: **Remove reference…** undoes [artwork changes](#custom-artwork)
+  and removes the entry from the local list. The app, its launcher, Steam
+  shortcut and saves stay on the Frame.
 
 ## Limits and verification
 
 - Does not migrate external installs into Frame Control's managed
-  `~/Applications/Android/<package>/meta.json` format, does not manage custom
-  Steam artwork or display overrides for imported references, and does not
+  `~/Applications/Android/<package>/meta.json` format, does not manage display
+  overrides for imported references, and does not
   uninstall external apps.
 - Apps installed inside **Lepton Development** (`compatdata/3056000`) are still
   wiped by Lepton when Lepton Development exits unless `LEPTON_NO_CLEANUP=1` is
