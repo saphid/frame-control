@@ -885,7 +885,7 @@ test("terminal fallback never shows green success on falsy/failed callback and n
 
   await ctrl.open({ alias: "frame", host: "[fe80::1]:2222", autoDiscover: false });
   await pressTerminal(document);
-  assert.deepEqual(received[0], { alias: "frame", host: "fe80::1", port: 2222 });
+  assert.deepEqual(received[0], { alias: "frame", host: "[fe80::1]:2222", port: 2222 });
   assert.equal(document.getElementById("setupPairStatus").className, "sw-status err");
 
   mode = "false";
@@ -946,16 +946,16 @@ test("the question comes back every time, also after an edit, and a yes counts o
     const count = opened.length;
     assert.deepEqual(await pressTerminal(document, answer), [host, "22"]);
     assert.equal(opened.length, count + (answer === "setupTerminalGo"));
-    if (opened.length > count) assert.equal(opened.at(-1).host, host);
+    if (opened.length > count) assert.equal(opened.at(-1).host, `${host}:22`);
   }
 });
 
 test("the question shows the address and port the terminal is given, and a second press asks once", async () => {
-  // Fields -> what the terminal is given, and the host and port shown. A port isn't passed with an IPv6
-  // address, so that connection uses port 22. tests/test_setup_wizard.py checks this against the terminal.
-  const cases = [["192.168.1.50", "22", "192.168.1.50", "192.168.1.50", "22"], ["192.168.1.50", "2222", "192.168.1.50:2222", "192.168.1.50", "2222"],
-    ["192.168.1.50:2200", "22", "192.168.1.50:2200", "192.168.1.50", "2200"], ["frame.local", "", "frame.local", "frame.local", "22"],
-    [" frame ", "abc", "frame", "frame", "22"], ["fd00::60", "2222", "fd00::60", "fd00::60", "22"], ["[fe80::1%en0]:2222", "22", "fe80::1%en0", "fe80::1%en0", "22"]];
+  // Fields -> what the terminal is given, and the host and port shown. tests/test_setup_wizard.py checks
+  // this against the terminal.
+  const cases = [["192.168.1.50", "22", "192.168.1.50:22", "192.168.1.50", "22"], ["192.168.1.50", "2222", "192.168.1.50:2222", "192.168.1.50", "2222"],
+    ["192.168.1.50:2200", "22", "192.168.1.50:2200", "192.168.1.50", "2200"], ["frame.local", "", "frame.local:22", "frame.local", "22"],
+    [" frame ", "abc", "frame:22", "frame", "22"], ["fd00::60", "2222", "[fd00::60]:2222", "fd00::60", "2222"], ["[fe80::1%en0]:2222", "22", "[fe80::1%en0]:2222", "fe80::1%en0", "2222"], ["fd00::60", "22", "[fd00::60]:22", "fd00::60", "22"]];
   for (const [host, port, given, ...shown] of cases) {
     const { document, get, opened } = await wizardWithTerminal();
     get("setupHost").value = host;

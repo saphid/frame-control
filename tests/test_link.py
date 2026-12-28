@@ -1186,6 +1186,15 @@ class Connecting(unittest.TestCase):
         self.assertEqual(row["ssh"], "ok", row)
         self.assertIn("jump host", row["detail"])
 
+    def test_setup_in_a_terminal_keeps_the_port(self):
+        for host in ("192.168.1.50:2222", "[fd00::50]:2222", "fd00::50", "fe80::1%en0", "[fe80::1%en0]:2222", "frame.local"):
+            opened = []
+            fl.devices_action(self.link, {"action": "setup", "alias": "frame-9", "host": host}, lambda alias, target: opened.append(target))
+            self.assertEqual(opened, [host])
+        for host in ("[fd00::50]:x", "[fd00::50]:0", "192.168.1.50:0", "-oProxyCommand=x", "[-oProxyCommand=x]:22", 7):
+            with self.subTest(host), self.assertRaises(fd.DeviceError):
+                fl.devices_action(self.link, {"action": "setup", "alias": "frame-9", "host": host}, mock.Mock())
+
     def test_devices_api_checks_everything(self):
         d = self.device("localhost")
         bad = [{"action": "address-add", "id": d["id"], "host": "-oProxyCommand=touch /tmp/x"},

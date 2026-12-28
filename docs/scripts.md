@@ -39,12 +39,13 @@ ssh frame                          # passwordless from now on
 
 `connect.sh` does four things:
 
-- finds the headset (`frame.local`, then `frame`, or the IP/host you pass in)
+- finds the headset (see [How the apps find the Frame](finding-the-frame.md)), or uses the
+  IP/host you pass in
 - creates dedicated keys (`~/.ssh/id_ed25519_frame`, plus `~/.ssh/id_rsa_frame_devkit` for pairing)
-- adds a `Host frame` block to `~/.ssh/config`
 - tries SteamOS devkit pairing (approve on the headset, no password; **inferred**,
-  see [SSH](ssh.md#password-free-pairing-steamos-devkit-service)), else runs
-  `ssh-copy-id`, which asks for the Developer Mode password once
+  see [SSH](ssh.md#password-free-pairing-steamos-devkit-service)), else
+  copies the key with the Developer Mode password, after showing the address and asking
+- adds a `Host frame` block to `~/.ssh/config` once a login has worked
 
 Run `./scripts/connect.sh --harden` later if you want to turn off SSH password
 logins.
