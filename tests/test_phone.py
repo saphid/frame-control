@@ -6,6 +6,7 @@ MONITOR_FIXTURE is real dbus-monitor output from it with a simulated phone.
 Run: python3 -m unittest discover -s tests -p test_phone.py
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -391,18 +393,121 @@ class Display(unittest.TestCase):
 
     def setUp(self):
         self.now, self.started = [0.0], []
+        self.display = phone.Display(self.start, clock=lambda: self.now[0])
+        self.bus = FakeBus()
+        self.fwd = phone.Forwarder(self.bus.call)
 
-        def start(message):
-            self.started.append(message)
-            self.proc = self.Vrcmd()
-            return self.proc
-        self.display = phone.Display(start, clock=lambda: self.now[0])
+    def start(self, message):
+        self.started.append(message)
+        self.proc = self.Vrcmd()
+        return self.proc
 
     def finish(self, out=None):
         if out is not None:
             self.proc.out = out
         self.proc.done = True
         return self.display.poll()
+
+    def send(self, member, *args, device=PHONE):
+        path = phone.device_path(device)
+        if member == "reachableChanged":
+            self.bus.devices[device]["isReachable"] = args[0]
+            sig = (path, phone.DEV, member, args)
+        else:
+            sig = (path + "/notifications", phone.NOTIFICATIONS, member, args)
+        phone.deliver(sig, self.fwd, self.display, self.bus.call, self.fail)
+
+    def test_dismiss_while_queued_and_after_busy_slot(self):
+        self.display.add(True, "Incoming call")
+        self.display.poll()
+        self.send("notificationPosted", "1")
+        self.send("notificationRemoved", "1")
+        self.finish()
+        self.assertEqual(self.started, ["Incoming call"])
+        self.bus.notifications[PHONE, "2"] = self.bus.notifications[PHONE, "1"]
+        self.send("notificationPosted", "2")
+        self.display.poll()
+        self.finish("VROverlayError_KeyInUse")
+        self.send("allNotificationsRemoved")
+        self.now[0] += phone.Display.RETRY
+        self.display.poll()
+        self.assertEqual(len(self.started), 2)
+        self.assertFalse(self.display.busy())
+
+    def test_dismissal_only_affects_that_phone_and_notification(self):
+        self.send("notificationPosted", "1")
+        self.send("notificationRemoved", "2")
+        self.send("notificationRemoved", "1", device=ASKING)
+        self.send("allNotificationsRemoved", device=ASKING)
+        self.display.poll()
+        self.assertEqual(self.started, ["Messages: Sam — See you at 6"])
+
+    @unittest.skipIf(sys.platform == "win32", "the Frame monitors a pipe with selectors")
+    def test_pump_handles_final_withdrawal_before_reusing_overlay_slot(self):
+        for interface, member, argument in (
+                (phone.NOTIFICATIONS, "notificationRemoved", '   string "1"\n'),
+                (phone.NOTIFICATIONS, "allNotificationsRemoved", ""),
+                (phone.DEV, "reachableChanged", "   boolean false\n")):
+            with self.subTest(member=member):
+                self.started.clear()
+                self.display = phone.Display(self.start)
+                self.fwd = phone.Forwarder(self.bus.call)
+                self.display.add(True, "Prior alert")
+                self.display.poll()
+                self.send("notificationPosted", "1")
+                self.assertIsNotNone(self.display.latest)
+                self.proc.done = True
+                path = phone.device_path(PHONE) + ("/notifications" if interface == phone.NOTIFICATIONS else "")
+                signal = f"signal time=1 path={path}; interface={interface}; member={member}\n{argument}"
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as stream, mock.patch.object(
+                        phone, "read_config", return_value={"enabled": True, "privacy": "full"}):
+                    with os.fdopen(writer, "wb") as output:
+                        output.write(signal.encode())
+                    self.assertTrue(phone.pump(SimpleNamespace(stdout=stream), self.fwd, self.display,
+                                               self.bus.call, lambda *args: None))
+                self.assertEqual(self.started, ["Prior alert"])
+                self.assertFalse(self.display.busy())
+
+    @unittest.skipIf(sys.platform == "win32", "the Frame monitors a pipe with selectors")
+    def test_pump_reads_dismissal_arriving_during_another_notification_lookup(self):
+        self.display.add(True, "Prior alert")
+        self.display.poll()
+        self.send("notificationPosted", "1")
+        self.bus.notifications[PHONE, "2"] = {"silent": True}
+        header = f"signal time=1 path={phone.device_path(PHONE)}/notifications; interface={phone.NOTIFICATIONS}"
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb", buffering=0) as output, \
+                mock.patch.object(phone, "read_config", return_value={"enabled": True, "privacy": "full"}):
+            def lookup(path, member, *args):
+                if path.endswith("/notifications/2") and member == f"{phone.NOTIFICATION}.silent":
+                    self.assertIsNotNone(self.display.latest)
+                    output.write(f'{header}; member=notificationRemoved\n   string "1"\n'.encode())
+                    self.proc.done = True  # the slot frees up while the worker is still in this lookup
+                    output.close()
+                return self.bus.call(path, member, *args)
+
+            self.fwd.call = lookup
+            output.write(f'{header}; member=notificationPosted\n   string "2"\n'.encode())
+            self.assertTrue(phone.pump(SimpleNamespace(stdout=stream), self.fwd, self.display, lookup, lambda *a: None))
+            self.assertTrue(output.closed)
+        self.assertEqual(self.started, ["Prior alert"])
+        self.assertFalse(self.display.busy())
+
+    def test_disconnect_drops_waiting_text_and_allows_fresh_alert_with_reused_id(self):
+        self.send("notificationPosted", "1")
+        self.send("reachableChanged", False)
+        self.display.poll()
+        self.assertEqual(self.started, [])
+        self.send("reachableChanged", True)
+        self.bus.notifications[PHONE, "1"]["silent"] = True
+        self.send("notificationPosted", "1")
+        self.display.poll()
+        self.assertEqual(self.started, [])
+        self.bus.notifications[PHONE, "1"]["silent"] = False
+        self.send("notificationPosted", "1")
+        self.display.poll()
+        self.assertEqual(self.started, ["Messages: Sam — See you at 6"])
 
     def test_one_at_a_time_and_a_backlog_collapses(self):
         for i in range(5):
@@ -596,6 +701,19 @@ class OnTheFrame(unittest.TestCase):
         self.assertEqual((on["enabled"], on["privacy"], on["worker"], on["name"]), (True, "app", True, "Steam Frame"))
         self.assertEqual([p["id"] for p in on["pairingRequests"]], [ASKING])
 
+    def test_rearm_does_not_report_previous_worker_counts_or_error(self):
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "app"})
+        state = phone.STATE / "state.json"
+        phone.write_json(state, {"shown": 9, "skipped": 2, "restarts": 7, "error": "Previous error"})
+        with mock.patch.object(phone, "spawn_worker"):
+            first = phone.status(FakeBus().call)
+        self.assertTrue(first["worker"])
+        self.assertEqual((first["shown"], first["skipped"], first["restarts"], first["error"]), (0, 0, 0, None))
+        phone.write_json(state, {"heartbeat": time.time(), "shown": 1, "restarts": 2})
+        with mock.patch.object(phone, "worker_running", return_value=True):
+            current = phone.status(FakeBus().call)
+        self.assertEqual((current["shown"], current["restarts"]), (1, 2))
+
     def test_enable_installs_then_turns_on_and_failures_leave_it_off(self):
         calls = []
         with mock.patch.object(self.agent, "ensure_daemon", side_effect=lambda f, p: calls.append((f, p))), \
@@ -679,6 +797,22 @@ class Server(unittest.TestCase):
                     self.server.phone(body)
                 self.assertEqual(caught.exception.status, 400)
         ssh.assert_not_called()
+
+    def test_post_refuses_phone_actions_for_previous_headset(self):
+        link = SimpleNamespace(active_device=lambda: {"id": "B"})
+        with mock.patch.object(self.server, "LINK", link), mock.patch.object(self.server, "run_helper") as helper:
+            for body in ({"action": "unpair", "device": PHONE}, {"action": "disable"}):
+                with self.subTest(action=body["action"]):
+                    data = json.dumps(body).encode()
+                    handler = self.server.Handler.__new__(self.server.Handler)
+                    handler.command, handler.path = "POST", "/api/phone"
+                    handler.headers = {"Host": "127.0.0.1", "X-Frame-UI": self.server.UI_KEY,
+                                       "Content-Length": str(len(data)), "X-Frame-Device": "A"}
+                    handler.rfile = io.BytesIO(data)
+                    handler.send_json, handler.send_error_json = mock.Mock(), mock.Mock()
+                    handler.do_POST()
+                    self.assertEqual(handler.send_error_json.call_args.args[1], 409)
+                    helper.assert_not_called()
 
     def test_status_is_a_retried_poll(self):
         self.assertIn(("/api/phone", "status"), self.server.POLLS)
