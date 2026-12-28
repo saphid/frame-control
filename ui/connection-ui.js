@@ -1033,6 +1033,9 @@
       if (!link.live) return;
       const devId = s.device && s.device.id;
       const routeChanged = prev && s.route_generation !== prev.route_generation;
+      if (routeChanged || (link.device !== null && devId !== link.device)) {
+        win.frameApp?.obs?.stop().catch(() => {});
+      }
       const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
       // A restarted server can reconnect on the same attempt number between updates.
       const reconnected = s.phase === "connected" && s.status_id && s.status_id !== prev?.status_id;
