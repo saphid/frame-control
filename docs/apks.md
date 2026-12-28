@@ -39,6 +39,17 @@ section below), instead of going into Lepton Development:
    run at once alongside Lepton Development, each in its own container
    (`lepton-steamlaunch-<id>`, ADB on 5556, 5557, …).
 
+For an existing app, open **Installed apps** in Frame Control or run
+`python3 ui/frame_android.py list` before trying Steam again. This refreshes
+the original `launch.sh` shipped through 0.4.83 when a newer launcher is
+bundled. You don't need to reinstall the APK. Edited scripts, linked folders
+and Steam shortcut settings stay as they are. If an update is in progress,
+open the list again after it finishes.
+
+The previous launcher stays beside `launch.sh` as `launch.sh.before-refresh-<id>`.
+If you had the file open during the refresh, check that backup for any edits
+you saved afterward. Frame Control keeps it on later refreshes.
+
 Split APKs (a base plus `split_*.apk` files) install as one app:
 `python3 ui/frame_android.py install base.apk split1.apk …`. Lepton runs one
 APK, so splits that add native libraries or assets are merged into the base
