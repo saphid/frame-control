@@ -9,6 +9,9 @@
   app's folder, and leaves the previous version next to it as a backup. Close
   the app first. Tested with a simulated headset.
 
+- **Voice input** uses less temporary memory on your computer while the
+  local server sends the bundled speech runtime to the voice worker.
+
 - **Install queue** keeps keyboard focus on the same **Remove** button as
   progress updates. You can retry a failed removal, and a delayed refresh
   can no longer bring back a job you removed.
