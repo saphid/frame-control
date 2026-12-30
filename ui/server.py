@@ -280,6 +280,7 @@ VOICE_VENDOR = {"/vendor/transformers/transformers.min.js": ("transformers.min.j
                 "/vendor/transformers/ort-wasm-simd-threaded.mjs": ("ort-wasm-simd-threaded.mjs", "text/javascript; charset=utf-8"),
                 "/vendor/transformers/ort-wasm-simd-threaded.wasm": ("ort-wasm-simd-threaded.wasm", "application/wasm")}
 VOICE_MODEL_PREFIX = "/voice-model/onnx-community/whisper-tiny/"
+VOICE_MODEL_MISSING = {"error": "the speech model isn't downloaded"}
 FRAMEY_CHECK_LOCK = threading.Lock()
 _power = frame_power.Observation()
 
@@ -3175,32 +3176,34 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientGone() from e
 
     def _send_voice_model(self, name):
-        missing = {"error": "the speech model isn't downloaded"}
         try:
             path = frame_voice.model_file(name)
             if not path:
-                return self.send_json(missing, 404)
+                return self.send_json(VOICE_MODEL_MISSING, 404)
+            size = frame_voice.FILES[name][0]
+            ctype = 'application/json' if path.suffix == '.json' else 'application/octet-stream'
             source = path.open('rb', buffering=0)
         except FileNotFoundError:
-            return self.send_json(missing, 404)
+            return self.send_json(VOICE_MODEL_MISSING, 404)
+        self._send_voice_file(source, ctype, model_size=size)
 
+    def _send_voice_file(self, source, ctype, *, model_size=None):
         started = False
         try:
             with source:
-                # Check the open file in case it changed since the readiness check.
-                size = frame_voice.FILES[name][0]
-                if os.fstat(source.fileno()).st_size != size:
-                    return self.send_json(missing, 404)
+                size = os.fstat(source.fileno()).st_size
+                # A downloaded model may have changed since the readiness check.
+                if model_size is not None and size != model_size:
+                    return self.send_json(VOICE_MODEL_MISSING, 404)
                 block = memoryview(bytearray(min(size, 256 * 1024)))
                 remaining = size
-                while remaining:
+                while remaining or not started:
                     count = source.readinto(block[:remaining])
-                    if not count:
-                        if not started:
-                            return self.send_json(missing, 404)
-                        raise OSError("speech model truncated during transfer")
+                    if remaining and not count:
+                        if not started and model_size is not None:
+                            return self.send_json(VOICE_MODEL_MISSING, 404)
+                        raise OSError("voice file truncated during transfer")
                     if not started:
-                        ctype = 'application/json' if path.suffix == '.json' else 'application/octet-stream'
                         self._response_headers(size, ctype)
                         started = True
                         self.end_headers()
@@ -3209,7 +3212,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as e:
             if not started:
                 raise
-            # A second response would be interpreted as part of the model.
+            # A second response would be interpreted as part of the file.
             self.close_connection = True
             raise ClientGone() from e
 
@@ -3341,7 +3344,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]
-                self.send_bytes((HERE / 'vendor' / 'transformers-4.3.2' / name).read_bytes(), ctype)
+                asset = HERE / 'vendor' / 'transformers-4.3.2' / name
+                if ctype == 'application/wasm':
+                    self._send_voice_file(asset.open('rb', buffering=0), ctype)
+                else:
+                    self.send_bytes(asset.read_bytes(), ctype)
             elif path.startswith(VOICE_MODEL_PREFIX):
                 self._send_voice_model(path[len(VOICE_MODEL_PREFIX):])
             elif path == "/api/voice":

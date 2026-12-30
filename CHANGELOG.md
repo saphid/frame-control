@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Voice input** uses less temporary memory on your computer while the
+  local server sends the bundled speech runtime to the voice worker.
+
 - **Install queue** keeps keyboard focus on the same **Remove** button as
   progress updates. You can retry a failed removal, and a delayed refresh
   can no longer bring back a job you removed.
