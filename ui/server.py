@@ -80,6 +80,7 @@ import frame_telemetry  # noqa: E402
 import frame_update_health  # noqa: E402
 import frame_titles  # noqa: E402
 import frame_existing  # noqa: E402
+import frame_import_update  # noqa: E402
 import frame_touch  # noqa: E402
 import frame_voice  # noqa: E402
 import frame_webinstall  # noqa: E402
@@ -1471,6 +1472,7 @@ def android(body):
 # ---- Universal reference import for externally sideloaded apps --------------
 
 server_ssh.register_route_hook(frame_existing.clear_scans)
+server_ssh.register_route_hook(frame_import_update.clear_plans)
 
 
 def _active_device_id():
@@ -1499,8 +1501,8 @@ def imported_list(query=""):
 def imported_action(body):
     """Discover, reference-import, refresh, safely open, or forget externally sideloaded apps."""
     action = body.get("action")
-    if action not in ("scan", "import", "refresh", "launch", "remove"):
-        raise Failure("action must be scan, import, refresh, launch or remove", 400)
+    if action not in ("scan", "import", "refresh", "launch", "remove", "check-update", "apply-update"):
+        raise Failure("Unknown imported app action.", 400)
     if action == "import":
         scan_token = body.get("scan_token")
         ids = body.get("ids")
@@ -1510,7 +1512,7 @@ def imported_action(body):
             raise Failure("Select at least one app to import.", 400)
         if len(ids) > 200 or not all(isinstance(i, str) and frame_existing.IMPORT_ID_RE.fullmatch(i) for i in ids):
             raise Failure("Invalid imported app selection.", 400)
-    elif action in ("launch", "remove"):
+    elif action in ("launch", "remove", "check-update", "apply-update"):
         item_id = body.get("id")
         if not isinstance(item_id, str) or not frame_existing.IMPORT_ID_RE.fullmatch(item_id):
             raise Failure("Invalid imported app ID.", 400)
@@ -1526,7 +1528,13 @@ def imported_action(body):
             return frame_existing.list_imported(device_id=dev_id, force_probe=True)
         if action == "launch":
             return frame_existing.launch_imported(body["id"], device_id=dev_id)
+        if action == "check-update":
+            return frame_import_update.check(body["id"], body.get("headset_id"), dev_id)
+        if action == "apply-update":
+            return frame_import_update.apply(body["id"], body.get("headset_id"), dev_id, body.get("token"))
         return frame_existing.remove_reference(body["id"], device_id=dev_id)
+    except SourceError as e:
+        raise Failure(f"Couldn't verify the update with F-Droid. {e}", 409) from e
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e
     except frame_existing.NotFoundError as e:

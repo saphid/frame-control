@@ -27,7 +27,7 @@ def pool(strings, utf8=False):
     return struct.pack('<HHIIIIII', 1, 28, 28 + len(body), len(strings), 0, 0x100 if utf8 else 0, start, 0) + body
 
 
-def manifest(package, label_ref, version_ref, min_sdk, package_raw=True, foreign_label=False):
+def manifest(package, label_ref, version_ref, min_sdk, package_raw=True, foreign_label=False, version_code=210):
     """<manifest package versionName><uses-sdk minSdkVersion/><application label icon/></manifest>.
 
     package_raw=False drops the package's raw string (as some repackers do);
@@ -48,7 +48,7 @@ def manifest(package, label_ref, version_ref, min_sdk, package_raw=True, foreign
     chunks = (pool(strings) + resmap
               + element(5, [(4, 8 if package_raw else none, frame_apk.T_STRING, 8),
                             (2, none, frame_apk.T_REF, version_ref),
-                            (11, none, frame_apk.T_INT_DEC, 210)])
+                            (11, none, frame_apk.T_INT_DEC, version_code)])
               + element(6, [(3, none, frame_apk.T_INT_DEC, min_sdk)])
               + element(7, [(0, none, frame_apk.T_REF, label_ref), (1, none, frame_apk.T_REF, 0x7f020000)]
                         + ([(10, 9, frame_apk.T_STRING, 9)] if foreign_label else [])))

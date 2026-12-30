@@ -34,7 +34,28 @@ Lepton containers stay untouched.
    under **Games → Installed → Sideloaded** in **Imported shortcuts & external
    apps**.
 5. Open an imported app's details view (**Details** or **⋯**) to check its live
-   status, run **Refresh status**, or choose **Remove reference…**.
+   status, run **Refresh status**, check eligible Android apps for updates,
+   or choose **Remove reference…**.
+
+## Update an imported Android app
+
+Close the app, keep Steam open on the headset and choose **Check F-Droid for
+updates** in **Details**. The check fetches the built-in F-Droid repository's
+signed index if needed and looks up your app locally. It sends no package name
+to F-Droid. Downloading the APK tells F-Droid which build you chose.
+
+The button is for a single `~/Applications/Android/<package>/app.apk` with a
+readable version code, either unlinked or opened by a shortcut to the folder's
+`launch.sh`. The installed APK must match a build in the enabled F-Droid index
+by package, version code and SHA-256. The newer compatible build must have the
+same signing certificate. For other apps, including builds that have moved to
+the archive, use the original installer.
+
+Review the package, version codes and folder before confirming. Frame Control
+checks the download, then replaces only `app.apk`. The old file stays beside it
+as `app.apk.<code>-<random>.bak`. Open the app as usual to use the new APK.
+If the connection drops, choose **Refresh status** to see the current version
+before trying again. Removing the reference leaves both files in place.
 
 ## What is discovered
 

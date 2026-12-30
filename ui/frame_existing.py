@@ -381,7 +381,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
     'print(json.dumps({"headset_id": hid}))\n'
 )
 
-REMOTE_PROBE_BODY = r'''
+REMOTE_IDENTITY = r'''
 import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
@@ -477,7 +477,7 @@ def _run_ro(cmd, timeout=3):
         return ""
 
 
-def _parse_vdf(data):
+def _parse_vdf(data, strict=False):
     """Bounded pure-stdlib parser for Valve binary shortcuts.vdf."""
     if len(data) > MAX_VDF_BYTES:
         raise ValueError("shortcuts.vdf exceeds size limit")
@@ -488,7 +488,7 @@ def _parse_vdf(data):
         end = data.find(b"\x00", pos[0])
         if end < 0 or end - pos[0] > 65536:
             raise ValueError("unterminated string in shortcuts.vdf")
-        s = data[pos[0]:end].decode("utf-8", errors="replace")
+        s = data[pos[0]:end].decode("utf-8", errors="strict" if strict else "replace")
         pos[0] = end + 1
         return s
 
@@ -527,10 +527,17 @@ def _parse_vdf(data):
                 pos[0] += 8
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
+            if strict and key in out:
+                raise ValueError("duplicate key in shortcuts.vdf")
             out[key] = val
+        if strict:
+            raise ValueError("unterminated map in shortcuts.vdf")
         return out
 
-    return read_map(0)
+    result = read_map(0)
+    if strict and pos[0] != n:
+        raise ValueError("trailing data in shortcuts.vdf")
+    return result
 
 
 def _normalize_vdf_shortcut(entry):
@@ -565,25 +572,45 @@ def _normalize_vdf_shortcut(entry):
     }
 
 
-def _read_vdf_accounts():
+def _read_vdf_accounts(strict=False):
+    # Discovery tolerates missing information. An update needs a complete
+    # inventory, including accounts whose shortcut files discovery skips.
     accounts = []
     by_account = {}
     errors = {}
     if not os.path.isdir(USERDATA) or os.path.islink(USERDATA):
+        if strict:
+            errors["userdata"] = "cannot verify Steam userdata"
         return accounts, by_account, errors
     try:
         entries = sorted(os.listdir(USERDATA))
     except OSError:
+        if strict:
+            errors["userdata"] = "cannot list Steam userdata"
         return accounts, by_account, errors
     for acct in entries:
         if not ACCT_RE.fullmatch(acct):
             continue
         acct_dir = os.path.join(USERDATA, acct)
         if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+            if strict:
+                errors[acct] = "cannot verify Steam account folder"
             continue
         accounts.append(acct)
         vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
-        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
+        if strict:
+            import stat
+            try:
+                if (not stat.S_ISDIR(os.lstat(os.path.dirname(vdf_path)).st_mode)
+                        or not stat.S_ISREG(os.lstat(vdf_path).st_mode)):
+                    errors[acct] = "cannot verify Steam shortcut file"
+                    continue
+            except FileNotFoundError:
+                continue  # no config directory or no shortcuts for this account
+            except OSError as exc:
+                errors[acct] = str(exc)
+                continue
+        elif os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
             continue
         if not _inside_home(vdf_path):
             errors[acct] = "shortcuts.vdf resolves outside home directory"
@@ -595,16 +622,22 @@ def _read_vdf_accounts():
                 continue
             with open(vdf_path, "rb") as f:
                 raw = f.read(MAX_VDF_BYTES + 1)
-            parsed = _parse_vdf(raw)
+            parsed = _parse_vdf(raw, strict=strict)
             shortcuts_map = None
             for k, v in parsed.items():
                 if str(k).lower() == "shortcuts" and isinstance(v, dict):
                     shortcuts_map = v
                     break
+            if strict and (shortcuts_map is None or len(parsed) != 1):
+                raise ValueError("unrecognized shortcuts.vdf")
             items = []
             if isinstance(shortcuts_map, dict):
                 for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
                     norm = _normalize_vdf_shortcut(entry)
+                    if strict and (norm is None or len({k.lower() for k in entry}) != len(entry)
+                                   or any(not isinstance(v, str) for k, v in entry.items()
+                                          if k.lower() in ("exe", "startdir", "launchoptions"))):
+                        raise ValueError("unrecognized shortcut")
                     if norm is not None:
                         items.append(norm)
             by_account[acct] = items
@@ -766,6 +799,18 @@ def _cef_probe():
         return {"running": False}
 
 
+def _unquote_steam_field(raw_val):
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return ""
+    trimmed = raw_val.strip()
+    if len(trimmed) >= 2 and trimmed[0] in ('"', "'") and trimmed[-1] == trimmed[0] and trimmed[0] not in trimmed[1:-1]:
+        return trimmed[1:-1]
+    return raw_val
+
+
+'''
+
+REMOTE_PROBE_BODY = REMOTE_IDENTITY + r'''
 def _list_apk_entries(folder):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
@@ -793,6 +838,7 @@ def _apk_meta(apk_path):
             "package": info.get("package"),
             "label": info.get("label"),
             "version": info.get("version"),
+            "version_code": info.get("version_code"),
             "vr": bool(info.get("vr")),
         }
     except Exception:
@@ -852,6 +898,7 @@ def _scan_android_dirs():
             "is_symlink": is_link,
             "escapes_home": escapes,
             "apk_count": len(apk_candidates),
+            "standard_apk": apk_candidates == [os.path.join(full, "app.apk")],
             "apk": apk_info,
             "instance": inst,
             "has_launch_sh": (not escapes) and os.path.isfile(os.path.join(full, "launch.sh")),
@@ -1144,15 +1191,6 @@ def _parse_exec_token(raw_exec, start_dir=""):
             continue
         return tok
     return ""
-
-
-def _unquote_steam_field(raw_val):
-    if not isinstance(raw_val, str) or not raw_val.strip():
-        return ""
-    trimmed = raw_val.strip()
-    if len(trimmed) >= 2 and trimmed[0] in ('"', "'") and trimmed[-1] == trimmed[0] and trimmed[0] not in trimmed[1:-1]:
-        return trimmed[1:-1]
-    return raw_val
 
 
 def _normalize_shortcut_exe(raw_exe):
@@ -3412,6 +3450,18 @@ def reconcile_items(saved_items, probe):
                 status_label = "Missing on Frame"
                 status_detail = "Original app is no longer detected on this Frame. Refresh or remove this reference."
 
+        if item.get("kind") in ("android_shortcut", "android_unlinked") and status in ("ready", "reference_only"):
+            folder = unmanaged_by_folder.get(item.get("android_folder")) or {}
+            apk = folder.get("apk") or {}
+            if apk.get("package") and apk["package"] == item.get("package"):
+                item["version"] = _clean_text(apk.get("version"), 64)
+                code = item["version_code"] = apk.get("version_code")
+                item["can_check_update"] = bool(
+                    folder.get("standard_apk") and not folder.get("has_invalid_meta")
+                    and folder.get("folder") == item["package"] and not running
+                    and (method == "none" or launcher.get("target") == f"~/Applications/Android/{item['package']}/launch.sh")
+                    and type(code) is int and code > 0
+                )
         item.update(
             imported=True,
             running=running,

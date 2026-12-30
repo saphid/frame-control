@@ -500,7 +500,14 @@ def _reduce(path, source):
                 for v in compatible[pkg]:
                     original = files.get(v['name']) or {}
                     file_meta = original.get('file') if isinstance(original.get('file'), dict) else {}
-                    versions.append(dict(v, size=file_meta.get('size'), updated=_date(original.get('added'))))
+                    # Only bind a signer to the exact file covered by the signed v2 index.
+                    manifest = original.get('manifest')
+                    signer = manifest.get('signer') if isinstance(manifest, dict) else None
+                    hashes = signer.get('sha256') if isinstance(signer, dict) else None
+                    single = (hashes[0] if isinstance(hashes, list) and len(hashes) == 1
+                              and isinstance(hashes[0], str) and file_meta.get('sha256') == v.get('sha256') else None)
+                    versions.append(dict(v, size=file_meta.get('size'), updated=_date(original.get('added')),
+                                         signer=single))
                 versions.sort(key=lambda v: (v['version_code'], v['abis'] == ['arm64-v8a']), reverse=True)
                 latest = versions[0]
                 images = _images(meta, source['url'])
@@ -625,15 +632,22 @@ def _source_lock(source_id):
         return _load_locks.setdefault(source_id, threading.Lock())
 
 
-def _load(source, force=False, auth=None):
+def _load(source, force=False, auth=None, *, allow_stale=True, before_fetch=None):
     """auth: a login to use instead of the saved one (while adding, before anything is saved)."""
     if not isinstance(source.get('id'), str) or not re.fullmatch(r'[a-z0-9-]+', source['id']):
         raise SourceError('invalid source id')
     _url(source['url'], source.get('fingerprint'))
     auth = auth or _login(source)
+
+    def fetch(url, path, maximum):
+        # The source lock and each preceding request may have taken a while.
+        if before_fetch:
+            before_fetch()
+        _fetch(url, path, maximum, auth=auth)
+
     cache = frame_host.cache_dir('apk-sources', source['id'] + '.json')
     found = None if force else _cached(source, cache)
-    if found:
+    if found and (allow_stale or not found[2]):
         if found[2]:  # expired: serve it now, marked stale, and refresh without blocking anyone
             _stale.add(source['id'])
             _refresh_later(source)
@@ -648,7 +662,7 @@ def _load(source, force=False, auth=None):
                 jar, raw = Path(tmp) / 'index.jar', Path(tmp) / 'index.json'
                 v2 = True
                 try:
-                    _fetch(source['url'] + 'entry.jar', jar, 8 * 1024 * 1024, auth=auth)
+                    fetch(source['url'] + 'entry.jar', jar, 8 * 1024 * 1024)
                 except urllib.error.HTTPError as e:
                     if e.code not in (404, 410):
                         raise
@@ -656,7 +670,7 @@ def _load(source, force=False, auth=None):
                         raise SourceError('repository no longer serves its signed v2 index; '
                                           'refusing to fall back to the older v1 index') from e
                     v2 = False
-                    _fetch(source['url'] + 'index-v1.jar', jar, 256 * 1024 * 1024, auth=auth)
+                    fetch(source['url'] + 'index-v1.jar', jar, 256 * 1024 * 1024)
                     content, pin = _jar(jar, 'index-v1.json', source.get('fingerprint'))
                     timestamp = _v1(content, raw)
                     _check_timestamp(source, timestamp)
@@ -665,7 +679,7 @@ def _load(source, force=False, auth=None):
                     signed = json.loads(content)
                     timestamp, entry = signed.get('timestamp'), signed['index']
                     _check_timestamp(source, timestamp)
-                    _fetch(_child(source['url'], entry['name']), raw, 512 * 1024 * 1024, auth=auth)
+                    fetch(_child(source['url'], entry['name']), raw, 512 * 1024 * 1024)
                     if _sha256(raw) != entry['sha256'] or (entry.get('size') is not None and raw.stat().st_size != entry['size']):
                         raise SourceError('index SHA-256 or size mismatch')
                 apps = _reduce(raw, source)
@@ -796,9 +810,26 @@ def details(source, entry_id):
     return apps[entry_id]
 
 
+def update_versions(source, entry_id, *, before_fetch=None):
+    """Wait for a fresh signed index. Older caches lack the signer for each build."""
+    if not source.get('enabled'):
+        raise SourceError('repository is disabled')
+    apps, _ = _load(source, allow_stale=False, before_fetch=before_fetch)
+    versions = apps.get(entry_id, {}).get('versions', [])
+    if versions and 'signer' not in versions[0]:
+        apps, _ = _load(source, force=True, before_fetch=before_fetch)
+        versions = apps.get(entry_id, {}).get('versions', [])
+    return versions
+
+
 def download(source, entry_id, version_code=None):
     entry = details(source, entry_id)
     version = next((v for v in entry['versions'] if version_code is None or str(v['version_code']) == str(version_code)), None)
+    return download_version(source, version)
+
+
+def download_version(source, version, *, before_fetch=None):
+    """Download the exact record selected from this source's signed index."""
     if not version or not re.fullmatch('[0-9a-f]{64}', version.get('sha256') or ''):
         raise SourceError('version is missing or has no SHA-256 digest')
     sha = version['sha256']
@@ -815,6 +846,8 @@ def download(source, entry_id, version_code=None):
             fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix='.part')
             os.close(fd)
             try:
+                if before_fetch:
+                    before_fetch()
                 _fetch(_child(source['url'], version['name']), tmp, 4 * 1024 ** 3, auth=_login(source))
                 if _sha256(tmp) != sha:
                     raise SourceError('APK SHA-256 mismatch; download discarded')

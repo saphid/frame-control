@@ -70,10 +70,10 @@ LAYER_MISSING_NOTE = ("Installed without the OpenXR compatibility layer, which i
                       "Frame Control restores it.")
 
 
-def ssh(cmd, input=None, timeout=120):
+def ssh(cmd, input=None, timeout=120, *, stdin=subprocess.DEVNULL):
     try:
         # No inherited stdin (see server.ssh): Windows' ssh.exe would wait on it.
-        feed = {'input': input} if input is not None else {'stdin': subprocess.DEVNULL}
+        feed = {'input': input} if input is not None else {'stdin': stdin}
         # The Frame writes UTF-8, whatever this computer's code page (Windows would decode it as
         # cp1252). errors='replace': stray bytes (a file name) mustn't turn a failed command, or
         # one that worked, into a UnicodeDecodeError.

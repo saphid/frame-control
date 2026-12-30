@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import hashlib
 import os
 import shutil
 import subprocess
@@ -247,6 +248,7 @@ class WindowsArgvBudget(unittest.TestCase):
         import frame_android as android
         import frame_android_data as android_data
         import frame_backup as backup
+        import frame_import_update as updates
         import server
         import server_ssh
 
@@ -284,6 +286,24 @@ class WindowsArgvBudget(unittest.TestCase):
             ("frame_android_data restore", backup_opts,
              android_data._data_command("restore", {"package": "com.example.game", "instance": 1})),
         ]
+        # Capture both real update commands. Include a full-length package folder,
+        # all three file stamps and the disk-space check for a large streamed APK.
+        def digest(n):
+            return hashlib.sha256(bytes([n])).hexdigest()
+
+        target = dict(package="com.a" + "".join(digest(i) for i in range(4))[:250],
+                      headset=digest(4)[:16], steam=digest(5), instance="4294967295", shortcut_id=3200000102)
+        stamps = {name: [66305, 178963582934563, 4294967296, 1798635123123456789 + i,
+                         1798635123987654321 + i, 33261] for i, name in enumerate(("app.apk", "launch.sh", "instance.id"))}
+        starts = [[66305, 178963582934563]] * 2  # live and saved shortcut directories
+        plan = dict(file=[stamps, digest(6), starts], sha256=digest(7), backup="app.apk.2147483647-89abcdef.bak")
+        with mock.patch.object(android, "ssh", side_effect=["[]", "updated"]) as send, \
+                mock.patch.object(updates.os, "fstat", return_value=mock.Mock(st_size=4 * 1024**3)):
+            updates._remote(target)
+            updates._remote(target, plan, mock.Mock())
+        self.assertEqual(send.call_count, 2)
+        for label, call in zip(("check", "apply"), send.call_args_list):
+            commands.append(("imported APK " + label, backup_opts, call.args[0]))
         part = '"$HOME"/Downloads/.frame-transfer-0123456789ab.part'
         name = "'" * 251 + ".bin"
         for replace in (False, True):
@@ -305,6 +325,7 @@ class WindowsArgvBudget(unittest.TestCase):
             "frame_android_data.py": 1,
             "frame_backup.py": 1,
             "frame_backup_remote.py": 2,  # comments/docstrings only
+            "frame_import_update.py": 1,
             "server.py": 1,
             "server_input.py": 2,
             "server_ssh.py": 1,

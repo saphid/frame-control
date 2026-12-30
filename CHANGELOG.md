@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Imported Android apps** can now check F-Droid for updates from **Details**.
+  Frame Control checks the installed APK against F-Droid's signed index and
+  asks before downloading a newer build with the same signing certificate.
+  It keeps a backup beside the APK and leaves the launcher and saves in place.
+  This works for standard single-APK folders. Tested with a simulated headset.
+
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. For a
   saved headset, the app checks the SSH key before sending the file and

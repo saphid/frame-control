@@ -1094,7 +1094,9 @@
     let androidInFlight = null, importedInFlight = null;
     let latestTitleIds = new Set();
     const androidPending = new Set();
-    const importedPending = new Set();
+    const importedPending = new Map();
+    const updateNotices = new Map();
+    let importedView = 0;
     const libState = { filter: "all", q: "" };
     const existingScan = { seq: 0, token: null, report: null, selected: new Set(), busy: false, importing: false, error: "" };
 
@@ -1167,9 +1169,17 @@
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
 
+    // Discovery can briefly lose the headset ID. Keep results bound to the
+    // original reference across that gap and across a successful version change.
+    function updateScope(item, target = importedMeta.target) {
+      return item && JSON.stringify([shared.devGen, target?.headset_id, item.id,
+        item.package, item.android_folder, item.steam_account, item.imported_at]);
+    }
+
     function openInstalledImported(id) {
       const item = importedApps.find(x => x.id === id);
       if (!item) return;
+      if (!$("installedDetail")?.open || installedImportedId !== id) importedView++;
       installedImportedId = id;
       installedPackage = null;
       const name = item.name || item.id;
@@ -1189,23 +1199,74 @@
       if (item.package) facts.push(["Package", item.package]);
       if (item.flatpak_id) facts.push(["Flatpak ID", item.flatpak_id]);
       if (item.devkit_id) facts.push(["Devkit ID", item.devkit_id]);
-      if (item.version) facts.push(["Version", item.version]);
+      if (item.version || item.version_code) facts.push(["Version", [item.version, item.version_code && `code ${item.version_code}`].filter(Boolean).join(" · ")]);
       if (item.steam_account) facts.push(["Steam account", `#${item.steam_account}`]);
       if (item.location) facts.push(["Location on Frame", item.location]);
-      const notes = [item.status_detail, ...(item.notes || [])].filter(Boolean);
+      const canCheck = item.can_check_update && importedMeta.target?.headset_id;
+      const notes = [item.status_detail, ...(canCheck ? [] : item.notes || [])].filter(Boolean);
+      const saved = updateNotices.get(id);
+      const notice = saved?.scope === updateScope(item) ? saved.text : "";
       if ($("installedDetailBody")) {
-        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference · original files unchanged</span><h2 id="installedTitle">${esc(name)}</h2>
+        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference</span><h2 id="installedTitle">${esc(name)}</h2>
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
           <div class="row">
             ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
+          ${canCheck ? `<h3>APK updates</h3>
+            <button type="button" data-imp="check-update" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Check F-Droid for updates</button>
+            <p class="hint" role="status">${esc(notice || "Fetches the signed F-Droid index if needed. Only downloading an update tells F-Droid which app you chose.")}</p>` : ""}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
           <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
+    }
+
+    async function checkImportedUpdate(id, operation) {
+      const gen = shared.devGen, headset_id = importedMeta.target?.headset_id;
+      const item = importedApps.find(x => x.id === id);
+      const view = importedView, scope = updateScope(item);
+      const liveItem = () => importedApps.find(x => x.id === id);
+      const owns = () => importedPending.get(id) === operation;
+      const sameTarget = () => owns() && scope === updateScope(liveItem());
+      const current = () => sameTarget() && view === importedView && $("installedDetail")?.open && installedImportedId === id;
+      if (!item?.can_check_update || !headset_id || !current()) return;
+      function show(text) {
+        if (!owns() || gen !== shared.devGen) return;
+        updateNotices.set(id, { scope, text });
+        if (current()) openInstalledImported(id);
+      }
+      let applying = false;
+      show("Checking F-Droid…");
+      try {
+        const plan = await api("/api/imported", { action: "check-update", id, headset_id });
+        if (!plan.token) return show(plan.message);
+        if (!current()) return show("An update is available. Check again to review it.");
+        const live = liveItem();
+        if (!live?.can_check_update || plan.package !== live.package || plan.current !== live.version_code) {
+          return show("The app changed. Refresh status and check again.");
+        }
+        const prompt = `Update ${plan.package} from F-Droid?\n\nVersion code ${plan.current} → ${plan.available}${plan.version ? " (" + plan.version + ")" : ""}\n\nDownload the APK from F-Droid and replace app.apk in ${item.location || item.android_folder}? The previous APK stays there as a backup. Your launcher and saves stay in place.`;
+        if ((!deps.confirm && typeof confirm !== "function") || !confirmFn(prompt)) return show("Update cancelled.");
+        if (!current()) return show("Check again to review the update.");
+        applying = true;
+        show("Downloading and verifying the update…");
+        const result = await api("/api/imported", { action: "apply-update", id, headset_id, token: plan.token });
+        show(result.message);
+        if (sameTarget()) await refreshImportedApps(id, scope);
+      } catch (e) {
+        if (!e.stale) show(e.message);
+      } finally {
+        // A route change retires the reply even when it is the same headset.
+        // A device switch clears the operation, so it cannot write a notice.
+        if (owns() && gen !== shared.devGen) {
+          updateNotices.set(id, { scope: updateScope(item, { headset_id }), text: applying
+            ? "Connection changed. Refresh status to check the installed version before trying again."
+            : "Connection changed. Check again for updates." });
+        }
+      }
     }
 
     function renderImportedShortcuts(titles) {
@@ -1468,10 +1529,12 @@
       }
     }
 
-    async function refreshImportedApps(openId = null) {
-      const gen = shared.devGen;
+    async function refreshImportedApps(openId = null, update = null) {
+      const gen = shared.devGen, seq = importedSeq;
       const res = await act("Refresh imported apps", () => api("/api/imported", { action: "refresh" }));
       if (!res || gen !== shared.devGen) return;
+      if (update && (seq !== importedSeq || !res.target || !Array.isArray(res.items)
+          || !res.items.some(item => item.id === openId && updateScope(item, res.target) === update))) return;
       importedSeq++;
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
@@ -1484,7 +1547,7 @@
       };
       if (androidLoaded) renderLibrary();
       else renderImportedShortcuts();
-      if ($("installedDetail")?.open && (openId || installedImportedId)) {
+      if (!update && $("installedDetail")?.open && (openId || installedImportedId)) {
         const targetId = openId || installedImportedId;
         if (importedApps.some(x => x.id === targetId)) openInstalledImported(targetId);
         else $("installedDetail").close();
@@ -1710,6 +1773,7 @@
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
+      updateNotices.clear();
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       $("installedDetail")?.close();
       $("existingImportDlg")?.close();
@@ -2003,16 +2067,21 @@
             if (action === "remove") {
               if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference in Frame Control is removed. The app, its original launcher, and its saves stay on the Frame.`)) return;
             }
-            importedPending.add(id);
+            const operation = {};
+            importedPending.set(id, operation);
             impBtn.disabled = true;
             const originalLabel = impBtn.textContent;
             if (action === "launch") { impBtn.textContent = "Wait…"; impBtn.ariaBusy = "true"; }
             try {
-              if (action === "refresh") {
+              if (action === "check-update") {
+                await checkImportedUpdate(id, operation);
+              } else if (action === "refresh") {
+                updateNotices.delete(id);
                 await refreshImportedApps(id);
               } else if (action === "remove") {
                 const res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn);
                 if (res && actionGeneration === shared.devGen) {
+                  updateNotices.delete(id);
                   importedSeq++;
                   importedApps = importedApps.filter(x => x.id !== id);
                   if (installedImportedId === id) { installedImportedId = null; $("installedDetail")?.close(); }
@@ -2029,14 +2098,14 @@
                 }
               }
             } finally {
-              impBtn.disabled = false;
-              if (action === "launch") { impBtn.textContent = originalLabel; impBtn.ariaBusy = "false"; }
-              if (actionGeneration === shared.devGen) {
+              if (importedPending.get(id) === operation) {
                 importedPending.delete(id);
+                impBtn.disabled = false;
+                if (action === "launch") { impBtn.textContent = originalLabel; impBtn.ariaBusy = "false"; }
                 if (androidLoaded) renderLibrary();
                 else renderImportedShortcuts();
-                if ($("installedDetail")?.open && installedImportedId && importedApps.some(x => x.id === installedImportedId)) {
-                  openInstalledImported(installedImportedId);
+                if ($("installedDetail")?.open && installedImportedId === id && importedApps.some(x => x.id === id)) {
+                  openInstalledImported(id);
                 }
               }
             }
