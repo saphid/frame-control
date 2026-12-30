@@ -132,16 +132,21 @@ def has_open_app_file(pid, args):
     except OSError:
         return False  # inaccessible process or one that has already exited
     for fd in fds:
+        handle = proc + "/fd/" + fd
         try:
-            path = os.readlink(proc + "/fd/" + fd)
+            path = os.readlink(handle)
         except OSError:
             continue
-        if not path.startswith(ROOT + "/"):
+        if path != ROOT and not path.startswith(ROOT + "/"):
             continue
         name = os.fsencode(os.path.basename(path))
         if any(os.path.basename(arg) == name for arg in args):
             return True
         try:
+            # Even a read-only directory handle can open a save for writing
+            # relative to the old install after the process changes cwd.
+            if stat.S_ISDIR(os.stat(handle).st_mode):
+                return True
             with open(proc + "/fdinfo/" + fd) as info:
                 flags = next(line for line in info if line.startswith("flags:"))
             if int(flags.split()[1], 8) & os.O_ACCMODE:

@@ -488,7 +488,7 @@ test('imported native app: checks on request, updates only what was confirmed, a
 });
 
 async function moonDetails(check, { mobile = false, apply, android, refresh } = {}) {
-  const headset = '1234567890abcdef';
+  let headset = '1234567890abcdef';
   let item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
     update_revision: '1'.repeat(32),
     launcher: { method: 'steam_shortcut', appid: 3200000302, target: '~/Moon/run.sh' }, launch_supported: true,
@@ -553,7 +553,14 @@ async function moonDetails(check, { mobile = false, apply, android, refresh } = 
     storeUI.openInstalledImported(item.id);
     return waiting;
   };
-  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI, refreshSunThenOpenMoon };
+  const switchDevice = async id => {
+    f.shared.devGen++;
+    storeUI.clearOnSwitch();
+    headset = id;
+    await open();
+  };
+  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI,
+    refreshSunThenOpenMoon, switchDevice };
 }
 
 test('native check and apply identify the headset displayed in details', async () => {
@@ -653,6 +660,84 @@ test('a delayed status refresh cannot switch details back after navigation', asy
   await waiting;
   assert.equal(page.storeUI.importedApps.find(x => x.name === 'Sun').status, 'missing');
   assert.match(page.html(), /id="installedTitle">Moon</);
+});
+
+async function applyAfterUnchangedRefresh() {
+  const refresh = deferred(), started = deferred(), job = deferred();
+  const source = 'https://apps.example.org/saved.json', revision = '2'.repeat(32);
+  let checked = false;
+  const page = await moonDetails(() => {
+    if (checked) return { message: 'Up to date' };
+    checked = true;
+    return { token: 'plan', source, update_revision: revision, available: '2.0.0',
+      folder: '~/Moon', backup: '~/Moon.frame-control-backup', host: 'github.com' };
+  }, {
+    refresh: async snapshot => { await refresh.promise; return snapshot; },
+    apply: () => { started.resolve(); return job.promise; },
+  });
+  const waiting = page.refreshSunThenOpenMoon();
+  refresh.resolve();
+  await waiting;
+  assert.match(page.html(), /id="installedTitle">Moon</);
+  page.edit(source);
+  const installing = page.click('update');
+  await started.promise;
+  assert.equal(page.calls[0].update_revision, '1'.repeat(32));
+  page.replaceSaved(revision, source);
+  const finish = async () => {
+    job.resolve({ message: 'Updated' });
+    await installing;
+    assert.deepEqual(page.calls.map(b => b.action), ['check-release', 'apply-release']);
+  };
+  return { page, revision, finish };
+}
+
+for (const value of ['https://apps.example.org/next.json', '']) {
+  test('an unchanged refresh before Check preserves a later ' + (value ? 'edit' : 'clear') + ' during Apply', async () => {
+    const { page, revision, finish } = await applyAfterUnchangedRefresh();
+    page.edit(value);
+    await finish();
+    const displayed = page.html().match(/id="importedUpdateLink"[^>]*value="([^"]*)"/)[1];
+    await page.storeUI.loadImported();
+    await page.checkRedrawn(value, revision);
+    assert.equal(displayed, value);
+  });
+}
+
+test('a genuinely newer publisher revision replaces the draft after the job', async () => {
+  const { page, finish } = await applyAfterUnchangedRefresh();
+  page.edit('https://apps.example.org/next.json');
+  await finish();
+  const link = 'https://apps.example.org/external.json', revision = '3'.repeat(32);
+  page.replaceSaved(revision, link);
+  await page.storeUI.loadImported();
+  await page.checkRedrawn(link, revision);
+});
+
+test('navigating to Sun during Apply keeps each publisher draft with its app', async () => {
+  const { page, revision, finish } = await applyAfterUnchangedRefresh();
+  const sun = page.storeUI.importedApps.find(x => x.name === 'Sun');
+  const moonLink = 'https://apps.example.org/next.json';
+  page.edit(moonLink);
+  page.storeUI.openInstalledImported(sun.id);
+  page.edit('https://apps.example.org/sun-next.json');
+  await finish();
+  assert.equal(page.storeUI.installedImportedId, sun.id);
+  await page.storeUI.loadImported();
+  assert.match(page.html(), /value="https:\/\/apps\.example\.org\/sun-next\.json"/);
+  await page.open();
+  await page.checkRedrawn(moonLink, revision);
+});
+
+test('switching headsets during Apply does not carry over a draft for the same ID and revision', async () => {
+  const { page, revision, finish } = await applyAfterUnchangedRefresh();
+  page.edit('https://apps.example.org/next.json');
+  const link = 'https://apps.example.org/other.json', headset = 'fedcba0987654321';
+  page.replaceSaved(revision, link);
+  await page.switchDevice(headset);
+  await finish();
+  await page.checkRedrawn(link, revision);
+  assert.equal(page.calls.at(-1).headset_id, headset);
 });
 
 test('a superseded Sun refresh cannot roll back Moon’s saved revision or erase a newer draft', async () => {

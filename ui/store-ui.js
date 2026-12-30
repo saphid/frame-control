@@ -1275,9 +1275,11 @@
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
           <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
         if (canUpdate && !item.update.builtin) {
-          $("importedUpdateLink").oninput = e => importedLinks.set(draft, {
-            revision: item.update_revision ?? null, value: e.target.value,
-          });
+          // A refresh can replace the list item without redrawing this field.
+          // Keep the input and Check on the same draft across a publisher save.
+          const edit = importedLinks.get(draft) ?? { revision: detailRevision, value: item.update.link };
+          importedLinks.set(draft, edit);
+          $("importedUpdateLink").oninput = e => { edit.value = e.target.value; };
         }
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
@@ -1290,8 +1292,10 @@
       const field = importedApps.find(x => x.id === id)?.update?.builtin ? null : $("importedUpdateLink");
       const request = { action: "check-release", id, headset_id, update_revision: revision };
       if (field) {
+        const edit = importedLinks.get(draft);
+        if (!edit || edit.revision !== revision) return;
         request.link = field.value.trim();
-        importedLinks.set(draft, { revision, value: request.link });
+        edit.value = request.link;
       }
       const found = await act(`Check ${name} for updates`, () => api("/api/imported", request));
       const current = importedApps.find(x => x.id === id);

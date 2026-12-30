@@ -1004,6 +1004,8 @@ class ImportedRelease(unittest.TestCase):
             writer.write("new save\n")
         sibling = self.home / "Moon-other"
         sibling.mkdir()
+        sibling_fd = os.open(sibling, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, sibling_fd)
         with (sibling / "save.txt").open("w"), save.open("r"):
             self.apply(self.check())
         self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
@@ -1014,6 +1016,18 @@ class ImportedRelease(unittest.TestCase):
 
     def test_script_started_after_staging_keeps_writing_to_live_save(self):
         self.assert_live_save_after_chdir(after_staging=True)
+
+    def test_open_app_directory_can_reopen_save_after_chdir(self):
+        self.assert_live_save_after_chdir(after_staging=False, directory=".")
+
+    def test_open_app_directory_after_staging_blocks_swap(self):
+        self.assert_live_save_after_chdir(after_staging=True, directory=".")
+
+    def test_open_subdirectory_can_reopen_save_after_chdir(self):
+        self.assert_live_save_after_chdir(after_staging=False, directory="lib")
+
+    def test_open_subdirectory_after_staging_blocks_swap(self):
+        self.assert_live_save_after_chdir(after_staging=True, directory="lib")
 
     @unittest.skipUnless(sys.version_info >= (3, 13), "mmap trackfd=False")
     def test_shared_mapping_keeps_writing_to_live_save_after_fd_close(self):
@@ -1045,15 +1059,22 @@ class ImportedRelease(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"sibling\n")
         self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
 
-    def assert_live_save_after_chdir(self, *, after_staging, mapped=False):
+    def assert_live_save_after_chdir(self, *, after_staging, mapped=False, directory=None):
         self.import_moon()
         launcher = self.folder / "run.sh"
-        command = 'exec "$PYTHON" -B ./main.py' if mapped else "exec /bin/sh ./main.sh"
+        command = 'exec "$PYTHON" -B ./main.py' if mapped or directory else "exec /bin/sh ./main.sh"
         launcher.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n' + command + '\n')
         launcher.chmod(0o755)
-        save = self.folder / "save.txt"
+        save = self.folder / (directory or ".") / "save.txt"
         save.write_text("initial\n")
-        if mapped:
+        if directory:
+            (self.folder / "main.py").write_text(
+                f'import os\nd = os.open({directory!r}, os.O_RDONLY | os.O_DIRECTORY)\n'
+                'os.chdir(os.environ["HOME"])\nprint(d, flush=True)\ninput()\n'
+                'fd = os.open("save.txt", os.O_WRONLY | os.O_APPEND, dir_fd=d)\n'
+                'os.write(fd, b"latest\\n")\nos.close(fd)\nos.close(d)\n')
+            replacement = {"main.py": "print('new')\n"}
+        elif mapped:
             (self.folder / "main.py").write_text(
                 'import mmap, os\nwith open("save.txt", "r+b") as f:\n'
                 '    data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE, trackfd=False)\n'
@@ -1084,15 +1105,22 @@ class ImportedRelease(unittest.TestCase):
                     self.assertTrue(staged.exists())
                 with subprocess.Popen([str(launcher)], cwd=self.home, env={"HOME": str(self.home), "PYTHON": sys.executable},
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
-                    self.assertEqual(app.stdout.readline(), b"ready\n")
+                    ready = app.stdout.readline()
                     proc = Path("/proc") / str(app.pid)
                     self.assertEqual((proc / "cwd").resolve(), self.home)
+                    if directory:
+                        handle = proc / "fd" / str(int(ready))
+                        target = save.parent
+                        self.assertNotIn(save, [fd.resolve() for fd in (proc / "fd").iterdir()])
+                    else:
+                        self.assertEqual(ready, b"ready\n")
+                        handle, target = proc / "fd/3", save
                     if mapped:
                         self.assertNotIn(save, [fd.resolve() for fd in (proc / "fd").iterdir()])
                         self.assertTrue(any(b" rw-s " in line and line.endswith(os.fsencode(save))
                                             for line in (proc / "maps").read_bytes().splitlines()))
                     else:
-                        self.assertEqual((proc / "fd/3").resolve(), save)
+                        self.assertEqual(handle.resolve(), target)
                     resume.touch()
                     with self.subTest("refuse while running"), self.assertRaisesRegex(frame_android.FrameError, "running"):
                         if job:
@@ -1100,13 +1128,15 @@ class ImportedRelease(unittest.TestCase):
                         else:
                             self.apply(found)
                     if not mapped:
-                        with self.subTest("open descriptor still points to the live file"):
-                            self.assertEqual((proc / "fd/3").resolve(), save)
+                        with self.subTest("open descriptor still points into the live install"):
+                            self.assertEqual(handle.resolve(), target)
                     app.communicate(b"new save\n", timeout=5)
                     self.assertEqual(app.returncode, 0)
             finally:
                 resume.touch()
         expected = "save v2\n" if mapped else "initial\nnew save\n"
+        if directory:
+            expected = "initial\nlatest\n"
         self.assertEqual(save.read_text(), expected)
         self.assertEqual(staged.exists(), after_staging)
         self.assertEqual(self.folder.stat().st_ino, inode)
@@ -1115,7 +1145,8 @@ class ImportedRelease(unittest.TestCase):
         self.apply(self.check())
         self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
         self.assertEqual(save.read_text(), expected)
-        self.assertEqual((self.home / "Moon.frame-control-backup/save.txt").read_text(), expected)
+        backup = self.home / "Moon.frame-control-backup"
+        self.assertEqual((backup / save.relative_to(self.folder)).read_text(), expected)
 
     def assert_running_handoff_refused(self, directory):
         self.import_moon()
