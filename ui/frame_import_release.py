@@ -214,7 +214,7 @@ def read_version(folder):
     require(re.fullmatch(version_pattern, version, re.ASCII), message)
     return version
 
-def installed_files(folder_root):
+def installed_files(folder_root, links=None):
     """Everything in the folder, by relative path: enough to notice a change."""
     found, device = {}, os.lstat(folder_root).st_dev
     def fail(error):
@@ -224,8 +224,23 @@ def installed_files(folder_root):
             path = os.path.join(folder, name)
             st = os.lstat(path)
             require(st.st_dev == device, "Another drive is connected inside the app's folder. Use the app's own installer.")
-            found[os.path.relpath(path, folder_root)] = (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)
+            relative = os.path.relpath(path, folder_root)
+            found[relative] = (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)
+            if links is not None and not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                require(stat.S_ISREG(st.st_mode), "This app has a hard-linked special file. Use its own installer.")
+                links.setdefault((st.st_ino, st.st_nlink), []).append(relative)
     return found
+
+def linked_copies(links, entries, folders):
+    """Each alias must link to a staged copy, never to the live install or backup."""
+    aliases = {}
+    for (_, count), names in links.items():
+        require(len(names) == count and not any(p in entries or p in folders for p in names),
+                "This update could break a hard link to a shared file. Use the app's own installer.")
+        # The inventory and copy pass visit paths in the same order.
+        for name in names[1:]:
+            aliases[name] = names[0]
+    return aliases
 
 def package(z):
     """Files and required directories relative to the confirmed app folder."""
@@ -293,7 +308,7 @@ def unpack(z, entries, folders, dest, before):
             mode |= execute_bits
         os.chmod(target, mode)
 
-def keep_added(entries, folders, before, dest):
+def keep_added(entries, folders, before, aliases, dest):
     """Copy what the new version doesn't have, so saves or settings in the folder aren't lost."""
     for path, (mode, *_rest) in before.items():
         if path in entries or path in folders:
@@ -305,7 +320,13 @@ def keep_added(entries, folders, before, dest):
             os.makedirs(target, exist_ok=True)
         elif stat.S_ISLNK(mode) or stat.S_ISREG(mode):
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            shutil.copy2(source, target, follow_symlinks=False)
+            if path in aliases:
+                try:
+                    os.link(os.path.join(dest, aliases[path]), target, follow_symlinks=False)
+                except OSError:
+                    sys.exit("Couldn't preserve a hard link in the app folder. Use the app's own installer.")
+            else:
+                shutil.copy2(source, target, follow_symlinks=False)
         else:
             sys.exit("The app folder contains a special file that can't be copied. Use the app's own installer.")
     # os.walk inventories parents first. Finish copying before restoring
@@ -437,8 +458,11 @@ def update():
             now, new = set(os.listdir(ROOT)), {p.split("/")[0] for p in entries.keys() | folders}
             require(len(now - new) <= len(now & new),
                     "The app's folder holds other files too. Use the app's own installer.")
-            before = installed_files(ROOT)
-            size += sum(s for p, (m, s, *_r) in before.items() if stat.S_ISREG(m) and p not in entries)
+            links = {}
+            before = installed_files(ROOT, links)
+            aliases = linked_copies(links, entries, folders)
+            size += sum(s for p, (m, s, *_r) in before.items()
+                        if stat.S_ISREG(m) and p not in entries and p not in aliases)
             require(shutil.disk_usage(PARENT).free > size + size // 20 + (256 << 20),
                     "Not enough free space on the Frame. Free some up, then check again.")
             staged = tempfile.mkdtemp(prefix=PREFIX, dir=PARENT)
@@ -451,7 +475,7 @@ def update():
                         and (before[p][0] & stat.S_IXUSR) == (os.lstat(os.path.join(staged, p)).st_mode & stat.S_IXUSR)
                         and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries)):
             return "same"
-        keep_added(entries, folders, before, staged)
+        keep_added(entries, folders, before, aliases, staged)
         previous = identity(ROOT, before)
         record = dict(previous=previous, replace=replace, stage=os.path.basename(staged))
         os.setxattr(staged, MARKER, json.dumps(record).encode())

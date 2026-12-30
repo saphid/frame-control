@@ -1235,7 +1235,9 @@
       detailHeadset = importedMeta.target?.headset_id;
       detailRevision = item.update_revision ?? null;
       const draft = linkKey(detailHeadset, id);
-      if (importedLinks.get(draft)?.revision !== detailRevision) importedLinks.delete(draft);
+      // A list can observe Check's own save before its reply identifies the new revision.
+      const previous = importedLinks.get(draft);
+      if (previous && !previous.checking && previous.revision !== detailRevision) importedLinks.delete(draft);
       const canUpdate = item.update && detailHeadset && !doc.body.classList?.contains("mobile");
       installedPackage = null;
       const name = item.name || item.id;
@@ -1277,9 +1279,9 @@
         if (canUpdate && !item.update.builtin) {
           // A refresh can replace the list item without redrawing this field.
           // Keep the input and Check on the same draft across a publisher save.
-          const edit = importedLinks.get(draft) ?? { revision: detailRevision, value: item.update.link };
+          const edit = importedLinks.get(draft) ?? { revision: detailRevision, value: item.update.link, changes: 0 };
           importedLinks.set(draft, edit);
-          $("importedUpdateLink").oninput = e => { edit.value = e.target.value; };
+          $("importedUpdateLink").oninput = e => { edit.value = e.target.value; edit.changes++; };
         }
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
@@ -1290,25 +1292,36 @@
       if (!headset_id || headset_id !== importedMeta.target?.headset_id) return;
       const draft = linkKey(headset_id, id);
       const field = importedApps.find(x => x.id === id)?.update?.builtin ? null : $("importedUpdateLink");
+      const edit = field && importedLinks.get(draft);
+      const changes = edit?.changes;
       const request = { action: "check-release", id, headset_id, update_revision: revision };
       if (field) {
-        const edit = importedLinks.get(draft);
         if (!edit || edit.revision !== revision) return;
         request.link = field.value.trim();
         edit.value = request.link;
+        edit.checking = true;
       }
-      const found = await act(`Check ${name} for updates`, () => api("/api/imported", request));
+      let found;
+      try {
+        found = await act(`Check ${name} for updates`, () => api("/api/imported", request));
+      } finally {
+        if (edit) edit.checking = false;
+      }
       const current = importedApps.find(x => x.id === id);
       if (!found || generation !== shared.devGen || headset_id !== importedMeta.target?.headset_id
-          || !current?.update || (current.update_revision ?? null) !== revision) return;
-      const edit = importedLinks.get(draft);
-      if (field && found.update_revision && found.update_revision !== revision) {
-        importedSeq++;  // Ignore lists requested before the publisher was saved.
-        current.update_revision = found.update_revision;
-        current.update.link = found.source ?? request.link;
-        if (edit?.revision === revision) edit.revision = found.update_revision;
+          || !current?.update || (edit && importedLinks.get(draft) !== edit)) return;
+      const listed = current.update_revision ?? null;
+      const saved = found.update_revision ?? revision;
+      if (listed !== revision && (!edit || listed !== saved)) return;
+      if (edit && saved !== revision) {
+        if (listed === revision) {
+          importedSeq++;  // Ignore lists requested before the publisher was saved.
+          current.update_revision = saved;
+          current.update.link = found.source ?? request.link;
+        }
+        edit.revision = saved;
       }
-      if (!found.token || (field && edit?.value.trim() !== request.link)) return;
+      if (!found.token || edit?.changes !== changes || installedImportedId !== id || !$("installedDetail")?.open) return;
       const size = found.size ? ` (${Math.max(1, Math.round(found.size / 1e6))} MB)` : "";
       if (!confirmFn(`Update ${name} on Frame ${headset_id}?\n\nInstalled version: ${found.current || "unknown"}\nNew version: ${found.available || "unknown"}\nPublisher's app: ${found.publisher_name}\nInstall link: ${found.source}\nDownload from: ${found.host}${size}\nFile: ${found.file}\nFolder on the Frame: ${found.folder}\n\nClose the app first. Files missing from the download are kept. The previous version goes in ${found.backup}, replacing the last unchanged backup.`)) return;
       await runJob(`Update ${name}`, `import-update:${id}`, () => api("/api/imported", { action: "apply-release", id, headset_id, token: found.token }));
@@ -1547,7 +1560,7 @@
 
     async function confirmExistingImport() {
       if (existingScan.busy || existingScan.importing || !existingScan.token || !existingScan.selected.size) return;
-      const gen = shared.devGen;
+      const gen = shared.devGen, seq = importedSeq;
       const ids = [...existingScan.selected];
       existingScan.importing = true;
       existingScan.error = "";
@@ -1556,14 +1569,20 @@
         const res = await api("/api/imported", { action: "import", scan_token: existingScan.token, ids });
         if (gen !== shared.devGen) return;
         existingScan.importing = false;
-        importedSeq++;
-        importedApps = Array.isArray(res.items) ? res.items : importedApps;
-        if (res.target) importedMeta.target = res.target;
-        for (const id of ids) importedLinks.delete(linkKey(importedMeta.target?.headset_id, id));
-        const dirty = getTabDirty();
-        if (dirty) dirty.imported = false;
         closeExistingImport();
         if (res.message) { log(res.message, "ok"); toast(res.message); }
+        if (seq !== importedSeq) {
+          // Keep the import, but don't restore an older snapshot over a newer save.
+          await loadImported({ fresh: true });
+          if (gen !== shared.devGen) return;
+        } else {
+          importedSeq++;
+          importedApps = Array.isArray(res.items) ? res.items : importedApps;
+          if (res.target) importedMeta.target = res.target;
+          for (const id of ids) importedLinks.delete(linkKey(importedMeta.target?.headset_id, id));
+          const dirty = getTabDirty();
+          if (dirty) dirty.imported = false;
+        }
         renderLibrary();
         renderHome();
         renderFirstDay();
@@ -1596,14 +1615,14 @@
       }
     }
 
-    async function loadImported() {
+    async function loadImported({ fresh = false } = {}) {
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
       const gen = shared.devGen;
-      if (androidInFlight && androidInFlight.gen === gen) {
+      if (!fresh && androidInFlight && androidInFlight.gen === gen) {
         return androidInFlight.promise;
       }
-      if (importedInFlight && importedInFlight.gen === gen) {
+      if (!fresh && importedInFlight && importedInFlight.gen === gen) {
         return importedInFlight.promise;
       }
       const seq = ++importedSeq;

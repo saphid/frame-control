@@ -665,6 +665,93 @@ class ImportedRelease(unittest.TestCase):
         self.zip = build("2.0.0", {"frameplayerx": None}, top="Moon/", exe=exe)
         self.manifest = {"top": {"name": "Moon"}, "file": {"exe": "Moon/" + exe}, "tag": "v2.0.0"}
 
+    def moon_with_shared_save(self, *, symbolic=False):
+        self.import_moon()
+        launcher = self.folder / "run.sh"
+        launcher.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\ncat save.txt\n')
+        launcher.chmod(0o755)
+        shared = self.home / "Saves/Moon.txt"
+        shared.parent.mkdir()
+        shared.write_text("synced game 1\n")
+        save = self.folder / "save.txt"
+        if symbolic:
+            save.symlink_to(shared)
+        else:
+            os.link(shared, save)
+        self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"synced game 1\n")
+        self.zip = build("2.0.0", {"frameplayerx": None, "run.sh": launcher.read_text()}, top="Moon/", exe="run.sh")
+        return shared, save, launcher
+
+    def assert_save_still_shared(self, shared, save, launcher):
+        shared.write_text("synced game 2\n")
+        with self.subTest("sync to app"):
+            self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"synced game 2\n")
+        save.write_text("local game 3\n")
+        self.assertEqual(shared.read_text(), "local game 3\n")
+        self.assertTrue(shared.samefile(save))
+
+    def test_external_hard_link_refuses_update_before_detaching_save(self):
+        shared, save, launcher = self.moon_with_shared_save()
+        inode = self.folder.stat().st_ino
+        with self.subTest("refuse before exchange"):
+            self.refuses("hard.link|shared file|linked", lambda: self.apply(self.check(link=OTHER)))
+        with self.subTest("no replacement or backup"):
+            self.assertEqual(self.folder.stat().st_ino, inode)
+            self.assertFalse((self.home / "Moon.frame-control-backup").exists())
+            self.assertFalse(list(self.home.glob(".Moon.frame-update-*")))
+        self.assert_save_still_shared(shared, save, launcher)
+
+    def test_external_symbolic_save_link_survives_update(self):
+        shared, save, launcher = self.moon_with_shared_save(symbolic=True)
+        self.apply(self.check(link=OTHER))
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+        self.assertTrue(save.is_symlink())
+        self.assert_save_still_shared(shared, save, launcher)
+
+    def test_internal_save_links_survive_rotation_without_sharing_the_backup(self):
+        self.import_moon()
+        save, alias = self.folder / "save.txt", self.folder / "lib/slot"
+        save.write_text("original")
+        save.chmod(0o600)
+        os.link(save, alias)
+        backup = self.home / "Moon.frame-control-backup"
+        for version in ("2.0.0", "3.0.0"):
+            previous = save.read_text()
+            self.apply(self.moon_release(version))
+            self.assertTrue(save.samefile(alias))
+            self.assertTrue((backup / "save.txt").samefile(backup / "lib/slot"))
+            self.assertFalse(save.samefile(backup / "save.txt"))
+            self.assertEqual(stat.S_IMODE(alias.stat().st_mode), 0o600)
+            alias.write_text(version)
+            self.assertEqual(save.read_text(), version)
+            self.assertEqual((backup / "save.txt").read_text(), previous)
+
+    def test_zip_replacing_one_name_of_a_linked_save_is_refused(self):
+        self.import_moon()
+        save, alias = self.folder / "save.txt", self.folder / "lib/slot"
+        save.write_text("mine")
+        os.link(save, alias)
+        self.zip = build("2.0.0", {"frameplayerx": None, "lib/slot": "defaults"}, top="Moon/", exe="run.sh")
+        self.refuses("hard.link|shared file|linked", lambda: self.apply(self.check(link=OTHER)))
+        self.assertTrue(save.samefile(alias))
+        self.assertEqual(alias.read_text(), "mine")
+
+    def test_failure_to_recreate_internal_save_link_stops_before_swap(self):
+        self.import_moon()
+        save, alias = self.folder / "save.txt", self.folder / "lib/slot"
+        save.write_text("mine")
+        os.link(save, alias)
+        inode = self.folder.stat().st_ino
+        denied = ('import os\ndef deny_link(*args, **kwargs): raise OSError(95, "Operation not supported")\n'
+                  'os.link = deny_link\n')
+        found = self.check(link=OTHER)
+        with mock.patch.object(release, "_REMOTE", denied + release._REMOTE):
+            self.refuses("link|not supported", lambda: self.apply(found))
+        self.assertEqual(self.folder.stat().st_ino, inode)
+        self.assertTrue(save.samefile(alias))
+        self.assertFalse((self.home / "Moon.frame-control-backup").exists())
+        self.assertFalse(list(self.home.glob(".Moon.frame-update-*")))
+
     def moon_with_output_directory(self):
         self.import_moon()
         old = self.folder / "run.sh"

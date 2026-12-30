@@ -51,8 +51,12 @@ Control on your computer to update them where they are.
 
 The new version goes in the same folder, so the Steam shortcut, its artwork and
 its settings still work. Frame Control keeps regular files and links missing
-from the download and preserves directory permissions. If the folder holds a
-special file such as a named pipe, use the app's own installer.
+from the download and preserves directory permissions. Hard-linked saves keep
+sharing changes within the app, with a separate copy in the backup. If a hard
+link extends outside the app or the ZIP would replace a linked file, the
+update stops. Use the app's own installer in these cases or if the folder
+contains a special file such as a named pipe.
+
 The previous version stays next to it in `<folder>.frame-control-backup`.
 The next update replaces only an unchanged backup that Frame Control recognizes.
 If a different folder already uses that name or you edited the backup, move

@@ -487,7 +487,7 @@ test('imported native app: checks on request, updates only what was confirmed, a
   assert.equal(calls.filter(b => b.action === 'apply-release').length, 1);
 });
 
-async function moonDetails(check, { mobile = false, apply, android, refresh } = {}) {
+async function moonDetails(check, { mobile = false, apply, android, refresh, importResult } = {}) {
   let headset = '1234567890abcdef';
   let item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
     update_revision: '1'.repeat(32),
@@ -499,17 +499,20 @@ async function moonDetails(check, { mobile = false, apply, android, refresh } = 
   const sun = { ...item, id: 'imp_bbbbbbbbbbbbbbbb', name: 'Sun',
     launcher: { ...item.launcher, appid: 3200000303, target: '~/Sun/run.sh' },
     update: { builtin: false, link: 'https://apps.example.org/sun.json' } };
+  let sunImported = !!refresh;
   const calls = [], prompts = [];
   const { f, storeUI } = setup(async (path, body) => {
     if (path === '/api/android' && android) {
       return android({ apps: [], imported: [{ ...item, update: { ...item.update } }],
         imported_meta: { target: { headset_id: headset } } });
     }
-    if (!body || body.action === 'refresh') {
+    if (!body || body.action === 'refresh' || body.action === 'import') {
       const items = [{ ...item, update: { ...item.update } }];
-      if (refresh) items.push({ ...sun, update: { ...sun.update } });
+      if (body?.action === 'import') sunImported = true;
+      if (sunImported) items.push({ ...sun, update: { ...sun.update } });
       const snapshot = { items, target: { headset_id: headset } };
-      return body && refresh ? refresh(snapshot) : snapshot;
+      if (body?.action === 'import' && importResult) return importResult(snapshot);
+      return body?.action === 'refresh' && refresh ? refresh(snapshot) : snapshot;
     }
     calls.push(body);
     if (body.action === 'apply-release' && apply) return apply();
@@ -559,8 +562,14 @@ async function moonDetails(check, { mobile = false, apply, android, refresh } = 
     headset = id;
     await open();
   };
+  const importSun = async () => {
+    storeUI.existingScan.token = 'scan';
+    storeUI.existingScan.selected.add(sun.id);
+    await storeUI.confirmExistingImport();
+    assert.ok(storeUI.importedApps.some(x => x.id === sun.id));
+  };
   return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI,
-    refreshSunThenOpenMoon, switchDevice };
+    refreshSunThenOpenMoon, switchDevice, importSun };
 }
 
 test('native check and apply identify the headset displayed in details', async () => {
@@ -738,6 +747,128 @@ test('switching headsets during Apply does not carry over a draft for the same I
   await finish();
   await page.checkRedrawn(link, revision);
   assert.equal(page.calls.at(-1).headset_id, headset);
+});
+
+async function listBeforeCheckReply(loader, edit, { external, device, offer = true } = {}) {
+  const source = 'https://apps.example.org/saved.json', revision = '2'.repeat(32);
+  const check = deferred(), refresh = deferred();
+  let first = true;
+  const page = await moonDetails(() => {
+    if (!first) return { message: 'Up to date' };
+    first = false;
+    return check.promise;
+  }, {
+    android: snapshot => snapshot,
+    refresh: loader === 'refresh' ? async snapshot => {
+      await refresh.promise;
+      snapshot.items[0].update_revision = revision;
+      snapshot.items[0].update.link = source;
+      return snapshot;
+    } : undefined,
+  });
+  const refreshing = loader === 'refresh' && page.refreshSunThenOpenMoon();
+  page.edit(source);
+  const checking = page.click('update');
+  assert.equal(page.calls[0].link, source);
+  assert.equal(page.calls[0].update_revision, '1'.repeat(32));
+  if (edit !== undefined) page.edit(edit);
+  page.replaceSaved(revision, source);
+  if (loader === 'refresh') {
+    refresh.resolve();
+    await refreshing;
+  } else if (loader === 'import') await page.importSun();
+  else if (loader === 'android') await page.storeUI.loadAndroid();
+  else await page.storeUI.loadImported();
+  assert.equal(page.storeUI.importedApps.find(x => x.name === 'Moon').update_revision, revision);
+  if (external) {
+    page.replaceSaved('3'.repeat(32), external);
+    await page.storeUI.loadImported();
+  }
+  if (device) await page.switchDevice(device);
+  check.resolve(offer ? { token: 'plan', source, update_revision: revision, available: '2.0.0',
+    folder: '~/Moon', backup: '~/Moon.frame-control-backup', host: 'github.com' }
+    : { message: 'Up to date', update_revision: revision });
+  await checking;
+  return page;
+}
+
+for (const loader of ['imported', 'android', 'refresh', 'import']) {
+  for (const value of ['https://apps.example.org/next.json', '']) {
+    test(loader + ' sees Check’s own save before its reply and preserves a later ' + (value ? 'edit' : 'clear'), async () => {
+      const page = await listBeforeCheckReply(loader, value);
+      assert.equal(page.prompts.length, 0);
+      assert.deepEqual(page.calls.map(b => b.action), ['check-release']);
+      const displayed = page.html().match(/id="importedUpdateLink"[^>]*value="([^"]*)"/)[1];
+      await page.storeUI.loadImported();
+      await page.checkRedrawn(value, '2'.repeat(32));
+      assert.equal(displayed, value);
+    });
+  }
+}
+
+test('an up-to-date reply retains the edit when a list already observed the save', async () => {
+  const next = 'https://apps.example.org/next.json';
+  const page = await listBeforeCheckReply('imported', next, { offer: false });
+  await page.checkRedrawn(next, '2'.repeat(32));
+});
+
+test('an unedited offer is still confirmable when a list already observed the save', async () => {
+  const page = await listBeforeCheckReply('android');
+  assert.equal(page.prompts.length, 1);
+  assert.deepEqual(page.calls.map(b => b.action), ['check-release', 'apply-release']);
+  assert.equal(page.calls[1].token, 'plan');
+});
+
+test('an external revision during Check wins even when it names the same publisher', async () => {
+  const external = 'https://apps.example.org/saved.json';
+  const page = await listBeforeCheckReply('imported', 'https://apps.example.org/next.json', { external });
+  assert.equal(page.prompts.length, 0);
+  await page.checkRedrawn(external, '3'.repeat(32));
+});
+
+test('a Check reply cannot carry a draft or offer to another headset with the same revision', async () => {
+  const device = 'fedcba0987654321';
+  const page = await listBeforeCheckReply('android', 'https://apps.example.org/next.json', { device });
+  assert.equal(page.prompts.length, 0);
+  await page.checkRedrawn('https://apps.example.org/saved.json', '2'.repeat(32));
+  assert.equal(page.calls.at(-1).headset_id, device);
+});
+
+test('a late import of Sun cannot restore the old publisher after Check saved a new revision', async () => {
+  const pending = deferred(), revision = '2'.repeat(32);
+  const saved = 'https://apps.example.org/saved.json', next = 'https://apps.example.org/next.json';
+  const page = await moonDetails(() => ({ message: 'Up to date', update_revision: revision }), {
+    importResult: async snapshot => { await pending.promise; return snapshot; },
+  });
+  const importing = page.importSun();
+  page.edit(saved);
+  await page.click('update');
+  page.replaceSaved(revision, saved);
+  page.edit(next);
+  pending.resolve();
+  await importing;
+  const moon = page.storeUI.importedApps.find(x => x.name === 'Moon');
+  page.storeUI.openInstalledImported(moon.id);
+  await page.checkRedrawn(next, revision);
+});
+
+test('navigating away after observing the save keeps the pending draft without a prompt', async () => {
+  const pending = deferred(), revision = '2'.repeat(32);
+  const saved = 'https://apps.example.org/saved.json', next = 'https://apps.example.org/next.json';
+  const page = await moonDetails(() => pending.promise, { refresh: snapshot => snapshot });
+  page.edit(saved);
+  const checking = page.click('update');
+  page.replaceSaved(revision, saved);
+  await page.storeUI.loadImported();
+  page.edit(next);
+  const sun = page.storeUI.importedApps.find(x => x.name === 'Sun');
+  page.storeUI.openInstalledImported(sun.id);
+  pending.resolve({ token: 'plan', update_revision: revision, source: saved });
+  await checking;
+  assert.equal(page.prompts.length, 0);
+  assert.equal(page.storeUI.installedImportedId, sun.id);
+  await page.open();
+  assert.ok(page.html().includes('value="' + next + '"'));
 });
 
 test('a superseded Sun refresh cannot roll back Moon’s saved revision or erase a newer draft', async () => {
