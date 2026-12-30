@@ -18,7 +18,7 @@ function page() {
     return nodes.get(id);
   };
   const context = {
-    window:{connDevice:'frame-a'}, UI_KEY:'fixture', volTimer:null,
+    window:{connDevice:'frame-a'}, UI_KEY:'fixture', volTimer:null, online:true,
     $:get, setOnline(){}, toast:(message, error)=>errors.push({message,error}),
     setTimeout(fn, delay) { assert.equal(delay,250); const id=nextTimer++; timers.set(id,fn); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -27,15 +27,21 @@ function page() {
   vm.createContext(context);
   const api = source.slice(source.indexOf('let devGen = 0;'),source.indexOf('// What a panel shows'));
   const volume = source.slice(source.indexOf('function setVolume('),source.indexOf('$("muteBtn").onclick'));
-  const status = source.match(/if \(s\.volume && !volTimer\) setVolume\([^\n]+/)[0];
   vm.runInContext(api+'\n'+volume,context);
+  function status(level) {
+    context.state={volume:{level,muted:false}};
+    context.stateRead={valid:true,device:context.window.connDevice};
+    context.stateReceivedAt=Date.now();
+    context.renderHomeAudio();
+  }
+  status(.2);
   return {
     requests, errors, get, timers,
     input(level) { get('vol').value=String(level); get('vol').oninput(); return context.volTimer; },
     pending:()=>context.volTimer,
     fire(id) { const fn=timers.get(id); assert.ok(fn,'timer is pending'); timers.delete(id); return fn(); },
     reply(index, ok=true) { requests[index].resolve({ok,status:ok?200:500,json:async()=>ok?{}:{error:'Write failed'}}); },
-    status(level) { context.s={volume:{level,muted:false}}; vm.runInContext(status,context); },
+    status,
     switchHeadset() {
       context.window.connDevice='frame-b'; vm.runInContext('devGen++',context);
       // Verify the shipped connection handler cancels volTimer on headset switch.
@@ -48,7 +54,7 @@ function page() {
 async function overlap(failed, switched) {
   const p=page(), first=p.input(40), old=p.fire(first);
   assert.equal(p.requests.length,1);
-  if (switched) p.switchHeadset();
+  if (switched) { p.switchHeadset(); p.status(.2); }
   const latest=p.input(80);
   p.reply(0,!failed); await old;
   assert.equal(p.pending(),latest,'old completion must not release the newer draft');

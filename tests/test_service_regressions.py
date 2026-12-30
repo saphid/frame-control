@@ -47,7 +47,7 @@ class StartupTests(unittest.TestCase):
 
 class VideoStartupTests(unittest.TestCase):
     def setUp(self):
-        self.link = mock.Mock(gen=1)
+        self.link = mock.Mock(gen=1, route_lock=threading.Lock(), routed_device={'id': 'a'})
         self.link.active_device.return_value = {'id': 'a', 'name': 'Headset A'}
         self.proc = mock.Mock(stdout=io.BytesIO())
         self.proc.poll.return_value = 1
@@ -616,8 +616,8 @@ class FinalGetStartTests(unittest.TestCase):
             server.route(*before)
 
     def test_same_target_start_status_and_local_ios_remain_usable(self):
-        for link, meant, query in ((self.link, 'a', '?start=1'), (self.link, 'stale', ''),
-                                    (None, None, '?start=1')):
+        for link, meant, query in ((self.link, 'a', '?start=1'), (self.link, 'a', ''),
+                                    (self.link, 'stale', ''), (None, None, '?start=1'), (None, None, '')):
             for name in ('input', 'touch'):
                 with self.subTest(name=name, query=query, local=link is None):
                     fresh = server.TouchAgent()
@@ -626,7 +626,11 @@ class FinalGetStartTests(unittest.TestCase):
                             mock.patch.object(server, '_touch', fresh), mock.patch.object(fresh, 'start') as start:
                         handler.do_GET()
                     self.assertEqual(start.call_count, 1 if query else 0)
-                    handler.send_error_json.assert_not_called()
+                    if meant == 'stale':
+                        self.assertEqual(handler.send_error_json.call_args.args[1], 409)
+                        handler.send_json.assert_not_called()
+                    else:
+                        handler.send_error_json.assert_not_called()
                     self.assertEqual(server._work[0], 0)
 
 

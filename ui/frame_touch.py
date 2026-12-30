@@ -62,6 +62,10 @@ PANELS_DEADLINE = 12.0  # seconds for a whole `panels` run: well inside the serv
 DEADLINE = [None]  # when the current `panels` run must stop asking X tools (monotonic), if it has one
 
 
+class PanelReadError(Exception):
+    """A failed X probe cannot establish a native foreground."""
+
+
 class OutOfTime(Exception):
     """The current run's deadline passed: stop and report what was found."""
 
@@ -84,9 +88,12 @@ def read_props(display, limit=TOOL_TIMEOUT):
     """gamescope's root properties on one display, in one xprop call: {name: [values]} for
     those the display has, {} if none (or xprop didn't answer)."""
     try:
-        out = subprocess.run(["xprop", "-root", *PROPS], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=budget(limit)).stdout
+        result = subprocess.run(["xprop", "-root", *PROPS], env=dict(os.environ, DISPLAY=display),
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=budget(limit))
+        if result.returncode:
+            return {}
+        out = result.stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     props = {}
@@ -102,12 +109,26 @@ def window_info(display, window):
     """Name and geometry of a window on one X display, or None if it isn't there."""
     try:
         which = ["-root"] if window == "root" else ["-id", str(window)]
-        out = subprocess.run(["xwininfo", *which], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=budget()).stdout
+        result = subprocess.run(["xwininfo", *which], env=dict(os.environ, DISPLAY=display),
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=budget())
     except (OSError, subprocess.SubprocessError):
+        if DEADLINE[0] is not None:
+            budget()  # a single tool can time out before the whole list does
+            raise PanelReadError from None
         return None
-    if "IsViewable" not in out:
+    # A missing id is normal when checking several displays. Only a
+    # successful command can supply geometry.
+    if result.returncode == 1 and window != "root" and not result.stdout.strip():
+        return None
+    info = None if result.returncode else _window_geometry(result.stdout)
+    if not info and DEADLINE[0] is not None:
+        raise PanelReadError
+    return info
+
+
+def _window_geometry(out):
+    if not re.search(r"^\s*Map State:\s*IsViewable\s*$", out, re.MULTILINE):
         return None
     info = {}
     for line in out.splitlines():
@@ -184,15 +205,16 @@ def window_pid(display, window):
     return int(value) if _ascii_digits(value) else None
 
 
-def locate(window, pid):
+def locate(window, pid, probe=None):
     """The display a focusable window is on, with its name and geometry.
 
     Window ids are per X server, so :0 and :1 can both have one; the pid gamescope
     lists with it (GAMESCOPE_FOCUSABLE_WINDOWS) tells them apart.
     """
+    probe = probe or window_info
     found = []
     for display in displays():
-        info = window_info(display, window)
+        info = probe(display, window)
         if info:
             found.append((display, info))
     if len(found) > 1 and pid:
@@ -200,7 +222,7 @@ def locate(window, pid):
     if not found:
         return None
     display, info = found[0]
-    root = window_info(display, "root") or {}
+    root = probe(display, "root") or {}
     return {"window": window, "display": display, **info,
             "root": [root.get("width", info["width"]), root.get("height", info["height"])]}
 
@@ -232,7 +254,7 @@ def focus_now():
     return (window or None, focus_display(props) if window else None)
 
 
-def focus(props=None):
+def focus(props=None, probe=None):
     """The panel that has focus in the headset: window, display, name and sizes (gamescope
     publishes the window and its display on its root display, :0 so far). props: gamescope's
     properties if already read."""
@@ -243,14 +265,46 @@ def focus(props=None):
         return {"window": None}
     app, pid = next(((a, p) for w, a, p in focusable(props) if w == window), (None, None))
     display = focus_display(props)
-    info = window_info(display, window) if display else None
-    if info:
-        root = window_info(display, "root") or {}
+    probe = probe or window_info
+    if "GAMESCOPE_FOCUS_DISPLAY" in props:
+        # Window IDs are local to an X server. An unreadable display or
+        # window never permits substituting another server's matching ID.
+        info = probe(display, window) if display else None
+        if not info:
+            return {"window": None}
+        root = probe(display, "root") or {}
         panel = {"window": window, "display": display, **info,
                  "root": [root.get("width", info["width"]), root.get("height", info["height"])]}
     else:
-        panel = locate(window, pid)  # no display published: tell them apart by pid
+        panel = locate(window, pid, probe)  # no display published: tell them apart by pid
     return {**panel, "app": app} if panel else {"window": None}
+
+
+def _focus_kind(props, resolved, found, failed, probe):
+    """Named focus needs a positive match. Native focus needs a complete search."""
+    focused = props.get("GAMESCOPE_FOCUSED_WINDOW", [])
+    windows = props.get("GAMESCOPE_FOCUSABLE_WINDOWS", [])
+    if len(focused) != 1 or not focused[0] or len(windows) % 3 or focused[0] not in windows[::3]:
+        return "unknown"
+    reported = focus_display(props)
+    if "GAMESCOPE_FOCUS_DISPLAY" in props and not reported:
+        return "unknown"
+    if focused[0] in resolved:
+        # A positive match on the reported display survives an unrelated
+        # failure. Without a display, a failed probe could hide a duplicate.
+        if failed and (not reported or (reported, "root") in failed):
+            return "unknown"
+        return "named" if any(p["focused"] for p in found) else "unknown"
+    if failed or not shutil.which("xwininfo"):
+        return "unknown"
+    # Both a missing id and an inaccessible display can give exit 1. Verify
+    # every candidate display independently before concluding native focus.
+    candidates = set(displays())
+    if reported:
+        candidates.add(reported)  # the socket might not be discoverable
+    if candidates and all(probe(d, "root") for d in sorted(candidates)):
+        return "native"
+    return "unknown"
 
 
 def panels(limit=None):
@@ -260,27 +314,50 @@ def panels(limit=None):
     it, the panels found so far come back with a "why" saying the headset was too slow.
     """
     DEADLINE[0] = time.monotonic() + (PANELS_DEADLINE if limit is None else limit)
-    now, found, unfound, late = {}, [], 0, False
+    props, found, unfound = {}, [], 0
+    target = (None, None)
+    kind, late, failed = "unknown", False, set()
+    resolved = set()  # even an X window too small for Capture rules out native focus
+
+    def probe(display, window):
+        # An unreadable or hidden window is not evidence of native focus.
+        # Skip that probe for the rest of this run, not the other panels.
+        if (display, window) in failed:
+            return None
+        try:
+            info = window_info(display, window)
+            if info and window != "root":
+                resolved.add(window)
+            return info
+        except PanelReadError:
+            failed.add((display, window))
+            return None
+
     try:
+        budget()
         props = gamescope()[1]
-        now = focus(props)
+        now = focus(props, probe)
+        target = (now.get("window"), now.get("display"))
         for window, app, pid in focusable(props):
-            panel = locate(window, pid)
+            panel = locate(window, pid, probe)
             unfound += panel is None
             if panel and panel["width"] > 1 and panel["height"] > 1 and \
                     not any(f["window"] == window and f["display"] == panel["display"] for f in found):
                 panel.pop("root", None)
-                found.append({**panel, "app": app, "focused": (window, panel["display"]) ==
-                              (now.get("window"), now.get("display"))})
-        late = time.monotonic() >= DEADLINE[0]  # the last read may have been cut short
+                found.append({**panel, "app": app, "focused": (window, panel["display"]) == target})
+        outcome = _focus_kind(props, resolved, found, failed, probe)
+        budget()  # the final lookup may have exhausted the deadline
+        kind = outcome
     except OutOfTime:
         late = True
     finally:
         DEADLINE[0] = None
-    out = {"focus": now.get("window"), "focus_display": now.get("display"), "panels": found}
+    out = {"focus_kind": kind, "focus": target[0], "focus_display": target[1], "panels": found}
     if late:
         out["why"] = ("The headset took too long to list its panels (its X tools didn't answer in time). "
                       + ("Some may be missing. " if found else "") + "Try again, or use the Headset view.")
+    elif failed and not found and shutil.which("xwininfo"):
+        out["why"] = "Couldn't read the headset's display. Check the app and try again."
     elif not found:
         out["why"] = why_none(unfound, props)
     return out
@@ -537,7 +614,7 @@ def apply(gs, event, panel):
     if "window" in event:
         if panel and acts and focus_now() == (panel.get("window"), panel.get("display")):
             pass  # still the same panel (its geometry is re-read on the usual one-second schedule)
-        elif acts or not panel or time.time() - panel.get("_at", 0) > 1 or aimed_elsewhere(event, panel):
+        elif acts or STALE[0] or not panel or time.time() - panel.get("_at", 0) > 1 or aimed_elsewhere(event, panel):
             panel = {**focus(), "_at": time.time()}
     stale = aimed_elsewhere(event, panel) if "window" in event else False
     if stale and not (event.get("down") is False and ("button" in event or "key" in event)):
@@ -549,6 +626,10 @@ def apply(gs, event, panel):
         # Anything that goes through (a trackpad move names no panel) means caught up: stop re-syncing.
         # A bare release doesn't: the page leaves the panel off releases, so it says nothing about focus.
         STALE[0] = False
+        if "window" not in event:
+            # Relative input didn't check the cached panel. Refresh it once
+            # before publishing a new focus observation for the next paste.
+            panel = {**focus(), "_at": time.time()}
         say("ready", focus=(panel or {}).get("window"), display=(panel or {}).get("display"))
     if "fx" in event and panel and panel.get("window"):
         gs.move_to(*to_root(panel, number(event["fx"], 1), number(event["fy"], 1)))
@@ -559,7 +640,11 @@ def apply(gs, event, panel):
     if isinstance(event.get("scroll"), list) and len(event["scroll"]) == 2:
         gs.scroll(number(event["scroll"][0], 5000), number(event["scroll"][1], 5000))
     if isinstance(event.get("key"), int) and not isinstance(event["key"], bool) and 0 < event["key"] < 768:
-        gs.key(event["key"], event.get("down") is not False)
+        # The server knows what it wrote to the pipe. A focus change may
+        # have stopped a modifier here before it reached gamescope.
+        down = event.get("down") is not False
+        if not down or all(code in gs.keys for code in event.get("requires", ())):
+            gs.key(event["key"], down)
     if isinstance(event.get("text"), str):
         gs.text(event["text"][:500])
     return panel
@@ -581,7 +666,8 @@ def main():
             gs.close()
         say("error", message=str(e))
         return 1
-    say("ready", focus=focus().get("window"))
+    initial = focus()
+    say("ready", focus=initial.get("window"), display=initial.get("display"))
     stdin, pending, panel = sys.stdin.fileno(), b"", None
     try:
         while True:

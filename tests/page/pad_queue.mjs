@@ -49,8 +49,9 @@ function page(api) {
   send("pairing", { key: "a" });           // kept while reconnecting
   send("pairing", { dx: 1 });              // dropped
   for (let i = 0; i < 250; i++) send("pairing", { key: "x" });
-  send("pairing", { singlerelease: true }); // kept past the 200 cap
+  send("pairing", { singlerelease: true }); // stays after all the text, across batches
   const q = pad.queue;
+  if (q.length !== 253 || !q.slice(2, -1).every(e => e.key === "x")) fail("lost text while pairing");
   if (!(q[0].singlerelease && q[1].key === "a" && q.at(-1).singlerelease && !q.some(e => "dx" in e)
         && q.filter(e => e.singlerelease).length === 2)) fail("queueing " + JSON.stringify(q.slice(0, 3)) + " len " + q.length);
 }

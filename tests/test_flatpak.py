@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s tests -p "test_flatpak.py"
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import json
 import re
+import subprocess
 import sys
 import time
 import unittest
@@ -14,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "ui"))
 
+import frame_status  # noqa: E402
 import frame_telemetry as tm  # noqa: E402
 import server  # noqa: E402
 
@@ -177,6 +179,26 @@ class FlatpakArm64Precheck(unittest.TestCase):
                         server._flatpak_check_arm64(bad)
                     self.assertEqual(ctx2.exception.status, 400)
             ssh.assert_not_called()
+
+
+class FlatpakInventory(unittest.TestCase):
+    row = "org.videolan.VLC\tVLC\t3.0\tsystem\n"
+
+    def test_empty_and_system_inventory_are_successful(self):
+        for text, expected in (("", []), (self.row, [{"id": "org.videolan.VLC", "name": "VLC",
+                                                     "version": "3.0", "installation": "system"}])):
+            with self.subTest(text=text), mock.patch.object(frame_status.subprocess, "run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=text)):
+                self.assertEqual(frame_status.flatpaks(), expected)
+
+    def test_failed_or_partial_list_is_unknown(self):
+        for result in (FileNotFoundError(), subprocess.TimeoutExpired("flatpak", 2, output=self.row),
+                       subprocess.CompletedProcess([], 1, stdout=self.row),
+                       subprocess.CompletedProcess([], 0, stdout=self.row + "incomplete\n"),
+                       subprocess.CompletedProcess([], 0, stdout="\tVLC\t3.0\tsystem\n"),
+                       subprocess.CompletedProcess([], 0, stdout="org.videolan.VLC\tVLC\t3.0\t\n")):
+            with self.subTest(result=result), mock.patch.object(frame_status.subprocess, "run", side_effect=[result]):
+                self.assertIsNone(frame_status.flatpaks())
 
 
 class FlatpakQuickPicksUI(unittest.TestCase):

@@ -16,7 +16,7 @@ function fixture() {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {id,hidden:false,disabled:false,textContent:'',innerHTML:'',value:'',dataset:{},
-      classList:{toggle(){}},querySelectorAll(){return [];},close(){this.open=false;},setAttribute(key,value){this[key]=value;},addEventListener(key,callback){this[key]=callback;},focus(){this.focused=true;}});
+      style:{setProperty(){}},classList:{toggle(){}},querySelectorAll(){return [];},close(){this.open=false;},setAttribute(key,value){this[key]=value;},addEventListener(key,callback){this[key]=callback;},focus(){this.focused=true;}});
     return elements.get(id);
   }
   const cards = cc.catalog.map(item=>{const e=element(item.id);e.dataset.ccCard=item.id;return e;});
@@ -53,6 +53,7 @@ function sharedPage({productionApi=false} = {}) {
     runJob(title,id){installing.add(id);return job.promise;},
     api:(path,body,device)=>{
       if(path==='/api/host')return host.promise;
+      if(path==='/api/devices')return Promise.resolve({devices:[],networks:[]});
       if(path==='/api/status'){const request=deferred();requests.push(request);return request.promise;}
       writes.push({path,body,device});return Promise.resolve({message:'Volume updated'});
     },renderPerformance(){},log(){},failed(){}};
@@ -88,7 +89,8 @@ function sharedPage({productionApi=false} = {}) {
     clearTimeout() {},
     api: (...a) => context.api(...a),
     render: s => context.render(s),
-    renderPerformance: () => context.renderPerformance(),
+    renderPerformance: s => context.renderPerformance(s),
+    hooks: {renderHomeAudio: () => context.renderHomeAudio?.(), renderUsage: s => context.renderUsage?.(s)},
     shared,
     startPolling: false,
   });
@@ -108,6 +110,7 @@ function sharedPage({productionApi=false} = {}) {
     shared,
     bind: false,
     hooks: {
+      renderHome: () => connUI.renderHome(),
       refresh: () => connUI.refresh(),
       render: s => context.render(s),
     },
@@ -123,8 +126,12 @@ function sharedPage({productionApi=false} = {}) {
     onConnection: s => connUI.onConnection(s),
     setUpActive: () => connUI.setUpActive(),
     renderFirstDay: s => storeUI.renderFirstDay(s),
-    installFlatpak: id => storeUI.installFlatpak(id),
+    installFlatpak: (id,read) => storeUI.installFlatpak(id,read),
   });
+  context.act = (_, run) => run();
+  vm.runInContext(pageSource.slice(pageSource.indexOf('function renderPerformance('),pageSource.indexOf('$("hudStart").onclick')) +
+                  pageSource.slice(pageSource.indexOf('function setVolume('),pageSource.indexOf('$("clipSend").onclick')),context);
+  vm.runInContext(pageSource.slice(pageSource.indexOf('function gb('),pageSource.indexOf('function log(')),context);
   const renderStart=pageSource.indexOf('function render(s) {'),renderEnd=pageSource.indexOf('// ---- controls ----',renderStart);
   vm.runInContext(pageSource.slice(renderStart,renderEnd),context);
   const hostStart=pageSource.lastIndexOf('api("/api/host").then(h =>'),hostEnd=pageSource.indexOf('</script>',hostStart);
@@ -136,6 +143,127 @@ function sharedPage({productionApi=false} = {}) {
     mount(){vm.runInContext(pageSource.slice(bootstrapStart,bootstrapEnd),context);return context.window.frameControlCenter;}};
 }
 const response = data => ({ok:true,status:200,json:async()=>data});
+test('Home keyboard steps stay at 1% then 2% across a delayed Android inventory redraw', async t => {
+  const f = sharedPage(), {context:c, element:$} = f, inventory = deferred();
+  t.after(() => f.connUI.destroy());
+  const api = c.api;
+  c.api = (path,...args) => path === '/api/android' ? inventory.promise : api(path,...args);
+  const loading = f.storeUI.loadAndroid();
+  const status = f.refresh(), initial = sample();
+  initial.volume.level = .89;
+  f.requests[0].resolve(initial);
+  await status;
+  const slider = $('vol');
+  assert.equal(+slider.value, 89);
+  let send;
+  c.setTimeout = fn => {send = fn; return 1;};
+  const step = value => {slider.value = String(value); slider.oninput();};
+  slider.focus();
+  step(0); step(+slider.value + 1); // Home, Right
+  await send();
+  inventory.resolve({apps:[]});
+  await loading;
+  step(+slider.value + 1);
+  await send();
+  assert.deepEqual(f.writes.filter(w => w.path === '/api/volume').map(w => [w.device,w.body.level]),
+    [['frame-a', .01], ['frame-a', .02]]);
+  const next = f.refresh();
+  f.requests.at(-1).resolve({...sample(),volume:{level:.25,muted:true}});
+  await next;
+  assert.equal(+slider.value,25);
+  assert.equal($('volWaves').style.display,'none');
+});
+
+for (const late of [true, false]) test(`Home clears old readings and audio actions on ${late ? 'late identification' : 'switch'}`, async t => {
+  const f = sharedPage(), {context:c, element:$} = f;
+  t.after(() => f.connUI.destroy());
+  if (late) {
+    f.connUI.link.device = null;
+    c.window.connDevice = undefined;
+    c.window.frameStart = {wentOn:true};
+  }
+  const initial = f.refresh(), old = sample();
+  old.volume.level = .89;
+  f.requests[0].resolve(old);
+  await initial;
+  assert.match($('nowState').textContent, /is running/);
+  assert.match($('vrMetrics').innerHTML, /90\.0/);
+  const pending = f.refresh();
+  f.switchHeadset();
+  assert.doesNotMatch($('nowState').textContent, /is running/);
+  assert.doesNotMatch($('vrMetrics').innerHTML, /90\.0/);
+  assert.equal($('volNum').textContent, '—');
+  f.requests[1].resolve(old);
+  await pending;
+  for (const reading of [undefined, null, {}, {level:NaN, muted:false}]) {
+    if (reading !== undefined) {
+      const read = f.refresh();
+      f.requests.at(-1).resolve({...sample(),volume:reading});
+      await read;
+    }
+    assert.ok($('vol').disabled && $('muteBtn').disabled);
+    $('vol').value = 88;
+    $('vol').oninput();
+    $('muteBtn').onclick();
+    assert.equal(f.writes.filter(w => w.path === '/api/volume').length, 0);
+    assert.equal(vm.runInContext('volTimer', c), null);
+    assert.equal($('volNum').textContent, '—');
+  }
+  const good = f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await good;
+  assert.equal($('volNum').textContent,'40%');
+  assert.ok(!$('vol').disabled && !$('muteBtn').disabled);
+  let send;
+  c.setTimeout = fn => {send = fn; return 1;};
+  $('vol').value = 88;
+  $('vol').oninput();
+  vm.runInContext('stateReceivedAt -= 91000', c);
+  await send();
+  assert.equal(f.writes.filter(w => w.path === '/api/volume').length, 0);
+  assert.ok($('vol').disabled && $('muteBtn').disabled);
+  const renewed = f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await renewed;
+  $('muteBtn').onclick();
+  assert.equal(f.writes.filter(w => w.path === '/api/volume').at(-1).device,'frame-b');
+});
+
+test('late identification preserves a volume draft, but only a current named reading permits Apply', async t => {
+  const f = sharedPage(), ui = f.mount(), $ = f.element, win = f.context.window;
+  t.after(() => {ui.destroy(); f.connUI.destroy();});
+  f.connUI.link.device = null;
+  win.connDevice = undefined;
+  win.frameStart = {wentOn:true};
+  const first = f.refresh();
+  f.requests[0].resolve(sample());
+  await first;
+  assert.equal($('ccVolume').disabled,false);
+  assert.ok($('ccApplyVolume').disabled && $('ccMute').disabled);
+  $('ccVolume').value='23';
+  $('ccVolume').oninput();
+  f.connUI.onConnection({now:1,phase:'connected',device:{id:'frame-a',name:'A'},devices_rev:0});
+  assert.equal($('ccVolume').value,'23');
+  assert.ok($('ccApplyVolume').disabled);
+  await $('ccApplyVolume').onclick();
+  assert.ok(!f.writes.some(w=>w.path==='/api/volume'));
+  const read=f.refresh();
+  f.requests.at(-1).resolve({...sample(),volume:null});
+  await read;
+  assert.ok($('ccApplyVolume').disabled);
+  const verified=f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await verified;
+  assert.equal($('ccVolume').value,'23');
+  assert.equal($('ccApplyVolume').disabled,false);
+  f.switchHeadset();
+  assert.ok($('ccApplyVolume').disabled);
+  const next=f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await next;
+  assert.equal($('ccVolume').value,40);
+});
+
 test('production refresh confirms desktop alerts and failures interrupt confirmation', async () => {
   const f=sharedPage({productionApi:true});
   const low=sample();low.battery={percent:15,status:'Discharging',watts:-4};
@@ -736,4 +864,314 @@ test('reset and device switch retire pending audio snapshots and late results', 
   assert.equal(f.element('ccRoutes').innerHTML,'');
   assert.equal(f.element('ccAfter').disabled,true);
   assert.equal(f.element('ccBefore').disabled,false);
+});
+
+test('Home mute stays locked through inventory redraw, an older status and the post-write reading', async t => {
+  const f = sharedPage(), c = f.context, button = f.element('muteBtn'), writes = [], inventory = deferred();
+  t.after(() => f.connUI.destroy());
+  const api = c.api;
+  c.api = (path,body,device) => {
+    if (path === '/api/android') return inventory.promise;
+    if (path !== '/api/volume') return api(path,body,device);
+    const command = deferred();
+    writes.push({device, muted:body.muted, ...command});
+    return command.promise;
+  };
+  const muted = {...sample(),volume:{level:.5,muted:true}};
+  const first = f.refresh(); f.requests.shift().resolve(muted); await first;
+  const apps = f.storeUI.loadAndroid();
+  const unmute = button.onclick();
+  inventory.resolve({apps:[]}); await apps;
+  assert.equal(button.disabled,true);
+  void button.onclick();
+  assert.equal(writes.length,1);
+  const older = f.refresh();
+  writes[0].resolve({}); await flush();
+  f.requests.shift().resolve(muted); await older; await flush();
+  assert.equal(button.disabled,true);
+  void button.onclick();
+  assert.equal(writes.length,1);
+  f.requests.shift().resolve(sample()); await unmute;
+  assert.equal(button.disabled,false);
+  const mute = button.onclick();
+  writes[1].resolve({}); await flush();
+  f.requests.shift().resolve(muted); await mute;
+  assert.deepEqual(writes.map(w=>[w.device,w.muted]),[['frame-a',false],['frame-a',true]]);
+  assert.equal(f.element('volWaves').style.display,'none');
+});
+
+test('Home mute cannot unlock a different pending target after A-B-A', async t => {
+  const f = sharedPage(), c = f.context, button = f.element('muteBtn'), writes = [];
+  t.after(() => f.connUI.destroy());
+  const api = c.api;
+  c.api = (path,body,device) => {
+    if (path !== '/api/volume') return api(path,body,device);
+    const command = deferred(); writes.push({device,...command}); return command.promise;
+  };
+  const read = async () => {const r=f.refresh(); f.requests.shift().resolve(sample()); await r;};
+  await read();
+  const a = button.onclick();
+  f.switchHeadset(); await read();
+  assert.equal(button.disabled,false);
+  const b = button.onclick();
+  f.connUI.onConnection({now:Date.now()/1000,phase:'connected',devices_rev:0,device:{id:'frame-a',name:'First'}});
+  await read();
+  writes[1].resolve({}); await b;
+  assert.equal(button.disabled,true);
+  void button.onclick();
+  assert.deepEqual(writes.map(w=>w.device),['frame-a','frame-b']);
+  writes[0].resolve({}); await flush();
+  f.requests.shift().resolve({...sample(),volume:null}); await a;
+  assert.equal(button.disabled,true);
+});
+
+for (const order of ['retired first','replacement first','failed replacement','no audio']) {
+  test(`Home mute waits for a current reading after same-route reconnect, ${order}`, async t => {
+    const f = sharedPage(), c = f.context, button = f.element('muteBtn');
+    t.after(() => f.connUI.destroy());
+    const connection = (phase,status_id) => f.connUI.onConnection({phase,status_id,route_generation:1,
+      device:{id:'frame-a',name:'First'},devices_rev:0,now:1});
+    const writes = () => f.writes.filter(w=>w.path==='/api/volume').map(w=>w.body.muted);
+    connection('connected','first');
+    const first = f.refresh();
+    f.requests.shift().resolve({...sample(),volume:{level:.5,muted:true}});
+    await first;
+    const unmute = button.onclick(); await flush();
+    const retired = f.requests.shift();
+    connection('connecting',null);
+    connection('connected','second');
+    const current = f.refresh(), replacement = f.requests.shift();
+    if (order !== 'replacement first') {
+      retired.resolve(sample()); await unmute;
+      f.connUI.renderHome();
+      assert.equal(button.disabled,true);
+      void button.onclick();
+      assert.deepEqual(writes(),[false]);
+    }
+    if (order === 'failed replacement') replacement.reject(Error('offline'));
+    else replacement.resolve(order === 'no audio' ? {...sample(),volume:null} : sample());
+    await current;
+    if (order === 'failed replacement' || order === 'no audio') {
+      assert.equal(button.disabled,true);
+      void button.onclick();
+      assert.deepEqual(writes(),[false]);
+      const recovery = f.refresh();
+      f.requests.shift().resolve(sample()); await recovery;
+    }
+    assert.equal(button.disabled,false);
+    const mute = button.onclick(); await flush();
+    if (order === 'replacement first') {
+      retired.resolve({...sample(),volume:{level:.4,muted:true}}); await unmute;
+      assert.equal(button.disabled,true);
+    }
+    assert.deepEqual(writes(),[false,true]);
+    f.requests.shift().resolve({...sample(),volume:{level:.4,muted:true}}); await mute;
+    assert.equal(button.disabled,false);
+  });
+}
+
+test('Home mute waits for the connected attempt if the write finishes while reconnecting', async t => {
+  const f = sharedPage(), c = f.context, button = f.element('muteBtn'), write = deferred();
+  t.after(() => f.connUI.destroy());
+  const event = (phase,status_id) => f.connUI.onConnection({phase,status_id,route_generation:1,
+    device:{id:'frame-a',name:'First'},devices_rev:0,now:1});
+  const api = c.api;
+  c.api = (path,...args) => path === '/api/volume' ? write.promise : api(path,...args);
+  event('connected','first');
+  const initial = f.refresh();
+  f.requests.shift().resolve({...sample(),volume:{level:.5,muted:true}}); await initial;
+  const command = button.onclick();
+  event('connecting',null);
+  write.resolve({}); await flush();
+  if (f.requests.length) f.requests.shift().resolve(sample());
+  await command;
+  assert.equal(button.disabled,true);
+  event('connected','second');
+  const current = f.refresh();
+  f.connUI.renderHome();
+  assert.equal(button.disabled,true);
+  f.requests.shift().resolve(sample()); await current;
+  assert.equal(button.disabled,false);
+});
+
+for (const late of [true,false]) test(`Linux quick picks require current status after ${late ? 'late identification' : 'a switch'}`, async t => {
+  const f = sharedPage(), c = f.context, $ = f.element, actions = [], jobs = [];
+  t.after(()=>f.connUI.destroy());
+  const firefox = 'org.mozilla.firefox', vlc = 'org.videolan.VLC';
+  c.QUICK = [['Firefox',firefox],['VLC',vlc]];
+  let click;
+  c.document.body = {addEventListener(type,fn){if(type==='click')click=fn;}};
+  vm.runInContext(pageSource.slice(pageSource.indexOf('document.body.addEventListener("click", async (e) => {',pageSource.indexOf('// ---- controls ----')),
+    pageSource.indexOf('// Installs run as server jobs:')),c);
+  c.runJob = (_,id,start) => {jobs.push({id,start}); return new Promise(()=>{});};
+  const api = c.api;
+  c.api = async (path,body,device) => {
+    if (path === '/api/flatpak') {actions.push([body.id,device]);return {};}
+    return api(path,body,device);
+  };
+  const installed = (id,installation) => ({...sample(),flatpaks:[{name:id,id,installation}]});
+  const picks = () => $('fpQuick').innerHTML;
+  const read = () => String(vm.runInContext('stateRead.request',c));
+  const press = (quick,quickRead,connected=true) => click({target:{closest:()=>({dataset:{quick,quickRead},isConnected:connected})}});
+  if (late) {
+    f.connUI.link.device = null;
+    c.window.connDevice = undefined;
+    c.window.frameStart = {wentOn:true};
+  }
+  const first = f.refresh(); f.requests.shift().resolve(installed(firefox,'user')); await first;
+  const oldRead = read();
+  if (!late) assert.match(picks(),/VLC/);
+  const stale = f.refresh(), old = f.requests.shift();
+  f.switchHeadset();
+  assert.doesNotMatch(picks(),/data-quick/);
+  await press(vlc,oldRead);
+  const failed = f.refresh(); f.requests.shift().reject(Error('offline')); await failed;
+  assert.doesNotMatch(picks(),/data-quick/);
+  await press(vlc,oldRead);
+  const fresh = f.refresh(); f.requests.shift().resolve(installed(vlc,'system')); await fresh;
+  old.resolve(installed(firefox,'user')); await stale;
+  assert.doesNotMatch(picks(),/VLC/);
+  assert.match(picks(),/Firefox/);
+  await press(vlc,read());
+  await press(firefox,oldRead);
+  await press(firefox,read(),false);
+  assert.equal(jobs.length,0);
+  await press(firefox,read());
+  assert.equal(jobs.length,1);
+  await jobs[0].start();
+  assert.deepEqual(actions,[[firefox,'frame-b']]);
+  const offline = f.refresh(); f.requests.shift().reject(Error('offline')); await offline;
+  assert.doesNotMatch(picks(),/data-quick/);
+  await press(firefox,read());
+  assert.equal(jobs.length,1);
+});
+
+test('retired Linux quick picks cannot start jobs on a new connection to the same Frame', async t => {
+  const f = sharedPage(), c=f.context, jobs=[];
+  t.after(()=>f.connUI.destroy());
+  const id='org.videolan.VLC';
+  c.QUICK=[['VLC',id]];
+  c.runJob=(_,key,start)=>{jobs.push(start);return new Promise(()=>{});};
+  const event=(phase,status_id)=>f.connUI.onConnection({phase,status_id,route_generation:1,
+    device:{id:'frame-a',name:'First'},devices_rev:0,now:1});
+  event('connected','one');
+  const first=f.refresh(); f.requests.shift().resolve(sample()); await first;
+  assert.match(f.element('fpQuick').innerHTML,/VLC/);
+  const read=f.connUI.shared.stateRead;
+  void f.storeUI.installFlatpak(id,read);
+  assert.equal(jobs.length,1);
+  event('connecting',null); event('connected','two');
+  assert.doesNotMatch(f.element('fpQuick').innerHTML,/data-quick/);
+  await assert.rejects(async()=>jobs[0](),/current headset/);
+  void f.storeUI.installFlatpak(id,read);
+  assert.equal(jobs.length,1);
+  const next=f.refresh();
+  f.requests.shift().resolve({...sample(),flatpaks:[{id,name:'VLC',installation:'system'}]}); await next;
+  await assert.rejects(async()=>jobs[0](),/current headset/);
+  assert.doesNotMatch(f.element('fpQuick').innerHTML,/data-quick/);
+  assert.equal(f.writes.filter(w=>w.path==='/api/flatpak').length,0);
+});
+
+test('unknown Linux inventory withholds both quick install surfaces until a successful retry', async t => {
+  const f=sharedPage(), c=f.context, $=f.element, jobs=[];
+  t.after(()=>f.connUI.destroy());
+  const id='org.videolan.VLC';
+  c.QUICK=[['VLC',id]];
+  let click;
+  c.document.body = {addEventListener(type,fn){if(type==='click')click=fn;}};
+  const start = pageSource.indexOf('document.body.addEventListener("click", async (e) => {',pageSource.indexOf('// ---- controls ----'));
+  vm.runInContext(pageSource.slice(start,pageSource.indexOf('// Installs run as server jobs:',start)),c);
+  const retry = () => click({target:{closest:()=>({dataset:{checkFlatpaks:''}})}});
+  c.runJob=(_,key,start)=>{jobs.push(start);return new Promise(()=>{});};
+  const status=async fields=>{
+    const pending=f.refresh();
+    f.requests.shift().resolve({...sample(),...fields});
+    await pending;
+  };
+  const known={flatpaks:[{id,name:'VLC',installation:'system'}]};
+  await status(known);
+  assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
+  assert.match($('firstDayList').innerHTML,/Installed ✓/);
+  for(const bad of [{flatpaksKnown:false},{flatpaks:null},{flatpaks:undefined},{flatpaks:{}},{flatpaksKnown:null},{flatpaks:[{id:'invalid'}]},
+                    {flatpaks:[{}]},{flatpaks:[{id:'org.example.other'},null]}]){
+    await status(bad);
+    assert.equal(f.connUI.shared.online,true);
+    assert.match($('flatpaks').innerHTML,/Check Linux apps/);
+    assert.doesNotMatch($('flatpaks').innerHTML,/No Flatpak apps/);
+    assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
+    assert.doesNotMatch($('firstDayList').innerHTML,/data-quick|Installed ✓/);
+    assert.match($('firstDayList').innerHTML,/data-firstday-nav/);
+    void f.storeUI.installFlatpak(id,f.connUI.shared.stateRead);
+    assert.equal(jobs.length,0);
+  }
+  void f.storeUI.installFlatpak('org.example.Manual');
+  assert.equal(jobs.length,1,'explicit manual install remains available');
+  await jobs[0]();
+  assert.deepEqual(f.writes.filter(w=>w.path==='/api/flatpak').map(w=>w.body.id),['org.example.Manual']);
+  const checking = retry();
+  assert.equal(f.requests.length,1);
+  assert.equal(jobs.length,1);
+  f.requests.shift().resolve({...sample(),flatpaksKnown:true});
+  await checking;
+  assert.match($('flatpaks').innerHTML,/No Flatpak apps/);
+  assert.match($('fpQuick').innerHTML,/VLC/);
+  assert.match($('firstDayList').innerHTML,/data-quick="org.videolan.VLC"/);
+  void f.storeUI.installFlatpak(id,f.connUI.shared.stateRead);
+  assert.equal(jobs.length,2);
+  await status({flatpaksKnown:false});
+  await assert.rejects(async()=>jobs[1](),/current headset/);
+  await status(known); // Older status payloads have a list and no availability flag.
+  assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
+  assert.match($('firstDayList').innerHTML,/Installed ✓/);
+  assert.deepEqual(f.writes.filter(w=>w.path==='/api/flatpak').map(w=>w.body.id),['org.example.Manual']);
+});
+
+for (const late of [true,false]) test(`headset details clear disk and memory independently on ${late ? 'late identification' : 'switch'}`, async t => {
+  const f = sharedPage(), c = f.context, $ = f.element, ui = f.mount();
+  t.after(() => {ui.destroy(); f.connUI.destroy();});
+  const gib = 2 ** 30;
+  const disk = {home:{free:3*gib,total:64*gib}}, memory = {available:gib,total:8*gib};
+  const read = async fields => {
+    const pending = f.refresh();
+    f.requests.at(-1).resolve({...sample(),disk,memory,...fields});
+    await pending;
+  };
+  const check = (row,text,width,level='') => {
+    assert.equal($('s'+row).textContent,text);
+    assert.equal($('m'+row).style.width,width);
+    assert.equal($('m'+row).className,level);
+  };
+  const missing = row => check(row,'—','0%');
+  if (late) {
+    c.window.connDevice = undefined;
+    c.window.frameStart = {wentOn:true};
+    f.connUI.link.device = null;
+  }
+  await read({disk:{home:{free:32*gib,total:64*gib}},memory:{available:5*gib,total:8*gib}});
+  check('Disk','34.4 GB','50%');
+  check('Mem','3.2 GB / 8.6 GB','37.5%');
+  const retired = f.refresh(), old = f.requests.at(-1);
+  f.switchHeadset();
+  missing('Disk'); missing('Mem');
+  await read({disk:{home:null}});
+  old.resolve(sample()); await retired;
+  missing('Disk'); check('Mem','7.5 GB / 8.6 GB','87.5%','warn');
+  assert.equal($('metric-storage').textContent,'Unavailable');
+  await read({memory:null});
+  check('Disk','3.2 GB','95.3125%','bad'); missing('Mem');
+  assert.equal($('metric-memory').textContent,'Unavailable');
+  await read({disk:null,memory:null});
+  assert.equal(f.connUI.shared.online,true);
+  missing('Disk'); missing('Mem');
+  await read({disk:{home:{total:0,free:0}},memory:{total:8*gib}});
+  missing('Disk'); missing('Mem');
+  await read({disk:{home:{free:0,total:gib}},memory:{available:0,total:gib}});
+  check('Disk','0 MB','100%','bad'); check('Mem','1.1 GB / 1.1 GB','100%','bad');
+  const failed = f.refresh();
+  f.requests.at(-1).reject(Error('offline')); await failed;
+  missing('Disk'); missing('Mem');
+  void f.installFlatpak(); // a cached redraw is not a successful read
+  missing('Disk'); missing('Mem');
+  await read({});
+  check('Disk','3.2 GB','95.3125%','bad'); check('Mem','7.5 GB / 8.6 GB','87.5%','warn');
 });

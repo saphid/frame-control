@@ -116,9 +116,9 @@ def memory():
             info[k] = int(parts[0]) * 1024
         except ValueError:
             continue
-    if "MemTotal" not in info:
+    if "MemTotal" not in info or "MemAvailable" not in info:
         return None
-    return {"total": info["MemTotal"], "available": info.get("MemAvailable", 0)}
+    return {"total": info["MemTotal"], "available": info["MemAvailable"]}
 
 
 def max_temp():
@@ -198,11 +198,23 @@ def games():
 
 
 def flatpaks():
+    """None means the full list is unknown. Only a successful empty read means no apps."""
+    try:
+        result = subprocess.run(["flatpak", "list", "--app", "--columns=application,name,version,installation"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
     out = []
-    for line in run("flatpak", "list", "--app", "--columns=application,name,version,installation").splitlines():
-        p = line.split("\t")
-        if len(p) == 4:
-            out.append({"id": p[0], "name": p[1], "version": p[2], "installation": p[3]})
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4:
+            return None
+        app, name, version, installation = fields
+        if not installation.strip() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,}", app):
+            return None
+        out.append({"id": app, "name": name, "version": version, "installation": installation})
     return out
 
 
@@ -355,7 +367,7 @@ def performance():
 
 def status(*, basic=False):
     procs = process_names()
-    return {
+    result = {
         "time": time.time(),
         "performance": None if basic else performance(),
         "hostname": socket.gethostname(),
@@ -380,6 +392,11 @@ def status(*, basic=False):
         "flatpaks": flatpaks(),
         "comfortActive": comfort_active(),
     }
+    # Keep the array shape for older pages, including in basic status.
+    result["flatpaksKnown"] = result["flatpaks"] is not None
+    if not result["flatpaksKnown"]:
+        result["flatpaks"] = []
+    return result
 
 
 def main():

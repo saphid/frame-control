@@ -101,6 +101,9 @@ class InstallQueue(unittest.TestCase):
 
             def active_device(self):
                 return {'id': self.device}
+
+            def on_route(self, device_id):
+                return self.device == device_id
         link = Link()
         with patch.object(server, 'LINK', link):
             first, go = self.blocker()

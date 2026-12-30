@@ -62,6 +62,115 @@
   file is changed, and Frame Control says why. Before, some unusual spellings of `Host`
   and `Match` were missed there.
 
+- **Your privacy choices** and your contact email no longer depend on which headset is
+  in use. Before, if the headset changed in the same moment, the boxes could look
+  unticked although sharing was on, or a change could be refused. Saves and
+  removals now run in order, and a report updates your saved address without
+  replacing a draft. The page warns before reloading while changes are pending.
+  If a save stops Quit, the desktop app stays connected until you can quit again.
+  Restart Server, updates and rollbacks wait for pending saves too.
+
+- If the headset name arrives late, Frame Control clears the old app removal
+  buttons, imported shortcuts, artwork dialog, desktop panel selection and
+  media list. It closes Browse apps details so the old headset’s install and
+  launch buttons can’t act on the new one. An install in progress stays visible
+  when you reopen the listing. After installation, listings without a package
+  name can find the installed app too. If the list is incomplete, you can
+  check again without downloading the app twice.
+  Meta’s Test again waits for the new headset’s
+  installed apps and names the headset before restarting an app.
+  Phone pairing, session cancellation
+  and travel mode wait for a fresh check. Steam details keep your search and
+  show fresh library actions once the headset answers. A status refresh keeps
+  Install and Play disabled while Steam is answering. Reconnecting to the same
+  headset keeps your unsaved phone notification choice, including App name only.
+  Reopen VR mod to check the game again. A slow reply in Privacy
+  no longer overwrites a saved choice or a contact email being edited.
+
+- **Status, running games, your Steam games, clips and other lists** never show another
+  headset's answer, even if another window has just switched. Tested with
+  simulated headsets. Headset details now clear each storage or memory
+  reading and its meter when the reading is unavailable.
+
+- The **keyboard and trackpad** no longer start by themselves next time if turning
+  them on was refused, for example because another window had just switched headsets.
+  On a computer, wait for the headset name before typing. Switching headsets
+  stops capture and clears queued input, even when two headsets share
+  the same SSH alias. If a keyboard check fails or its reply is cut
+  short, waiting text stays on this computer until you choose **Try again**
+  for the same headset. If delivery is uncertain, check the headset before
+  typing again. Frame Control won't resend the attempted text. Live Control
+  and the keyboard release held keys and buttons before another window
+  types, even after a lost reply, reload or address edit. If that fails,
+  choose **Try again** to release them first. **Send shortcut** sends the
+  whole combination together. An interrupted shortcut won't type a stray
+  letter, even if the active panel changes. While earlier text finishes,
+  captured keys wait in order and **Esc** still ends capture.
+  Turning Control off cancels waiting key presses and clicks.
+  Unsent text waits until you turn Control back on. If the view or panel
+  changes, return to the original target and choose **Resume text**, or
+  choose **Discard text**. Text entered while connecting waits for the
+  app check. Enter and clicks wait behind text and are canceled if the
+  destination changes, even during a retry. If Headset view still reports
+  a different app, return to the original app and choose **Check app and
+  resume**. That check applies to the waiting text. You can type in another
+  app afterward and use Headset view even when Desktop lists no panels.
+  A waiting click keeps the pointer movement that came before it, including
+  when the trackpad has captured your mouse. If delivery is uncertain,
+  waiting clicks are canceled. Headset view checks the app before a new
+  paste if the previous focus is out of date, even after switching views
+  or discarding text. An old Desktop picture can't redirect a paste.
+  An interrupted paste won't resume on a different display just because
+  the window ID matches. You can type in a native app with Desktop panels
+  open behind it. If the check fails before any text goes out, choose
+  **Check app and resume** to try again.
+  Control checks the app again before continuing an interrupted paste.
+  Desktop can still capture a visible panel when another window is hidden
+  or takes too long to respond.
+  If Control can't start, turn it on again. Return to Headset view and
+  choose **Check app and resume** for text you typed while connecting.
+  Long pastes keep all their unsent lines for retry. Live Control keeps
+  every key press and release in order while another window finishes typing.
+
+- **Linux apps** refreshes quick picks when a headset is identified or switched.
+  Apps already installed for all users stay off the list. If the list
+  can't be read, choose **Check Linux apps** to retry. You can still
+  install an app by entering its Flathub ID.
+
+- **Report a problem** no longer gives the SteamOS version of the headset you used
+  before. It gives the one you're on, or says it isn't known yet.
+
+- **Opening or reloading the page**: it now waits until it knows which headset
+  it's on, usually a fraction of a second, and only then asks a headset for
+  anything. If another window switched headsets in that moment, a button could
+  act on the wrong one. That was the gap **Live view**, **Decky** and the **VR
+  panel** still had right after loading. If it takes longer, the page says it's
+  loading, and after a few seconds it goes on without waiting. Tested with
+  simulated headsets.
+
+- **Home** clears the old headset's status and VR readings on a switch.
+  Volume and mute wait for a fresh audio reading. If the headset name
+  arrives late, Control Center keeps your unapplied volume and Android
+  display keeps the density you typed. If the instance changed, choose
+  which one to use before applying the density. Loading your apps no longer
+  moves the Home volume slider back after you adjust it. Mute waits for the
+  new reading before accepting another change, even across a reconnect.
+
+- **Apps** checks what's installed when a headset is identified or switched.
+  Featured apps, Meta and Quest wait for that check before offering an
+  install or import. If the check fails, choose **Check installed apps**
+  to try again without starting a download. If the headset changes address
+  mid-check, Apps checks again when it reconnects.
+
+- **Live view and screenshots** only show the headset the page is on. If another
+  window had just switched headsets, a picture could come from the other one. Now
+  it's refused. Live isn't covered while it shares the picture of a running OBS
+  stream. Saving and renaming a headset during an install keeps the current
+  headset visible until the install finishes. You can still capture the
+  headset view while you wait. If Set Up Connection saved the headset
+  during the install, you can select it in Devices afterward.
+  Tested with simulated headsets.
+
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your

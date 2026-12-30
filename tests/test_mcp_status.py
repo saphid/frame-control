@@ -68,3 +68,6 @@ class StatusDetail(unittest.TestCase):
             sample.reset_mock()
             self.assertEqual(probe('--basic'), {**full, 'performance': None})
             sample.assert_not_called()
+            self.assertEqual((full['flatpaks'], full['flatpaksKnown']), ([], False))
+            with mock.patch.object(frame_status, 'flatpaks', return_value=[]):
+                self.assertEqual(probe('--basic'), {**full, 'performance': None, 'flatpaksKnown': True})

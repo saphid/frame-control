@@ -171,6 +171,9 @@
   }
   // Strict validation and captured device identity apply even if a stale enabled
   // button is clicked during a disconnect, headset switch, or pending request.
+  function hasVolume(sample) {
+    return Number.isFinite(sample?.volume?.level) && sample.volume.level >= 0 && typeof sample.volume.muted === 'boolean';
+  }
   function createController({api, getContext}) {
     let busy = false, quitting = false;
     const connected = message => {
@@ -199,7 +202,8 @@
       async audio(change) {
         if (busy) throw new Error('An audio change is still in progress.');
         const context = getContext();
-        if (context.online !== true || !context.fresh || !context.sample?.volume) throw new Error('Connect and refresh the Frame before changing audio.');
+        if (context.online !== true || !context.fresh || context.targetReady === false || !hasVolume(context.sample))
+          throw new Error('Connect and refresh the Frame before changing audio.');
         const keys = Object.keys(change);
         if (!keys.length || keys.some(k => !['level','muted'].includes(k)) ||
             ('level' in change && (typeof change.level !== 'number' || !Number.isFinite(change.level) || change.level < 0 || change.level > 1)) ||
@@ -215,7 +219,7 @@
   }
   function mount({document, api, refresh, refreshAudio = refresh, getContext, openConnection, platform, confirm = text => globalThis.confirm(text)}) {
     const get = id => document.getElementById(id), page = get('controlCenter');
-    let category = 'all', sample = null, receivedAt = null, available = false, error = '', dirty = false, sampleGeneration = null, audioPending = false;
+    let category = 'all', sample = null, receivedAt = null, available = false, error = '', dirty = false, sampleGeneration = null, sampleDevice = null, audioPending = false;
     const metric = (id, label) => `<div><dt>${label}</dt><dd data-cc-metric="${id}">Unavailable</dd></div>`;
     const perf = `<dl class="cc-readings">${[['appFps','Application FPS'],['frame','Compositor period'],['render','Render GPU time'],['compositorCpu','Compositor CPU'],['cpu','System CPU'],['gpu','GPU clock'],['temperature','Hottest sensor']].map(([id,label])=>metric(id,label)).join('')}</dl><p class="cc-note">GPU time is render time, not utilisation. The hottest sensor is not necessarily CPU temperature.</p><p class="cc-note" data-cc-metric="thermal">Trip data unavailable</p>`;
     const audio = `<div class="cc-audio"><label for="ccVolume">Output volume <output id="ccVolumeValue" for="ccVolume">—</output></label><input id="ccVolume" type="range" min="0" max="100" step="1" value="0" disabled><div class="cc-audio-actions"><button class="action small" id="ccApplyVolume" disabled>Apply volume</button><button class="small" id="ccMute" disabled>Mute</button><span id="ccAudioReadback" class="cc-note">Waiting for an audio reading</span></div><p class="cc-note" id="ccAudioResult" role="status"></p></div>`;
@@ -261,11 +265,16 @@
     // The headset clock can differ from this client's. Age uses the client
     // receipt time, retained by the shared poll when it buffers an early sample.
     const isFresh = () => available && Number.isFinite(receivedAt) && Date.now() >= receivedAt && Date.now() - receivedAt <= 90000;
-    const context = () => ({...getContext(), sample, fresh:isFresh() && sampleGeneration === getContext().generation});
+    const context = () => {
+      const current = getContext();
+      return {...current, sample, fresh:isFresh() && sampleGeneration === current.generation && sampleDevice === current.device};
+    };
     const controller = createController({api, getContext:context});
     function audioAvailability() {
-      const enabled = context().online === true && context().fresh && !!sample?.volume && !controller.busy && !audioPending;
-      ['ccVolume','ccApplyVolume','ccMute'].forEach(id=>{get(id).disabled = !enabled;});
+      const current = context();
+      const enabled = current.online === true && current.fresh && hasVolume(sample) && !controller.busy && !audioPending;
+      get('ccVolume').disabled = !enabled;
+      get('ccApplyVolume').disabled = get('ccMute').disabled = !enabled || current.targetReady === false;
     }
     function renderSample() {
       const values = metrics(isFresh() ? sample : null);
@@ -282,7 +291,7 @@
       get('ccBuild').textContent = isFresh() ? `SteamOS ${values.os} · build ${values.build}` : 'System information unavailable';
       const services = isFresh() ? sample.services || {} : {};
       get('ccServices').innerHTML = [['steamvr','SteamVR'],['desktop','Desktop'],['lepton','Lepton · port 5555'],['rdp','RDP process']].map(([key,label])=>`<span><i class="dot ${services[key] === true ? 'on' : ''}"></i>${label}<b>${typeof services[key] === 'boolean' ? services[key] ? 'Running' : 'Not detected' : 'Unavailable'}</b></span>`).join('');
-      if (sample?.volume && isFresh()) {
+      if (hasVolume(sample) && isFresh()) {
         const pct = Math.round(sample.volume.level * 100);
         if (!dirty && !controller.busy && !audioPending) get('ccVolume').value = Math.min(100,Math.max(0,pct));
         get('ccVolumeValue').textContent = `${get('ccVolume').value}%`;
@@ -290,7 +299,8 @@
         get('ccMute').textContent = sample.volume.muted ? 'Unmute' : 'Mute';
       } else {
         get('ccAudioReadback').textContent = isFresh() ? 'Audio reading unavailable' : 'Waiting for an audio reading';
-        get('ccVolumeValue').textContent = '—';
+        get('ccVolumeValue').textContent = dirty ? `${get('ccVolume').value}%` : '—';
+        get('ccMute').textContent = 'Mute';
       }
       audioAvailability();
     }
@@ -308,7 +318,7 @@
         get('ccAudioResult').textContent = `${result.message || 'Audio updated'}. Refreshing the reading…`;
         await refreshAudio();
         if (generation !== getContext().generation) return;
-        if (!isFresh() || !sample?.volume) {
+        if (!isFresh() || !hasVolume(sample)) {
           get('ccAudioResult').textContent = 'Audio command sent; current output could not be confirmed. Reconnect and refresh.';
         } else {
           const reported = sample.volume;
@@ -384,11 +394,17 @@
         if (!read.valid) {
           available = false; error = `No live sample${read.error?.message ? ' · ' + read.error.message : ''}`;
         } else if (!replay) { available = true; error = ''; }
-        sampleGeneration = getContext().generation; renderSample();
+        sampleGeneration = getContext().generation;
+        sampleDevice = 'device' in read ? read.device : getContext().device;
+        renderSample();
       },
       unavailable(reason) { if (reason?.stale) return; available = false; error = `No live sample${reason?.message ? ' · ' + reason.message : ''}`; renderSample(); },
       connection(ok) { if (!ok) { available = false; renderSample(); } else audioAvailability(); },
-      reset() { audioRoutes.reset(true); sample = null; receivedAt = null; available = false; error = ''; dirty = false; get('ccVolume').value = 0; get('ccAudioResult').textContent = ''; runningApps = []; renderRunning(''); renderSample(); },
+      reset(keepDraft = false) {
+        audioRoutes.reset(true); sample = null; receivedAt = null; available = false; error = '';
+        if (!keepDraft || !dirty || audioPending) { dirty = false; get('ccVolume').value = 0; }
+        get('ccAudioResult').textContent = ''; runningApps = []; renderRunning(''); renderSample();
+      },
       destroy() { clearInterval(timer); },
     };
   }

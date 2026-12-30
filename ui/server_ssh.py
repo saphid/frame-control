@@ -203,6 +203,7 @@ frame_android.SSH_OPTS = SSH[1:]
 # Pad delivery reserves the route before its own locks; InputAgent.start()
 # captures that same route synchronously, so this lock must be reentrant.
 _route_lock = threading.RLock()
+_route_device_id = None  # the identity installed alongside FRAME and SSH, even when the alias is reused
 
 # Long-lived ssh processes (ADB forwards, live video, input agents, file transfers)
 # to terminate if the server stops mid-request.
@@ -222,8 +223,13 @@ def route(alias, host_opts):
     """Point every ssh, scp and rsync at `alias` with `host_opts` (frame_link calls this
     when it picks a headset and an address). The lists change in place, so code holding
     them follows; frame_titles reads frame_android.SSH_OPTS at call time."""
+    global _route_device_id
     with _get("_route_lock"):
-        moved = alias != _get("FRAME")
+        # Link holds its route lock and has already picked the destination. Don't
+        # consult the registry here: a saved login may still be deferred.
+        routed = getattr(_get("LINK"), "routed_device", None)
+        device_id = routed["id"] if routed and routed.get("alias") == alias else None
+        moved = alias != _get("FRAME") or device_id != _route_device_id
         if moved:
             power = _get_optional("_power")
             if power:
@@ -231,6 +237,7 @@ def route(alias, host_opts):
             for hook in list(_get("_route_hooks")):
                 hook()  # e.g. cancel queued input and both agents before publishing the new route
             _get("frame_catalog")._env.clear()  # the SteamOS and Lepton builds reports record are per headset
+        _route_device_id = device_id
         _set("FRAME", alias)
         fa = _get("frame_android")
         fa.FRAME = alias
@@ -254,21 +261,31 @@ LINK = None  # the connector (frame_link.Link); None on the Frame itself
 # install's clean-up) to the other headset.
 _work_lock = threading.Lock()
 _work = [0]
-NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/telemetry", "/api/contact", "/api/contact/prompt", "/api/queue",
+NOT_HEADSET_WORK = {"/api/steam-pipewire", "/api/devices", "/api/telemetry", "/api/telemetry/event", "/api/contact", "/api/contact/prompt", "/api/queue",
                     "/api/job/cancel", "/api/setup/discover", "/api/setup/pair-devkit"}
 
 
+def _still_on(meant, read=False):
+    """Refuses unless the app is on headset `meant`, if given. Call it with _work_lock held: a switch needs that too.
+    Saving a headset that was only an ssh alias gives it a new id. Pages hear of that once running work has ended, and
+    until then may still `read` it by its old id. A change waits for the new one: the saved address may be another."""
+    link = _get("LINK")
+    if link and meant:
+        device = link.active_device()
+        old = read and meant == f"alias-{device.get('alias')}"
+        if (meant != device["id"] and not old) or not link.on_route(meant):
+            raise Failure("Frame Control switched headsets; try again on this one", 409)
+
+
 @contextlib.contextmanager
-def working(meant=None):
+def working(meant=None, *, read=False):
     """Counts as running work. `meant`: the headset the page made this change for; if the
     app has switched away from it, refuse (checked together with counting, so a switch
-    can't slip in between)."""
+    can't slip in between). A multi-step capture reserves the same work slot under read rules."""
     work_lock = _get("_work_lock")
     work = _get("_work")
-    link = _get("LINK")
     with work_lock:
-        if link and meant and meant != link.active_device()["id"]:
-            raise Failure("Frame Control switched headsets; try again on this one", 409)
+        _still_on(meant, read=read)
         work[0] += 1
     try:
         yield
@@ -285,13 +302,45 @@ def reading(meant=None):
 
     def route():
         with _get("_work_lock"):
-            return link.active_device()["id"], link.gen
-    before = route() if link and meant else None
-    if before and before[0] != meant:
-        raise Failure("Frame Control switched headsets; try again on this one", 409)
+            _still_on(meant, read=True)
+            return link and link.gen
+    before = route()
     yield
-    if before and route() != before:  # also there and back
+    if meant and route() != before:  # also there and back
         raise Failure("Frame Control switched headsets; try again on this one", 409)
+
+
+def picture_device_id():
+    """A saved alias may still have its old route. Call with a switch excluded."""
+    link = _get("LINK")
+    if link:
+        with link.route_lock:
+            if link.routed_device:
+                return link.routed_device["id"]
+    return agent_target()["id"]
+
+
+def fixed_to_headset(meant=None):
+    """For reading a picture, or a list one is chosen from: the headset the page shows (`meant`, refused if it's
+    another), and what makes ssh() keep to it. Both are settled at one moment, so whatever comes back is that
+    headset's, even after a switch. It never counts as work, not even for a moment, so it can't make a switch
+    be refused, however slow the headset is."""
+    with _get("_work_lock"):
+        _still_on(meant, read=True)  # refuse at once, not after waiting for a connection to the other headset
+        link = _get("LINK")
+        first = link and "StrictHostKeyChecking=accept-new" in _get("SSH")
+    if first:
+        link.ensure(wait=0)  # let the connector establish the pin without waiting for first contact
+    else:
+        _get("ensure_master")()
+    with _get("_work_lock"):
+        _still_on(meant, read=True)
+        link = _get("LINK")
+        device_id = picture_device_id()
+        # Copy both parts together. Address changes within a route also replace the SSH options.
+        with _get("_route_lock"):
+            return device_id, {"route": [*_get("SSH"), _get("FRAME")],
+                               "route_gen": link.gen if link else None, "first_contact": False}
 
 
 def busy_thread(fn, *args):
@@ -809,9 +858,9 @@ def helper_route(*, script=False):
 frame_android.ssh_route = helper_route
 
 
-def _run_checked_ssh(command, *, copy_target=None, before_send=None, **kwargs):
+def _run_checked_ssh(command, *, copy_target=None, before_send=None, first_contact=True, **kwargs):
     with contextlib.ExitStack() as lifetime:
-        argv = _checked_command(command, lifetime, first_contact=True, copy_target=copy_target)
+        argv = _checked_command(command, lifetime, first_contact=first_contact, copy_target=copy_target)
         if before_send:
             before_send()
         return _get("frame_host").run_ssh(argv, **kwargs)
@@ -859,13 +908,16 @@ def _run_retryable_ssh(command, **kwargs):
     return _run_checked_ssh(command(), **kwargs)
 
 
-def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None, copy_target=None):
+def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, route_gen=None, retry=False,
+        before_send=None, copy_target=None, first_contact=True):
     # Long-lived helper delivery/cleanup owns an immutable command prefix. It
     # must not reconnect through the currently selected headset after a switch.
+    # `route_gen`: which of the connector's routes that prefix was, so it can be told if it broke.
     fh = _get("frame_host")
     sub = _get("subprocess")
     link = _get("LINK")
-    route_gen = link.gen if link and route is None else None
+    if route is None:
+        route_gen = link.gen if link else None
     alias = route[-1] if route is not None else _get("FRAME")
     try:
         if route is None:
@@ -873,7 +925,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
         # Never let ssh inherit our stdin: under the app it's the pipe held open for
         # --exit-on-eof, and Windows' ssh.exe waits on it forever.
         feed = {"input": stdin} if stdin is not None else {"stdin": sub.DEVNULL}
-        run = dict(capture_output=True, **feed, text=text, encoding="utf-8" if text else None,
+        run = dict(first_contact=first_contact, capture_output=True, **feed, text=text, encoding="utf-8" if text else None,
                    errors="replace" if text else None, timeout=timeout)
         if copy_target:
             run["copy_target"] = copy_target
@@ -892,11 +944,11 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
     if r.returncode != 0:
         err = (r.stderr or r.stdout) if text else (r.stderr or r.stdout).decode(errors="replace")
         if r.returncode == 255 and not before_send and _get("repair_ssh_config")(err):
-            return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, retry=retry,
-                               copy_target=copy_target)
+            return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, route_gen=route_gen,
+                               retry=retry, copy_target=copy_target, first_contact=first_contact)
         stderr = (r.stderr if text else (r.stderr or b"").decode(errors="replace")) or ""
         stdout = (r.stdout if text else (r.stdout or b"").decode(errors="replace")) or ""
-        if fh.ssh_failed_exit(r.returncode) and link and route is None and (
+        if fh.ssh_failed_exit(r.returncode) and link and route_gen is not None and (
                 _get("unreachable")(err) or fh.ssh_link_failed(r.returncode, _get("strip_ansi")(stderr), stdout)):
             link.lost(err, route_gen)  # ssh itself failed: the connector reconnects
         raise _get("openssh_failure")("ssh", r, text)
@@ -974,8 +1026,10 @@ def devices_post(body):
     fl = _get("frame_link")
     work = _get("_work")
     try:
-        # Under the work lock: nothing can start on the old headset while it switches.
-        with _get("_work_lock"):
+        # Under the work lock: nothing can start on the old headset while it switches. Reading a headset's key changes
+        # nothing and may take long, so nothing waits for that.
+        reads = isinstance(body, dict) and body.get("action") == "identity-scan"
+        with contextlib.nullcontext() if reads else _get("_work_lock"):
             return fl.devices_action(link, body, _get("open_setup"), lambda: work[0])
     except fd.DeviceError as e:
         raise Failure(str(e), 400)

@@ -16,6 +16,26 @@ checks the packaged app. A SteamOS VM may come later
 
 ## Unit tests
 
+**A test may only reach your own computer**, never a headset. On Linux, run the whole suite offline:
+
+```sh
+scripts/test-offline.sh                       # everything
+scripts/test-offline.sh python3 -m unittest discover -s tests -p test_server.py
+```
+
+It runs in a network namespace that has only loopback, so no program in it can connect to anything else, and whatever a
+test leaves running ends with it. Only a service outside it, such as Docker or an SSH connection that is already open,
+could still do that for a test. It needs `unshare` and `ip`, and a system that lets anyone make a namespace.
+Ubuntu 23.10 and newer don't, unless `kernel.apparmor_restrict_unprivileged_userns` is 0. The script says so then.
+
+Everywhere else, and in CI, `tests/headset_guard.py` is the safety net. `ssh`, `scp`, `sftp`, `rsync` and Python's own
+connections are refused unless they stay on this computer, and the test that tried fails by name. Only connections to
+public internet addresses are refused quietly, because the server downloads its app lists there. The guard can't catch
+isolated Python (`-I`), a program called by its full path or without the tests' `PATH`, or one that outlives the run. On
+Windows it covers only Python's connections. Tests in `tests/` get it by importing `sandbox` first.
+
+Use `*.invalid` for a headset that can't be found, and a server on `127.0.0.1` for one that answers.
+
 Automatic screenshot and clip copying has offline coverage in
 `tests/test_autosync.py`:
 

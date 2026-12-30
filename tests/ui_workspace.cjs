@@ -224,6 +224,7 @@ test('catalog installs retain progress, failure retry and installed-app handoff'
     },
   });
   const storeUI = mountStore(f, { bind: false });
+  storeUI.androidApps = []; // A completed inventory with no copy of this app.
   storeUI.sourceState.detail = { app: { id: 'org.player', name: 'Player', package: 'org.player', offers: [offer] }, choice: 0 };
   await storeUI.installStoreApp();
   assert.equal(f.el('detailInstall').textContent, 'Try again');

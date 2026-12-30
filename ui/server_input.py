@@ -169,6 +169,20 @@ INPUT_TEXT_LIMIT = 500  # characters per event
 INPUT_BATCH_LIMIT = 200  # events per request
 
 
+_MODIFIER_CODES = {29, 42, 54, 56, 97, 100, 125, 126}
+
+
+def _key_requirements(event, out):
+    if "requires" not in event:
+        return
+    codes = event["requires"]
+    if (not isinstance(codes, list) or len(codes) > len(_MODIFIER_CODES)
+            or any(type(c) is not int or c not in _MODIFIER_CODES for c in codes)):
+        raise Failure("Invalid keyboard modifiers", 400)
+    if out["down"]:
+        out["requires"] = codes
+
+
 def input_event(event):
     """Validate text/tap input and physical Linux key press/release events."""
     if not isinstance(event, dict):
@@ -206,6 +220,7 @@ def input_event(event):
         if "key" in out or "specialKey" in out or any(out.get(m) for m in ("ctrl", "alt", "shift", "super")):
             raise Failure("keyCode cannot also contain text, specialKey or modifier flags", 400)
         out.update(keyCode=code, down=event["down"])
+        _key_requirements(event, out)
     if not set(out) - {"ctrl", "alt", "shift", "super"}:
         raise Failure("input event has nothing to do", 400)
     return out
@@ -291,6 +306,7 @@ class InputAgent:
         self.packages = _get("kdeconnect_packages")() if packages is None else packages
         # generation counts stop()s; launching is the generation a launch is under way for.
         self.status, self.launching, self.generation = {"state": "off"}, None, 0
+        self.focus_revision = 0
         # Each launch thread retains its owner through delivery, retry and late
         # cleanup, even when a new generation starts concurrently.
         self._launch_local = threading.local()
@@ -449,7 +465,8 @@ class InputAgent:
                                    **({"offline": True} if friendly else {})}
             return
         tunnels.add(proc)
-        with self.lock:
+        # Publish under the same lock that ties a batch and its holds to one process.
+        with _get("_route_lock"), self.lock:
             if self.launching == generation:
                 self.launching = None
             stale = self.generation != generation
@@ -492,6 +509,11 @@ class InputAgent:
                     continue
                 with self.lock:
                     if self.proc is proc:
+                        # A send or start can return this same cached status many times.
+                        # Only a new observation from the helper advances the revision.
+                        if "focus" in status:
+                            self.focus_revision += 1
+                            status["focusRevision"] = self.focus_revision
                         self.status = status
         proc.wait()
         try:
@@ -589,6 +611,8 @@ def pad_events(events, kde=False):
             # Physical keys have their own ordered press/release stream. Never
             # hand these stateful events to KDE Connect's text-only tap route.
             out.append({"key": e["keyCode"], "down": e["down"]})
+            if "requires" in e:
+                out[-1]["requires"] = e["requires"]
         if "dx" in e or "dy" in e:
             if not e.get("scroll"):
                 out.append({k: e[k] for k in ("dx", "dy") if k in e})
@@ -645,11 +669,9 @@ def remote_input(body):
             # Refuse the WHOLE batch before sending its clicks/moves. The page
             # retains it and polls, so a retry cannot duplicate pointer events.
             return _get("pad_status")({"state": "waiting", "sent": False})
-        status = _get("_touch").send(touch)
-        if touch and not status.get("sent"):
+        status = _send_touch(body, "pad", touch, slow)
+        if (touch or slow) and not status.get("sent"):
             return status
-        if touch:
-            _get("_note_typed")(touch)
         if slow:
             _get("_queue_for_kde")(slow)
         # Poll at least once after accepting text, even if its worker finished
@@ -814,10 +836,11 @@ PANEL_DISPLAY = re.compile(r"^:[0-9]{1,2}$")
 TOUCH_BUTTONS = ("left", "right", "middle")
 
 
-def panels():
-    """The headset's app panels (window, display, name, size) and which has focus."""
+def panels(fixed=None):
+    """The headset's app panels (window, display, name, size) and which has focus. `fixed`: see fixed_to_headset."""
     try:
-        data = json.loads(_get("ssh")("python3 - panels", stdin=(_get("HERE") / "frame_touch.py").read_text(encoding="utf-8"), timeout=20))
+        data = json.loads(_get("ssh")("python3 - panels", stdin=(_get("HERE") / "frame_touch.py").read_text(encoding="utf-8"), timeout=20,
+                                      **(fixed or {})))
     except ValueError:
         raise Failure("Unexpected response from Frame", 502) from None
     if not isinstance(data, dict):
@@ -832,13 +855,13 @@ def panel_target(q):
     return window, display
 
 
-def panel_capture(query):
+def panel_capture(query, fixed=None):
     """One frame of a panel's own window, as PNG (its pixels, without the room around it)."""
     window, display = _get("panel_target")(parse_qs(query))
     return _get("ssh")(
         f"DISPLAY={display} timeout 10 ffmpeg -hide_banner -loglevel error -nostdin -f x11grab "
         f"-window_id {window} -i {display} -frames:v 1 -f image2pipe -c:v png -",
-        timeout=20, text=False,
+        timeout=20, text=False, **(fixed or {}),
     )
 
 
@@ -883,6 +906,7 @@ def touch_event(event):
         if isinstance(key, bool) or not isinstance(key, int) or not 0 < key < 768:
             raise Failure("key must be a Linux key code", 400)
         out["key"], out["down"] = key, event.get("down") is not False
+        _key_requirements(event, out)
     text_limit = _get("INPUT_TEXT_LIMIT")
     if "text" in event:
         text = event["text"]
@@ -906,6 +930,7 @@ class TouchAgent(InputAgent):
 
     def __init__(self):
         super().__init__(source=_get("HERE") / "frame_touch.py", packages=[])
+        self.hold_proc, self.holds, self.owner = None, {}, None
 
     def close(self, proc):
         # EOF lets the helper release held keys/buttons in finally, including
@@ -930,6 +955,84 @@ class TouchAgent(InputAgent):
 _touch = TouchAgent()
 
 
+def _send_touch(body, tool, events, slow=()):
+    """Both tools share one ordered pipe. Called under the route and pad send locks."""
+    agent = _get("_touch")
+    proc = getattr(agent, "proc", None)
+    page = body.get("inputId")
+    if page is not None and (not isinstance(page, str) or not 0 < len(page) <= 64):
+        raise Failure("Invalid input window", 400)
+    owner = (tool, page)
+    # Holds belong to this process, not to its address or a particular renderer.
+    # An old client without a window id still has separate Live and pad streams.
+    if proc is None or getattr(agent, "hold_proc", None) is not proc or proc.poll() is not None:
+        agent.hold_proc, agent.holds, agent.owner = proc, {}, None
+    # A late release from a different window or an old worker must not lift
+    # another person's key. Within a batch, keep an intentional down/up pair.
+    held = agent.holds.copy() if owner == agent.owner else {}
+    batch = []
+    for event in events:
+        # Suppress interrupted chords before a stale continuation can steal
+        # ownership back. Never invent a modifier press on a new helper.
+        if any(code not in held for code in event.get("requires", ())):
+            continue
+        # Older pages omit requirements. Only this stream's own panel
+        # modifiers can be inferred, and the helper still checks actual focus.
+        if "window" in event and "key" in event and event["down"] and "requires" not in event:
+            modifiers = [c for c in held if c in _MODIFIER_CODES and c != event["key"]]
+            if modifiers:
+                event["requires"] = modifiers
+        # Preserve a physical chord earlier in the same batch. Plain text is
+        # independent of captured keys, including on clients without a page id.
+        if "text" in event and held:
+            batch.extend(held.values())
+            held.clear()
+        if event.get("down") is False and event.get("key") not in held and event.get("button") not in held:
+            continue
+        for field in ("key", "button"):
+            if field in event:
+                code = event[field]
+                if event["down"]:
+                    held[code] = {field: code, "down": False}
+                else:
+                    held.pop(code, None)
+        batch.append(event)
+    if slow and held:
+        batch.extend(held.values())
+        held.clear()
+    if events and not batch and not slow:
+        return {**agent.status, "sent": True}
+    if agent.holds and owner != agent.owner and (batch or slow):
+        # Pointer motion alone can coexist with another window's keys. A held
+        # button, however, would turn that movement into a drag.
+        if (not slow and not any("button" in e for e in agent.holds.values())
+                and all(e.keys() <= {"dx", "dy", "fx", "fy", "window", "display"} for e in batch)):
+            return agent.send(batch)
+        releases = list(agent.holds.values())
+        result = agent.send(releases)
+        if not result.get("sent"):
+            if result.get("state") == "starting":
+                return result
+            return {"state": "error", "sent": False, "message": "Couldn't release the previous controls. Try again."}
+        agent.holds.clear()
+        _get("_note_typed")(releases)
+    if any(e.get("down") and (held or "key" in e) for e in batch):
+        # KDE Connect types asynchronously. A later hold must not overtake it.
+        with _get("_kde_lock"):
+            if _get("_kde_error"):
+                return {"state": "error", "sent": False,
+                        "message": "Queued text is paused. Choose Try again in Keyboard and trackpad."}
+            if _get("_kde_queue") or _get("time").time() < _get("_kde_until"):
+                return {"state": "waiting", "sent": False}
+    status = agent.send(batch)
+    if status.get("sent"):
+        agent.holds, agent.owner = held, owner
+        _get("_note_typed")(batch)
+    if slow and not batch:
+        return {**status, "sent": True}
+    return status
+
+
 def remote_touch(body):
     """{"events": [...]} points, clicks, scrolls and types into the focused panel."""
     batch_limit = _get("INPUT_BATCH_LIMIT")
@@ -937,7 +1040,9 @@ def remote_touch(body):
     if not isinstance(events, list) or len(events) > batch_limit:
         raise Failure(f"events must be a list of at most {batch_limit}", 400)
     validate = _get("touch_event")
-    return _get("_touch").send([validate(e) for e in events])
+    batch = [validate(e) for e in events]
+    with _get("_route_lock"), _get("_pad_send_lock"):
+        return _send_touch(body, "live", batch)
 
 
 def _on_route_change():

@@ -31,7 +31,7 @@ function page({ mode = "abs", rect = { left: 0, top: 0, width: 640, height: 360 
     hooks: {
       getView: () => (mode === "abs" ? "flat" : "headset"),
       getLive: () => true,
-      getDesk: () => desk,
+      getDesk: () => ({ ...desk }),
       panelKey: CaptureUI.panelKey,
       deskPanel: () => target.panel,
       noPanelWhy: () => "gone",
@@ -131,21 +131,28 @@ function page({ mode = "abs", rect = { left: 0, top: 0, width: 640, height: 360 
   const text = p.sent.map(e => e.text).join("");
   if (!(text === "hllo " + "x".repeat(600) && p.sent.every(e => e.text.length <= 500))) fail("text " + text.length);
 }
-// Not connected yet: clicks and keys wait with their position. The request fails: only releases wait.
+// Not connected yet: clicks and keys wait with their position. On lost replies, release confirmed and possible holds immediately.
 {
-  let calls = 0;
-  const p = page({ api: async () => { calls++; if (calls === 1) return { state: "starting", sent: false }; throw new Error("offline"); } });
-  p.ctrlSend([{ fx: 0.1, fy: 0.1, window: 42 }, { button: "left", down: true }, { key: 30, down: true }]);
+  const calls = [];
+  const p = page({ api: async (_path, body) => {
+    calls.push(body.events);
+    if (calls.length === 1) return { state: "starting", sent: false };
+    if (calls.length === 2) return { state: "ready", sent: true };
+    throw new Error("offline");
+  } });
+  p.ctrlSend([{ fx: 0.1, fy: 0.1, window: 42, display: ":1" }, { button: "left", down: true }, { key: 30, down: true }]);
   await tick(5);
   const q = p.ctrl.queue;
   if (!(q.length === 3 && "fx" in q[0] && q[1].button === "left" && q[2].key === 30)) fail("kept while starting " + JSON.stringify(q));
   clearTimeout(p.ctrl.retry);
   p.ctrl.queue = []; p.ctrl.retryAt = 0;
+  p.ctrlButton("left", true); await tick();
   p.ctrlSend([{ button: "left", down: false }, { key: 31, down: true }, { dx: 3, dy: 1 }]);
   await tick(5);
-  if (!(p.ctrl.queue.length === 1 && p.ctrl.queue[0].button === "left" && p.ctrl.queue[0].down === false))
-    fail("release kept on failure " + JSON.stringify(p.ctrl.queue));
-  if (calls !== 2) fail("retried in a tight loop: " + calls + " requests");
+  const releases = JSON.stringify([{ button: "left", down: false }, { key: 31, down: false }]);
+  if (JSON.stringify(calls[3]) !== releases || JSON.stringify(p.ctrl.queue) !== releases)
+    fail("only releases sent and kept on failure " + JSON.stringify(calls));
+  if (calls.length !== 4 || p.ctrl.retryAt) fail("retried after failed cleanup");
   clearTimeout(p.ctrl.retry);
 }
 // Turning Control off (or the view losing focus) lets go of anything held.

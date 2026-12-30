@@ -165,9 +165,9 @@
     const cd = { editing: null, editDev: null, session: 0, sig: "", phase: null };
     let devicesSeq = 0;
 
-    let refreshing = null, pollTimer = null, statusGeneration = 0;
+    let refreshing = null, pollTimer = null, statusGeneration = 0, statusRequest = 0;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
-    let comfortRevision = 0, comfortChanging = 0;
+    let comfortRevision = 0, comfortChanging = 0, comfortEpoch = 0;
     let comfortGeneration = null;
     let comfortTimer = null;
     let retryInterval = null;
@@ -216,6 +216,7 @@
       }
       if ($("offline")) $("offline").hidden = ok;
       if (!ok) {
+        retireStatusRead();
         desktopBattery.invalidate();
         if ($("offMsg")) $("offMsg").textContent = why || "Can't reach the Frame";
         setConn(false, "Offline");
@@ -229,7 +230,11 @@
         reloadAll();
       }
       // The headset answered after not answering (or for the first time in this visit).
-      if (ok && was !== true && hooks.onOnline) hooks.onOnline();
+      if (ok && was !== true) {
+        hooks.onOnline?.();
+        win.framePhoneCard?.refresh();
+        win.frameTravelCard?.show();
+      }
     }
 
     function reloadAll() {
@@ -252,16 +257,81 @@
       schedule();
     }
 
-    function invalidateStatus() {
-      shared.devGen++;
+    function retireStatusRead() {
+      // A job can redraw the last sample or start after the buttons themselves have gone.
+      if (shared.stateRead?.valid) shared.stateRead.connected = false;
+      if ($("fpQuick")) $("fpQuick").innerHTML = "";
+      hooks.renderUsage?.(null);
+    }
+
+    function dropStatus(keepDraft = false) {
+      statusGeneration++;  // retire unnamed reads too, even when devGen stays the same
+      clearTimer(shared.volTimer); shared.volTimer = null;
+      win.framePhoneCard?.reset(keepDraft);
+      win.frameTravelCard?.reset();
+      resetComfort(keepDraft);
+      hooks.dropMod?.();
+      win.frameCustomArtwork?.close();
       shared.state = null;
+      retireStatusRead();
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
       shared.online = null;
       if (refreshing) finishRefresh();
-      resetComfort();
       desktopBattery.invalidate();
-      win.frameControlCenter?.reset();
+      if ($("nowState")) $("nowState").textContent = "Waiting for the Frame…";
+      if ($("services")) $("services").innerHTML = "";
+      renderPerformance(null);
+      renderHome();
+      win.frameControlCenter?.reset(keepDraft);
+    }
+
+    function invalidateStatus(keepDraft = true) {
+      shared.devGen++;
+      dropStatus(keepDraft);
+      if (keepDraft) {
+        // Same headset, new route. No read attached to the old generation can finish the check.
+        tabDirty.android = tabDirty.imported = true;
+        hooks.invalidateAndroid?.();
+      }
+    }
+
+    // What was read from another headset, all but its status. It's read again once this one, `name`, is connected.
+    function dropLists(name, keepDraft = false) {
+      markTabsDirty();
+      if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
+      if (hooks.padReset) hooks.padReset();
+      if (hooks.ctrlReset) hooks.ctrlReset();
+      if (hooks.clearViewerState) hooks.clearViewerState();
+      if ($("mediaFile")) $("mediaFile").innerHTML = '<option value="">Refresh to load your media</option>';
+      if ($("mediaState")) $("mediaState").textContent = "Choose a file to begin.";
+      // Lists have buttons (Remove, Launch…): clear them before anyone clicks one.
+      ["games", "titleList", "andApps", "flatpaks", "shotGrid", "gmGrid", "panelList"].forEach(id => {
+        if ($(id)) $(id).innerHTML = `<div class="wait">Waiting for ${esc(name)}</div>`;
+      });
+      const disp = hooks.getDisp ? hooks.getDisp() : null;
+      if (disp) {
+        disp.list = []; disp.port = null; disp.seq++;
+        if (!keepDraft) disp.draft = null;
+      }
+      if ($("dispSel")) { $("dispSel").innerHTML = "<option>Loading…</option>"; $("dispSel").disabled = true; }
+      if ($("dispReload")) $("dispReload").disabled = false;
+      if ($("dispCtl")) $("dispCtl").hidden = !disp?.draft;
+      hooks.renderDisplay?.();
+      if (hooks.resetShots) hooks.resetShots();
+      if (hooks.resetClips) hooks.resetClips();
+      if (hooks.forgetHeadsetTools) hooks.forgetHeadsetTools();
+      renderHome();
+      shared.titlesSeq++;
+      shared.runningSeq++;
+      if ($("storageResult")) $("storageResult").textContent = "Headset changed. Open Game storage or Refresh to read this headset.";
+      shared.runningGames = [];
+      if ($("nowRunning")) $("nowRunning").hidden = true;
+      if ($("runningList")) $("runningList").innerHTML = "";
+      if ($("battChip")) $("battChip").hidden = true;
+      closeDevPop();
+      link.readTool = true;  // the open tool, once
+      link.reload = true;    // and every page
     }
 
     function pairedDevice(id, generation) {
@@ -284,7 +354,7 @@
 
     function refresh() {
       if (refreshing) return refreshing;
-      const current = statusGuard();
+      const request = ++statusRequest, current = statusGuard();
       const route = link.s;
       const setup = win.frameSetupWizard?.state;
       const verify = setup?.open && setup.connection?.generation != null && route?.phase === 'connected';
@@ -304,8 +374,11 @@
           const sample = verify ? result.sample : result;
           shared.state = sample;
           shared.stateReceivedAt = Date.now();
-          shared.stateRead = { valid: true, error: null };
+          // A poll during reconnect can answer before the new attempt is established.
+          const connected = !route || route.local || route.phase === "connected";
+          shared.stateRead = { valid: true, error: null, device: win.connDevice, request, connected };
           renderStatus(shared.state);
+          win.frameStoreUI?.updateSteamOwnership?.();
           setConn(true, shared.state.hostname);
           setOnline(true);
           if (verify && link.s?.phase === 'connected' && route.attempt === link.s.attempt) {
@@ -318,6 +391,7 @@
           desktopBattery.invalidate();
           renderPerformance(null);
           shared.stateRead = { valid: false, error: e };
+          retireStatusRead();
           if (!e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
           renderHome();
           win.frameControlCenter?.unavailable(e);
@@ -333,8 +407,9 @@
     async function refreshAfterAudio() {
       // A request already underway may contain pre-command audio. Preserve normal
       // poll deduplication, but drain it before requesting the command's readback.
+      const current = statusGuard();
       if (refreshing) await refreshing;
-      return refresh();
+      if (current()) return refresh();
     }
 
     // ---- Comfort polling & notifications ----
@@ -416,6 +491,7 @@
     }
 
     async function changeComfort(label, body, button) {
+      if (button.disabled || (body.action === "cancel" && !comfortActive)) return;
       // A status request already in flight describes the state before this action.
       const revision = ++comfortRevision, generation = shared.devGen;
       comfortChanging++;
@@ -425,7 +501,11 @@
           renderComfort(result);
           scheduleComfortPoll();
         }
-      } finally { comfortChanging--; }
+      } finally {
+        comfortChanging--;
+        // act() releases its button even when the old headset answered after a reset.
+        if (revision !== comfortRevision) button.disabled = body.action === "cancel" ? !comfortActive : comfortActive;
+      }
     }
 
     function comfortViewOpen() {
@@ -468,7 +548,7 @@
         if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
       } else if (!comfortBusy && !comfortChanging) {
         comfortBusy = true;
-        const revision = comfortRevision, generation = shared.devGen;
+        const revision = comfortRevision, generation = shared.devGen, epoch = comfortEpoch;
         try {
           const result = await api("/api/comfort", { action: "status" });
           if (revision === comfortRevision && generation === shared.devGen) renderComfort(result);
@@ -478,14 +558,18 @@
             if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
           }
         } finally {
-          if (generation === shared.devGen) comfortBusy = false;
+          if (epoch === comfortEpoch) comfortBusy = false;
         }
-        if (generation !== shared.devGen) return;
+        if (epoch !== comfortEpoch || generation !== shared.devGen) return;
       }
       scheduleComfortPoll();
     }
 
-    function resetComfort() {
+    function resetComfort(keepDraft = false) {
+      comfortRevision++;
+      comfortEpoch++;
+      // Disabled fields describe a running session. Only editable fields are drafts.
+      const preserve = keepDraft && !comfortActive;
       if (comfortTimer) { clearTimer(comfortTimer); comfortTimer = null; }
       comfortBusy = false;
       comfortActive = false;
@@ -496,6 +580,7 @@
         const el = $(id);
         if (!el) continue;
         el.disabled = false;
+        if (preserve) continue;
         if (el.type === "checkbox") el.checked = el.defaultChecked; else el.value = el.defaultValue;
       }
       if ($("sessionStart")) $("sessionStart").disabled = false;
@@ -810,6 +895,7 @@
     }
 
     function renderHome(sample = shared.state) {
+      hooks.renderHomeAudio?.();
       if (!$("homeTitle")) return;
       const valid = sample && shared.stateRead.valid && shared.online !== false;
       $("homeTitle").textContent = valid ? "Ready when you are" : shared.online === false ? "Reconnect your Frame" : "Let's connect";
@@ -1026,8 +1112,14 @@
       $("connRetry").textContent = left != null ? `Trying again in ${left} s` : s.finished && s.phase === "connected" ? `Connected ${ago(s.finished)}` : "";
     }
 
-    function onConnection(s) {
+    function onConnection(s, initial = false) {
       const prev = link.s;
+      // The startup read can overlap both the event stream and its fallback.
+      // A restarted server can have a smaller version but a later sample time.
+      if (prev?.device?.id && !s.local) {
+        if (!s.device?.id || (s.version < prev.version && s.now <= prev.now)) return;
+        if (initial && !(s.version > prev.version && s.now >= prev.now)) return;
+      }
       link.s = s; link.live = !s.local; link.lastData = Date.now();
       link.offset = Date.now() / 1000 - s.now;
       if (!link.live) return;
@@ -1042,47 +1134,24 @@
       if (link.device !== null && devId !== link.device) {
         closeTrust();
         log(`Now using ${s.device.name}`, "ok");
-        invalidateStatus();
+        invalidateStatus(false);  // Only a different headset discards the pending privacy choice.
         if ($("desktopBatteryAlert")) $("desktopBatteryAlert").checked = false;
         // Keep the cooldown across switches, but a new headset can start its own charge episode.
         desktopBattery.latched = false;
         if ($("desktopBatteryStatus")) $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
-        markTabsDirty();
-        if (hooks.padReset) hooks.padReset();
-        if (hooks.ctrlReset) hooks.ctrlReset();
-        if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
-        clearTimer(shared.volTimer); shared.volTimer = null;
-        if (hooks.clearViewerState) hooks.clearViewerState();
-        // Lists and their buttons (Remove, Launch…) were the other headset's: clear them
-        // before anyone clicks one, until the new headset's arrive.
-        ["games", "titleList", "andApps", "flatpaks", "shotGrid", "gmGrid", "panelList"].forEach(id => {
-          if ($(id)) $(id).innerHTML = `<div class="wait">Waiting for ${esc(s.device.name)}</div>`;
-        });
-        const disp = hooks.getDisp ? hooks.getDisp() : null;
-        if (disp) { disp.list = []; disp.port = null; disp.seq++; }
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
         hooks.parkReport?.();
-        win.frameCustomArtwork?.close();
-        if (hooks.resetShots) hooks.resetShots();
-        if (hooks.resetClips) hooks.resetClips();
-        if (hooks.forgetHeadsetTools) hooks.forgetHeadsetTools();
-        link.readTool = true;  // once, when the new headset is connected
-        renderHome();
-        shared.titlesSeq++;
-        shared.runningSeq++;
-        if ($("storageResult")) $("storageResult").textContent = "Headset changed. Open Game storage or Refresh to read this headset.";
-        shared.runningGames = [];
-        if ($("nowRunning")) $("nowRunning").hidden = true;
-        if ($("runningList")) $("runningList").innerHTML = "";
+        dropLists(s.device.name);
         ["titleDlg", "apkAltDlg", "pwDlg", "repDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
         const wi = hooks.getWi ? hooks.getWi() : null;
         const preserveQueuedWi = wi && wi.open && wi.waitConnect && (!prev?.device || prev.device.id === "none" || !!prev.device.transient);
         if ($("wiDlg")?.open && (!wi || (!wi.job && !wi.starting && !preserveQueuedWi))) $("wiDlg").close();
-        if ($("dispSel")) { $("dispSel").innerHTML = "<option>Loading…</option>"; $("dispSel").disabled = true; }
-        if ($("dispCtl")) $("dispCtl").hidden = true;
-        link.reload = true;     // everything on the page was the other headset's
-        if ($("battChip")) $("battChip").hidden = true;
-        closeDevPop();
+      } else if (link.device === null && devId && win.frameStart?.wentOn) {
+        // Named only now, after the page went on without (frameStart in index.html): what it read may be another
+        // headset's. Preserve drafts, but discard actions that rely on the old lists.
+        dropStatus(true);
+        if (hooks.dropStoreLists) hooks.dropStoreLists();
+        dropLists(s.device.name, true);
       } else if (routeChanged || (refreshing && changed && win.frameSetupWizard?.state?.open)) {
         if (routeChanged) closeTrust();
         invalidateStatus();
@@ -1090,6 +1159,7 @@
       // Retire only status work on a reconnect. Other reads and drafts still belong to this headset.
       const disconnected = prev?.phase === "connected" && prev.status_id && s.phase !== "connected";
       if (disconnected || (prev && reconnected)) {
+        retireStatusRead();
         statusGeneration++;
         if (refreshing) finishRefresh();
       }
@@ -1108,6 +1178,7 @@
             if (!current()) return;
             link.reload = false;
             if (reload) reloadAll();
+            else if (tabDirty.android && (page === "home" || page === "apps")) loadActiveTab();
             checkContactPrompt();
           });
         } else if (s.phase === "failed" && s.error) {
@@ -1128,6 +1199,7 @@
       const problem = s.phase === "failed" && s.error ? (s.error.hostkey ? "hostkey" : s.error.auth || "") : "";
       if (problem !== link.problem) { link.problem = problem; renderDevices(); }
       if (page === "devices") renderTests();
+      if (devId && hooks.startPage) hooks.startPage();  // the page now knows its headset: requests it held go to it
     }
 
     async function watchConnection() {
@@ -1278,6 +1350,13 @@
       }
       el.dataset.dev = d.id;
       if (d.transient) {
+        const saved = dv.list.find(other => !other.transient && other.alias === d.alias);
+        if (saved && d.active) {
+          el.innerHTML = `<div class="shelf-head"><h2>${esc(d.name)}</h2></div>
+            <div class="sub">Still using the previous connection. When the current task finishes, choose
+              <strong>Use this headset</strong> next to ${esc(saved.name)} to connect to the saved address.</div>`;
+          return;
+        }
         el.innerHTML = `<div class="shelf-head"><h2>${esc(d.name)}</h2></div>
           <div class="sub">This is the <code>${esc(d.alias)}</code> SSH alias, which Set Up Connection hasn't configured, so
             ssh's own settings decide where it goes. Run Set Up Connection to manage its addresses here.</div>
@@ -1681,6 +1760,7 @@
     return {
       PAGES, SECONDARY_PAGES, SECTION_PAGE, TOOL_TITLES,
       link, dv, cd, workspace, tabDirty, tabsSeen, tabsPending, desktopBattery, shared,
+      get statusRequest() { return statusRequest; },
       get page() { return page; },
       set page(v) { page = v; },
       get comfortActive() { return comfortActive; },

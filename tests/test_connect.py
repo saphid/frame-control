@@ -581,7 +581,7 @@ class MacOSParityAndRecovery(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
     def test_connect_sh_in_a_home_folder_with_spaces(self):
         """The saved entry is one that ssh can read. If it can't, the config stays as it was, and it doesn't say that it's done."""
-        real = f'case " $* " in *" -G "*) exec {shutil.which("ssh")} -F "$HOME/.ssh/config" "$@";; esac; exit 0'
+        real = f'case " $* " in *" -G "*) exec {shlex.quote(shutil.which("ssh"))} -F "$HOME/.ssh/config" "$@";; esac; exit 0'
         self.run_connect_sh({**self.SHELL_FRAME, "ssh-keygen": "exit 0", "ssh": real}, self.HAND, args=("192.168.1.50",), home="two words ")
         self.assertEqual((self.code, "Done." in self.said), (0, True), self.said)
         with tempfile.TemporaryDirectory() as d:

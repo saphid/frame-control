@@ -7,6 +7,7 @@ import contextlib
 import getpass
 import io
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -75,6 +76,30 @@ class RealServers(unittest.TestCase):
     def logged_in(self, server):
         return (self.dir / f"{server}.log").read_text(encoding="utf-8").count("Accepted publickey")
 
+    proxy_setting = None
+
+    def fixture_route(self, args, run):
+        """Read the client's chosen proxy, but model its destination with our two loopback listeners.
+        Never ask the test guard to execute a proxy or an arbitrary command from a config file.
+        """
+        result = run(["ssh", "-G", *args[1:]], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                     check=True, timeout=10)
+        options = dict(line.split(" ", 1) for line in result.stdout.splitlines() if " " in line)
+        self.assertEqual(options["hostname"], "127.0.0.1")
+        port = int(options["port"])
+        self.assertIn(port, (self.frame[0], self.other[0]))
+        if self.proxy_setting == "ProxyJump":
+            # The jump relays to the requested port.
+            self.assertEqual(options["proxyjump"], f"{ME}@localhost:{self.frame[0]}")
+        else:
+            # The command always redirects to the wrong server. Check the client's
+            # authentication policy too, since the test does not start that command.
+            self.assertIn(f"-W 127.0.0.1:{self.other[0]} ", options["proxycommand"])
+            self.assertIn("NoHostAuthenticationForProxyCommand=no", args)
+            self.assertIn(options.get("nohostauthenticationforproxycommand", "no"), ("no", "false"))
+            port = self.other[0]
+        return ["ssh", "-o", "ProxyCommand=none", "-o", f"Port={port}", *args[1:]]
+
     def setup_python(self, home, port, keys=None, in_the_app=True):
         """frame_connect.main() for an address on this computer. keys: the paired headset's, else what's saved in home.
         -> (exit code, what it said)"""
@@ -83,7 +108,13 @@ class RealServers(unittest.TestCase):
         def own(args, run=real, **kwargs):  # ssh finds ~/.ssh through the user's account, so name the config
             if args[0] == "ssh":
                 args = [f"Port={port}" if a == "Port=22" else str(port) if args[i - 1] == "-p" else a for i, a in enumerate(args)]
-            return run([args[0], *(["-F", str(home / "config")] if args[0] == "ssh" and "-F" not in args else []), *args[1:]], **kwargs)
+                if "-F" not in args:
+                    args = ["ssh", "-F", str(home / "config"), *args[1:]]
+                # run_ssh itself calls the patched subprocess.run. Model the route
+                # just once, on the final call with all login options in place.
+                if self.proxy_setting and run is not real and not sandbox.headset_guard.prints_config(args[1:]):
+                    args = self.fixture_route(args, run)
+            return run(args, **kwargs)
 
         def password(args, **kwargs):
             return own([args[0], "-o", "BatchMode=yes", *args[1:]] if args[0] == "ssh" else args, run, **{"capture_output": True, **kwargs})
@@ -100,7 +131,7 @@ class RealServers(unittest.TestCase):
         """scripts/connect.sh without Python, for the same."""
         tools = home / "bin"
         tools.mkdir()
-        for tool, body in {"ssh": f'for a; do shift; [ "$a" != Port=22 ] || a=Port={port}; set -- "$@" "$a"; done; exec {shutil.which("ssh")} -F "$HOME/.ssh/config" "$@"', "curl": "exit 1", "python3": "exit 1", "nc": "exit 0",
+        for tool, body in {"ssh": f'for a; do shift; [ "$a" != Port=22 ] || a=Port={port}; set -- "$@" "$a"; done; exec {shlex.quote(shutil.which("ssh"))} -F "$HOME/.ssh/config" "$@"', "curl": "exit 1", "python3": "exit 1", "nc": "exit 0",
                            "ssh-keygen": f'[ "$1" != -F ] || set -- "$@" -f "$HOME/.ssh/known_hosts"; exec {shutil.which("ssh-keygen")} "$@"',
                            "ssh-copy-id": "exit 1"}.items():
             (tools / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
@@ -178,7 +209,8 @@ class RealServers(unittest.TestCase):
                         jump = f"Host localhost\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  IdentityFile {self.dir}/me\n" if blocks is None else ""
                         (home / ".ssh" / "config").write_text(f"{block}{config}{jump}Host *\n{everyone}  UserKnownHostsFile {known_hosts}\n", encoding="utf-8")
                         before, logins = (home / ".ssh" / "config").read_text(encoding="utf-8"), self.logged_in("other")
-                        code, said = setup(home, port)
+                        with mock.patch.object(self, "proxy_setting", name if "Proxy" in name else None):
+                            code, said = setup(home, port)
                         after = (home / ".ssh" / "config").read_text(encoding="utf-8")
                         if server == "frame" and not blocks:
                             self.assertEqual(code, 0, said)

@@ -3,6 +3,7 @@ import sandbox  # noqa: F401
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,7 +24,8 @@ class ClipCopyTest(unittest.TestCase):
         self.folder = Path(tempfile.mkdtemp(prefix="frame-clip-copy-"))
         self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
         self.device = "frame-a"
-        self.link = mock.Mock()
+        self.link = mock.Mock(route_lock=threading.Lock())
+        type(self.link).routed_device = mock.PropertyMock(side_effect=lambda: self.link.active_device())
         self.link.active_device.side_effect = lambda: {"id": self.device, "name": self.device}
         self.link.snapshot.return_value = {"phase": "connected"}
         self.exports = []

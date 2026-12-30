@@ -54,7 +54,21 @@
     const $ = id => document.getElementById(id);
     let last = null, timer = null, busy = false, sequence = 0, pendingPrivacy = null;
 
+    function reset(keepDraft = false) {
+      ++sequence;
+      busy = false;
+      last = null;
+      if (!keepDraft) pendingPrivacy = null;
+      $('phonePrivacy').value = pendingPrivacy || 'full';
+      $('phoneStatus').textContent = 'Checking phone notifications…';
+      $('phoneError').hidden = true;
+      $('phoneRequests').innerHTML = $('phonePhones').innerHTML = '';
+      $('phoneToggle').textContent = 'Turn on';
+      $('phoneToggle').disabled = $('phoneTest').disabled = $('phonePrivacy').disabled = true;
+    }
+
     function show(s) {
+      $('phoneToggle').disabled = $('phonePrivacy').disabled = false;
       last = s;
       $('phoneToggle').textContent = s.enabled ? 'Turn off' : 'Turn on';
       if (s.enabled) pendingPrivacy = null;
@@ -74,8 +88,8 @@
     }
 
     async function run(body) {
-      if (busy) return;
-      ++sequence;
+      if (busy || !last) return;
+      const mine = ++sequence;
       busy = true;
       const controls = [...document.querySelectorAll('#phone button, #phone select')];
       const previous = controls.map(el => el.disabled);
@@ -84,12 +98,16 @@
       try {
         result = await api('/api/phone', body);
       } catch (e) {
-        if (last) show(last);
-        failed(e);
+        if (mine === sequence) {
+          show(last);
+          failed(e);
+        }
       } finally {
-        busy = false;
-        controls.forEach((el, i) => { el.disabled = previous[i]; });
-        if (result) show(result);
+        if (mine === sequence) {
+          busy = false;
+          controls.forEach((el, i) => { el.disabled = previous[i]; });
+          if (result) show(result);
+        }
       }
     }
 
@@ -132,7 +150,8 @@
         }
       });
     }
-    return { refresh, state: () => last };
+    reset();
+    return { refresh, reset, state: () => last };
   }
 
   return { mount, statusText, requestsHtml, phonesHtml, esc, POLL_MS };

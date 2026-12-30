@@ -312,6 +312,24 @@ test("never in the same launch as the community or thank-you card", async () => 
   assert.equal(thanksDay.preferences.saved.whatNextCard, "pending");
 });
 
+test("the connection calls the optional online hook once per successful connection", () => {
+  const ConnectionUI = require("../ui/connection-ui.js");
+  let calls = 0;
+  const hooks = { onOnline() { calls++; } };
+  const connection = ConnectionUI.mount({ window: {}, hooks, bind: false, startPolling: false, setTimeout() {} });
+  assert.equal(calls, 0);
+  connection.setOnline(true);
+  assert.equal(calls, 1);
+  connection.setOnline(true);
+  connection.setOnline(false);
+  connection.setOnline(false);
+  assert.equal(calls, 1);
+  connection.setOnline(true);
+  assert.equal(calls, 2);
+  const withoutHook = ConnectionUI.mount({ window: {}, bind: false, startPolling: false });
+  assert.doesNotThrow(() => withoutHook.setOnline(true));
+});
+
 test("the page wires it on the desktop app, after a connection, with one ask per visit", () => {
   const html = fs.readFileSync(path.join(ROOT, "ui", "index.html"), "utf8");
   for (const id of CARD_IDS.whatNext) assert.ok(html.includes(`id="${id}"`), `markup has #${id}`);
@@ -331,8 +349,6 @@ test("the page wires it on the desktop app, after a connection, with one ask per
   assert.match(html, /function claimAsk\(\) \{\n  if \(oneOffCardShown \|\| contactPromptShown\) return false;\n  return oneOffCardShown = true;\n\}/);
   assert.match(html, /if \(await window\.frameWhatNext\?\.wanted\(\)\) return;/, "the contact prompt stands back too");
   assert.match(html, /onOnline: \(\) => window\.frameWhatNext\?\.connected\(\),/);
-  const conn = fs.readFileSync(path.join(ROOT, "ui", "connection-ui.js"), "utf8");
-  assert.match(conn, /if \(ok && was !== true && hooks\.onOnline\) hooks\.onOnline\(\);/, "every first successful status read");
   for (const fn of ["async function runJob(", "function sendFiles(", "function openBugReport("]) {
     const body = html.slice(html.indexOf(fn), html.indexOf("\n}", html.indexOf(fn)));
     assert.match(body, /window\.frameWhatNext\?\.acted\(\);/, `${fn} counts as having done something`);

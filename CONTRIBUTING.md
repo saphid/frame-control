@@ -63,6 +63,7 @@ Then check your change:
 
 ```sh
 python3 -m unittest discover -s tests   # server tests; no headset needed
+scripts/test-offline.sh                 # the same on Linux, with no network but this computer
 node --test site/test/*.test.mjs        # website feedback function
 ```
 

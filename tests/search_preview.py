@@ -2,6 +2,7 @@
 
 FRAME_APK_SEARCH_DEMO=1 python3 tests/search_preview.py
 """
+import sandbox  # noqa: F401  (first: keeps it off real data and the headset)
 import json
 import os
 from pathlib import Path

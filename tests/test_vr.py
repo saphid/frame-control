@@ -61,6 +61,10 @@ class Telemetry(unittest.TestCase):
         meminfo = "MemTotal:       16384 kB\nWeirdField: N/A\nMemAvailable:   8192 kB\n"
         with mock.patch.object(status, 'read', return_value=meminfo):
             self.assertEqual(status.memory(), {"total": 16384 * 1024, "available": 8192 * 1024})
+        with mock.patch.object(status, 'read', return_value='MemTotal: 16384 kB\n'):
+            self.assertIsNone(status.memory())
+        with mock.patch.object(status, 'read', return_value='MemTotal: 16384 kB\nMemAvailable: 0 kB\n'):
+            self.assertEqual(status.memory(), {"total": 16384 * 1024, "available": 0})
         with mock.patch.object(status.glob, 'glob', return_value=['/z0/temp', '/z1/temp']), \
              mock.patch.object(status, 'read', side_effect=['--5', '42500']):
             self.assertEqual(status.max_temp(), 42.5)

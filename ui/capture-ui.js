@@ -95,6 +95,8 @@
     const clearInt = deps.clearInterval || clearInterval;
     const HOST = deps.HOST || { computer: "computer" };
     const getUiKey = typeof deps.getUiKey === "function" ? deps.getUiKey : (() => deps.UI_KEY || "1");
+    // Names the headset on the page, so the server can refuse a picture of another one.
+    const pictureHeaders = () => ({ "X-Frame-UI": getUiKey(), ...(win.connDevice ? { "X-Frame-Device": win.connDevice } : {}) });
     const savesToDevice = deps.savesToDevice || (() => !!(win.frameApp && win.frameApp.saveImages));
     const saveToDevice = deps.saveToDevice || (async () => {});
     const isTouch = typeof deps.isTouch === "function" ? deps.isTouch
@@ -187,6 +189,7 @@
       const gen = viewGen;
       if (!live) $("viewer")?.classList.add("busy");
       let url = null;
+      const headers = pictureHeaders();  // a panel comes from this headset's list, so its picture must too
       try {
         let url_ = "/api/screenshot?view=headset";
         let shotPanel = null;
@@ -195,7 +198,7 @@
           if (!shotPanel) throw new Error(noPanelWhy());
           url_ = `/api/screenshot?view=panel&window=${shotPanel.window}&display=${encodeURIComponent(shotPanel.display)}`;
         }
-        const r = await fetchFn(url_, { headers: { "X-Frame-UI": getUiKey() } });
+        const r = await fetchFn(url_, { headers });
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
         const source = r.headers.get("X-Capture-Source") || "gamescope";
         url = URLApi.createObjectURL(await r.blob());
@@ -349,7 +352,7 @@
         dec = video.dec = new VideoDecoderCtor(decoderOptions);
       }
       const query = panel ? `src=panel&window=${panel.window}&display=${encodeURIComponent(panel.display)}&${STREAM_QUERY}` : STREAM_QUERY;
-      const r = await fetchFn(`/api/stream?${query}`, { headers: { "X-Frame-UI": getUiKey() }, signal: ctl.signal });
+      const r = await fetchFn(`/api/stream?${query}`, { headers: pictureHeaders(), signal: ctl.signal });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
       const reader = r.body.getReader();
       let buf = new Uint8Array(0), scan = 0, auStart = -1;
@@ -453,6 +456,9 @@
         desk.panels = r.panels || []; desk.loaded = true; desk.error = "";
         desk.why = r.why || "";
         desk.focus = r.focus ? `${r.focus_display}/${r.focus}` : null;
+        // The request that supplied this focus, independent of later renders
+        // and of any refresh still in flight.
+        desk.focusRead = { request, result: r };
         if (desk.pick && !desk.panels.some(p => panelKey(p) === desk.pick)) desk.pick = "";
         renderPanelPick();
         const now = panelKey(deskPanel());
@@ -494,7 +500,7 @@
 
     async function shotBlob(id, thumb) {
       const r = await fetchFn(`/api/shots/image?id=${encodeURIComponent(id)}${thumb ? "&thumb=1" : ""}`,
-        { headers: { "X-Frame-UI": getUiKey() } });
+        { headers: pictureHeaders() });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
       return r.blob();
     }

@@ -8,6 +8,37 @@
 <link rel="stylesheet" href="/control-center.css">
 </head>
 <body>
+<script>
+// Which headset is this page on? A computer's server can switch headsets, so it marks the page (index_page in server.py).
+// The page is then inactive and its requests to a headset wait, until the server has said which one it's on (onConnection
+// in connection-ui.js). This comes before every other script: if one of them fails or hangs, the page still starts.
+window.frameStart = (() => {
+  const marked = document.body.hasAttribute("data-starting");
+  let waiting = marked, limit = 0, release;
+  const ready = new Promise(done => { release = done; });
+  const go = () => {
+    if (!waiting) return;
+    waiting = false;
+    clearTimeout(limit);
+    document.body.inert = false;
+    document.body.removeAttribute("data-starting");
+    release();
+  };
+  // After 3 seconds without an answer it goes on as if it hadn't been marked. They count again from the question.
+  const asking = () => { clearTimeout(limit); limit = setTimeout(go, 3000); };
+  if (waiting) {
+    document.body.inert = true;  // set here, not by the server: without this script nothing could undo it
+    asking();
+    // Shortcuts listen on the whole page, which being inactive doesn't stop. A dialog that is already open keeps its keys,
+    // and they end there: this comes before the page's own listeners.
+    for (const type of ["keydown", "keyup"]) {
+      window.addEventListener(type, e => { if (waiting && !e.target.closest?.("dialog[open]")) e.stopImmediatePropagation(); }, true);
+      document.addEventListener(type, e => { if (waiting) e.stopImmediatePropagation(); });
+    }
+  }
+  return { get waiting() { return waiting; }, get wentOn() { return marked && !waiting; }, ready, go, asking, then: fn => { waiting ? ready.then(fn) : fn(); } };
+})();
+</script>
 <header>
   <a class="brand" href="#home" aria-label="Frame Control">
     <svg viewBox="0 0 32 32" aria-hidden="true">
@@ -175,10 +206,10 @@
       <div class="shelf-head"><h2>Right now</h2></div>
       <p class="now-state" id="nowState">Waiting for the Frame…</p>
       <div class="vol">
-        <button class="small" id="muteBtn" aria-label="Mute">
+        <button class="small" id="muteBtn" aria-label="Mute" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"/><path id="volWaves" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2"/></svg>
         </button>
-        <input type="range" id="vol" min="0" max="100" step="1" value="0" aria-label="Volume">
+        <input type="range" id="vol" min="0" max="100" step="1" value="0" aria-label="Volume" disabled>
         <span class="num" id="volNum">—</span>
       </div>
       <div class="now-actions">
@@ -236,6 +267,12 @@
         <div class="loading"><div class="spinner"></div></div>
       </div>
       <div class="ctrl-status" id="ctrlBadge" role="status" hidden></div>
+      <div class="hint" id="ctrlPending" hidden>
+        <span id="ctrlPendingMessage" role="status"></span>
+        <button class="small" id="ctrlResume">Resume text</button>
+        <button class="small" id="ctrlCheckFocus" hidden>Check app and resume</button>
+        <button class="small" id="ctrlDiscard">Discard text</button>
+      </div>
       <div class="pad-keys ctrl-keys" id="ctrlKeys" hidden aria-label="Keys and clicks for the Frame">
         <input id="ctrlType" type="text" placeholder="Type here to type on the Frame" autocomplete="off" autocapitalize="off"
                autocorrect="off" spellcheck="false" enterkeyhint="send">
@@ -1023,6 +1060,7 @@
       <div class="hint" id="tStatus" role="status"></div>
       <button type="button" class="small" id="tNone" hidden>Keep everything off</button>
       <button type="button" class="small" id="tAgain" hidden>Check again</button>
+      <p id="privacyPending" role="status" hidden>Saving privacy changes… Keep this window open until saving finishes.</p>
       <h3 style="margin-top:22px">Contact email (optional)</h3>
       <form id="contactForm">
         <input type="email" id="cEmail" maxlength="254" placeholder="you@example.com" aria-label="Email address">
@@ -1750,7 +1788,8 @@ function dur(s) { const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m
 function scroller() { return getComputedStyle($("scroll")).overflowY === "visible" ? document.scrollingElement : $("scroll"); }
 function scrollToY(y) { scroller().scrollTo({ top: y, behavior: "instant" }); }
 function meter(el, pct, warnAt, badAt) {
-  el.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  el.style.transition = pct == null ? "none" : "";
+  el.style.width = Math.max(0, Math.min(100, pct ?? 0)) + "%";
   el.className = pct >= badAt ? "bad" : pct >= warnAt ? "warn" : "";
 }
 
@@ -1838,11 +1877,18 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 // then are about the old one, so they're dropped rather than shown.
 let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
-const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
-async function api(path, body, device = window.connDevice, statusId) {
-  const gen = devGen;
+const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|telemetry|contact|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
+async function api(path, body, device, statusId, inputCurrent) {
+  // A Quest scan reads this computer's USB device. An import at the same URL writes to a Frame.
+  const headsetFree = HEADSET_FREE.test(path) || (path === "/api/quest" && body === undefined);
+  if (globalThis.frameStart?.waiting && !headsetFree) await frameStart.ready;
+  if (device === undefined) device = window.connDevice;
+  // These two list reads use POST. Never replay an action such as Play or Show.
+  const list = (path === "/api/panels" || path === "/api/media") && body?.action === "list";
+  const gen = devGen, unnamed = (body === undefined || list) && !device && globalThis.frameStart?.wentOn;
+  // Input follows the selected headset across address edits. Its own guard also retires A-B-A.
   const checkGeneration = status => {
-    if (gen !== devGen && !HEADSET_FREE.test(path)) {
+    if (gen !== devGen && !headsetFree && !inputCurrent?.()) {
       const err = new Error("Switched headsets");
       err.offline = err.stale = true;  // leave the panel for the new headset's answer
       err.status = status;
@@ -1864,6 +1910,9 @@ async function api(path, body, device = window.connDevice, statusId) {
   }
   const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   checkGeneration(r.status);
+  // A read without a name, because the page went on without one: its answer may be another headset's, so ask again now.
+  // What starts something isn't asked twice.
+  if (unnamed && window.connDevice && !headsetFree && !/[?&](re)?start=1/.test(path)) return api(path, list ? JSON.parse(opts.body) : undefined);
   if (!r.ok) {
     const err = new Error(data.error || `HTTP ${r.status}`);
     err.status = r.status;
@@ -1911,7 +1960,7 @@ function setUpActive() { return connUI?.setUpActive(); }
 function openTrust(id) { return connUI?.openTrust(id); }
 function loadAndroid() { return storeUI?.loadAndroid(); }
 function loadQueue() { return storeUI?.loadQueue(); }
-function installFlatpak(id) { return storeUI?.installFlatpak(id); }
+function installFlatpak(id, read) { return storeUI?.installFlatpak(id, read); }
 function renderFirstDay(sample) { return storeUI?.renderFirstDay(sample); }
 function openInstallChooser() { return storeUI?.openInstallChooser(); }
 function offerTest(m) { return storeUI?.offerTest(m); }
@@ -2007,10 +2056,7 @@ function render(s) {
   $("devPopTitle").textContent = $("devPopTitle").title = window.connName || "Headset";
   $("devName").textContent = `${s.hostname} · ${s.ip ?? "no IP"}`;
   $("updated").textContent = new Date(s.time * 1000).toLocaleTimeString();
-  const h = s.disk.home;
-  if (h) { $("sDisk").textContent = gb(h.free); meter($("mDisk"), 100 * (1 - h.free / h.total), 80, 92); }
-  const m = s.memory;
-  if (m) { const used = m.total - m.available; $("sMem").textContent = `${gb(used)} / ${gb(m.total)}`; meter($("mMem"), 100 * used / m.total, 75, 90); }
+  renderUsage(s === state && stateRead.valid && stateRead.connected ? s : null);
   $("sTemp").textContent = s.temp == null ? "—" : `${s.temp.toFixed(0)}°C`;
   $("dTemp").textContent = s.temp == null ? "" : s.temp > 75 ? "Running hot" : s.temp > 60 ? "Warm" : "Normal";
   $("sWifi").textContent = s.wifi ? `${s.wifi.signal ?? "?"}%` : "—";
@@ -2025,8 +2071,6 @@ function render(s) {
   $("nowState").textContent = s.services.steamvr ? "In VR: SteamVR is running." :
     "SteamVR isn't running, so there's no headset view until it starts.";
   $("services").innerHTML = svc.map(([n, on]) => `<span class="chip"><span class="dot ${on ? "on" : ""}"></span>${esc(n)}</span>`).join("");
-
-  if (s.volume && !volTimer) setVolume(Math.round(s.volume.level * 100), s.volume.muted);
 
   const games = s.games.filter(g => /^\d+$/.test(g.appid));  // appid goes into image URLs
   $("gameCount").textContent = `(${games.length})`;
@@ -2053,17 +2097,35 @@ function render(s) {
     tryArt([`${CDN}/${id}/library_600x900.jpg`, `${CDN}/${id}/header.jpg`]);
   });
 
-  $("flatpaks").innerHTML = s.flatpaks.length ? s.flatpaks.map(f => `
+  const apps = storeUI.flatpakInventory(s);
+  $("flatpaks").innerHTML = !apps
+    ? `<div class="sub">Couldn't read the installed apps. <button class="small" data-check-flatpaks>Check Linux apps</button></div>`
+    : apps.length ? apps.map(f => `
     <div class="item">
       <div class="grow"><div class="t">${esc(f.name)}</div><div class="s">${esc(f.id)} · ${esc(f.version || "")}</div></div>
       <span class="tag">${esc(f.installation)}</span>
       ${f.installation === "user" ? `<button class="small danger" data-uninstall="${esc(f.id)}" data-name="${esc(f.name)}">Remove</button>` : ""}
     </div>`).join("") : `<div class="sub">No Flatpak apps.</div>`;
-  const have = new Set(s.flatpaks.map(f => f.id));
-  $("fpQuick").innerHTML = QUICK.filter(([, id]) => !have.has(id))
+  const have = new Set((apps || []).map(f => f.id));
+  const current = apps && s === state && stateRead.valid && stateRead.connected && stateRead.device === window.connDevice &&
+    (!window.frameStart?.wentOn || (window.connDevice && window.connDevice !== "none"));
+  $("fpQuick").innerHTML = !current ? "" : QUICK.filter(([, id]) => !have.has(id))
     .map(([n, id]) => installing.has(id) ? `<button class="small" disabled>Installing ${esc(n)}…</button>`
-                                         : `<button class="small" data-quick="${esc(id)}">+ ${esc(n)}</button>`).join("");
+                                         : `<button class="small" data-quick="${esc(id)}" data-quick-read="${stateRead.request}">+ ${esc(n)}</button>`).join("");
   if (typeof renderFirstDay === "function") renderFirstDay(s);
+}
+
+function renderUsage(sample) {
+  const disk = sample?.disk?.home, mem = sample?.memory;
+  const usable = (total, available) => Number.isFinite(total) && total > 0 &&
+    Number.isFinite(available) && available >= 0 && available <= total;
+  const hasDisk = usable(disk?.total, disk?.free);
+  $("sDisk").textContent = hasDisk ? gb(disk.free) : "—";
+  meter($("mDisk"), hasDisk ? 100 * (1 - disk.free / disk.total) : null, 80, 92);
+
+  const used = usable(mem?.total, mem?.available) ? mem.total - mem.available : null;
+  $("sMem").textContent = used == null ? "—" : `${gb(used)} / ${gb(mem.total)}`;
+  meter($("mMem"), used == null ? null : 100 * used / mem.total, 75, 90);
 }
 
 // ---- controls ----
@@ -2079,8 +2141,12 @@ document.body.addEventListener("click", async (e) => {
   else if (b.dataset.uninstall) {
     if (confirm(`Remove ${b.dataset.name} from the Frame?`))
       act(`Remove ${b.dataset.name}`, () => api("/api/flatpak", { action: "uninstall", id: b.dataset.uninstall }), b).then(refresh);
-  } else if (b.dataset.quick) installFlatpak(b.dataset.quick);
-  else if (b.dataset.open) {
+  } else if ("checkFlatpaks" in b.dataset) {
+    await refresh();
+  } else if (b.dataset.quick) {
+    if (b.disabled || !b.isConnected || Number(b.dataset.quickRead) !== stateRead.request) return;
+    installFlatpak(b.dataset.quick, stateRead);
+  } else if (b.dataset.open) {
     const what = b.dataset.open, label = b.textContent.trim();
     // On the phone, power needs the password here, and the rest opens other apps.
     if (HOST.mobile && POWER[what]) return askPower(what);
@@ -2211,20 +2277,67 @@ function setVolume(pct, muted) {
   $("volNum").textContent = pct + "%";
   if (muted !== undefined) $("volWaves").style.display = muted ? "none" : "";
 }
+function audioTargetReady() {
+  // Only a page served by a computer that can switch headsets needs a name.
+  return !window.frameStart?.wentOn || (!!window.connDevice && window.connDevice !== "none");
+}
+function homeAudioReady() {
+  const age = Date.now() - stateReceivedAt, v = state?.volume;
+  return online === true && stateRead.valid && stateRead.device === window.connDevice && audioTargetReady() &&
+    Number.isFinite(stateReceivedAt) && age >= 0 && age <= 90000 &&
+    Number.isFinite(v?.level) && v.level >= 0 && typeof v.muted === "boolean";
+}
+let homeAudioRead = null;
+// Each target waits for a valid sample requested after its write finished.
+// A reconnect can retire the original readback and supply that sample instead.
+const pendingMutes = new Map();
+function renderHomeAudio() {
+  const ready = homeAudioReady(), device = window.connDevice;
+  if (ready && stateRead.connected && pendingMutes.has(device) && stateRead.request > pendingMutes.get(device))
+    pendingMutes.delete(device);
+  $("vol").disabled = !ready;
+  $("muteBtn").disabled = !ready || pendingMutes.has(device);
+  if (!ready) {
+    clearTimeout(volTimer); volTimer = null;
+    setVolume(0, true);
+    $("volNum").textContent = "—";
+  } else if (homeAudioRead !== stateRead) {
+    // Jobs and app lists redraw Home too. Only a new reading can replace the slider.
+    homeAudioRead = stateRead;
+    if (!volTimer) setVolume(Math.round(state.volume.level * 100), state.volume.muted);
+  }
+}
 $("vol").oninput = () => {
+  if (!homeAudioReady()) return renderHomeAudio();
   setVolume(+$("vol").value);
   clearTimeout(volTimer);
   const dev = window.connDevice;  // the headset whose slider this was, even 250 ms later
   const level = $("vol").value / 100;
   const timer = volTimer = setTimeout(async () => {
+    if (volTimer !== timer) return;
+    if (dev !== window.connDevice || !homeAudioReady()) {
+      volTimer = null;
+      return renderHomeAudio();
+    }
     try { await api("/api/volume", { level }, dev); } catch (e) { toast(e.message, true); }
     // A newer input (possibly on another headset) owns its own pending draft.
     if (volTimer === timer) volTimer = null;
   }, 250);
 };
-$("muteBtn").onclick = () => {
-  const muted = !(state?.volume?.muted);
-  act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }), $("muteBtn")).then(refresh);
+$("muteBtn").onclick = async () => {
+  const device = window.connDevice;
+  if (!homeAudioReady() || pendingMutes.has(device)) return renderHomeAudio();
+  const muted = !state.volume.muted;
+  pendingMutes.set(device, Infinity);
+  renderHomeAudio();
+  try {
+    await act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }, device));
+  } finally {
+    if (device === window.connDevice) {
+      pendingMutes.set(device, connUI.statusRequest);
+      await refreshAfterAudio();
+    } else pendingMutes.delete(device);
+  }
 };
 $("clipSend").onclick = () => {
   const text = $("clipText").value;
@@ -2277,6 +2390,7 @@ window.addEventListener("drop", e => {
   if (!carriesFiles(e)) return;
   e.preventDefault();
   dragDepth = 0; $("dropzone").hidden = true; drop.classList.remove("over");
+  if (frameStart.waiting) return toast("Frame Control is still starting. Drop it again in a moment.", true);
   if (document.querySelector("dialog[open]")) return;
   // Folders only show up as directory entries, and only during the drop event itself.
   const items = [...(e.dataTransfer.items || [])].filter(it => it.kind === "file");
@@ -2856,7 +2970,14 @@ $("runningCheck").onclick = () => loadRunning().then(() => { if (!runningGames.l
 
 
 // ---- VR mod (UEVR) for one installed game; frame_mods.py does the work ----
-const mod = { appid: null, name: "" };
+let mod = null;
+function dropMod() {
+  mod = null;
+  if ($("modDlg").open) $("modDlg").close();
+}
+function currentMod(view) {
+  return view && view === mod && view.device === window.connDevice && $("modDlg").open;
+}
 function showMod(st, note) {
   const busy = note === null;
   $("modTitle").textContent = `${mod.name} in VR`;
@@ -2870,32 +2991,48 @@ function showMod(st, note) {
   const ok = st && st.eligible && st.prefix;
   $("modInstall").hidden = !ok || st.installed; $("modStart").hidden = !ok || !st.installed || st.injected;
   $("modRemove").hidden = !st || !st.installed;
-  for (const b of ["modInstall", "modStart", "modRemove"]) $(b).disabled = busy || (b === "modRemove" && st && st.running);
+  const unnamed = !mod.device && frameStart.wentOn;
+  if (st && unnamed) $("modMsg").textContent = "Wait for the headset name, then reopen VR mod.";
+  for (const b of ["modInstall", "modStart", "modRemove"]) $(b).disabled = busy || unnamed || (b === "modRemove" && st && st.running);
 }
-async function modAction(action, label) {
-  const appid = mod.appid;
-  showMod(mod.st, null);
-  const res = await act(`${label} for ${mod.name}`, () => api("/api/mods", { action, appid }));
-  if (appid !== mod.appid) return;
-  try { mod.st = await api("/api/mods", { action: "status", appid }); } catch {}
-  showMod(mod.st, res ? res.message : "Didn't work; the log has the reason");
+async function checkMod(view, note) {
+  const { appid, device } = view;
+  view.st = null;
+  showMod(null, note);
+  try {
+    const st = await api("/api/mods", { action: "status", appid }, device);
+    if (!currentMod(view)) return;
+    if (String(st.appid) !== appid) throw Error("Couldn't check this game. Close and try again.");
+    view.st = st;
+    showMod(st, note);
+  } catch (err) { if (currentMod(view)) $("modState").textContent = err.message; }
+}
+async function modAction(action, label, button) {
+  const view = mod;
+  if (!currentMod(view) || !view.st || button.hidden || button.disabled) return;
+  const { appid, device } = view;
+  showMod(view.st, null);
+  const res = await act(`${label} for ${view.name}`, () => api("/api/mods", { action, appid }, device));
+  if (currentMod(view)) await checkMod(view, res ? res.message : "Didn't work; the log has the reason");
 }
 document.body.addEventListener("click", async e => {
   const b = e.target.closest("[data-mod]"); if (!b) return;
-  mod.appid = b.dataset.mod; mod.name = b.dataset.name; mod.st = null;
-  showMod(null, "");
+  // A new opening for the same game must not accept the previous one's reply.
+  mod = { appid: b.dataset.mod, name: b.dataset.name, device: window.connDevice };
   $("modDlg").showModal();
-  const appid = mod.appid;
-  try { const st = await api("/api/mods", { action: "status", appid }); if (appid === mod.appid) { mod.st = st; showMod(st, ""); } }
-  catch (err) { if (appid === mod.appid) $("modState").textContent = err.message; }
+  await checkMod(mod, "");
 });
-$("modInstall").onclick = () => modAction("install", "Install UEVR");
-$("modStart").onclick = () => modAction("start", "Start UEVR");
-$("modRemove").onclick = () => modAction("uninstall", "Remove UEVR");
-$("modClose").onclick = () => $("modDlg").close();
+$("modInstall").onclick = () => modAction("install", "Install UEVR", $("modInstall"));
+$("modStart").onclick = () => modAction("start", "Start UEVR", $("modStart"));
+$("modRemove").onclick = () => modAction("uninstall", "Remove UEVR", $("modRemove"));
+$("modClose").onclick = dropMod;
 
 // ---- Android display (wm size / wm density / font_scale per Lepton instance) ----
-const disp = { list: [], port: null, error: null, seq: 0 };
+const disp = { list: [], port: null, error: null, seq: 0, draft: null };
+function displayIdentity(i) {
+  // A port can be reused after the original instance exits.
+  return JSON.stringify([i.port, i.container || null, [...(i.packages || [])].sort()]);
+}
 const DPI = [120, 640];
 const dims = s => { const m = /^(\d+)x(\d+)$/.exec(s || ""); return m ? [+m[1], +m[2]] : null; };
 const clampDpi = d => Math.max(DPI[0], Math.min(DPI[1], Math.round(d)));
@@ -2921,15 +3058,18 @@ async function loadDisplays() {
   const seq = ++disp.seq;  // an older, slower request mustn't overwrite a newer answer
   let list = [], error = null;
   try {
-    list = (await api("/api/android/displays")).instances;
+    const reply = await api("/api/android/displays");
+    if (!Array.isArray(reply?.instances)) throw new Error("Couldn't read Android displays. Refresh to try again.");
+    list = reply.instances;
   } catch (e) {
     error = e;
     if (typeof connUI !== "undefined" && connUI?.tabDirty && seq === disp.seq) connUI.tabDirty.displays = true;
     if (!e.offline) log("Android display: " + e.message, "e");
-  } finally { $("dispReload").disabled = false; }
+  } finally { if (seq === disp.seq) $("dispReload").disabled = false; }
   if (seq !== disp.seq) return;
   disp.list = list; disp.error = error;
-  if (!disp.list.some(i => i.port === disp.port)) disp.port = disp.list.length ? disp.list[0].port : null;
+  if (disp.draft) disp.port = list.find(i => displayIdentity(i) === disp.draft.instance)?.port ?? null;
+  else if (!dispCur()) disp.port = list[0]?.port ?? null;
   const sel = $("dispSel");
   sel.innerHTML = disp.list.length ? disp.list.map(i => `<option value="${i.port}">${esc(dispLabel(i))}</option>`).join("")
                                    : `<option value="">${disp.error ? (disp.error.offline ? "Waiting for the Frame" : "Couldn't read Android's display")
@@ -2939,17 +3079,21 @@ async function loadDisplays() {
   $("dispEmpty").textContent = !disp.error ? "Open an Android app in the headset, then Refresh, to change its resolution, UI scale and text size here."
     : disp.error.offline ? "This fills in when the Frame answers." : disp.error.message;
   $("dispEmpty").hidden = !!disp.list.length;
-  $("dispCtl").hidden = !disp.list.length;
-  if (disp.port) sel.value = String(disp.port);
+  $("dispCtl").hidden = !disp.list.length && !disp.draft;
+  if (disp.draft && !disp.port && list.length) {
+    sel.innerHTML = '<option value="">Choose an instance for this density</option>' + sel.innerHTML;
+    sel.value = "";
+  } else if (disp.port) sel.value = String(disp.port);
   renderDisplay();
 }
 function renderDisplay() {
   const i = dispCur();
   const btns = document.querySelectorAll("#display .seg button, #dispDpiSet, #dispReset, #dispDpi");
-  btns.forEach(b => b.disabled = !i || !!i.error);
+  btns.forEach(b => b.disabled = (!i || !!i.error) && !(b === $("dispDpi") && disp.draft));
   document.querySelectorAll("#display .seg button").forEach(b => b.classList.remove("on"));
   const set = (id, v, d) => { $(id).textContent = v; $(id + "D").textContent = d || " "; };
   if (!i || i.error) {
+    if (!disp.draft) $("dispDpi").value = "";
     set("dispSize", "—", i ? i.error : ""); set("dispDens", "—"); set("dispFont", "—");
     return;
   }
@@ -2958,19 +3102,34 @@ function renderDisplay() {
   set("dispDens", `${c.curD ?? "—"} dpi`, i.overrideDensity ? `default ${i.physicalDensity}` : "default");
   const fs = i.fontScale ?? 1;
   set("dispFont", `${fs === 1 ? "1.0" : fs}×`, i.fontScale == null ? "default" : "custom");
-  $("dispDpi").value = c.curD ?? "";
+  if (!disp.draft) $("dispDpi").value = c.curD ?? "";
   const res = c.factor === 1 ? "native" : c.size && c.size[0] === 2560 && c.size[1] === 1440 ? "sharp" : "";
   document.querySelectorAll("[data-res]").forEach(b => b.classList.toggle("on", b.dataset.res === res));
   document.querySelectorAll("[data-scale]").forEach(b => b.classList.toggle("on", c.baseD && clampDpi(c.baseD * +b.dataset.scale) === c.curD));
   document.querySelectorAll("[data-font]").forEach(b => b.classList.toggle("on", Math.abs(+b.dataset.font - fs) < 0.001));
 }
 async function applyDisplay(label, change, btn) {
-  const i = dispCur(); if (!i) return;
+  const i = dispCur(), draft = disp.draft;
+  if (!i || i.error) return;
   const res = await act(`${label} (port ${i.port})`, () => api("/api/android/display", { port: i.port, ...change }), btn);
-  if (res && res.display) { Object.assign(i, res.display); renderDisplay(); }
+  if (i === dispCur() && res?.display) {
+    if ("density" in change && draft === disp.draft) disp.draft = null;
+    Object.assign(i, res.display);
+  }
+  renderDisplay();  // act also releases the button after a switch
 }
 $("dispReload").onclick = loadDisplays;
-$("dispSel").onchange = e => { disp.port = +e.target.value || null; renderDisplay(); };
+$("dispDpi").oninput = () => {
+  const i = dispCur();
+  if (i) disp.draft = { instance: displayIdentity(i) };
+};
+$("dispSel").onchange = e => {
+  // Only an explicit choice can attach an unmatched draft to another instance.
+  const unmatched = disp.draft && !disp.port;
+  disp.port = +e.target.value || null;
+  disp.draft = unmatched && dispCur() ? { instance: displayIdentity(dispCur()) } : null;
+  renderDisplay();
+};
 $("dispRes").onclick = e => {
   const b = e.target.closest("[data-res]"), i = dispCur(); if (!b || !i) return;
   const c = dispCalc(i); if (!c.phys || !c.physD) return toast("Unknown panel size", true);
@@ -3950,7 +4109,7 @@ document.addEventListener("keydown", e => {
 // ---- privacy: anonymous analytics levels (ui/frame_telemetry.py, docs/privacy.md) ----
 const telemetry = { usage: false, compat: false, blocked: "not loaded" };
 let telemetryTurn = 0, telemetryShown = 0;  // questions and choices in order, and the one that the page shows: nothing older replaces it
-let telemetrySaving = false;  // one choice at a time, so that the last one is saved last
+let telemetrySaving = false, telemetryFocus, telemetryWrites = Promise.resolve();
 let privacyNoticeShown = false;  // this visit: then the contact prompt waits for another one
 let telemetryUnconfirmed = false, noticeNeedsAck = false;
 function isTelemetryState(s) {
@@ -4012,6 +4171,15 @@ function lockTelemetry() {
   }
   $("tNone").disabled = $("noticeMore").disabled = telemetrySaving;
 }
+// Count queued changes too. Reloading would discard them before the server could see them.
+let privacyPending = 0;
+function trackPrivacyWrite(write) {
+  privacyPending++;
+  $("privacyPending").hidden = false;
+  return write.finally(() => {
+    if (!--privacyPending) $("privacyPending").hidden = true;
+  });
+}
 async function loadTelemetry() {
   const turn = ++telemetryTurn;
   try {
@@ -4028,19 +4196,29 @@ async function loadTelemetry() {
   }
 }
 async function setTelemetry(change) {
-  if (telemetrySaving) { toast("Another privacy choice is still being saved. Try again in a moment.", true); return false; }
-  const focused = document.activeElement;
+  // Disable the controls immediately, but serialize choices from other parts of the app too.
+  const queued = telemetrySaving;
+  if (!queued) telemetryFocus = document.activeElement;
   telemetrySaving = true;
-  telemetryShown = ++telemetryTurn;
+  const turn = ++telemetryTurn;
+  telemetryShown = turn;
   lockTelemetry();
+  const save = () => api("/api/telemetry", change);
+  const write = trackPrivacyWrite(queued ? telemetryWrites.then(save) : save());
+  telemetryWrites = write.catch(() => {});
   let saved, error;
-  try { saved = await api("/api/telemetry", change); } catch (e) { error = e; }
-  telemetrySaving = false;
-  telemetryShown = ++telemetryTurn;  // what was asked while it was being saved may be from before
+  try { saved = await write; } catch (e) { error = e; }
   const confirmed = isTelemetryState(saved) && !saved.problem && Object.keys(change).every(k => saved[k] === change[k]);
+  if (turn !== telemetryShown) {
+    if (!confirmed) toast("Couldn't confirm an earlier privacy choice. Check your settings after saving.", true);
+    return false;
+  }
+  telemetrySaving = false;
+  telemetryShown = ++telemetryTurn;  // reads started during the save may predate it
   if (confirmed) renderTelemetry(saved);
   else {
-    if (!error?.stale && (error?.status === 400 || error?.status === 409)) {
+    // A queued change may follow a committed save we haven't shown yet.
+    if (!queued && !error?.stale && (error?.status === 400 || error?.status === 409)) {
       tickTelemetry();
       lockTelemetry();
       toast(`Couldn't save: ${error.message}`, true);
@@ -4050,41 +4228,85 @@ async function setTelemetry(change) {
     }
     loadTelemetry();
   }
-  if (document.activeElement === document.body) focused?.focus({ preventScroll: true });  // a disabled box loses it
+  if (document.activeElement === document.body && telemetryFocus) {
+    // The checkboxes stay disabled if the readback is still pending.
+    const next = telemetryUnconfirmed ? $("tAgain") : telemetryFocus;
+    next.focus({ preventScroll: true });
+  }
+  telemetryFocus = null;
   return Boolean(confirmed);
 }
 $("tUsage").onchange = e => setTelemetry({ usage: e.target.checked });
 $("tCompat").onchange = e => setTelemetry({ compat: e.target.checked });
 $("tDiag").onchange = e => setTelemetry({ diagnostics: e.target.checked });
-$("tNone").onclick = () => setTelemetry({ usage: false, compat: false, diagnostics: false });
+$("tNone").onclick = () => !telemetrySaving && setTelemetry({ usage: false, compat: false, diagnostics: false });
 $("tAgain").onclick = async () => { const s = await loadTelemetry(); if (s?.problem && !$("tAgain").hidden) toast("Your choices still can't be read.", true); };
 $("tSentBox").ontoggle = () => { if ($("tSentBox").open) loadTelemetry(); };
 $("noticeOk").onclick = dismissPrivacyNotice;
 $("noticeMore").onclick = async () => {
+  if (telemetrySaving) return;
   dismissPrivacyNotice();
   if (await setTelemetry({ compat: true, diagnostics: true })) toast("Thanks! Compatibility results and error details will be shared too. Change it any time in Privacy.");
 };
 $("noticeSettings").onclick = () => { dismissPrivacyNotice(); location.hash = "#privacy"; };
-const telemetryLoaded = loadTelemetry();
+// Once the page can be used: the first answer may bring a one-time notice, and the other notices wait for it.
+const telemetryLoaded = new Promise(done => frameStart.then(() => done(loadTelemetry())));
 
 // ---- contact email: two separate opt-ins (ui/frame_contact.py, docs/privacy.md) ----
 const contact = { email: "", updates: false, followup: false };
-function renderContact(s) {
+window.addEventListener("beforeunload", event => {
+  if (!privacyPending) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
+let contactEdits = 0, contactSaved = 0, contactRequest = 0;
+let contactWrites = Promise.resolve();
+// A desktop restart must leave the server available to both queues. A second
+// choice can join either one while the first request is waiting for its reply.
+window.waitForPrivacySaves = async (restartingServer = false) => {
+  while (privacyPending) await Promise.all([telemetryWrites, contactWrites]);
+  if (restartingServer) document.body.inert = true;  // no more input before the replacement page
+};
+function queueContactWrite(write) {
+  ++contactRequest;
+  const result = trackPrivacyWrite(contactWrites.then(write));
+  contactWrites = result.catch(() => {});
+  return result;
+}
+$("contactForm").oninput = () => { contactEdits++; };
+function renderContact(s, fillForm) {
   Object.assign(contact, s);
-  $("cEmail").value = s.email; $("cUpdates").checked = s.updates; $("cFollowup").checked = s.followup;
+  if (fillForm) {
+    $("cEmail").value = s.email; $("cUpdates").checked = s.updates; $("cFollowup").checked = s.followup;
+  }
   $("cRemove").hidden = !s.email;
   $("cStatus").textContent = s.waiting ? "Saved here; it's sent to the maintainer when Frame Control can reach PostHog."
     : s.email ? `Saved. ${s.email} may get ${[s.updates && "update notices", s.followup && "follow-up questions"].filter(Boolean).join(" and ")}. Remove it any time.`
     : "Sent privately to the Frame Control maintainer, never shared or published. Updates are occasional release notices; follow-up questions are mainly about problem reports you send.";
 }
-async function saveContact(change) {
-  const s = await api("/api/contact", change);
-  renderContact(s);
-  return s;
+function saveContact(change) {
+  const edits = contactEdits;
+  return queueContactWrite(async () => {
+    const s = await api("/api/contact", change);
+    if (!change.fromPrompt) contactSaved = edits;
+    renderContact(s, contactSaved === contactEdits);
+    return s;
+  }).catch(error => {
+    // The failed edit may have superseded a read after a report saved an address.
+    refreshContact().catch(() => {});
+    throw error;
+  });
+}
+async function refreshContact() {
+  const request = ++contactRequest;
+  await contactWrites;
+  if (request !== contactRequest) return;
+  const s = await api("/api/contact");
+  if (request === contactRequest) renderContact(s, contactSaved === contactEdits);
 }
 async function loadContact() {
   await telemetryLoaded;
-  try { renderContact(await api("/api/contact")); } catch { return; }
+  try { await refreshContact(); } catch { return; }
   checkContactPrompt();
 }
 // Settled once the one-off cards (end of this page) know whether one showed in this visit.
@@ -4218,10 +4440,12 @@ $("bugForm").onsubmit = async e => {
   if (!$("bugForm").reportValidity()) return;
   $("bugSend").disabled = true; $("bugMsg").textContent = "Sending…";
   try {
-    const res = await api("/api/report", {
+    const report = {
       kind: $("bugKind").value, title: $("bugTitleIn").value, message: $("bugText").value,
       contactFollowup: $("bugFollowup").checked, contact: $("bugFollowup").checked ? $("bugContact").value : "",
-      diagnostics: bugDiagnostics() });
+      diagnostics: bugDiagnostics() };
+    const device = window.connDevice;
+    const res = await queueContactWrite(() => api("/api/report", report, device));
     $("bugMsg").textContent = `Sent, thank you. Your reference is ${res.id}.`;
     $("bugCancel").textContent = "Close";
     log(res.message, "ok");
@@ -4229,9 +4453,9 @@ $("bugForm").onsubmit = async e => {
     $("bugMsg").textContent = `Couldn't send it: ${err.message}. Try again later, or use Copy report.`;
     $("bugSend").disabled = false;
   }
-  api("/api/contact").then(renderContact).catch(() => {});  // the report may have saved the address
+  refreshContact().catch(() => {});  // the report may have saved the address
 };
-if (window.frameApp && window.frameApp.onReportProblem) window.frameApp.onReportProblem(openBugReport);
+if (window.frameApp && window.frameApp.onReportProblem) window.frameApp.onReportProblem(() => frameStart.then(openBugReport));
 
 // ---- updates (the desktop app only: app/updater.js) ----
 const upd = { dismissed: false, offered: null, rbDismissed: false };
@@ -4567,7 +4791,7 @@ $("wiCancel").onclick = async () => {
 $("wiDlg").addEventListener("cancel", e => { if (wi.job || wi.starting) e.preventDefault(); });
 $("wiDlg").addEventListener("close", () => { wi.gen++; wi.open = false; wi.plan = null; wi.lastPlan = null; wi.job = null; wi.waitConnect = false; wi.frame = null; setTimeout(wiNext); });
 if (window.frameApp && window.frameApp.onInstallLink) {
-  window.frameApp.onInstallLink(req => { if (wi.queue.length < 5) wi.queue.push(req); wiNext(); });
+  window.frameApp.onInstallLink(req => { if (wi.queue.length < 5) wi.queue.push(req); frameStart.then(wiNext); });
 }
 
 </script>
@@ -4597,7 +4821,7 @@ connUI = FrameConnectionUI.mount({
     getAndroidApps: () => storeUI?.androidApps || [],
     parkReport,
     getGm: () => storeUI?.gm || null,
-    getDisp: () => disp,
+    getDisp: () => disp, renderDisplay, renderHomeAudio, renderUsage,
     getWi: () => wi,
     getLive: () => !!captureUI?.live,
     toggleLive: on => captureUI?.toggleLive(on),
@@ -4621,8 +4845,10 @@ connUI = FrameConnectionUI.mount({
     loadSteamPipewire, loadMacView, loadPanelSwitcher, loadExtensions,
     loadDecky, loadHeadsetPanel, forgetHeadsetTools, readHeadsetTool, loadBackups, loadStorage, loadPower,
     renderFirstDay: s => storeUI?.renderFirstDay(s),
-    wiConnectionUpdated,
+    wiConnectionUpdated, startPage: frameStart.go,
     clearStoreOnSwitch: () => storeUI?.clearOnSwitch(),
+    dropMod, dropStoreLists: () => storeUI?.dropLists(),
+    invalidateAndroid: () => storeUI?.invalidateAndroid(),
   },
 });
 
@@ -4686,6 +4912,12 @@ inputPad.initFromPreferences();
 captureUI.setView("headset");
 connUI.showPage();
 connUI.refresh().then(() => { statusReady = true; captureUI.pollRec(); connUI.loadActiveTab(); });
+if (frameStart.waiting) {
+  frameStart.asking();
+  // The events may have named a newer one by the time this is answered. Without an answer, or with one that broke off,
+  // there's nothing to wait for.
+  api("/api/connection").then(s => s.device?.id ? connUI.onConnection(s, true) : frameStart.go()).catch(frameStart.go);
+}
 api("/api/host").then(h => {
   Object.assign(HOST, h);
   window.frameControlCenter?.host(h);
@@ -4703,7 +4935,7 @@ api("/api/host").then(h => {
 <script src="/wireless-traffic.js"></script>
 <script src="/phone-ui.js"></script>
 <script>
-const phoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
+const phoneCard = window.framePhoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
 window.addEventListener("hashchange", () => phoneCard.refresh());
 phoneCard.refresh();
 </script>
@@ -4728,12 +4960,13 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
 });
 </script>
 <script src="/travel-ui.js"></script>
-<script>window.FrameTravelUI?.attach({$, api, act});</script>
+<script>frameStart.then(() => { window.frameTravelCard = window.FrameTravelUI?.attach({$, api, act}); });</script>
 <script src="/audio-routes.js"></script>
 <script src="/control-center.js"></script>
 <script>
 window.frameControlCenter = FrameControlCenter.mount({document, api, refresh, refreshAudio: refreshAfterAudio,
-  getContext: () => ({sample: state, online, generation: devGen, device: window.connDevice}),
+  getContext: () => ({sample: state, online, generation: devGen, device: window.connDevice,
+    targetReady: audioTargetReady()}),
   openConnection: () => $("conn").click(), platform: window.frameApp?.platform || "", confirm: text => confirm(text)});
 window.frameControlCenter.host(HOST);
 if (state) window.frameControlCenter.status(state, stateReceivedAt, stateRead);

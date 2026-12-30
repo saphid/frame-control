@@ -42,7 +42,7 @@
   function attach({ $, api, act, win = window, doc = document }) {
     const status = $('travelStatus'), button = $('travelToggle');
     if (!status || !button) return null;
-    let seq = 0, timer = null, next = 'on', changing = false;
+    let seq = 0, timer = null, next = null, changing = false;
 
     function render(s) {
       const d = describe(s);
@@ -50,7 +50,7 @@
       button.textContent = d.button;
       button.disabled = !!d.busy;
       button.setAttribute('aria-pressed', d.on ? 'true' : 'false');
-      next = d.next;
+      next = d.busy ? null : d.next;
     }
 
     async function refresh() {
@@ -73,10 +73,11 @@
     }
 
     button.addEventListener('click', async () => {
+      if (!next || changing) return;
       if (next === 'status') { render(null); await refresh(); return; }
       const action = next, device = win.connDevice;
       changing = true;
-      ++seq;  // discard any status read that started before the click
+      const mine = ++seq;  // discard any status read that started before the click
       const label = action === 'on' ? 'Turn on travel mode' : 'Turn off travel mode';
       const s = await act(label, async () => {
         const r = await api('/api/travel', { action });
@@ -86,6 +87,7 @@
         return { ...r, message: action === 'on' ? 'Travel mode on' : 'Travel mode off' };
       }, button);
       changing = false;
+      if (mine !== seq) { render(null); show(); return; }
       if (s && device === win.connDevice) render(s);
       else { render(null); await refresh(); }
     });
@@ -94,7 +96,7 @@
     win.addEventListener('hashchange', show);
     doc.addEventListener('visibilitychange', show);
     show();
-    return { refresh, render };
+    return { refresh, render, show, reset() { ++seq; render(null); } };
   }
 
   return { describe, attach };

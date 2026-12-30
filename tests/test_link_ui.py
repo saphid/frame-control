@@ -187,6 +187,24 @@ class LinkUI(unittest.TestCase):
   assert.equal(full, changed.error.message);  // the row's tooltip
 ''')
 
+    def test_saved_alias_is_selectable_while_the_previous_connection_is_active(self):
+        self.run_page(r'''
+  const old = {id:'alias-sample', alias:'sample', name:'sample', transient:true, active:true, addresses:[]};
+  const saved = {id:'saved', alias:'sample', name:'Renamed', active:false, addresses:[]};
+  const page = ConnectionUI.mount({window:{}, $, bind:false, startPolling:false,
+    api:async () => ({active:old.id, devices:[old,saved], networks:[], kinds:{}})});
+  page.link.live = true;
+  page.link.s = {phase:'connected',device:old};
+  await page.loadDevices();
+  assert.equal(page.dv.sel,old.id);
+  assert.match($('devSel').innerHTML,/value="alias-sample" selected/);
+  assert.match($('devList').innerHTML,/data-use="saved">Use this headset/);
+  assert.match($('devDetail').innerHTML,/previous connection/);
+  assert.match($('devDetail').innerHTML,/Renamed/);
+  assert.doesNotMatch($('devDetail').innerHTML,/hasn't configured/);
+  page.destroy();
+''')
+
     def test_using_a_headset_selects_it(self):
         # After "Use this headset" on Office Frame, the last headset's details stayed on show.
         self.run_page(r'''
