@@ -167,7 +167,7 @@
 
     let refreshing = null, pollTimer = null, statusGeneration = 0;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
-    let comfortRevision = 0, comfortChanging = 0;
+    let comfortRevision = 0, comfortChanging = 0, drainOnly = false;
     let comfortGeneration = null;
     let comfortTimer = null;
     let retryInterval = null;
@@ -217,6 +217,7 @@
       if ($("offline")) $("offline").hidden = ok;
       if (!ok) {
         desktopBattery.invalidate();
+        renderDrain(null);
         if ($("offMsg")) $("offMsg").textContent = why || "Can't reach the Frame";
         setConn(false, "Offline");
         if ($("battChip")) $("battChip").hidden = true;
@@ -358,6 +359,16 @@
       }
     }
 
+    function renderDrain(alert) {
+      if (!$("drainNotice")) return;
+      $("drainNotice").hidden = !alert;
+      if (!alert) return;
+      const text = alert.message + (alert.failed ? " SteamVR notification could not be confirmed." : "");
+      if ($("drainMessage").textContent !== text) $("drainMessage").textContent = text;
+      $("drainDismiss").onclick = () => changeComfort("Dismiss battery warning",
+        { action: "dismiss", id: alert.id }, $("drainDismiss"));
+    }
+
     function renderComfort(s) {
       // Switching away and back also starts a new history snapshot for that headset.
       const firstSnapshot = !comfortHydrated || comfortGeneration !== shared.devGen;
@@ -367,12 +378,18 @@
       for (const id of ["sessionMinutes", "breakMinutes", "stillMinutes", "batteryAlert", "heatAlert"]) {
         if ($(id)) $(id).disabled = !!s.active;
       }
-      if ($("sessionCancel")) $("sessionCancel").disabled = !s.active;
+      drainOnly = !!(s.active && s.monitor);
+      if ($("drainStart")) {
+        $("drainStart").disabled = !!s.active && !drainOnly;
+        $("drainStart").textContent = drainOnly ? "Stop monitoring" : "Monitor without a timer";
+      }
+      if ($("sessionCancel")) $("sessionCancel").disabled = !s.active || drainOnly;
+      renderDrain(s.drainWarning);
       if (s.id !== comfortSession) {
         comfortSession = s.id;
         comfortSeen.clear();
         // A finished session's settings (a one-minute test, say) mustn't replace the defaults.
-        if (s.active && s.options) {
+        if (s.active && s.options && !drainOnly) {
           for (const [key, value] of Object.entries(s.options)) {
             const el = $(key === "minutes" ? "sessionMinutes" : key);
             if (!el) continue;
@@ -389,7 +406,7 @@
         }
       }
       comfortActive = !!s.active;
-      let statusText = s.error || (s.active
+      let statusText = s.error || (drainOnly ? "Monitoring plugged-in drain · No timer" : s.active
         ? `${Math.ceil(s.remaining / 60)} min until Steam Home · ${s.activity == null ? "activity unknown" : s.activity === 3 ? "headset in standby" : "monitoring"}`
         : "No session running.");
       if (s.active && s.unavailable?.length) {
@@ -474,6 +491,7 @@
           if (revision === comfortRevision && generation === shared.devGen) renderComfort(result);
         } catch (e) {
           if (!e.stale && revision === comfortRevision && generation === shared.devGen) {
+            renderDrain(null);
             const message = "Session status unavailable: " + e.message;
             if ($("comfortStatus") && $("comfortStatus").textContent !== message) $("comfortStatus").textContent = message;
           }
@@ -489,6 +507,12 @@
       if (comfortTimer) { clearTimer(comfortTimer); comfortTimer = null; }
       comfortBusy = false;
       comfortActive = false;
+      drainOnly = false;
+      if ($("drainStart")) {
+        $("drainStart").disabled = false;
+        $("drainStart").textContent = "Monitor without a timer";
+      }
+      renderDrain(null);
       comfortHydrated = false;
       comfortSession = null;
       comfortSeen.clear();
@@ -541,7 +565,7 @@
     function desktopBatterySample(b) {
       const alertEl = $("desktopBatteryAlert");
       if (!alertEl?.checked || HOST.mobile || !win.frameApp?.notify || (doc && doc.hidden) ||
-          (comfortActive && $("batteryAlert")?.checked)) {
+          (comfortActive && !drainOnly && $("batteryAlert")?.checked)) {
         desktopBattery.invalidate();
         return;
       }
@@ -1584,6 +1608,10 @@
           finally { $("addGo").disabled = false; }
         };
       }
+      if ($("drainStart")) {
+        $("drainStart").onclick = () => changeComfort(drainOnly ? "Stop monitoring" : "Monitor plugged-in drain",
+          drainOnly ? { action: "cancel", id: comfortSession } : { action: "monitor" }, $("drainStart"));
+      }
       if ($("comfortForm")) {
         $("comfortForm").onsubmit = async e => {
           e.preventDefault();
@@ -1595,7 +1623,7 @@
       }
       if ($("sessionCancel")) {
         $("sessionCancel").onclick = async () => {
-          await changeComfort("Cancel session", { action: "cancel" }, $("sessionCancel"));
+          await changeComfort("Cancel session", { action: "cancel", id: comfortSession }, $("sessionCancel"));
         };
       }
       if ($("testNotification")) {
