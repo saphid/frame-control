@@ -65,10 +65,14 @@ class Consent(unittest.TestCase):
     def status(self):
         return self.worker.handle({"action": "status"})
 
-    def request(self, action):
+    def rendered_request(self, action):
         status = self.status()
-        fields = {"confirm": ("prompt", "code"), "reject": ("prompt",), "forget": ("address",)}.get(action, ())
-        body = {"action": action, **{k: status[k] for k in fields if k in status}}
+        fields = {"confirm": ("prompt", "code"), "reject": ("prompt",), "forget": ("address",),
+                  "cancel": ("attempt",)}.get(action, ())
+        return {"action": action, **{k: status[k] for k in fields if k in status}}
+
+    def request(self, action):
+        body = self.rendered_request(action)
         pipe = self.worker.helper.stdin
         start = pipe.tell()
         self.worker.handle(iphone.validate(body))
@@ -83,6 +87,256 @@ class Consent(unittest.TestCase):
             self.send("pair")
         self.session = self.helper.pair
         self.helper.on_pair_opened(300)
+
+    def defer_advertising(self):
+        # Exercise PairSession.start and stop, replacing only the exports, bus and timers.
+        self.objects[device(A)][blue.DEVICE].update(Paired=True, Icon="phone")
+        adapter = self.objects[ADAPTER][blue.ADAPTER]
+        adapter.update(Pairable=False, PairableTimeout=60)
+        manager, dbus = self.helper.manager, self.helper.dbus
+        manager.Get.side_effect = lambda iface, name: adapter[name]
+        manager.Set.side_effect = lambda iface, name, value: adapter.update({name: value})
+        dbus.Boolean.side_effect = bool
+        dbus.UInt32.side_effect = int
+        exports = self.exports = {}
+
+        class Export:
+            def __init__(self, bus, path):
+                if path in exports:
+                    raise RuntimeError("path already exported")
+                exports[path] = self
+
+            def remove_from_connection(self):
+                del exports[self.path]
+
+        dbus.service.Object = Export
+        dbus.service.method = lambda *args, **kwargs: lambda method: method
+        self.timers = {}
+        self.advertised = set()
+
+        def schedule(seconds, callback):
+            source = object()
+            self.timers[source] = (seconds, callback)
+            return source
+
+        self.helper.glib.timeout_add_seconds.side_effect = schedule
+        self.helper.glib.source_remove.side_effect = self.timers.pop
+        manager.UnregisterAdvertisement.side_effect = lambda path, **kw: self.advertised.remove(path)
+
+    def register_pairing(self):
+        self.send("pair")
+        self.assertEqual(self.status()["state"], "pair_conflict")
+        attempt = self.status()["attempt"]
+        self.send("pairanyway")
+        self.session = self.helper.pair
+        path, complete = self.pending_advertisement()
+        return attempt, path, complete
+
+    def pending_advertisement(self):
+        call = self.helper.manager.RegisterAdvertisement.call_args
+        path = call.args[0]
+        self.assertIn(path, self.exports)
+
+        def complete(success=True):
+            if success:
+                self.advertised.add(path)
+                call.kwargs["reply_handler"]()
+            else:
+                call.kwargs["error_handler"](RuntimeError("registration refused"))
+
+        return path, complete
+
+    def assert_advertising_stopped(self):
+        self.assertFalse(self.advertised)
+        self.assertFalse(self.timers)
+        self.assertFalse(self.exports)
+        adapter = self.objects[ADAPTER][blue.ADAPTER]
+        self.assertEqual((adapter["Pairable"], adapter["PairableTimeout"]), (False, 60))
+
+    def fire_once(self, seconds):
+        source, = [key for key, (delay, _) in self.timers.items() if delay == seconds]
+        _, callback = self.timers.pop(source)
+        self.assertFalse(callback())
+
+    def test_cancel_before_advertising_success_never_reopens_the_window(self):
+        self.defer_advertising()
+        attempt, path, complete = self.register_pairing()
+        self.assertEqual(self.status()["attempt"], attempt)
+        self.send("cancel")
+        self.assertEqual(self.status()["state"], "unpaired")
+        complete()
+        reject = mock.Mock()
+        self.session.ask(device(B), "", mock.Mock(), reject, code="234567")
+        reject.assert_called_once()
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assertNotIn("attempt", self.status())
+        self.helper.glib.timeout_add_seconds.assert_not_called()
+        self.assert_advertising_stopped()
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_count, 1)
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_args.args[0], path)
+
+    def test_early_advertising_success_opens_one_cancellable_window(self):
+        self.defer_advertising()
+        attempt, path, complete = self.register_pairing()
+        complete()
+        self.assertEqual((self.status()["state"], self.status()["attempt"]), ("pair_open", attempt))
+        self.assertEqual(self.advertised, {path})
+        self.assertEqual([seconds for seconds, _ in self.timers.values()], [blue.PAIR_WINDOW_SECONDS])
+        self.send("cancel")
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assert_advertising_stopped()
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_count, 1)
+
+    def check_pairing_order(self, registration_first):
+        self.defer_advertising()
+        attempt, _, complete = self.register_pairing()
+        if registration_first:
+            complete()
+        accept = self.prompt(B, "567123")
+        prompt = self.status()
+        self.assertEqual((prompt["attempt"], prompt["code"]), (attempt, "567123"))
+        if not registration_first:
+            complete()
+        self.assertEqual(self.status(), prompt)
+        self.assertCountEqual([delay for delay, _ in self.timers.values()],
+                              [blue.PROMPT_SECONDS, blue.PAIR_WINDOW_SECONDS])
+        self.send("confirm")
+        accept.assert_called_once()
+        self.assertEqual(self.status()["state"], "pair_wait")
+        self.paired(B)
+        self.assertEqual(self.status()["state"], "pair_verify")
+        self.fire_once(blue.LINK_CHECK_SECONDS)
+        self.assertEqual(self.status()["state"], "pair_done")
+        self.config.save.assert_called_once_with(B, "Test phone")
+        self.assert_advertising_stopped()
+
+    def test_prompt_after_registration_can_complete_pairing(self):
+        self.check_pairing_order(registration_first=True)
+
+    def test_registration_during_prompt_preserves_the_same_actionable_code(self):
+        self.check_pairing_order(registration_first=False)
+
+    def test_prompt_expiry_after_registration_returns_to_a_cancellable_window(self):
+        self.defer_advertising()
+        attempt, _, complete = self.register_pairing()
+        accept = self.prompt(B)
+        complete()
+        self.fire_once(blue.PROMPT_SECONDS)
+        accept.assert_not_called()
+        self.assertEqual((self.status()["state"], self.status()["attempt"]), ("pair_open", attempt))
+        self.assertEqual(self.status()["detail"], "expired")
+        self.send("cancel")
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assert_advertising_stopped()
+
+    def test_registration_during_wait_starts_window_without_reopening_pairing(self):
+        self.defer_advertising()
+        attempt, _, complete = self.register_pairing()
+        self.prompt(B)
+        self.send("confirm")
+        complete()
+        self.assertEqual((self.status()["state"], self.status()["attempt"]), ("pair_wait", attempt))
+        self.fire_once(blue.PAIR_WINDOW_SECONDS)
+        self.assertEqual((self.status()["state"], self.status()["reason"]), ("pair_failed", "timeout"))
+        self.config.save.assert_not_called()
+        self.assert_advertising_stopped()
+
+    def test_registration_during_verification_keeps_only_the_link_check(self):
+        self.defer_advertising()
+        _, _, complete = self.register_pairing()
+        self.prompt(B)
+        self.send("confirm")
+        self.paired(B)
+        verifying = self.status()
+        self.assertEqual((verifying["state"], verifying["address"]), ("pair_verify", B))
+        complete()
+        self.assertEqual(self.status(), verifying)
+        self.assertEqual([delay for delay, _ in self.timers.values()], [blue.LINK_CHECK_SECONDS])
+        self.fire_once(blue.LINK_CHECK_SECONDS)
+        self.config.save.assert_called_once_with(B, "Test phone")
+        self.assert_advertising_stopped()
+
+    def test_cancelled_registration_failure_is_silent_but_current_failure_is_reported(self):
+        self.defer_advertising()
+        _, _, cancelled = self.register_pairing()
+        self.send("cancel")
+        cancelled(False)
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assert_advertising_stopped()
+        _, _, current = self.register_pairing()
+        current(False)
+        self.assertEqual((self.status()["state"], self.status()["reason"]), ("pair_failed", "advertising"))
+        self.helper.manager.UnregisterAdvertisement.assert_not_called()
+        self.assert_advertising_stopped()
+
+    def test_old_registration_success_releases_only_its_own_advertisement(self):
+        self.defer_advertising()
+        first, old_path, old = self.register_pairing()
+        self.send("cancel")
+        second, new_path, new = self.register_pairing()
+        self.assertNotEqual(first, second)
+        new()
+        self.prompt(B, "234567")
+        prompt, timers = self.status(), dict(self.timers)
+        old()
+        self.assertEqual(self.status(), prompt)
+        self.assertEqual(self.timers, timers)
+        self.assertEqual(self.advertised, {new_path})
+        self.assertIn(new_path, self.exports)
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_count, 1)
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_args.args[0], old_path)
+        self.send("reject")
+        self.assertEqual(self.status()["attempt"], second)
+        self.send("cancel")
+        self.assert_advertising_stopped()
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_count, 2)
+
+    def test_retired_registration_error_and_hooks_cannot_replace_new_prompt(self):
+        self.defer_advertising()
+        _, _, old = self.register_pairing()
+        hooks = self.session.hooks
+        self.send("cancel")
+        second, path, new = self.register_pairing()
+        old(False)
+        self.assertEqual(self.status()["attempt"], second)
+        self.helper.manager.UnregisterAdvertisement.assert_not_called()
+        new()
+        accept = self.prompt(B, "234567")
+        prompt = self.status()
+        for callback, args in ((hooks.opened, (300,)), (hooks.confirm, ("Old", "123456", 40)),
+                               (hooks.prompt_expired, ()), (hooks.paired, (A, "Old"))):
+            with self.subTest(callback=callback.__name__):
+                callback(*args)
+                self.assertEqual(self.status(), prompt)
+        self.assertEqual(self.advertised, {path})
+        self.send("confirm")
+        accept.assert_called_once()
+        self.assertEqual(self.status()["state"], "pair_wait")
+        self.send("cancel")
+        self.assert_advertising_stopped()
+
+    def test_late_pairing_and_bridge_replies_leave_the_resumed_bridge_alone(self):
+        self.defer_advertising()
+        self.objects[device(A)][blue.DEVICE].update(Adapter=ADAPTER, Connected=True)
+        self.config.load.return_value = {"address": A, "name": "Test phone"}
+        self.helper.bridge_factory = blue.Bridge
+        self.helper.begin()
+        _, first_bridge = self.pending_advertisement()
+        _, _, pairing = self.register_pairing()
+        self.send("cancel")
+        active_path, resumed = self.pending_advertisement()
+        resumed()
+        state, timers = self.status(), dict(self.timers)
+        self.assertEqual((state["state"], state["address"]), ("connecting", A))
+        first_bridge()
+        pairing()
+        self.assertEqual(self.status(), state)
+        self.assertEqual(self.timers, timers)
+        self.assertEqual(self.advertised, {active_path})
+        self.assertEqual(set(self.exports), {active_path})
+        self.send("forget")
+        self.assert_advertising_stopped()
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_count, 3)
 
     def prompt(self, address=A, code="012345"):
         accept = mock.Mock()
@@ -137,6 +391,88 @@ class Consent(unittest.TestCase):
         self.paired(B)
         self.session.check_link()
         self.assertEqual((self.status()["state"], self.status()["address"]), ("pair_done", B))
+
+    def test_cancel_from_an_old_window_cannot_end_the_next_prompt(self):
+        self.open_pairing()
+        held = self.rendered_request("cancel")
+        self.send("cancel")
+        self.open_pairing()
+        accept = self.prompt(B, "234567")
+        current = self.status()
+        with self.assertRaises(ValueError):
+            self.worker.handle(iphone.validate(held))
+        self.assertEqual(self.status(), current)
+        self.display.poll()
+        self.assertIn("234567", self.launched[-1], "the live prompt must still reach the display")
+        self.send("confirm")
+        accept.assert_called_once()
+        self.paired(B)
+        self.session.check_link()
+        self.assertEqual((self.status()["state"], self.status()["address"]), ("pair_done", B))
+
+    def test_cancel_replay_at_the_helper_cannot_close_a_new_attempt(self):
+        self.open_pairing()
+        line = self.request("cancel")
+        self.helper.handle_line(line)
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.open_pairing()
+        accept = self.prompt(B)
+        prompt = self.status()["prompt"]
+        self.helper.handle_line(line)
+        self.assertEqual(self.status()["state"], "pair_confirm")
+        self.assertEqual(self.status()["prompt"], prompt)
+        self.send("confirm")
+        accept.assert_called_once()
+
+    def test_attempt_spans_conflict_and_prompt_but_retires_on_cancel(self):
+        self.objects[device(A)][blue.DEVICE].update(Paired=True, Icon="phone")
+        self.send("pair")
+        self.assertEqual(self.status()["state"], "pair_conflict")
+        attempt = self.status().get("attempt")
+        self.assertRegex(attempt or "", r"^[0-9a-f]{32}$")
+        with mock.patch.object(blue.PairSession, "start"):
+            self.send("pairanyway")
+        self.session = self.helper.pair
+        self.helper.on_pair_opened(300)
+        self.assertEqual(self.status()["attempt"], attempt)
+        self.prompt(B)
+        self.assertEqual(self.status()["attempt"], attempt)
+        self.send("cancel")
+        self.assertNotIn("attempt", self.status())
+        self.send("pair")
+        self.assertNotEqual(self.status()["attempt"], attempt)
+        self.send("cancel")
+        self.assertEqual(self.status()["state"], "unpaired")
+
+    def test_legacy_cancel_is_rejected_before_dispatch_and_ignored_by_the_helper(self):
+        self.open_pairing()
+        self.prompt()
+        for action in ("cancel", "cancel_attempt"):
+            for fields in ({}, {"attempt": None}, {"attempt": "invalid"}):
+                with self.subTest(action=action, fields=fields), self.assertRaises(ValueError):
+                    iphone.validate({"action": action, **fields})
+            self.helper.handle_line(json.dumps({"command": action}))
+        self.assertEqual(self.status()["state"], "pair_confirm")
+
+    def test_legacy_workers_cannot_mistake_a_bound_request_for_bare_cancel(self):
+        self.open_pairing()
+        bound = iphone.validate(self.rendered_request("cancel"))
+        self.assertEqual(bound, {"action": "cancel_attempt", "attempt": self.status()["attempt"]})
+        self.assertEqual(json.loads(self.request("cancel")),
+                         {"command": "cancel_attempt", "attempt": bound["attempt"]})
+
+    def test_retired_cancel_cannot_discard_live_alerts(self):
+        self.open_pairing()
+        held = self.rendered_request("cancel")
+        self.send("cancel")
+        self.connect(B)
+        self.notify("FIRST", session=B)
+        self.display.poll()
+        self.notify("NEXT", session=B)
+        with self.subTest(stage="reject stale cancel"), self.assertRaises(ValueError):
+            self.worker.handle(iphone.validate(held))
+        self.release()
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY", "Fixture: NEXT — BODY"])
 
     def test_no_answer_means_no_consent_even_for_the_prompting_phone(self):
         self.open_pairing()
@@ -310,21 +646,94 @@ class Consent(unittest.TestCase):
         self.helper.on_bridge_status("listening")
         self.assertEqual(self.status()["address"], address)
 
-    def pending_subscriptions(self):
-        # Use the actual two-stage subscription, with GATT ready and advertising omitted.
-        path = device(A)
-        self.objects[path][blue.DEVICE].update(Paired=True, Connected=True, ServicesResolved=True)
-        service_path = path + "/service1"
+    def prepare_gatt(self):
+        service_path = device(A) + "/service1"
         for name, uuid in (("data", blue.DATA_SOURCE_UUID), ("source", blue.NOTIFICATION_SOURCE_UUID),
                            ("control", blue.CONTROL_POINT_UUID)):
             self.objects[service_path + "/" + name] = {blue.CHARACTERISTIC: {"UUID": uuid, "Service": service_path}}
         callbacks = []
         self.helper.manager.StartNotify.side_effect = lambda **kw: callbacks.append(kw)
-        self.helper.bridge_factory = lambda *args, **kw: blue.Bridge(*args, solicit=False)
         self.config.load.return_value = {"address": A, "name": "Test phone"}
+        return callbacks
+
+    def pending_subscriptions(self):
+        # Use the actual two-stage subscription, with GATT ready and advertising omitted.
+        self.objects[device(A)][blue.DEVICE].update(Paired=True, Connected=True, ServicesResolved=True)
+        callbacks = self.prepare_gatt()
+        self.helper.bridge_factory = lambda *args, **kw: blue.Bridge(*args, solicit=False)
         self.helper.begin()
         self.assertEqual(len(callbacks), 1)
         return callbacks
+
+    def check_bridge_order(self, registration_first):
+        self.defer_advertising()
+        calls = self.prepare_gatt()
+        interfaces = self.objects[device(A)]
+        interfaces[blue.DEVICE].update(Adapter=ADAPTER, Connected=False, ServicesResolved=False)
+        remote = mock.Mock()
+        original = self.helper.dbus.Interface.side_effect
+        self.helper.dbus.Interface.side_effect = lambda path, iface: (
+            remote if iface == blue.DEVICE else original(path, iface))
+        self.helper.bridge_factory = blue.Bridge
+        self.helper.begin()
+        bridge = self.helper.bridge
+        bridge.forward = mock.Mock()
+        _, complete = self.pending_advertisement()
+
+        def signal(connected):
+            changed = {"Connected": connected, "ServicesResolved": connected}
+            # Replace the properties so the startup snapshot still says disconnected.
+            interfaces[blue.DEVICE] = {**interfaces[blue.DEVICE], **changed}
+            bridge.on_properties_changed(blue.DEVICE, changed, [], path=device(A))
+
+        remote.Connect.assert_not_called()
+        if registration_first:
+            complete()
+            remote.Connect.assert_called_once()
+        signal(True)
+        calls[0]["reply_handler"]()
+        calls[1]["reply_handler"]()
+        self.assertEqual(self.status()["state"], "connected")
+        session = self.status()["session"]
+        for uid in (3, 2, 6):
+            bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, uid))
+            self.helper.manager.WriteValue.call_args.kwargs["reply_handler"]()
+            response = self.attribute_reply(uid)
+            bridge.on_data(response[:8])
+            if uid == 2:
+                if registration_first:
+                    remote.Connect.call_args.kwargs["reply_handler"]()
+                else:
+                    complete()
+                self.assertEqual(self.status()["state"], "connected")
+                self.assertEqual(self.status()["session"], session)
+            bridge.on_data(response[8:])
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [3, 2, 6])
+        self.assertEqual(self.helper.manager.WriteValue.call_count, 3)
+        (delay, refresh), = self.timers.values()
+        self.assertEqual(delay, 10)
+        self.assertTrue(refresh())
+        self.assertEqual(self.status()["session"], session)
+        self.assertEqual(remote.Connect.call_count, 1 if registration_first else 0)
+        self.assertEqual(len(calls), 2)
+
+        signal(False)
+        self.assertEqual(self.status()["state"], "connecting")
+        self.assertEqual(remote.Connect.call_count, 2 if registration_first else 1)
+        signal(True)
+        calls[2]["reply_handler"]()
+        calls[3]["reply_handler"]()
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.status()["state"], "connected")
+        self.assertNotEqual(self.status()["session"], session)
+        self.send("forget")
+        self.assert_advertising_stopped()
+
+    def test_registration_before_connection_starts_one_connect_and_subscription(self):
+        self.check_bridge_order(registration_first=True)
+
+    def test_registration_while_listening_preserves_session_and_partial_reply(self):
+        self.check_bridge_order(registration_first=False)
 
     def test_late_source_success_cannot_claim_connected_or_skip_resubscription(self):
         calls = self.pending_subscriptions()
@@ -368,6 +777,50 @@ class Consent(unittest.TestCase):
         writes[0](RuntimeError("disconnected"))
         bridge.on_data(self.attribute_reply(2))
         self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [2])
+
+    def test_disconnect_edge_retires_a_request_even_when_getall_is_connected_again(self):
+        bridge, calls, writes = self.attribute_writes()
+        original = bridge.session
+        event = struct.pack("<BBBBI", 0, 0, 0, 1, 5)
+        bridge.on_event(event)
+        # The same GATT paths are already live again when the first signal is handled.
+        bridge.on_properties_changed(blue.DEVICE, {"Connected": False, "ServicesResolved": False},
+                                     [], path=device(A))
+        bridge.on_properties_changed(blue.DEVICE, {"Connected": True, "ServicesResolved": True},
+                                     [], path=device(A))
+        if len(calls) > 2:
+            calls[2]["reply_handler"]()
+            calls[3]["reply_handler"]()
+        bridge.on_event(event)  # UIDs can be reused on the new connection
+        writes[0](RuntimeError("old write failed"))
+        bridge.on_data(self.attribute_reply(5))
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [5])
+        self.assertNotEqual(self.status()["session"], original)
+        self.assertEqual(len(calls), 4)
+
+    def test_fast_reconnect_starts_a_fresh_read_without_waiting_for_old_data(self):
+        bridge, calls, writes = self.attribute_writes()
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 1))
+        self.assertEqual(len(writes), 1)
+        bridge.on_properties_changed(blue.DEVICE, {"Connected": False}, [], path=device(A))
+        self.assertEqual(len(calls), 3, "resubscribe using the already reconnected GetAll snapshot")
+        calls[2]["reply_handler"]()
+        calls[3]["reply_handler"]()
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 5))
+        self.assertEqual(len(writes), 2)
+        bridge.on_data(self.attribute_reply(5))
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [5])
+
+    def test_unrelated_disconnect_and_connected_refresh_keep_the_current_request(self):
+        bridge, calls, _ = self.attribute_writes()
+        original = bridge.session
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 5))
+        bridge.on_properties_changed(blue.DEVICE, {"Connected": False}, [], path=device(B))
+        bridge.on_properties_changed(blue.DEVICE, {"Connected": True}, [], path=device(A))
+        bridge.on_data(self.attribute_reply(5))
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [5])
+        self.assertEqual(self.status()["session"], original)
+        self.assertEqual(len(calls), 2)
 
     def test_each_write_owns_only_its_response_even_within_one_connection(self):
         bridge, _, writes = self.attribute_writes()

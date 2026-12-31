@@ -25,6 +25,8 @@
     const pair = ['pair', 'Pair an iPhone'], again = ['pair', 'Pair again'], forget = ['forget', 'Forget this iPhone',
       s.address ? ` data-address="${esc(s.address)}"` : ' disabled'];
     const prompt = /^[0-9a-f]{32}$/.test(s.prompt || '') ? ` data-prompt="${s.prompt}"` : ' disabled';
+    const cancel = ['cancel_attempt', 'Cancel', /^[0-9a-f]{32}$/.test(s.attempt || '')
+      ? ` data-attempt="${s.attempt}"` : ' disabled title="Update Frame Control and restart the Frame to use Cancel"'];
     switch (s.enabled ? s.state : 'off') {
       case 'off': return ['Off. Needs no app on the iPhone.', []];
       case 'no_bluetooth': return s.reason === 'powered_off'
@@ -44,13 +46,13 @@
         : [`${phone} isn’t sharing notifications. ${SHARE}`, [['retry', 'Try again'], again, forget]];
       case 'pair_conflict': return ['The Frame already has these phones. If one is this iPhone, remove it here (Bluetooth calls from it stop too) and choose Forget This Device for the Frame on the iPhone.',
         [...(s.old || []).map(o => ['removeold', `Remove ${o.name || o.address}`, ` data-address="${esc(o.address)}"`]),
-          ['pairanyway', 'My iPhone isn’t listed'], ['cancel', 'Cancel']]];
+          ['pairanyway', 'My iPhone isn’t listed'], cancel]];
       case 'pair_open': return [(s.detail === 'rejected' ? 'Code rejected. ' : s.detail === 'expired' ? 'The code expired. ' : '')
-        + 'On the iPhone, open Settings → Bluetooth and tap Frame under Other Devices. You have 5 minutes.', [['cancel', 'Cancel']]];
+        + 'On the iPhone, open Settings → Bluetooth and tap Frame under Other Devices. You have 5 minutes.', [cancel]];
       case 'pair_confirm': return /^\d{6}$/.test(s.code || '')
         ? [`Does the iPhone show ${s.code}?`, [['confirm', 'Yes, it matches', ` data-code="${s.code}"${prompt}`], ['reject', 'No', prompt]]]
         : ['The phone asked to pair without a code, so it can’t be checked.', [['reject', 'Reject', prompt]]];
-      case 'pair_wait': return ['Waiting for the iPhone to finish pairing…', [['cancel', 'Cancel']]];
+      case 'pair_wait': return ['Waiting for the iPhone to finish pairing…', [cancel]];
       case 'pair_verify': return ['Paired. Checking that the iPhone can share notifications…', []];
       case 'pair_done': return [`${phone} is paired. One last step: ${SHARE} If the switch isn’t there, turn the iPhone’s Bluetooth off and on.`, [['dismiss', 'Done']]];
       case 'pair_failed':

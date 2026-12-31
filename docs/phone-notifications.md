@@ -23,9 +23,10 @@ revision. If the checks disagree or fail, check the current choice and try
 again before streaming. Confirmation describes the setting at the time of
 the check. A later choice in another window can change it during a stream.
 
-While turning on a second phone type or waiting for an action such as
-**Try again**, the **Show** menu is unavailable. Wait for it to become
-available, then check the current choice before changing it.
+While the Frame saves **App name only**, the **Show** menu is unavailable.
+To include text again, wait for the save to finish and make a new choice.
+The menu also waits while you turn on a second phone type or run an action
+such as **Try again**.
 If you choose **App name only** while a full-text save is in progress, Frame
 Control sends the restriction immediately to the selected headset. If you
 switch headsets before the reply arrives, return to the original headset and
@@ -123,6 +124,9 @@ Good to know:
   and pair again. A Bluetooth bond can remain even when setup fails.
 - If you cancel after confirming the code, the previous phone stays paused,
   including after a restart. Choose **Pair again** to resume.
+- **Cancel** applies only to the pairing attempt shown in that window.
+  If the attempt changed, check the current request. If **Cancel** is
+  unavailable with an older worker, update Frame Control and restart the Frame.
 - If the card warns that a change could not be saved, **remove the previous
   iPhone in the Frame's Bluetooth settings immediately**. Check storage and
   turn notifications off. An old pairing can reconnect after a restart if the

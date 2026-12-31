@@ -308,6 +308,71 @@ test('a later settings revision retires the old confirmation', async () => {
   assert.equal(p.posts.length, 1);
 });
 
+for (const transport of ['phone', 'iphone', 'both']) {
+  for (const start of ['app', 'full']) {
+    test(transport + ' cannot grant full text during an app-only write starting from ' + start, async () => {
+      const a = await page({ android: transport !== 'iphone', state: transport === 'phone' ? 'off' : 'connected',
+        privacy: start });
+      const b = await page({ shared: a.saved });
+      const delayed = a.hold('options');  // hold before the handler writes
+      if (start === 'app') a.confirmApp();
+      else a.choose('app');
+      assert.match(a.el('phonePrivacyStatus').textContent, /saving/i);
+      assert.equal(a.el('phonePrivacy').disabled, true);
+      a.lateChange('full');
+      if (start === 'full') {
+        b.choose('app');
+        await flush();
+      }
+      b.confirmApp();
+      await flush();
+      assert.match(b.el('phonePrivacyStatus').textContent, /app name only confirmed/i);
+      assert.equal(a.saved.privacy, 'app');
+      await delayed();
+      await a.reopen();
+      assert.equal(a.saved.privacy, 'app', 'no older choice can inherit the delayed write’s authority');
+      assert.equal(a.el('phonePrivacy').value, 'app');
+      a.choose('full');  // a fresh explicit choice on the current revision still works
+      await flush();
+      assert.equal(a.saved.privacy, 'full');
+      a.choose('app');
+      await flush();
+      assert.equal(a.saved.privacy, 'app');
+    });
+  }
+}
+
+test('a late change event cannot queue full while app-only is being saved', async () => {
+  const p = await page({ privacy: 'app' });
+  const delayed = p.hold('options');
+  p.confirmApp();
+  p.lateChange('full');
+  await delayed();
+  assert.deepEqual(p.posts.map(r => r.privacy), ['app']);
+  assert.equal(p.saved.privacy, 'app');
+});
+
+for (const state of ['pair_conflict', 'pair_open', 'pair_wait']) {
+  test('Cancel identifies the rendered pairing attempt in ' + state, async () => {
+    const attempt = 'a'.repeat(32);
+    const p = await page({ state, attempt });
+    p.saved.iphone.attempt = 'b'.repeat(32);  // changed elsewhere since render
+    p.click('cancel_attempt');
+    await flush();
+    assert.deepEqual(p.posts, [{ url: '/api/iphone', device: 'A', action: 'cancel_attempt', attempt }]);
+  });
+}
+
+test('a legacy or invalid pairing status cannot send an unbound Cancel', async () => {
+  for (const attempt of [undefined, '', 'invalid']) {
+    const p = await page({ state: 'pair_open', attempt });
+    p.click('cancel');
+    p.click('cancel_attempt');
+    await flush();
+    assert.deepEqual(p.posts, []);
+  }
+});
+
 test('manual removal instructions stay visible when shared settings also fail', async () => {
   const p = await page({ state: 'off', privacy: 'app', privacyUnavailable: true,
     error: 'Remove the iPhone in Bluetooth settings now.' });
@@ -495,10 +560,10 @@ for (const action of ['test', 'retry']) {
   }
 }
 
-for (const [action, state] of [['forget', 'connected'], ['pair', 'unpaired'], ['cancel', 'pair_open'],
+for (const [action, state] of [['forget', 'connected'], ['pair', 'unpaired'], ['cancel_attempt', 'pair_open'],
   ['closeapp', 'connected'], ['disable', 'connected']]) {
   test('Show recovers without hiding a failed ' + action, async () => {
-    const p = await page({ android: action === 'closeapp', state });
+    const p = await page({ android: action === 'closeapp', state, attempt: 'c'.repeat(32) });
     const finish = p.hold(action);
     p.click(action);
     assert.equal(p.el('phonePrivacy').disabled, true);

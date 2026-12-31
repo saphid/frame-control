@@ -157,12 +157,51 @@ def diagnose_device(objects, address):
 
 
 def make_advertisement(bus, dbus):
-    """Export a minimal, process-lifetime ANCS service-solicitation advert."""
+    """Own one ANCS advertisement, including a reply arriving after cancellation."""
     class AncsAdvertisement(dbus.service.Object):
-        path = "/com/frame_notify/ancs_solicitation"
+        # BlueZ identifies each registration by sender and path. A late
+        # unregister must never target the next pairing or a resumed bridge.
+        path = "/com/frame_notify/ancs_solicitation_" + uuid.uuid4().hex
 
         def __init__(self):
             super().__init__(bus, self.path)
+            self.closed = self.registered = False
+
+        def register(self, manager, ready, failed):
+            self.manager = manager
+
+            def success():
+                self.registered = True
+                if self.closed:
+                    self.unregister()
+                else:
+                    ready()
+
+            def failure(error):
+                if not self.closed:
+                    failed(error)
+
+            manager.RegisterAdvertisement(self.path, dbus.Dictionary({}, signature="sv"),
+                                          reply_handler=success, error_handler=failure)
+
+        def unregister(self):
+            self.registered = False
+            try:
+                self.manager.UnregisterAdvertisement(self.path, timeout=3)
+            except dbus.DBusException as error:
+                print("[ANCS] Could not explicitly unregister advertisement:", error,
+                      file=sys.stderr, flush=True)
+
+        def close(self):
+            if self.closed:
+                return
+            self.closed = True
+            if self.registered:
+                self.unregister()
+            try:
+                self.remove_from_connection()
+            except Exception:  # cleanup must still restore the adapter
+                pass
 
         @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
         def GetAll(self, interface):
@@ -175,6 +214,7 @@ def make_advertisement(bus, dbus):
 
         @dbus.service.method(ADVERTISEMENT, in_signature="", out_signature="")
         def Release(self):
+            self.registered = False
             print("[ANCS] Solicitation advertisement released", flush=True)
 
     return AncsAdvertisement()
@@ -255,6 +295,7 @@ class PairSession:
 
     hooks = None   # class-level defaults, so partially built objects in tests behave
     match = None
+    stopped = False
 
     def __init__(self, bus, glib, dbus, adapter_path, hooks=None):
         self.bus = bus
@@ -268,7 +309,6 @@ class PairSession:
         self.agent_manager = dbus.Interface(bus.get_object(BLUEZ, "/org/bluez"), AGENT_MANAGER)
         self.manager = dbus.Interface(bus.get_object(BLUEZ, "/"), OBJECT_MANAGER)
         self.advertisement = None
-        self.advertising = False
         self.agent = None
         self.agent_registered = False
         self.saved_properties = {}
@@ -324,16 +364,18 @@ class PairSession:
             self.adapter_properties.Set(ADAPTER, name, value)
             self.saved_properties[name] = current
         self.advertisement = make_advertisement(self.bus, self.dbus)
-        self.advertising_manager.RegisterAdvertisement(
-            self.advertisement.path, self.dbus.Dictionary({}, signature="sv"),
-            reply_handler=self.on_advertisement_ready,
-            error_handler=self.on_advertisement_error)
+        self.advertisement.register(self.advertising_manager, self.on_advertisement_ready,
+                                    self.on_advertisement_error)
 
     def on_advertisement_ready(self):
-        self.advertising = True
+        if self.stopped or self.device_path is not None or self.window_timer is not None:
+            return
         self.window_started = time.monotonic()
         self.window_timer = self.glib.timeout_add_seconds(PAIR_WINDOW_SECONDS,
                                                           self.on_window_closed)
+        # The agent can receive or even accept a request while registration is pending.
+        if self.pending is not None or self.accepted_device is not None:
+            return
         print("[ANCS] Pairing window open for "
               f"{PAIR_WINDOW_SECONDS // 60} minutes. On the iPhone open Settings > Bluetooth\n"
               "       and tap Frame under Other Devices. Press Ctrl+C to stop.", flush=True)
@@ -387,7 +429,7 @@ class PairSession:
         return f"{props.get('Alias', 'device')} ({props.get('Address', device)})"
 
     def ask(self, device, question, accept, reject, code=None):
-        if self.pending is not None or self.accepted_device is not None:
+        if self.stopped or self.pending is not None or self.accepted_device is not None:
             reject()
             return
         self.pending = (accept, reject)
@@ -516,6 +558,10 @@ class PairSession:
         return 2 if self.result in ("gatt", "none") else 1
 
     def stop(self):
+        self.stopped = True
+        if self.advertisement is not None:
+            self.advertisement.close()
+            self.advertisement = None
         self.clear_prompt()
         self.accepted_device = None
         if self.link_timer is not None:
@@ -524,14 +570,6 @@ class PairSession:
         if self.window_timer:
             self.glib.source_remove(self.window_timer)
             self.window_timer = None
-        if self.advertising:
-            try:
-                self.advertising_manager.UnregisterAdvertisement(self.advertisement.path,
-                                                                  timeout=3)
-            except self.dbus.DBusException as error:
-                print("[ANCS] Could not explicitly unregister advertisement:", error,
-                      file=sys.stderr, flush=True)
-            self.advertising = False
         if self.agent_registered:
             try:
                 self.agent_manager.UnregisterAgent(self.agent.path)
@@ -555,14 +593,12 @@ class PairSession:
             except Exception:  # never let cleanup stop the caller
                 pass
             self.match = None
-        for exported in (self.agent, self.advertisement):
-            remove = getattr(exported, "remove_from_connection", None)
-            if remove is not None:
-                try:
-                    remove()
-                except Exception:
-                    pass
-        self.agent = self.advertisement = None
+        if self.agent is not None:
+            try:
+                self.agent.remove_from_connection()
+            except Exception:
+                pass
+            self.agent = None
 
 
 class Bridge:
@@ -582,10 +618,8 @@ class Bridge:
         self.session = uuid.uuid4().hex[:12]
         self.device_path = None
         self.device_proxy = None
-        self.device_props = None
         self.advertising_manager = None
         self.advertisement = None
-        self.advertising = False
         self.service_path = None
         self.data_path = None
         self.source_path = None
@@ -639,7 +673,6 @@ class Bridge:
         if len(matches) != 1:
             raise RuntimeError("selected iPhone is not uniquely paired in BlueZ; run --list")
         self.device_path, props = matches[0]
-        self.device_props = props
         self.device_proxy = self.bus.get_object(BLUEZ, self.device_path)
         print("[ANCS] Selected paired device", self.device_path, flush=True)
         if self.solicit:
@@ -649,19 +682,20 @@ class Bridge:
             self.advertising_manager = self.dbus.Interface(
                 self.bus.get_object(BLUEZ, adapter_path), ADVERTISING_MANAGER)
             self.advertisement = make_advertisement(self.bus, self.dbus)
-            self.advertising_manager.RegisterAdvertisement(
-                self.advertisement.path, self.dbus.Dictionary({}, signature="sv"),
-                reply_handler=self.on_advertisement_ready,
-                error_handler=self.on_advertisement_error)
+            self.advertisement.register(self.advertising_manager, self.on_advertisement_ready,
+                                        self.on_advertisement_error)
         else:
-            self.begin_connection()
+            self.begin_connection(props)
 
-    def begin_connection(self):
-        self.refresh(self.device_props)
+    def begin_connection(self, props=None):
+        if props is None:
+            # Device signals may have started a live session during registration.
+            self.periodic_refresh()
+        else:
+            self.refresh(props)
         self.periodic_id = self.glib.timeout_add_seconds(10, self.periodic_refresh)
 
     def on_advertisement_ready(self):
-        self.advertising = True
         if self.stopped:
             return
         print("[ANCS] Advertising temporary ANCS service solicitation", flush=True)
@@ -677,6 +711,9 @@ class Bridge:
     def stop(self):
         """Stops for good: no timers, signals or advertisement are left behind."""
         self.stopped = True
+        if self.advertisement is not None:
+            self.advertisement.close()
+            self.advertisement = None
         for name in ("timeout_id", "hold_timer_id", "periodic_id"):
             source = getattr(self, name)
             if source:
@@ -702,20 +739,6 @@ class Bridge:
         self.lookup_uids.clear()
         self.pending_clear.clear()
         self.active = self.response = self.pending_attributes = None
-        if self.advertising:
-            try:
-                self.advertising_manager.UnregisterAdvertisement(self.advertisement.path,
-                                                                  timeout=3)
-            except self.dbus.DBusException as error:
-                print("[ANCS] Could not explicitly unregister advertisement:", error,
-                      file=sys.stderr, flush=True)
-            self.advertising = False
-        remove = getattr(self.advertisement, "remove_from_connection", None)
-        if remove is not None:
-            try:
-                remove()
-            except Exception:
-                pass
 
     def periodic_refresh(self):
         if self.stopped:
@@ -866,6 +889,10 @@ class Bridge:
             return
         path = str(path)
         if path == self.device_path and interface == DEVICE:
+            # GetAll can already describe a new connection on the same paths.
+            # Retire the old requests before reconciling that snapshot.
+            if "Connected" in changed and not changed["Connected"]:
+                self.reset_session()
             try:
                 props = self.dbus.Interface(self.device_proxy, PROPERTIES).GetAll(DEVICE)
                 self.refresh(props)

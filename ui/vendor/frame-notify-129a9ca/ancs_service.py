@@ -3,11 +3,12 @@
 Frame Control starts it with `ancs_bridge.py --service`.
 It talks to its parent with one JSON object per line, every value a string:
 
-  stdout (events)   {"event":"hello","version":"2"}
+  stdout (events)   {"event":"hello","version":"3"}
                     {"event":"state","state":<state>, ...fields}    the current state, in full
                     {"event":"fatal","message":...}                 then it exits
 
-  stdin (commands)  {"command":"pair"}  pair_anyway  cancel  dismiss
+  stdin (commands)  {"command":"pair"}  pair_anyway  dismiss
+                    {"command":"cancel_attempt","attempt":"<id>"}
                     {"command":"confirm","prompt":"<id>","code":"<six digits>"}
                     {"command":"reject","prompt":"<id>"}
                     {"command":"forget","address":"AA:BB:CC:DD:EE:FF"}
@@ -16,6 +17,7 @@ It talks to its parent with one JSON object per line, every value a string:
                     {"command":"clear_notifications","ids":"ancs-<key>,ancs-<key>"}   clear on the
                     iPhone what the Frame has cleared (ids as the notifications were sent)
 
+Live pairing states carry one attempt ID from conflict discovery through verification.
 States, in the order a phone normally goes through them:
 
   no_bluetooth      reason = no_bluez | no_adapter | ambiguous | powered_off | no_le, detail
@@ -43,12 +45,13 @@ import os
 import re
 import signal
 import sys
+import uuid
 
 from ancs_bridge import (ADAPTER, BLUEZ, DEVICE, OBJECT_MANAGER, PROPERTIES, AdapterProblem,
                          Bridge, ID_PREFIX, PairSession, pick_adapter)
 from ancs_protocol import SeenNotifications
 
-PROTOCOL_VERSION = "2"
+PROTOCOL_VERSION = "3"
 BRIDGE_RESTART_SECONDS = 5
 PERMISSION_RETRY_SECONDS = 15
 REPAIR_AFTER_SECONDS = 30
@@ -58,7 +61,7 @@ MAXIMUM_CONFLICTS = 3
 MAXIMUM_CLEARED = 200
 SEEN_FILE = "seen_notifications.json"
 ADDRESS_PATTERN = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
-COMMANDS = ("pair", "pair_anyway", "cancel", "confirm", "reject", "remove_conflict", "dismiss",
+COMMANDS = ("pair", "pair_anyway", "cancel_attempt", "confirm", "reject", "remove_conflict", "dismiss",
             "forget", "power_on", "retry", "status", "clear_notifications", "quit")
 
 
@@ -185,17 +188,25 @@ class PairHooks:
     def __init__(self, service):
         self.service = service
 
+    def active(self):
+        pair = self.service.pair
+        return pair is not None and pair.hooks is self
+
     def opened(self, seconds):
-        self.service.on_pair_opened(seconds)
+        if self.active():
+            self.service.on_pair_opened(seconds)
 
     def confirm(self, phone, code, seconds):
-        self.service.on_pair_confirm(phone, code, seconds)
+        if self.active():
+            self.service.on_pair_confirm(phone, code, seconds)
 
     def prompt_expired(self):
-        self.service.on_pair_prompt_expired()
+        if self.active():
+            self.service.on_pair_prompt_expired()
 
     def paired(self, address, alias):
-        self.service.on_pair_paired(address, alias)
+        if self.active():
+            self.service.on_pair_paired(address, alias)
 
 
 class Service:
@@ -215,6 +226,7 @@ class Service:
         self.phone = None            # {"address", "name"} of the remembered phone
         self.bridge = None
         self.pair = None
+        self.attempt = None
         self.phase = None            # "conflict" while waiting for the user to choose
         self.conflicts = []
         self.skip_conflicts = False
@@ -247,7 +259,7 @@ class Service:
             self.publish("pair_done", visible)
 
     def set_pairing_state(self, state, **fields):
-        self.publish(state, self.clean(fields))
+        self.publish(state, self.clean(dict(fields, attempt=self.attempt)))
 
     def showing_pairing(self):
         return self.pair is not None or self.phase is not None or self.sticky is not None
@@ -411,6 +423,7 @@ class Service:
             if self.adapter_path is None:
                 return
         self.sticky = None
+        self.attempt = uuid.uuid4().hex
         self.skip_conflicts = False
         self.reset_retry()
         self.stop_bridge()
@@ -523,6 +536,7 @@ class Service:
 
     def end_pairing(self):
         session, self.pair = self.pair, None
+        self.attempt = None
         self.phase = None
         self.conflicts = []
         if session is not None:
@@ -556,8 +570,8 @@ class Service:
             self.set_pairing_state("pair_open", seconds=self.pair.seconds_left(), name="Frame",
                                    detail="rejected")
 
-    def cmd_cancel(self, _message):
-        if self.pair is None and self.phase is None:
+    def cmd_cancel_attempt(self, message):
+        if self.attempt is None or message.get("attempt") != self.attempt:
             return
         confirmed = self.pair is not None and self.pair.accepted_device is not None
         self.end_pairing()

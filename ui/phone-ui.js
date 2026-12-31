@@ -82,7 +82,10 @@
       // activation also accepts edits because it starts with app names only.
       const firstEnable = saving?.action === 'enable' && !active();
       const waiting = busy && saving?.action !== 'options' && !firstEnable;
-      selector.disabled = waiting || !confirmed || !online() || (!active() && cards.some(card => !last[card]));
+      // A queued full-text choice must never inherit a revision that didn't
+      // exist when it was made. Restrictions can still supersede grants.
+      const restricting = saving?.action === 'options' && saving.privacy === 'app' && !saving.acknowledged;
+      selector.disabled = waiting || restricting || !confirmed || !online() || (!active() && cards.some(card => !last[card]));
       selector.value = pending || saving?.privacy || draft || confirmed || '';
       if (confirmApp) {
         confirmApp.hidden = !active() || selector.value !== 'app';
@@ -195,6 +198,8 @@
             // Keep Saving visible until both fresh reads verify that exact write.
             if (!revision || revision === expected) throw new Error('Couldn’t confirm app name only. Update Frame Control and try again.');
             const written = revision;
+            saving = { ...body, acknowledged: true };
+            controls();
             const replies = await readCards(() => mine === sequence && current() && open());
             if (mine !== sequence || !current()) return;
             const { reliable } = applyCards(replies);
@@ -338,7 +343,11 @@
     if (iphone) $('iphoneButtons').addEventListener('click', e => {
       const button = e.target.closest('button[data-iphone-action]');
       if (!button || button.disabled) return;
-      const { iphoneAction: action, address, code, prompt } = button.dataset;
+      const { iphoneAction: action, address, code, prompt, attempt } = button.dataset;
+      if (action === 'cancel' || action === 'cancel_attempt') {
+        if (!/^[0-9a-f]{32}$/.test(attempt || '')) return;
+        return run('iphone', { action: 'cancel_attempt', attempt });
+      }
       return run('iphone', { action, ...(address ? { address } : {}), ...(code ? { code } : {}), ...(prompt ? { prompt } : {}) });
     });
     return { refresh, reset, state: () => last.phone };

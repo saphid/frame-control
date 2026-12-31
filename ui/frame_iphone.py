@@ -35,7 +35,7 @@ STATE = Path.home() / ".local/state/frame-control/iphone"
 
 # This file's actions that go to the helper, by its name for them.
 COMMANDS = {"pair": "pair", "pairanyway": "pair_anyway", "removeold": "remove_conflict", "confirm": "confirm",
-            "reject": "reject", "cancel": "cancel", "dismiss": "dismiss", "forget": "forget",
+            "reject": "reject", "cancel_attempt": "cancel_attempt", "dismiss": "dismiss", "forget": "forget",
             "poweron": "power_on", "retry": "retry"}
 ACTIONS = ("status", "enable", "disable", "options", *COMMANDS)
 ADDRESS = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
@@ -49,9 +49,17 @@ OTHER_APP = ("Frame Notify is running on the Frame and already uses the iPhone's
 
 def validate(body):
     """The request as this file acts on it; ValueError for anything else."""
+    # A bound CLI cancellation must also fail closed on an older worker that
+    # would accept "cancel" and strip the attempt before sending to its helper.
+    if isinstance(body, dict) and body.get("action") == "cancel":
+        body = {**body, "action": "cancel_attempt"}
     if not isinstance(body, dict) or body.get("action") not in ACTIONS:
         raise ValueError(f"Choose {', '.join(ACTIONS[:-1])} or {ACTIONS[-1]}")
     out = {"action": body["action"]}
+    if out["action"] == "cancel_attempt":
+        if not isinstance(body.get("attempt"), str) or not re.fullmatch(r"[0-9a-f]{32}", body["attempt"]):
+            raise ValueError("Check the current pairing request before cancelling.")
+        out["attempt"] = body["attempt"]
     if out["action"] in ("enable", "options"):
         out.update(phone.privacy_fields(body))
     if out["action"] in ("removeold", "forget"):
@@ -273,10 +281,13 @@ class Worker:
             connection.sendall(json.dumps(reply).encode() + b"\n")
 
     def handle(self, request):
-        action = request["action"]
-        if action == "status":
+        if request["action"] == "status":
             return {**self.state, "shown": self.display.shown, "skipped": self.display.skipped, "error": self.error}
         request = validate(request)
+        action = request["action"]
+        if action == "cancel_attempt" and (request["attempt"] != self.state.get("attempt")
+                or self.state["state"] not in ("pair_conflict", "pair_open", "pair_confirm", "pair_wait", "pair_verify")):
+            raise ValueError("Pairing changed. Check the current request before cancelling.")
         if self.state.get("reason") == "unsaved" and action != "forget":
             raise ValueError("Remove the iPhone in Bluetooth settings now.")
         if action in ("confirm", "reject") and (self.state["state"] != "pair_confirm"
@@ -287,7 +298,7 @@ class Worker:
                 or request["address"].upper() != self.state.get("address", "").upper()):
             raise ValueError("The iPhone changed. Check the current phone and try again.")
         self.send(COMMANDS[action], **{k: v for k, v in request.items() if k != "action"})
-        if action in ("forget", "confirm", "reject", "cancel"):
+        if action in ("forget", "confirm", "reject", "cancel_attempt"):
             self.display.discard_pending()
         if action == "forget":
             self.state = {"state": "forgetting"}
