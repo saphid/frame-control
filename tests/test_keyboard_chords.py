@@ -4,6 +4,7 @@ HTTP/SSH transport and the final libei device are replaced; no socket is opened.
 Expected evdev sequences in pad_keyboard.cjs are independent Linux constants.
 """
 import sandbox  # noqa: F401
+import io
 import json
 from pathlib import Path
 import shutil
@@ -57,6 +58,49 @@ class KeyboardChords(unittest.TestCase):
 
 
 class PhysicalKeyValidation(unittest.TestCase):
+    def test_dashboard_waits_for_the_last_gamescope_text_batch_after_pipe_acceptance(self):
+        agent = server.TouchAgent()
+        agent.proc = types.SimpleNamespace(stdin=io.BytesIO(), poll=lambda: None)
+        agent.status = {'state': 'ready'}
+        dashboard = {'action': 'focus', 'key': 'valve.steam.gamepadui.main'}
+        typed = []
+
+        def type_text(text):
+            # Even a slow helper that outlives the typing estimate must block
+            # a stale companion's request until it finishes the final event.
+            self.assertTrue(server.pad_status(agent.status).get('queued'))
+            with self.assertRaises(server.Failure) as blocked:
+                server.panels_action(dashboard)
+            self.assertEqual(blocked.exception.status, 409)
+            typed.append(text)
+
+        def report(state, **fields):
+            agent._receive_status({'state': state, **fields})
+
+        gs = types.SimpleNamespace(device=1, fd=9, wait_ready=lambda: None, text=type_text, close=lambda: None,
+                                   key=lambda code, down: type_text('\n' if down else ''))
+        with patch.object(server, '_touch', agent), patch.object(server, '_typed_until', 0), \
+             patch.object(server, '_kde_queue', []), patch.object(server, '_kde_error', None), \
+             patch.object(server, '_kde_until', 0), patch.object(server, 'ssh', return_value='{}') as ssh:
+            for event in ({'key': 'a' * 100}, {'key': 'B' * 101}, {'specialKey': 12}):
+                reply = server.remote_input({'events': [event]})
+                self.assertTrue(reply['sent'])
+                self.assertTrue(reply.get('queued'))
+            server._typed_until = 0
+            with patch.object(sys, 'argv', ['frame_touch.py']), \
+                 patch.object(sys, 'stdin', types.SimpleNamespace(fileno=lambda: 0)), \
+                 patch.object(frame_touch, 'Gamescope', return_value=gs), \
+                 patch.object(frame_touch, 'focus', return_value={'window': 42}), \
+                 patch.object(frame_touch, 'say', side_effect=report), \
+                 patch.object(frame_touch.select, 'select', return_value=([0], [], [])), \
+                 patch.object(frame_touch.os, 'read', side_effect=[agent.proc.stdin.getvalue(), b'']):
+                self.assertEqual(frame_touch.main(), 0)
+            self.assertEqual(''.join(typed), 'a' * 100 + 'B' * 101 + '\n')
+            ssh.assert_not_called()
+            self.assertNotIn('queued', server.pad_status(agent.status))
+            server.panels_action(dashboard)
+            self.assertEqual(ssh.call_args.args[0], 'python3 - --focus valve.steam.gamepadui.main')
+
     def test_accepted_unicode_remains_pending_until_its_typing_estimate_settles(self):
         with patch.object(server, '_kde_queue', []), patch.object(server, '_kde_error', None), \
              patch.object(server, '_kde_until', 100), patch.object(server.time, 'time', return_value=99):

@@ -508,6 +508,12 @@ def events(line):
     return [e for e in (data if isinstance(data, list) else [data]) if isinstance(e, dict)]
 
 
+def has_text(batch):
+    """One completion per batch, even when a paste spans several text events."""
+    # The pad sends line breaks as Enter taps, sometimes in a separate batch.
+    return any("text" in event or event.get("key") == ASCII["\n"][0] for event in batch)
+
+
 def number(value, limit=100000.0):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError("not a number")
@@ -597,7 +603,8 @@ def main():
             *lines, pending = (pending + chunk).split(b"\n")
             for line in lines:
                 waited = False
-                for event in events(line):
+                batch = events(line)
+                for event in batch:
                     if gs.device is None and waited:
                         continue  # still paused: don't wait again for each event of this batch
                     if gs.device is None:
@@ -614,6 +621,8 @@ def main():
                         panel = apply(gs, event, panel)
                     except (ValueError, KeyError, TypeError, OSError):
                         continue  # the server checks events; skip anything odd
+                if has_text(batch):
+                    say("text-drained")
     except (OSError, RuntimeError) as e:
         say("error", message=str(e))
         return 1
