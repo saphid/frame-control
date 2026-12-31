@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Android app updates** now skip reading automatic images when reloading
+  your custom artwork.
+
 - **Frame Control in VR** now has a **Plugins** sidebar for Decky panels.
   Star favourites, reopen your last plugin or check read-only **Live metrics**.
   The optional **FC** shortcut on Steam’s bottom bar starts off. Tested with

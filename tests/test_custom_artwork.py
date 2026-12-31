@@ -248,6 +248,28 @@ class FramePersistenceFlowTests(unittest.TestCase):
             self.assertEqual(after_all['custom_slots'], [])
             self.assertFalse(Path(self.home, 'devkit-game/MyGame/.frame-artwork/artwork/custom').exists())
 
+    def test_android_update_reloads_custom_art_without_opening_automatic_sources(self):
+        app = Path(self.home, 'Applications/Android/org.test.app').resolve()
+        artwork = app / 'artwork'
+        (artwork / 'custom').mkdir(parents=True)
+        (artwork / 'custom/icon.png').write_bytes(PNG_BYTES)
+        banner = artwork / 'source-banner.jpg'
+        banner.write_bytes(JPG_BYTES)
+        (artwork / 'input.json').write_text(json.dumps({'images': {'banner': str(banner)}}), encoding='utf-8')
+
+        def checked_open(path, *args, **kwargs):
+            self.assertNotEqual(Path(path), banner)
+            return open(path, *args, **kwargs)
+
+        def read_on_frame(cmd, *, input, timeout):
+            self.assertEqual(cmd, 'python3 -')
+            replies = []
+            exec(input, {'open': checked_open, 'print': replies.append})
+            return replies[0]
+
+        with patch.object(android, 'ssh', read_on_frame):
+            self.assertEqual(android._read_custom_art(str(app)), {'icon': PNG_BYTES})
+
     def test_android_app_upload_refresh_protection_and_reset_lifecycle(self):
         app_dir = Path(self.home, 'Applications/Android/org.test.app')
         app_dir.mkdir(parents=True)
