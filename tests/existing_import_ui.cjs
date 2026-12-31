@@ -493,9 +493,11 @@ async function moonDetails(check, { mobile = false, apply, android, refresh, imp
     update_revision: '1'.repeat(32),
     launcher: { method: 'steam_shortcut', appid: 3200000302, target: '~/Moon/run.sh' }, launch_supported: true,
     update: { builtin: false, link: 'https://apps.example.org/moon.json' } };
-  const replaceSaved = (revision, link) => {
-    item = { ...item, update_revision: revision, update: { builtin: false, link } };
+  const replaceSaved = (revision, link, { requestId, status = 'ready' } = {}) => {
+    item = { ...item, update_revision: revision, update_request_id: requestId, status,
+      update: status === 'ready' ? { builtin: false, link } : null };
   };
+  const snapshotItem = () => ({ ...item, update: item.update && { ...item.update } });
   const sun = { ...item, id: 'imp_bbbbbbbbbbbbbbbb', name: 'Sun',
     launcher: { ...item.launcher, appid: 3200000303, target: '~/Sun/run.sh' },
     update: { builtin: false, link: 'https://apps.example.org/sun.json' } };
@@ -503,11 +505,11 @@ async function moonDetails(check, { mobile = false, apply, android, refresh, imp
   const calls = [], prompts = [];
   const { f, storeUI } = setup(async (path, body) => {
     if (path === '/api/android' && android) {
-      return android({ apps: [], imported: [{ ...item, update: { ...item.update } }],
+      return android({ apps: [], imported: [snapshotItem()],
         imported_meta: { target: { headset_id: headset } } });
     }
     if (!body || body.action === 'refresh' || body.action === 'import') {
-      const items = [{ ...item, update: { ...item.update } }];
+      const items = [snapshotItem()];
       if (body?.action === 'import') sunImported = true;
       if (sunImported) items.push({ ...sun, update: { ...sun.update } });
       const snapshot = { items, target: { headset_id: headset } };
@@ -568,7 +570,8 @@ async function moonDetails(check, { mobile = false, apply, android, refresh, imp
     await storeUI.confirmExistingImport();
     assert.ok(storeUI.importedApps.some(x => x.id === sun.id));
   };
-  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI,
+  const restore = () => f.el('restoreImportedLink').onclick();
+  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, restore, storeUI,
     refreshSunThenOpenMoon, switchDevice, importSun };
 }
 
@@ -832,6 +835,201 @@ test('a Check reply cannot carry a draft or offer to another headset with the sa
   assert.equal(page.prompts.length, 0);
   await page.checkRedrawn('https://apps.example.org/saved.json', '2'.repeat(32));
   assert.equal(page.calls.at(-1).headset_id, device);
+});
+
+async function heldPublisherCheck(value, { retry, ...options } = {}) {
+  const source = 'https://apps.example.org/saved.json', revision = '2'.repeat(32);
+  const reply = deferred();
+  let first = true;
+  const page = await moonDetails(() => {
+    if (!first) return retry ? retry() : { message: 'Up to date' };
+    first = false;
+    // Production act() reports a failed fetch and returns undefined.
+    return reply.promise.catch(() => undefined);
+  }, options);
+  page.edit(source);
+  const checking = page.click('update');
+  const request = page.calls[0];
+  assert.equal(request.link, source);
+  if (value !== undefined) page.edit(value);
+  const finish = async ({ lost = false, offer = true } = {}) => {
+    if (lost) reply.reject(new Error('Connection lost'));
+    else reply.resolve({ source, update_revision: revision, ...(offer ? { token: 'plan' } : {}) });
+    await checking;
+    assert.equal(page.prompts.length, 0);
+    assert.deepEqual(page.calls.map(b => b.action), ['check-release']);
+  };
+  return { page, source, revision, finish, requestId: request.update_request_id };
+}
+
+for (const value of ['https://apps.example.org/next.json', '']) {
+  const change = value ? 'edit' : 'clear';
+  for (const missing of ['wrong_account', 'imported_error']) {
+    test('a successful Check during ' + missing + ' keeps the later ' + change + ' without offering the ZIP', async () => {
+      const { page, source, revision, finish } = await heldPublisherCheck(value, {
+        android: () => ({ apps: [], imported: [], imported_meta: { target: null }, imported_error: 'Disconnected' }),
+      });
+      if (missing === 'wrong_account') {
+        page.replaceSaved(revision, source, { status: missing });
+        await page.storeUI.loadImported();
+        assert.equal(page.storeUI.importedApps[0].update, null);
+      } else {
+        await page.storeUI.loadAndroid();
+        assert.equal(page.storeUI.importedApps.length, 0);
+      }
+      await finish();
+      page.replaceSaved(revision, source);
+      await page.open();
+      await page.checkRedrawn(value, revision);
+    });
+  }
+
+  for (const order of ['before', 'after']) {
+    test('list arriving ' + order + ' a dropped Check reply recovers the later ' + change, async () => {
+      const { page, source, revision, finish, requestId } = await heldPublisherCheck(value);
+      page.replaceSaved(revision, source, { requestId });
+      if (order === 'before') await page.storeUI.loadImported();
+      await finish({ lost: true });
+      await page.open();
+      await page.checkRedrawn(value, revision);
+      assert.ok(requestId);
+      assert.notEqual(page.calls.at(-1).update_request_id, requestId);
+    });
+  }
+
+  test('a missing receipt keeps the later ' + change + ' available for explicit recovery only', async () => {
+    const { page, source, revision, finish } = await heldPublisherCheck(value);
+    await finish({ lost: true });
+    page.replaceSaved(revision, source);
+    await page.open();
+    assert.match(page.html(), /id="restoreImportedLink"/);
+    assert.ok(page.html().includes('value="' + source + '"'));
+    page.restore();
+    assert.equal(page.calls.length, 1);
+    assert.equal(page.prompts.length, 0);
+    await page.open();
+    assert.doesNotMatch(page.html(), /id="restoreImportedLink"/);
+    await page.checkRedrawn(value, revision);
+  });
+
+  for (const order of ['before', 'after', 'while waiting for']) {
+    test('Android sees a save ' + order + ' the Check reply and a late import cannot erase the ' + change, async () => {
+      const android = deferred(), importing = deferred(), reply = deferred();
+      const source = 'https://apps.example.org/saved.json', revision = '2'.repeat(32);
+      let first = true;
+      const page = await moonDetails(() => {
+        if (!first) return { message: 'Up to date' };
+        first = false;
+        return reply.promise;
+      }, {
+        android: () => android.promise,
+        importResult: async snapshot => { await importing.promise; return snapshot; },
+      });
+      const loading = page.storeUI.loadAndroid();
+      const adding = page.importSun();
+      page.storeUI.closeExistingImport();
+      const moon = page.storeUI.importedApps[0];
+      page.storeUI.openInstalledImported(moon.id);
+      page.edit(source);
+      const checking = page.click('update');
+      page.edit(value);
+      const requestId = page.calls[0].update_request_id;
+      page.replaceSaved(revision, source, { requestId });
+      const deliverList = async () => {
+        android.resolve({ apps: [], imported_meta: { target: { headset_id: page.headset } }, imported: [
+          { ...moon, update_revision: revision, update_request_id: requestId, update: { builtin: false, link: source } },
+          { id: 'imp_bbbbbbbbbbbbbbbb', name: 'Sun', category: 'shortcut', status: 'ready' },
+        ] });
+        await loading;
+      };
+      if (order !== 'after') await deliverList();
+      if (order !== 'while waiting for') {
+        reply.resolve({ token: 'plan', source, update_revision: revision });
+        await checking;
+      }
+      if (order === 'after') await deliverList();
+      importing.resolve();
+      await adding;
+      if (order === 'while waiting for') {
+        reply.resolve(undefined); // The reply was lost after both lists arrived.
+        await checking;
+      }
+      assert.equal(page.prompts.length, 0);
+      assert.deepEqual(page.calls.map(b => b.action), ['check-release']);
+      page.storeUI.openInstalledImported(moon.id);
+      await page.checkRedrawn(value, revision);
+      await page.open();
+      await page.checkRedrawn(value, revision);
+    });
+  }
+}
+
+test('an unavailable row cannot authorize an unedited offer', async () => {
+  const { page, source, revision, finish } = await heldPublisherCheck();
+  page.replaceSaved(revision, source, { status: 'wrong_account' });
+  await page.storeUI.loadImported();
+  await finish();
+  page.replaceSaved(revision, source);
+  await page.open();
+  await page.checkRedrawn(source, revision);
+});
+
+test('switching devices discards a recoverable edit', async () => {
+  const { page, source, revision, finish } = await heldPublisherCheck('https://apps.example.org/next.json');
+  await finish({ lost: true });
+  page.replaceSaved(revision, source);
+  await page.open();
+  assert.match(page.html(), /id="restoreImportedLink"/);
+  await page.switchDevice('fedcba0987654321');
+  assert.doesNotMatch(page.html(), /id="restoreImportedLink"/);
+  await page.checkRedrawn(source, revision);
+});
+
+test('a lost Check never binds a draft to an external save of the same URL or a reimport', async () => {
+  const { page, source, revision, finish } = await heldPublisherCheck('https://apps.example.org/next.json');
+  await finish({ lost: true });
+  page.replaceSaved(revision, source, { requestId: 'e'.repeat(32) });
+  await page.open();
+  await page.checkRedrawn(source, revision);
+  page.edit('https://apps.example.org/another.json');
+  page.replaceSaved('3'.repeat(32), '');
+  await page.open();
+  await page.checkRedrawn('', '3'.repeat(32));
+});
+
+test('a rejected retry cannot erase a draft while the first lost save is still unresolved', async () => {
+  const next = 'https://apps.example.org/next.json';
+  const { page, source, revision, finish, requestId } = await heldPublisherCheck(next, { retry: () => undefined });
+  await finish({ lost: true });
+  await page.click('update');
+  page.replaceSaved(revision, source, { requestId });
+  await page.open();
+  assert.equal(page.prompts.length, 0);
+  await page.checkRedrawn(next, revision);
+});
+
+test('a late save while viewing Sun keeps Moon’s edit without moving the dialog or applying', async () => {
+  const next = 'https://apps.example.org/next.json';
+  const { page, source, revision, finish } = await heldPublisherCheck(next, { refresh: snapshot => snapshot });
+  const sun = page.storeUI.importedApps.find(x => x.name === 'Sun');
+  page.storeUI.openInstalledImported(sun.id);
+  page.replaceSaved(revision, source, { status: 'wrong_account' });
+  await page.storeUI.loadImported();
+  await finish();
+  assert.equal(page.storeUI.installedImportedId, sun.id);
+  page.replaceSaved(revision, source);
+  await page.open();
+  await page.checkRedrawn(next, revision);
+});
+
+test('a dropped reply cannot carry a draft to a different headset even with matching revision and URL', async () => {
+  const { page, source, revision, finish, requestId } = await heldPublisherCheck('https://apps.example.org/next.json');
+  page.replaceSaved(revision, source, { requestId });
+  const other = 'fedcba0987654321';
+  await page.switchDevice(other);
+  await finish({ lost: true });
+  await page.checkRedrawn(source, revision);
+  assert.equal(page.calls.at(-1).headset_id, other);
 });
 
 test('a late import of Sun cannot restore the old publisher after Check saved a new revision', async () => {

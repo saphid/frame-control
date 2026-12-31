@@ -1228,6 +1228,29 @@
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
 
+    function confirmPublisherSave(edit, revision) {
+      // Invalidate every outstanding pre-save snapshot, even when another
+      // list already showed this revision before Check returned.
+      importedSeq++;
+      edit.revision = revision;
+      delete edit.uncertain;
+    }
+
+    function reconcilePublisherDraft(key, item, revision) {
+      const edit = importedLinks.get(key);
+      if (!edit || edit.checking || edit.revision === revision) return;
+      // Only a receipt for our own submission can identify a lost reply.
+      // An identical URL can also belong to a different window or reimport.
+      if (revision && edit.uncertain?.ids.includes(item.update_request_id)) {
+        confirmPublisherSave(edit, revision);
+      } else if (item.update) {
+        importedLinks.delete(key);
+        if (!item.update.builtin && edit.uncertain && edit.changes > edit.uncertain.changes) {
+          importedLinks.set(key, { revision, value: item.update.link, changes: 0, recovery: edit.value });
+        }
+      }
+    }
+
     function openInstalledImported(id) {
       const item = importedApps.find(x => x.id === id);
       if (!item) return;
@@ -1235,9 +1258,7 @@
       detailHeadset = importedMeta.target?.headset_id;
       detailRevision = item.update_revision ?? null;
       const draft = linkKey(detailHeadset, id);
-      // A list can observe Check's own save before its reply identifies the new revision.
-      const previous = importedLinks.get(draft);
-      if (previous && !previous.checking && previous.revision !== detailRevision) importedLinks.delete(draft);
+      reconcilePublisherDraft(draft, item, detailRevision);
       const canUpdate = item.update && detailHeadset && !doc.body.classList?.contains("mobile");
       installedPackage = null;
       const name = item.name || item.id;
@@ -1271,6 +1292,7 @@
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
           ${canUpdate ? `<h3>Updates</h3>
           ${item.update.builtin ? "" : `<label>Publisher's install link <input type="text" id="importedUpdateLink" value="${esc(importedLinks.get(draft)?.value ?? item.update.link)}" placeholder="frame-control://install?manifest=…" autocomplete="off" spellcheck="false"></label>`}
+          ${!item.update.builtin && importedLinks.get(draft)?.recovery !== undefined ? `<p class="hint" id="importedRecovery">The saved link changed before we could confirm your check. <button type="button" class="small" id="restoreImportedLink">Restore unsent edit</button></p>` : ""}
           <p class="hint">${item.update.builtin ? "Checks the publisher's latest release." : "Copy the address of the publisher's Install with Frame Control button."} Nothing is downloaded until you confirm.</p>
           <div class="detail-actions"><button type="button" data-imp="update" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Check for updates"}</button></div>` : ""}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
@@ -1281,7 +1303,22 @@
           // Keep the input and Check on the same draft across a publisher save.
           const edit = importedLinks.get(draft) ?? { revision: detailRevision, value: item.update.link, changes: 0 };
           importedLinks.set(draft, edit);
-          $("importedUpdateLink").oninput = e => { edit.value = e.target.value; edit.changes++; };
+          const field = $("importedUpdateLink");
+          field.oninput = () => {
+            edit.value = field.value;
+            edit.changes++;
+            if (edit.recovery !== undefined) {
+              delete edit.recovery;
+              $("importedRecovery").hidden = true;
+            }
+          };
+          if (edit.recovery !== undefined) {
+            $("restoreImportedLink").onclick = () => {
+              field.value = edit.recovery;
+              field.oninput();
+              field.focus();
+            };
+          }
         }
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
@@ -1298,6 +1335,8 @@
       if (field) {
         if (!edit || edit.revision !== revision) return;
         request.link = field.value.trim();
+        request.update_request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, "0")).join("");
         edit.value = request.link;
         edit.checking = true;
       }
@@ -1307,21 +1346,28 @@
       } finally {
         if (edit) edit.checking = false;
       }
-      const current = importedApps.find(x => x.id === id);
-      if (!found || generation !== shared.devGen || headset_id !== importedMeta.target?.headset_id
-          || !current?.update || (edit && importedLinks.get(draft) !== edit)) return;
-      const listed = current.update_revision ?? null;
-      const saved = found.update_revision ?? revision;
-      if (listed !== revision && (!edit || listed !== saved)) return;
-      if (edit && saved !== revision) {
-        if (listed === revision) {
-          importedSeq++;  // Ignore lists requested before the publisher was saved.
-          current.update_revision = saved;
-          current.update.link = found.source ?? request.link;
-        }
-        edit.revision = saved;
+      if (generation !== shared.devGen || (edit && importedLinks.get(draft) !== edit)) return;
+      const current = headset_id === importedMeta.target?.headset_id && importedApps.find(x => x.id === id);
+      const listed = current?.update_revision ?? null;
+      const saved = found?.update_revision ?? revision;
+      // Record the save for this draft even if a temporary list error or
+      // account switch has made the app unavailable for confirmation.
+      if (edit && (!found || found.error)) {
+        const pending = edit.uncertain ??= { changes, ids: [] };
+        pending.ids.push(request.update_request_id);
+        if (pending.ids.length > 8) pending.ids.shift();
+        if (current) reconcilePublisherDraft(draft, current, listed);
+        return;
       }
-      if (!found.token || edit?.changes !== changes || installedImportedId !== id || !$("installedDetail")?.open) return;
+      if (edit && saved !== revision) {
+        confirmPublisherSave(edit, saved);
+        if (current && listed === revision) {
+          current.update_revision = saved;
+          if (current.update) current.update.link = found.source ?? request.link;
+        }
+      }
+      if (!found?.token || !current?.update || (listed !== revision && (!edit || listed !== saved))
+          || edit?.changes !== changes || installedImportedId !== id || !$("installedDetail")?.open) return;
       const size = found.size ? ` (${Math.max(1, Math.round(found.size / 1e6))} MB)` : "";
       if (!confirmFn(`Update ${name} on Frame ${headset_id}?\n\nInstalled version: ${found.current || "unknown"}\nNew version: ${found.available || "unknown"}\nPublisher's app: ${found.publisher_name}\nInstall link: ${found.source}\nDownload from: ${found.host}${size}\nFile: ${found.file}\nFolder on the Frame: ${found.folder}\n\nClose the app first. Files missing from the download are kept. The previous version goes in ${found.backup}, replacing the last unchanged backup.`)) return;
       await runJob(`Update ${name}`, `import-update:${id}`, () => api("/api/imported", { action: "apply-release", id, headset_id, token: found.token }));
@@ -1560,7 +1606,7 @@
 
     async function confirmExistingImport() {
       if (existingScan.busy || existingScan.importing || !existingScan.token || !existingScan.selected.size) return;
-      const gen = shared.devGen, seq = importedSeq;
+      const gen = shared.devGen, seq = importedSeq, priorList = importedApps;
       const ids = [...existingScan.selected];
       existingScan.importing = true;
       existingScan.error = "";
@@ -1571,8 +1617,9 @@
         existingScan.importing = false;
         closeExistingImport();
         if (res.message) { log(res.message, "ok"); toast(res.message); }
-        if (seq !== importedSeq) {
-          // Keep the import, but don't restore an older snapshot over a newer save.
+        if (seq !== importedSeq || priorList !== importedApps) {
+          // A read already in flight at import time shares our sequence.
+          // If it replaced the list, only a fresh read can order the two snapshots.
           await loadImported({ fresh: true });
           if (gen !== shared.devGen) return;
         } else {

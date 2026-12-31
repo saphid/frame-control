@@ -573,8 +573,10 @@ def _app(item, headset, release):
             "appid": item["launcher"]["appid"]}
 
 
-def check(item_id, headset_id, update_revision, link=None, device_id=None):
+def check(item_id, headset_id, update_revision, link=None, device_id=None, request_id=None):
     """Compare the installed app with the publisher's latest release. Changes nothing on the Frame."""
+    if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id)):
+        raise FrameError("Invalid update request ID.")
     item, headset = _live(item_id, device_id, headset_id)
     # A second window can save a link or reimport this ID during the probe.
     # Legacy imports have no revision until the first publisher change.
@@ -599,7 +601,9 @@ def check(item_id, headset_id, update_revision, link=None, device_id=None):
         raise FrameError("The publisher didn't give a comparable version. Use the app's own installer.")
     if new:
         app["offered"] = [*new[:3], VERSION.fullmatch(available.strip())[4]]
-    revision = existing.save_update_link(item, given, headset, device_id) if given else item.get("update_revision")
+    revision = update_revision
+    if given:
+        revision = existing.save_update_link(item, given, headset, device_id, request_id=request_id)
     notice = ""
     if found["pending"]:
         path = posixpath.join("~", posixpath.dirname(app["root"]), found["pending"])

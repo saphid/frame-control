@@ -1525,7 +1525,7 @@ def imported_action(body):
     try:
         if action == "check-release":
             return frame_import_release.check(body["id"], body.get("headset_id"), body.get("update_revision"),
-                                              link=body.get("link"), device_id=dev_id)
+                                              link=body.get("link"), device_id=dev_id, request_id=body.get("update_request_id"))
         if action == "apply-release":
             plan = frame_import_release.take(body.get("token"), body["id"], body.get("headset_id"))
             return start_job("Update imported app", lambda report: frame_import_release.apply(

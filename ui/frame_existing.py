@@ -66,6 +66,9 @@ SAFE_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _store_lock = threading.RLock()
 _publishing = set()
+# Only the latest changed publisher per reference. Never stored or used for Apply.
+_publisher_saves = {}
+MAX_PUBLISHER_SAVES = 64
 _SHORTCUT_NOTE = "Importing this reference leaves the Steam shortcut, launcher and saves untouched."
 _OLD_SHORTCUT_NOTE = "Reference only — original Steam shortcut, launcher and saves stay untouched."
 _scans_lock = threading.Lock()
@@ -3152,7 +3155,7 @@ def _checked_reference(store, key, item_id, revision):
     return item
 
 
-def save_update_link(checked, link, headset_id, device_id=None):
+def save_update_link(checked, link, headset_id, device_id=None, request_id=None):
     """Only remember a link if this is still the reference that started the check."""
     key = target_key_for(headset_id=headset_id, device_id=device_id)
     with _store_lock:
@@ -3165,6 +3168,13 @@ def save_update_link(checked, link, headset_id, device_id=None):
             item["update_link"] = link
             item["update_revision"] = secrets.token_hex(16)
             _save_store(store)
+            # A list can identify this save even if the Check response was lost.
+            ref = (headset_id, item["id"])
+            _publisher_saves.pop(ref, None)
+            if request_id:
+                _publisher_saves[ref] = (item["update_revision"], request_id)
+                if len(_publisher_saves) > MAX_PUBLISHER_SAVES:
+                    _publisher_saves.pop(next(iter(_publisher_saves)))
         return item.get("update_revision")
 
 
@@ -3258,9 +3268,13 @@ def reconcile_items(saved_items, probe):
         if isinstance(d, dict) and d.get("file") and not d.get("escapes_home")
     }
 
+    headset_id = _valid_headset_id(probe.get("headset_id"))
+    with _store_lock:
+        publisher_saves = _publisher_saves.copy()
     reconciled = []
     for raw in saved_items:
         item = dict(raw)
+        item.pop("update_request_id", None)
         if _OLD_SHORTCUT_NOTE in item.get("notes", []):
             item["notes"] = [_SHORTCUT_NOTE if n == _OLD_SHORTCUT_NOTE else n for n in item["notes"]]
         launcher = item.get("launcher") or {"method": "none"}
@@ -3493,6 +3507,9 @@ def reconcile_items(saved_items, probe):
             steam_running=steam_running,
         )
         item["update"] = _update_source(item)
+        save = publisher_saves.get((headset_id, item["id"]))
+        if save and save[0] == item.get("update_revision"):
+            item["update_request_id"] = save[1]
         reconciled.append(item)
 
     reconciled.sort(key=lambda x: (x["name"].lower(), x.get("status") != "ready", x.get("steam_account") or "", x["id"]))
@@ -3514,6 +3531,8 @@ def _purge_scans(now=None):
 def clear_scans():
     with _scans_lock:
         _scans.clear()
+    with _store_lock:
+        _publisher_saves.clear()
 
 
 def scan(device_id=None):
@@ -3697,6 +3716,7 @@ def remove_reference(item_id, device_id=None):
         bucket["updated_at"] = int(time.time())
         if len(bucket["items"]) != before:
             _save_store(store)
+            _publisher_saves.pop((_valid_headset_id(probe.get("headset_id")), item_id), None)
 
     return {
         "message": f"Removed {removed['name']} from Frame Control. The app, launcher and saves remain on the Frame.",

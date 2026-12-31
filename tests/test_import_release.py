@@ -918,6 +918,53 @@ class ImportedRelease(unittest.TestCase):
         rows = server.imported_action({"action": "refresh"})["items"]
         return next(x for x in rows if x["id"] == self.item)
 
+    def test_list_correlates_a_lost_check_with_only_its_own_save_in_memory(self):
+        self.import_moon()
+        request_id = "a1" * 16
+        original = self.revision
+        self.check(link=OTHER, update_request_id=request_id)
+        # Ignore the Check reply, as if it never reached the page.
+        row = self.moon_details()
+        self.assertEqual(row.get("update_request_id"), request_id)
+        self.assertNotIn(row["update_revision"], (original, request_id))
+        self.assertNotIn(request_id, frame_existing._store_path().read_text())
+        self.assertNotIn("token", row)
+        self.assertEqual(row["update"]["link"], OTHER)
+        self.refuses("expired", lambda: release.take(request_id, self.item, self.headset))
+
+        # Reading the same source doesn't claim another window's save.
+        self.check(link=OTHER, update_request_id="b2" * 16)
+        again = self.moon_details()
+        self.assertEqual(again["update_revision"], row["update_revision"])
+        self.assertEqual(again.get("update_request_id"), request_id)
+        self.check(link="https://apps.example.org/moon/new.json", update_request_id="c3" * 16)
+        changed = self.moon_details()
+        self.assertNotEqual(changed["update_revision"], row["update_revision"])
+        self.assertEqual(changed.get("update_request_id"), "c3" * 16)
+        frame_existing.clear_scans()
+        self.assertIsNone(self.moon_details().get("update_request_id"))
+
+    def test_invalid_check_request_id_is_rejected_before_contacting_the_publisher(self):
+        self.import_moon()
+        for bad in ([], "a" * 33, "not-an-id"):
+            self.refuses("request ID", lambda: self.check(link=OTHER, update_request_id=bad))
+        self.fetched.assert_not_called()
+
+    def test_same_id_reimport_does_not_inherit_a_check_receipt_or_bypass_stale_revision(self):
+        self.import_moon()
+        request_id = "d4" * 16
+        self.check(link=OTHER, update_request_id=request_id)
+        old = self.revision
+        server.imported_action({"action": "remove", "id": self.item})
+        self.assertEqual(self.import_app("Moon"), self.item)
+        self.check(link=OTHER)
+        row = self.moon_details()
+        self.assertNotEqual(row["update_revision"], old)
+        self.assertIsNone(row.get("update_request_id"))
+        self.fetched.reset_mock()
+        self.refuses("changed", lambda: self.check(link=OTHER, update_revision=old, update_request_id=request_id))
+        self.fetched.assert_not_called()
+
     def check_during_first_probe(self, other_window):
         displayed = self.moon_details()["update_revision"]
         probe = frame_existing.probe_frame
