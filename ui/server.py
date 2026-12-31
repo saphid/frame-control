@@ -60,6 +60,7 @@ import frame_devices  # noqa: E402
 import frame_artwork  # noqa: E402
 import frame_steamgriddb
 import frame_comfort  # noqa: E402
+import frame_iphone  # noqa: E402
 import frame_phone  # noqa: E402
 import frame_travel  # noqa: E402
 import frame_contact  # noqa: E402
@@ -538,6 +539,7 @@ for name, source in files.items():
     path = root / name
     if not path.exists():
         tmp = root / (name + '.' + str(os.getpid()))
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(source)
         tmp.replace(path)
 if not all((root / name).is_file() for name in %r):
@@ -597,6 +599,22 @@ def phone(body):
         body["folder"] = InputAgent().deliver(lambda _message: None)
         body["packages"] = [list(p) for p in kdeconnect_packages()]
     out = run_helper("phone", PHONE_FILES, body, timeout=300 if body["action"] == "enable" else 65)
+    if out.get("error") and "enabled" not in out:
+        raise Failure(out["error"], 409)
+    return out
+
+
+IPHONE_FILES = ("frame_iphone.py", "frame_phone.py", "frame_input_agent.py",
+                *(f"vendor/frame-notify-129a9ca/{name}.py" for name in ("ancs_bridge", "ancs_service", "ancs_protocol")))
+
+
+def iphone(body):
+    """iPhone notifications in the headset (frame_iphone.py on the Frame). Off until enabled."""
+    try:
+        body = frame_iphone.validate(body)
+    except ValueError as e:
+        raise Failure(str(e), 400)
+    out = run_helper("iphone", IPHONE_FILES, body)
     if out.get("error") and "enabled" not in out:
         raise Failure(out["error"], 409)
     return out
@@ -3031,7 +3049,7 @@ POST = {
     "/api/headset/cast": headset_cast,
     "/api/headset/phone-screen": headset_phone_screen,
     "/api/vr": vr,
-    "/api/comfort": comfort, "/api/phone": phone, "/api/travel": travel, "/api/media": media, "/api/agent/call": agent_call,
+    "/api/comfort": comfort, "/api/phone": phone, "/api/iphone": iphone, "/api/travel": travel, "/api/media": media, "/api/agent/call": agent_call,
     "/api/agent/approval": agent_approval, "/api/assistant/chat": assistant_chat,
     "/api/input": remote_input, "/api/touch": remote_touch,
     "/api/settings/artwork": frame_steamgriddb.save_settings,
@@ -3117,7 +3135,7 @@ def setup_pair_devkit(body):
 # ---- HTTP ------------------------------------------------------------------
 
 # POST reads the page repeats on a timer, as (path, action).
-POLLS = {("/api/comfort", "status"), ("/api/phone", "status"), ("/api/travel", "status")}
+POLLS = {("/api/comfort", "status"), ("/api/phone", "status"), ("/api/iphone", "status"), ("/api/travel", "status")}
 
 
 def action_of(body):
@@ -3375,7 +3393,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js", "/headset-utilities.js"):
+            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/iphone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js", "/headset-utilities.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]

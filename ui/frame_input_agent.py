@@ -161,6 +161,48 @@ def stop_daemon():
             time.sleep(0.1)
 
 
+ANDROID_APP = "org.kde.kdeconnect_tp"  # KDE Connect for Android, when it runs on the Frame itself
+
+
+class PortTaken(RuntimeError):
+    """Something that isn't the Frame's KDE Connect has its port. `holder` is what port_holder() found."""
+    MESSAGES = {
+        "android": "The KDE Connect app for Android is open on the Frame. It blocks the KDE Connect that "
+                   "Frame Control runs there. Close it and keep it closed: you don't need it on the Frame.",
+        "other": f"Another program on the Frame is using KDE Connect's port ({PORT}). Close that program.",
+    }
+
+    def __init__(self, holder):
+        super().__init__(self.MESSAGES[holder])
+        self.holder = holder
+
+
+def android_app_running():
+    """KDE Connect for Android runs in one of the Frame's Android (Lepton) containers."""
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if path.read_bytes().split(b"\0")[0] == ANDROID_APP.encode():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def port_holder():
+    """What has KDE Connect's port when the Frame's KDE Connect doesn't: "android", "other", or None.
+
+    Lepton forwards every port an Android app opens to the Frame itself (podman's pasta with
+    `-t auto -u auto`), so KDE Connect for Android, open on the Frame, answers on our port too.
+    """
+    if not listening() or our_daemons():
+        return None
+    for wait in (0.5, 0.5, 0):  # the Frame's own daemon may be starting: its D-Bus name can lag the port
+        if dbus("/modules/kdeconnect", "org.kde.kdeconnect.daemon.announcedName") is not None:
+            return None
+        time.sleep(wait)
+    return ("android" if android_app_running() else "other") if listening() else None
+
+
 class NeedPackages(Exception):
     """This build of KDE Connect isn't unpacked and the server didn't send it (it thought it was there)."""
 
@@ -182,6 +224,9 @@ def ensure_daemon(folder, packages):
 def start_daemon():
     """Start whichever KDE Connect the Frame has (its own, else ours) unless one is already listening."""
     if listening():
+        holder = port_holder()
+        if holder:
+            raise PortTaken(holder)
         return
     BASE.mkdir(parents=True, exist_ok=True)
     daemon = SYSTEM_DAEMON if SYSTEM_DAEMON.exists() else ROOT / "usr/lib/kdeconnectd"

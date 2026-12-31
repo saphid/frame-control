@@ -38,7 +38,7 @@ STATE = Path.home() / ".local/state/frame-control/phone"
 VRCMD = "/opt/steamvr/bin/linuxarm64/vrcmd"
 MONITOR = ["dbus-monitor", "--session", "type='signal',path_namespace='/modules/kdeconnect'"]
 
-ACTIONS = ("status", "enable", "disable", "options", "accept", "reject", "unpair", "ring", "test")
+ACTIONS = ("status", "enable", "disable", "options", "accept", "reject", "unpair", "ring", "closeapp", "test")
 PRIVACY = ("full", "app")
 DEVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # What a paired phone may do on the Frame. Everything else it supports (mousepad, clipboard,
@@ -67,7 +67,7 @@ STALE = 90  # a heartbeat older than this: the worker is stuck
 def validate(body):
     """The request as this file acts on it; ValueError for anything else."""
     if not isinstance(body, dict) or body.get("action") not in ACTIONS:
-        raise ValueError("Choose status, enable, disable, options, accept, reject, unpair, ring or test")
+        raise ValueError("Choose status, enable, disable, options, accept, reject, unpair, ring, closeapp or test")
     action = body["action"]
     out = {"action": action}
     if action in ("enable", "options"):
@@ -607,6 +607,31 @@ def start_kdeconnect():
         agent.start_daemon()
 
 
+def serving():
+    """KDE Connect is up, and what answers on its port is KDE Connect and not an Android app."""
+    return agent.listening() and not agent.port_holder()
+
+
+def close_android_app(wait=10):
+    """Close KDE Connect for Android on the Frame, in whichever Lepton container runs it. The app
+    and its data stay installed. Lepton stops forwarding the port a moment later."""
+    try:
+        names = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], capture_output=True, text=True,
+                               timeout=20, check=True).stdout.split()
+        for name in names:
+            if re.fullmatch(r"lepton[A-Za-z0-9_.-]*", name):
+                subprocess.run(["podman", "exec", name, "/system/bin/sh", "-c", f"am force-stop {agent.ANDROID_APP}"],
+                               capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass  # reported below if it's still there
+    end = time.monotonic() + wait
+    while agent.port_holder() == "android":
+        if time.monotonic() > end:
+            raise RuntimeError("KDE Connect for Android is still open on the Frame. Close its window there, "
+                               "or restart the headset.")
+        time.sleep(0.5)
+
+
 def watch(call=None, start=None, monitor=None):
     """The worker: one per user, holding KDE Connect in use until phone notifications are off."""
     import fcntl
@@ -709,7 +734,7 @@ def forward(call, display, monitor):
                 display.discard_pending()
             fwd.privacy = config["privacy"]
             try:
-                if running and not agent.listening():
+                if running and not serving():
                     restarts[0] += 1
                     display.discard_pending()
                     fwd.forget_notifications()
@@ -800,7 +825,7 @@ def pump(proc, fwd, display, call, save, icons=None):
             if time.monotonic() - checked >= TICK:
                 checked = time.monotonic()
                 config = read_config()
-                if not config["enabled"] or not agent.listening():
+                if not config["enabled"] or not serving():
                     return False
                 save()
     finally:
@@ -842,7 +867,7 @@ def status(call=None):
     config, state = read_config(), read_json(STATE / "state.json")
     out = {**config, "worker": worker_running(), "daemon": False, "name": None, "pairingRequests": [], "phones": [],
            "shown": state.get("shown", 0), "skipped": state.get("skipped", 0),
-           "restarts": state.get("restarts", 0), "error": state.get("error")}
+           "restarts": state.get("restarts", 0), "error": state.get("error"), "blockedBy": None}
     if not config["enabled"]:
         return out  # nothing about phones runs while it's off
     if not out["worker"]:
@@ -853,6 +878,10 @@ def status(call=None):
         if not isinstance(beat, (int, float)) or time.time() - beat > STALE:
             out["error"] = "The phone notifications worker isn't responding. Turn it off and on again."
     out.update(snapshot(call or agent.dbus))
+    if not out["daemon"]:
+        out["blockedBy"] = agent.port_holder()
+        if out["blockedBy"]:
+            out["error"] = str(agent.PortTaken(out["blockedBy"]))
     return out
 
 
@@ -870,6 +899,8 @@ def command(body, call=None):
                 agent.ensure_daemon(folder, body["packages"])
         except agent.NeedPackages:
             raise RuntimeError("KDE Connect isn't on the Frame yet. Try again.") from None
+        except agent.PortTaken:
+            pass  # it's unpacked: status says what to close, then the worker starts it by itself
         finally:
             agent.tidy_incoming(folder)
         with changing_config():
@@ -886,7 +917,9 @@ def command(body, call=None):
         return status(call)
     if not read_config()["enabled"]:
         raise ValueError("Turn on phone notifications first")
-    if action == "accept":
+    if action == "closeapp":
+        close_android_app()
+    elif action == "accept":
         accept(call, body["device"], body["key"])
     else:
         {"reject": reject, "unpair": unpair, "ring": ring}[action](call, body["device"])

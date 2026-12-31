@@ -362,7 +362,9 @@ With [phone notifications](phone-notifications.md) on, your phone's
 notification content, phone numbers and contact names are shown in the
 headset, not stored or sent anywhere else: not to Frame Control's analytics,
 reports or your computer. On the Frame, the worker keeps only how many it showed
-or skipped and its last error.
+or skipped and its last error. For an iPhone, the Frame also keeps the paired
+iPhone's name and Bluetooth address until you forget it, and a hash and time
+(no text) for each notification shown, for 90 days.
 
 ## Phone screens and calls in VR
 

@@ -62,6 +62,19 @@ test('offline or unreachable phones get no unpair; off shows nothing about phone
     /pair with “Steam Frame”.*Shown 2, skipped 1/);
 });
 
+test('an Android app in the way can be closed from the card', async () => {
+  const { els, calls, env, card } = fakePage();
+  env.hash = '#phone';
+  env.reply = { enabled: true, worker: true, daemon: false, blockedBy: 'android', error: 'KDE Connect for Android is open' };
+  await card.refresh();
+  assert.match(els.phoneRequests.innerHTML, /data-phone-action="closeapp"/);
+  assert.equal(els.phoneError.hidden, false);
+  await els.phoneRequests.handlers.click({ target: { closest: () => ({ dataset: { phoneAction: 'closeapp' } }) } });
+  assert.deepEqual(calls.at(-1), ['/api/phone', { action: 'closeapp' }]);
+  assert.equal(PhoneUI.blockedHtml({ enabled: true, blockedBy: 'other' }), '');
+  assert.equal(PhoneUI.blockedHtml({ enabled: false, blockedBy: 'android' }), '');
+});
+
 test('polls every 3 s only while the card is open and the Frame is online', async () => {
   const { timers, calls, env, card } = fakePage();
   await card.refresh();

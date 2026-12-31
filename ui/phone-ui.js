@@ -26,6 +26,12 @@
     return parts.join(" ");
   }
 
+  // KDE Connect for Android, open on the Frame, takes the port ours needs; the error says so.
+  function blockedHtml(s) {
+    return s.enabled && s.blockedBy === 'android'
+      ? '<button class="small action" data-phone-action="closeapp">Close KDE Connect for Android</button>' : '';
+  }
+
   function requestsHtml(s) {
     const asks = (s.enabled && s.pairingRequests) || [];
     if (!asks.length) return '';
@@ -62,7 +68,7 @@
       $('phoneStatus').textContent = statusText(s);
       $('phoneError').hidden = !s.error;
       $('phoneError').textContent = s.error || '';
-      $('phoneRequests').innerHTML = requestsHtml(s);
+      $('phoneRequests').innerHTML = blockedHtml(s) + requestsHtml(s);
       $('phonePhones').innerHTML = phonesHtml(s);
       $('phoneTest').disabled = !s.enabled;
     }
@@ -128,12 +134,12 @@
         const button = e.target.closest('button[data-phone-action]');
         if (button && !button.disabled) {
           const { phoneAction: action, device, key } = button.dataset;
-          return run({ action, device, ...(action === 'accept' ? { key } : {}) });
+          return run({ action, ...(device ? { device } : {}), ...(action === 'accept' ? { key } : {}) });
         }
       });
     }
     return { refresh, state: () => last };
   }
 
-  return { mount, statusText, requestsHtml, phonesHtml, esc, POLL_MS };
+  return { mount, statusText, blockedHtml, requestsHtml, phonesHtml, esc, POLL_MS };
 });

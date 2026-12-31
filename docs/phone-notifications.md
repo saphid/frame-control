@@ -1,7 +1,16 @@
 # Phone notifications in the headset
 
-**Tools → Phone notifications** shows your Android phone's notifications and
-calls in the headset while you play. It's off until you turn it on.
+**Tools → Phone notifications** shows your phone's notifications and calls in
+the headset while you play. Android and iPhone each have their own switch, and
+both are off until you turn them on.
+
+- [Android](#android) works over Wi-Fi with the KDE Connect app.
+- [iPhone](#iphone) works over Bluetooth, with no app on the iPhone.
+
+**Show** applies to both: choose **App name only** to keep titles and text out
+of the headset view.
+
+## Android
 
 The phone runs the free **KDE Connect** app. It pairs with the KDE Connect that
 Frame Control already copies to the Frame for the keyboard and trackpad (see
@@ -31,7 +40,62 @@ on the phone or the Frame, and it needs no root.
    its phone permission too.
 7. **Send a test notification** checks that SteamVR shows messages.
 
+### If the card says KDE Connect for Android is open on the Frame
+
+You need KDE Connect on the phone, not on the Frame. Frame Control runs its own
+copy on the Frame, in the background and without a window.
+
+If you also installed KDE Connect for Android on the Frame (for example from
+**Browse apps**), that app takes port 1716 while it's open. Frame Control's copy
+then can't start, and the card used to say "Waiting for KDE Connect on the
+Frame" for good. The Android app can't show notifications in SteamVR either.
+
+1. Choose **Close KDE Connect for Android** in the card. The app stays installed.
+2. Within about 5 seconds the card shows the name the Frame uses.
+3. In KDE Connect on the phone, pair with that name. A pairing with the Android
+   app on the Frame doesn't count.
+
+Keep the app closed, or uninstall it from the Frame.
+
+## iPhone
+
+The iPhone shares its notifications with the Frame over Bluetooth, as it does
+with a car or a watch. Frame Control uses the Bluetooth code of
+[Frame Notify](https://github.com/Blackskydk/steam-frame-notify), which its
+author reports working with a physical iPhone and Frame. **We haven't tested it with a
+real iPhone ourselves yet.**
+
+1. In **Tools → Phone notifications**, under **iPhone**, choose **Turn on**, then
+   **Pair an iPhone**.
+2. If the card lists phones the Frame already has and one is this iPhone, remove
+   it there. On the iPhone, choose **Forget This Device** for the Frame. An older
+   pairing usually can't carry notifications. Removing it also ends Bluetooth
+   calls and audio from that phone.
+3. On the iPhone, open **Settings → Bluetooth** and tap **Frame** under
+   **Other Devices**. You have five minutes.
+4. Compare the six-digit code in the card (also shown in the headset) with the
+   one on the iPhone. If they match, choose **Yes, it matches** and accept on the
+   iPhone too.
+5. On the iPhone, tap **ⓘ** next to **Frame** and turn on **Share System
+   Notifications**. The iPhone never asks for this, and nothing arrives without
+   it. If the switch isn't there, turn the iPhone's Bluetooth off and on.
+
+Good to know:
+
+- The Frame and the iPhone need to be in Bluetooth range. Wi-Fi doesn't matter.
+- Only notifications that arrive while connected show, each one once.
+- Notifications the iPhone delivers quietly, for example during a Focus, show too.
+- A call shows as a notification from Phone. You can't answer it from there.
+- After the headset restarts, open **Tools → Phone notifications** once.
+- **Forget this iPhone** also removes its pairing from the Frame. Then choose
+  **Forget This Device** on the iPhone.
+- If you installed Frame Notify itself, use one or the other. Frame Control won't
+  turn this on while Frame Notify is running.
+
 ## What shows in the headset
+
+This table is for Android. iPhone notifications use the same wording and take
+turns the same way.
 
 | From the phone | In the headset |
 |---|---|
@@ -54,7 +118,7 @@ on the phone or the Frame, and it needs no root.
   connections, which KDE Connect also lists as phones, are never shown, offered
   for pairing or changed.
 
-## What a paired phone can do on the Frame
+## What a paired Android phone can do on the Frame
 
 KDE Connect normally gives a paired phone every feature, including moving the
 Frame's pointer, reading the Frame's clipboard, sending files, browsing the
@@ -82,6 +146,10 @@ You can always remove the Frame from the phone's KDE Connect app instead.
   or sent anywhere else: the worker keeps only how many it showed or skipped and
   the last error, in `~/.local/state/frame-control/phone/state.json` on the Frame.
 - The setting is `~/.config/frame-control/phone.json` on the Frame.
+- For an iPhone, the Frame also keeps the paired iPhone's name and Bluetooth
+  address, and a hash and time for each notification already shown (90 days, no
+  text), in `~/.local/state/frame-control/iphone`. **Forget this iPhone** removes
+  the name and address. The setting is `~/.config/frame-control/iphone.json`.
 - While phone notifications are on, KDE Connect keeps running on the Frame and
   can be found by devices on the same network, as it is while the keyboard and
   trackpad are in use. **Turn off** stops it (unless the keyboard and trackpad
@@ -92,7 +160,8 @@ You can always remove the Frame from the phone's KDE Connect app instead.
 - KDE Connect (24.02) shows call alerts only. To answer or decline in VR,
   enable the separate experimental [Bluetooth call controls](headset-app.md#phone-calls-experimental).
   Ringer muting is unavailable.
-- **Android only.** KDE Connect on iPhone can't send notifications or calls.
+- KDE Connect on iPhone can't send notifications or calls. Use [iPhone](#iphone)
+  instead.
 - Windows Phone Link and Samsung DeX aren't involved. KDE Connect works alongside
   them.
 - After the headset restarts, open this card in Frame Control once to start the
@@ -103,6 +172,17 @@ You can always remove the Frame from the phone's KDE Connect app instead.
 - Replies, notification actions and pictures aren't shown.
 
 ## Testing status
+
+**iPhone and the Android app conflict (31 December 2026).** Neither has been
+tried on a Frame or with a real phone by us.
+
+- iPhone: the Bluetooth code ran unmodified against a simulated Bluetooth service
+  and iPhone (`tests/bluez_sim.py`): pairing with the code, connecting, one
+  notification shown, an older one skipped, and forgetting the phone. On a real
+  Frame we only checked that its Bluetooth offers what the code needs.
+- Android app conflict: Lepton, the Frame's Android layer, forwards the ports its
+  apps open (read from its own network script on a real Frame). Finding, reporting
+  and closing the app was tested with a stand-in process and port.
 
 **We haven't tested a real phone ourselves.** On 19 December 2026 a simulated Android
 phone (a script speaking KDE Connect's protocol from the Frame itself) was
@@ -173,6 +253,7 @@ again, once for each plugin switched off. Now it asks once. With the change, the
 same flows ran on a real Frame without a crash. Details:
 [evidence/phone-notifications-crash-2026-12-21.md](evidence/phone-notifications-crash-2026-12-21.md).
 
-Automated tests (`tests/test_phone.py`, `tests/phone_ui.cjs`) replay real
+Automated tests (`tests/test_phone.py`, `tests/phone_ui.cjs`; for iPhone
+`tests/test_iphone.py`, `tests/iphone_ui.cjs`) replay real
 `dbus-monitor` output from the Frame against a fake KDE Connect D-Bus, a fake
 `vrcmd` and a fake `dbus-monitor`, and check the card's escaping and polling.
