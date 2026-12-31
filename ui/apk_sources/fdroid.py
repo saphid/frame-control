@@ -1,5 +1,6 @@
 """Signed F-Droid repositories. CLI: add|remove|list|search|download."""
 import argparse
+from array import array
 import base64
 import contextlib
 import errno
@@ -37,6 +38,7 @@ _load_locks = {}
 _refreshing = {}  # source id -> background refresh thread
 _retry_at = {}  # source id -> time before which a failed refresh isn't retried
 _stale = set()  # source ids currently served from an expired index
+_publication = 0  # retry an expired read if a refresh completed during it
 MAX_AGE = 86400
 # Published by the repository operators; a user repository without a pin uses TOFU.
 FDROID_PIN = '43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab'
@@ -578,17 +580,135 @@ def _v1(content, path):
     return repo.get('timestamp') if isinstance(repo, dict) else None
 
 
-def _cached(source, cache):
+# Bound retained public indexes by both file bytes and number of package keys.
+# A normal F-Droid + IzzyOnDroid browse touches both, sometimes also the archive.
+_MAX_INDEX_BYTES = 16 * 1024 * 1024
+_MAX_PACKAGES = 24_000
+_indexes = {}
+_index_lock = threading.Lock()
+_disable_epoch = 0
+
+
+def _index(raw, start, wanted):
+    """Decode every app once, keeping just its byte range for later reads.
+    Only _write's compact ASCII layout has this framing and byte offsets.
+    Let normal json.loads handle other layouts, including non-object rows.
+    """
+    text = raw.decode('ascii')
+    decoder = json.JSONDecoder()
+    apps = {}
+    ends = array('I')
+    pos = start
+    while pos < len(text) - 2:
+        if text[pos] != '"':
+            return None
+        key, end = decoder.raw_decode(text, pos)
+        if not text.startswith(':{', end) or len(ends) >= _MAX_PACKAGES or len(key) > 255:
+            return None
+        row, pos = decoder.raw_decode(text, end + 1)
+        if wanted is None or key in wanted:
+            apps[key] = row
+        ends.append(pos)
+        if pos == len(text) - 2:
+            break
+        if not text.startswith(',"', pos):
+            return None
+        pos += 1
+    if pos != len(text) - 2 or not text.endswith('}}'):
+        return None
+    # Allocate the long-lived keys and offsets together. Retaining keys
+    # interleaved with the temporary rows pins their Python allocator arenas.
+    offsets = {}
+    pos = start
+    for end in ends:
+        key, colon = decoder.raw_decode(text, pos)
+        offsets[key] = slice(colon + 1, end)
+        pos = end + 1
+    return offsets, apps
+
+
+def _forget(source_id):
+    with _index_lock:
+        _indexes.pop(source_id, None)
+
+
+def _fits(raw, count=0):
+    # Do not displace another source to make room: artwork_for visits each
+    # enabled repository in turn and would rebuild both indexes on every call.
+    return (len(_indexes) < 3
+            and sum(len(data) for _, data, _ in _indexes.values()) + len(raw) <= _MAX_INDEX_BYTES
+            and sum(len(offsets) for _, _, offsets in _indexes.values()) + count <= _MAX_PACKAGES)
+
+
+def _packages(source, cache, raw, wanted):
+    # Match the entire envelope up to the opening brace of "apps". This
+    # checks the schema, URL and pin on hits too, before using any offset.
+    key = source['id']
+    header = dict(version=CACHE_VERSION, url=source['url'], fingerprint=source['fingerprint'], apps={})
+    prefix = json.dumps(header, separators=(',', ':'))[:-2].encode('ascii')
+    if len(raw) > _MAX_INDEX_BYTES or not raw.startswith(prefix):
+        _forget(key)
+        return None
+    with _index_lock:
+        old = _indexes.get(key)
+        if old and old[0] == cache and old[1] == raw:
+            offsets = old[2]
+        else:
+            _indexes.pop(key, None)
+            del old  # Release the superseded bytes and offsets before decoding a replacement.
+            if not _fits(raw):
+                return None
+            offsets = None
+    if offsets is not None:
+        if wanted is None:
+            return None  # Full search: use the normal bulk decoder for its filter.
+        return {pkg: json.loads(raw[offsets[pkg]].decode('ascii'))
+                for pkg in wanted if pkg in offsets}
+    # Never hold a lock across disk I/O or JSON decoding. Overlapping reads
+    # can publish in either order: every reader compares its own file bytes.
+    indexed = _index(raw, len(prefix), wanted) if raw.isascii() else None
+    if indexed is not None:
+        offsets, apps = indexed
+        # A queued reader can have an old source descriptor. Recheck only
+        # on admission, outside the lock. A disable during the settings read
+        # invalidates this admission too, without blocking the caller.
+        epoch = _disable_epoch
+        try:
+            if not _read()['enabled'].get(key, True):
+                return apps
+        except SourceError:
+            return apps
+        with _index_lock:
+            if epoch == _disable_epoch and key not in _indexes and _fits(raw, len(offsets)):
+                _indexes[key] = cache, raw, offsets
+        return apps
+    return None
+
+
+def _cached(source, cache, wanted=None):
     """(apps, pin, expired) from a cache matching this source, or None."""
+    builtin = (source.get('builtin') is True and source.get('enabled', True) and not source.get('login')
+               and isinstance(source.get('id'), str) and isinstance(source.get('fingerprint'), str))
     try:
-        saved = json.loads(cache.read_text(encoding='utf-8'))
+        # Read the bytes and age from the same file even across CLI replacements.
+        with cache.open('rb') as f:
+            raw = f.read()
+            modified = os.fstat(f.fileno()).st_mtime
+        if builtin:
+            apps = _packages(source, cache, raw, wanted)
+            if apps is not None:
+                return apps, source['fingerprint'], time.time() - modified >= MAX_AGE
+        text = raw.decode('utf-8')
+        del raw
+        saved = json.loads(text)
         if (isinstance(saved, dict) and isinstance(saved.get('apps'), dict)
                 and saved.get('version') == CACHE_VERSION
                 and saved.get('fingerprint') == source.get('fingerprint')
                 and saved.get('url') == source['url']):
-            return saved['apps'], saved['fingerprint'], time.time() - cache.stat().st_mtime >= MAX_AGE
+            return saved['apps'], saved['fingerprint'], time.time() - modified >= MAX_AGE
     except (OSError, ValueError, KeyError, AttributeError):
-        pass
+        if builtin:
+            _forget(source['id'])
     return None
 
 
@@ -597,10 +717,14 @@ def stale(source):
     return source['id'] in _stale
 
 
-def _refresh_later(source):
+def _refresh_later(source, publication=None):
+    """False means the reader must recheck its snapshot before marking it stale."""
     with _LOCK:
+        if publication is not None and publication != _publication:
+            return False
+        _stale.add(source['id'])
         if source['id'] in _refreshing or time.time() < _retry_at.get(source['id'], 0):
-            return
+            return True
         def run():
             try:
                 _load(source, force=True)
@@ -618,6 +742,7 @@ def _refresh_later(source):
             if _refreshing.get(source['id']) is thread:
                 _refreshing.pop(source['id'], None)
         raise
+    return True
 
 
 def _source_lock(source_id):
@@ -625,21 +750,32 @@ def _source_lock(source_id):
         return _load_locks.setdefault(source_id, threading.Lock())
 
 
-def _load(source, force=False, auth=None):
+def _load(source, force=False, auth=None, *, wanted=None):
     """auth: a login to use instead of the saved one (while adding, before anything is saved)."""
+    global _publication
     if not isinstance(source.get('id'), str) or not re.fullmatch(r'[a-z0-9-]+', source['id']):
         raise SourceError('invalid source id')
     _url(source['url'], source.get('fingerprint'))
     auth = auth or _login(source)
     cache = frame_host.cache_dir('apk-sources', source['id'] + '.json')
-    found = None if force else _cached(source, cache)
-    if found:
-        if found[2]:  # expired: serve it now, marked stale, and refresh without blocking anyone
-            _stale.add(source['id'])
-            _refresh_later(source)
-        return found[:2]
+    while not force:
+        found = _cached(source, cache, wanted)
+        if not found:
+            break
+        if not found[2]:
+            return found[:2]
+        # A CLI or background refresh may have replaced the file. Never apply
+        # its timestamp to old bytes. Check for publication during stat as well.
+        publication = _publication
+        try:
+            if time.time() - cache.stat().st_mtime < MAX_AGE:
+                continue
+        except OSError:
+            break
+        if _refresh_later(source, publication):
+            return found[:2]
     with _source_lock(source['id']):
-        found = None if force else _cached(source, cache)  # another caller may have just loaded it
+        found = None if force else _cached(source, cache, wanted)  # another caller may have just loaded it
         if found and not found[2]:
             return found[:2]
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -674,8 +810,11 @@ def _load(source, force=False, auth=None):
                     if not v2 and _state(source).get('v2'):  # a v2 index was accepted while we fetched v1
                         raise SourceError('repository now has a signed v2 index; refusing the older v1 index')
                     _write(cache, {'version': CACHE_VERSION, 'url': source['url'], 'fingerprint': pin, 'apps': apps})
+                    _forget(source['id'])
                     _accept(source, timestamp, v2)
-                _stale.discard(source['id'])
+                with _LOCK:
+                    _publication += 1
+                    _stale.discard(source['id'])
                 return apps, pin
         except SourceLimited as e:
             raise _limited(source, e) from e
@@ -737,6 +876,7 @@ def remove_repo(source_id):
 
 
 def set_enabled(source_id, enabled):
+    global _disable_epoch
     if not isinstance(enabled, bool):
         raise SourceError('enabled must be a boolean')
     with _LOCK:
@@ -751,6 +891,10 @@ def set_enabled(source_id, enabled):
                 if s['id'] == source_id:
                     s['enabled'] = enabled
         _write(_storage(), settings)
+        if not enabled and source['builtin']:
+            with _index_lock:
+                _disable_epoch += 1
+                _indexes.pop(source_id, None)
 
 
 def _showcase(a):
@@ -780,17 +924,18 @@ def lookup(source, packages):
     """Entries for these packages from the saved index only (never downloads); missing ones are left out."""
     if not source.get('enabled', True):
         return {}
-    found = _cached(source, frame_host.cache_dir('apk-sources', source['id'] + '.json'))
+    wanted = dict.fromkeys(p for p in packages if isinstance(p, str))
+    found = _cached(source, frame_host.cache_dir('apk-sources', source['id'] + '.json'), wanted)
     if not found:
         return {}
     apps = found[0]
-    return {p: {k: v for k, v in apps[p].items() if k != 'versions'} for p in packages if isinstance(p, str) and p in apps}
+    return {p: {k: v for k, v in apps[p].items() if k != 'versions'} for p in wanted if p in apps}
 
 
 def details(source, entry_id):
     if not source.get('enabled', True):
         raise SourceError('repository is disabled')
-    apps, _ = _load(source)
+    apps, _ = _load(source, wanted=(entry_id,) if isinstance(entry_id, str) else ())
     if not isinstance(entry_id, str) or entry_id not in apps:
         raise SourceError('app has no Lepton-compatible version in this repository')
     return apps[entry_id]

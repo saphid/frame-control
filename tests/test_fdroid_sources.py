@@ -77,7 +77,7 @@ class Repositories(unittest.TestCase):
         self.v1 = False
         self.corrupt = None
         self.files = {}
-        for state in (_web._limited, fdroid._stale, fdroid._retry_at, fdroid._refreshing):
+        for state in (_web._limited, fdroid._stale, fdroid._retry_at, fdroid._refreshing, fdroid._indexes):
             state.clear()
             self.addCleanup(state.clear)
 
@@ -213,6 +213,254 @@ class Repositories(unittest.TestCase):
         fdroid.frame_host.cache_dir('apk-sources', source['id'] + '.json').write_text('{')
         self.assertEqual(len(fdroid.search(source, 'example')), 1)
         self.assertEqual(self.fetch_mock.call_count, 4)
+
+    def builtin(self, sid='fdroid'):
+        source = dict(id=sid, url=URL, fingerprint=PIN, builtin=True, enabled=True)
+        path = fdroid.frame_host.cache_dir('apk-sources', sid + '.json')
+        fdroid._load(source, force=True)
+        return source, path
+
+    def test_builtin_rows_are_independent_even_in_filters_and_downloads(self):
+        source, path = self.builtin()
+        pkg = 'org.example.app'
+        saved = json.loads(path.read_bytes())['apps'][pkg]
+        with patch.object(fdroid, '_index', wraps=fdroid._index) as index:
+            def corrupt(row):
+                row['versions'][0]['sha256'] = '0' * 64
+                row['images']['screenshots'].append('bad')
+                return True
+            fdroid.search(source, '', keep=corrupt)[0]['abis'].clear()
+            fdroid.search(source, '', keep=corrupt)
+            corrupt(fdroid.details(source, pkg))
+            fdroid.lookup(source, [pkg])[pkg]['images'].clear()
+            fdroid.search(source, '')[0]['categories'].append('bad')
+            self.assertEqual(fdroid.details(source, pkg), saved)
+            self.assertEqual(fdroid.download(source, pkg)['sha256'], saved['versions'][0]['sha256'])
+            index.assert_called_once()
+
+    def test_same_size_rewrites_and_atomic_replacements_with_unchanged_mtime(self):
+        import subprocess
+        source, path = self.builtin()
+        pkg = 'org.example.app'
+        original = fdroid.details(source, pkg)['name']
+        stamp = path.stat()
+        old = path.read_bytes()
+        new = old.replace(original.encode(), b'x' * len(original))
+        self.assertNotEqual(old, new)
+        path.write_bytes(new)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(fdroid.details(source, pkg)['name'], 'x' * len(original))
+        other = path.with_suffix('.part')
+        other.write_bytes(old)
+        os.utime(other, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        subprocess.run([sys.executable, '-B', '-c', 'import os, sys; os.replace(*sys.argv[1:])',
+                        str(other), str(path)], check=True)
+        self.assertEqual(fdroid.details(source, pkg)['name'], original)
+        for broken in [old[:-1], old[:-2] + b',}}', old + b'junk', b'\xff']:
+            path.write_bytes(broken)
+            self.assertEqual(fdroid.lookup(source, [pkg]), {})
+        path.unlink()
+        self.assertEqual(fdroid.lookup(source, [pkg]), {})
+        self.assertEqual(self.fetch_mock.call_count, 2)
+
+    def test_offsets_handle_escapes_and_fall_back_for_other_layouts(self):
+        source, path = self.builtin()
+        saved = json.loads(path.read_bytes())
+        saved['apps'] = {'a."雪': {'name': '},\\"apps\\":{', 'nested': [{'a': ['🗂']}]},
+                         'b.second': {'name': 'Two'}}
+        for compact in (True, False):
+            if compact:
+                fdroid._write(path, saved)
+            else:
+                path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding='utf-8')
+            for _ in range(2):
+                self.assertEqual(fdroid.lookup(source, saved['apps']), saved['apps'])
+            self.assertEqual(bool(fdroid._indexes), compact)
+
+    def test_alternating_sources_over_budget_do_not_displace_each_other(self):
+        a, path = self.builtin()
+        b, other = self.builtin('izzyondroid')
+        pkg = 'org.example.app'
+        with patch.object(fdroid, '_MAX_INDEX_BYTES', max(path.stat().st_size, other.stat().st_size)), \
+                patch.object(fdroid, '_index', wraps=fdroid._index) as index:
+            for source in (a, b, a, b):
+                self.assertEqual(fdroid.details(source, pkg)['source'], source['id'])
+            index.assert_called_once()
+            fdroid.set_enabled(a['id'], False)
+            self.assertIn(pkg, fdroid.lookup(b, [pkg]))
+            self.assertEqual(list(fdroid._indexes), [b['id']])
+
+    def test_disabling_during_decode_keeps_capacity_for_the_other_source(self):
+        self.check_disable_during_admission('_index')
+
+    def test_disabling_after_settings_read_prevents_late_admission(self):
+        self.check_disable_during_admission('_read')
+
+    def check_disable_during_admission(self, stage):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        a, path = self.builtin()
+        b, other = self.builtin('izzyondroid')
+        pkg = 'org.example.app'
+        decoded, resume = threading.Event(), threading.Event()
+        original = getattr(fdroid, stage)
+
+        def pause(*args):
+            result = original(*args)
+            if threading.current_thread().name.startswith('reader'):
+                decoded.set()
+                self.assertTrue(resume.wait(5))
+            return result
+
+        with patch.object(fdroid, '_MAX_INDEX_BYTES', max(path.stat().st_size, other.stat().st_size)), \
+                ThreadPoolExecutor(1, thread_name_prefix='reader') as pool:
+            with patch.object(fdroid, stage, pause):
+                pending = pool.submit(fdroid.details, a, pkg)
+                try:
+                    self.assertTrue(decoded.wait(5))
+                    fdroid.set_enabled(a['id'], False)
+                finally:
+                    resume.set()
+                self.assertEqual(pending.result(5)['source'], a['id'])
+            self.assertFalse(fdroid.sources()[0]['enabled'])
+            self.assertEqual(fdroid.lookup(dict(a, enabled=False), [pkg]), {})
+            self.assertFalse(fdroid._indexes)
+            fdroid.details(a, pkg)  # another queued read with the earlier source descriptor
+            self.assertFalse(fdroid._indexes)
+            self.assertEqual(fdroid.details(b, pkg)['source'], b['id'])
+            self.assertEqual(list(fdroid._indexes), [b['id']])
+            fdroid.set_enabled(b['id'], False)
+            fdroid.set_enabled(a['id'], True)
+            self.assertTrue(fdroid.sources()[0]['enabled'])
+            self.assertEqual(fdroid.details(a, pkg)['source'], a['id'])
+            self.assertEqual(list(fdroid._indexes), [a['id']])
+
+    def test_index_boundaries_and_eviction(self):
+        a, _ = self.builtin()
+        pkg = 'org.example.app'
+        for change in [dict(url=URL + 'other/'), dict(fingerprint='0' * 64)]:
+            fdroid.details(a, pkg)
+            self.assertEqual(fdroid.lookup(dict(a, **change), [pkg]), {})
+        fdroid.details(a, pkg)
+        with patch.object(fdroid, 'CACHE_VERSION', fdroid.CACHE_VERSION + 1):
+            self.assertEqual(fdroid.lookup(a, [pkg]), {})
+        with patch.object(fdroid, '_MAX_PACKAGES', 0):
+            self.assertIn(pkg, fdroid.lookup(a, [pkg]))
+            self.assertFalse(fdroid._indexes)
+        fdroid.details(a, pkg)
+        fdroid.set_enabled(a['id'], False)
+        self.assertFalse(fdroid._indexes)
+        self.assertEqual(fdroid.lookup(dict(a, enabled=False), [pkg]), {})
+        private = self.add()
+        fdroid.details(private, pkg)
+        fdroid.remove_repo(private['id'])
+        self.assertFalse(fdroid._indexes)
+
+    def test_refresh_replaces_snapshot_without_changing_an_active_reader(self):
+        import threading
+        source, path = self.builtin()
+        pkg = 'org.example.app'
+        saved = json.loads(path.read_bytes())
+        saved['apps'][pkg]['name'] = 'Previous'
+        fdroid._write(path, saved)
+        fdroid.details(source, pkg)
+        self.expire(source)
+        entered, resume = threading.Event(), threading.Event()
+        def slow(*args, **kwargs):
+            entered.set()
+            resume.wait(5)
+            self.fetch(*args, **kwargs)
+        self.fetch_mock.side_effect = slow
+        try:
+            rows, _ = fdroid._load(source)
+            self.assertTrue(entered.wait(5))
+            refresh = fdroid._refreshing[source['id']]
+            self.assertTrue(fdroid.stale(source))
+            self.assertEqual(fdroid.details(source, pkg)['name'], 'Previous')
+        finally:
+            resume.set()
+        refresh.join(5)
+        self.assertFalse(fdroid.stale(source))
+        self.assertNotEqual(fdroid.details(source, pkg)['name'], 'Previous')
+        self.assertEqual(rows[pkg]['name'], 'Previous')
+
+    def test_expired_reader_finishing_after_publication_does_not_refresh_again(self):
+        self.check_expired_reader('close')
+
+    def test_refresh_publishing_between_stat_and_scheduling_does_not_refresh_again(self):
+        self.check_expired_reader('stat')
+
+    def check_expired_reader(self, pause):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from apk_sources import search
+
+        source, path = self.builtin()
+        source.update(name='Fixture', kind='fdroid')
+        pkg = 'org.example.app'
+        saved = json.loads(path.read_bytes())
+        fresh = saved['apps'][pkg]['name']
+        saved['apps'][pkg]['name'] = 'Previous'
+        fdroid._write(path, saved)
+        os.utime(path, (1, 1))
+        fetching, publish = threading.Event(), threading.Event()
+        closed, resume = threading.Event(), threading.Event()
+        original_open, original_stat = Path.open, Path.stat
+        requests = []
+
+        def fetch(url, *args, **kwargs):
+            requests.append(url.rsplit('/', 1)[-1])
+            if len(requests) > 2:
+                raise OSError('redundant refresh')
+            fetching.set()
+            self.assertTrue(publish.wait(10))
+            self.fetch(url, *args, **kwargs)
+
+        def hold(file, stage):
+            if (stage == pause and file == path and threading.current_thread().name.startswith('reader')
+                    and not closed.is_set()):
+                closed.set()
+                self.assertTrue(resume.wait(10))
+
+        @contextmanager
+        def delayed_open(file, *args, **kwargs):
+            with original_open(file, *args, **kwargs) as stream:
+                yield stream
+            hold(file, 'close')
+
+        def delayed_stat(file, *args, **kwargs):
+            result = original_stat(file, *args, **kwargs)
+            hold(file, 'stat')
+            return result
+
+        self.fetch_mock.side_effect = fetch
+        with patch.object(search, 'modules', return_value=([fdroid], [])), \
+                patch.object(fdroid, 'sources', return_value=[source]), patch.object(search, 'overrides', return_value={}), \
+                patch.object(Path, 'open', delayed_open), patch.object(Path, 'stat', delayed_stat), \
+                ThreadPoolExecutor(1, thread_name_prefix='reader') as pool:
+            try:
+                self.assertEqual(search.details(source['id'], pkg)['name'], 'Previous')
+                self.assertTrue(fetching.wait(10))
+                refresh = fdroid._refreshing[source['id']]
+                second = pool.submit(search.details, source['id'], pkg)
+                self.assertTrue(closed.wait(10))
+                publish.set()
+                refresh.join(10)
+                self.assertFalse(refresh.is_alive())
+                self.assertFalse(fdroid.stale(source))
+            finally:
+                publish.set()
+                resume.set()
+            name = second.result(10)['name']
+            extra = fdroid._refreshing.get(source['id'])
+            if extra:
+                extra.join(10)
+            listings = [search.search(query=pkg, source=source['id']) for _ in range(2)]
+            seen = [(r['apps'][0]['name'], r['sources'][0]['stale']) for r in listings]
+            self.assertEqual((requests, name, seen),
+                             (['entry.jar', 'index-v2.json'], fresh, [(fresh, False)] * 2))
 
     def test_artwork_v1_and_v2_survives_source_cache(self):
         source = self.add()
@@ -556,6 +804,15 @@ class Repositories(unittest.TestCase):
         self.assertTrue(fdroid.stale(source))
         self.assertNotIn(source['id'], fdroid._refreshing)  # failed refresh waits before retrying
         self.assertEqual(self.fetch_mock.call_count, calls)
+        self.fetch_mock.side_effect = self.fetch
+        with patch.object(fdroid.time, 'time', return_value=fdroid._retry_at[source['id']] + 1):
+            fdroid.details(source, 'org.example.app')
+            refresh = fdroid._refreshing.get(source['id'])
+            if refresh is not None:
+                refresh.join(5)
+        self.assertFalse(fdroid.stale(source))
+        self.assertEqual(fdroid.details(source, 'org.example.app')['version_code'], 2)
+        self.assertEqual(self.fetch_mock.call_count, calls + 2)
 
     def test_cached_index_does_not_cross_pins(self):
         source = self.add()
