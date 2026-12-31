@@ -10,6 +10,7 @@
   try {
     // Synthetic cache snapshots only. The real parent controls and native
     // browser Storage run; no plugin, iframe navigation, backend or Frame does.
+    document.getElementById('pluginsOpen').click();
     activeFrameyId=14;
     document.getElementById('frameyPanel').hidden=false;
     const previous=sessionStorage.getItem(phaseKey);

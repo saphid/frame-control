@@ -42,19 +42,19 @@ files or behavior. The official store's digest checks the archive in transit;
 it does not certify plugin code. Plugins run with the headset user's access.
 For a new plugin, follow the [Frame plugin and extension guide](frame-plugin-author.md).
 
-### Which of these plugins can open a Framey panel?
+### Which of these plugins can open a Decky panel?
 
-The separate Framey panel accepts a Frame Control store install with a supported
+The separate Decky panel accepts a Frame Control store install with a supported
 API v1/v2 frontend or a legacy Decky IIFE frontend in `dist/index.js`.
 A backend load does not bypass this frontend check. We downloaded the 11 versions above
 again on 25 October 2026 and matched every ZIP's SHA-256 to the official store
 catalogue. All 11 had a frontend bundle, but their manifests differed:
 
-| Manifest in the checked archive | Plugins | Framey panel result |
+| Manifest in the checked archive | Plugins | Decky panel result |
 | --- | --- | --- |
 | API v2 | ProtonDB Badges 1.3.4 | Eligible; settings rendered in local Chromium. No worn VR check. |
 | API v1 | Bluetooth 3.1.1, HLTB for Deck 2.0.12, SteamGridDB 1.8.1, Storage Cleaner 1.4.0, Wine Cellar 0.2.1, MagicPods 2.0.21 | Storage Cleaner rendered its empty-data panel in local Chromium. HLTB started and built a settings view in a local host test; its Steam game page patches have no target. Other panels remain untested. Wine Cellar has a separately tested exact-digest managed adaptation, while MagicPods still fails the ARM64 archive check. None has a worn VR result. |
-| No `api_version` field | CSS Loader 2.1.3, Animation Changer 1.3.2, Audio Loader 1.6.1, PowerTools 2.0.3 | CSS Loader's legacy IIFE passes the Framey panel packaging check; its theme UI remains untested. Animation Changer's panel remains untested. Audio Loader and PowerTools request root and are blocked. |
+| No `api_version` field | CSS Loader 2.1.3, Animation Changer 1.3.2, Audio Loader 1.6.1, PowerTools 2.0.3 | CSS Loader's legacy IIFE passes the Decky panel packaging check; its theme UI remains untested. Animation Changer's panel remains untested. Audio Loader and PowerTools request root and are blocked. |
 
 The [archive audit record](evidence/framey-official-archive-audit-2026-10-25.json)
 has each store ID, exact version, SHA-256, manifest field, and bundle check.
@@ -66,12 +66,12 @@ new check because its manifest and binaries can change.
 
 Pinned CSS Loader 2.1.3 and SteamGridDB 1.8.1 archives now pass the fake Frame
 managed install/remove flow. CSS Loader's `plugin.json` has no `api_version` and
-its older IIFE bundle passes the Framey packaging check added in
+its older IIFE bundle passes the panel packaging check added in
 [#261](https://github.com/saphid/frame-control/pull/261). The fixture does not
-render its theme controls. SteamGridDB declares API v1 and its bundle passes Framey's packaging
+render its theme controls. SteamGridDB declares API v1 and its bundle passes the panel packaging
 check, but it looks up Steam library modules while loading and patches game
-context menus. Those modules and menus do not exist in Framey's isolated
-iframe, so its artwork picker cannot be called a usable VR panel. Framey does
+context menus. Those modules and menus do not exist in the isolated panel
+iframe, so its artwork picker cannot be called a usable VR panel. The panel host does
 not apply its Steam library changes. These checks did not run CSS themes or
 modify game artwork on the real Frame.
 
@@ -98,7 +98,7 @@ review the action again. This race check has local transaction tests; older
 receipts without a valid hash still use the existing ownership check.
 The current VR shell does not provide Decky's Steam Deck Quick Access Menu.
 Frame Control's headset panel
-shows installed plugins and store actions. Its separate Framey iframe hosts
+shows installed plugins and store actions. Its separate panel iframe hosts
 API v2 pages and API v1 bundles that use Decky's modern frontend initializer,
 with settings, local routes, and panel toasts where supported.
 Steam route patches and system notifications remain unavailable. The panel
@@ -186,7 +186,7 @@ on Steam Deck hardware may fail even if the loader runs. Frame Control lists
 plugins already present in its managed folder and the upstream `~/homebrew`
 folder. The opt-in store manager installs compatible archives only into its
 own folder. It cannot make Steam Deck QAM plugin pages visible in Frame VR.
-The experimental [Framey panel host](framey-loader.md) can render compatible
+The experimental [Decky panel host](framey-loader.md) can render compatible
 plugin settings inside Frame Control's separate SteamVR dashboard panel.
 The real headset still needs a worn-user visibility and controller check.
 

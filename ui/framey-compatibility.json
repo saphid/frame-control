@@ -2858,7 +2858,7 @@
         "https://github.com/SteamGridDB/decky-steamgriddb"
       ],
       "status": "broken",
-      "reason": "Local module mapping is available; frontend still requires the Steam LibraryContextMenu implementation, which has no target in the isolated Framey panel. Exact managed copies repair child IPC EOF during unload; update or reinstall is required. Private backend lifecycle tests do not establish frontend usability.",
+      "reason": "Local module mapping is available; frontend still requires the Steam LibraryContextMenu implementation, which has no target in the isolated Decky panel. Exact managed copies repair child IPC EOF during unload; update or reinstall is required. Private backend lifecycle tests do not establish frontend usability.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -3212,7 +3212,7 @@
       },
       "backend": "Python + native payload",
       "hardware": "No specific hardware requirement detected statically; runtime requirements unverified.",
-      "nativePort": "Native backend needs an ARM64 build and controller/HID dependencies; its direct websocket also bypasses the Framey bridge.",
+      "nativePort": "Native backend needs an ARM64 build and controller/HID dependencies; its direct websocket also bypasses the panel host bridge.",
       "uiSurfaces": [
         "toasts"
       ],
@@ -3271,7 +3271,7 @@
         "https://github.com/tailscale-dev/deck-tailscale"
       ],
       "status": "partial",
-      "reason": "Settings render locally after the SuspensefulImage fallback. On the real Frame, exact official read-only backend status calls returned live state, exit-node and device entries when ~/.local/bin was in PATH; a transient user unit found the CLI with the proposed managed-service PATH. Exact managed installs now preserve actual user XDG_RUNTIME_DIR, add ~/.local/bin and ~/.nix-profile/bin to PATH, return truthful up/down exit status booleans and repair child IPC EOF shutdown; native AMD64 private ~/.local/bin stub CLI readbacks, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. Live Framey Decky RPC, real tailscaled connection/exit-node changes, adapted ARM64/Frame execution and worn VR remain unverified; the bundled localhost QR asset is unavailable.",
+      "reason": "Settings render locally after the SuspensefulImage fallback. On the real Frame, exact official read-only backend status calls returned live state, exit-node and device entries when ~/.local/bin was in PATH; a transient user unit found the CLI with the proposed managed-service PATH. Exact managed installs now preserve actual user XDG_RUNTIME_DIR, add ~/.local/bin and ~/.nix-profile/bin to PATH, return truthful up/down exit status booleans and repair child IPC EOF shutdown; native AMD64 private ~/.local/bin stub CLI readbacks, post-EOF RPC, restart and two strict stops are covered. Update/reinstall old copies. Live Decky panel RPC, real tailscaled connection/exit-node changes, adapted ARM64/Frame execution and worn VR remain unverified; the bundled localhost QR asset is unavailable.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -4351,7 +4351,7 @@
         "https://github.com/jessebofill/DeckWebBrowser.git"
       ],
       "status": "broken",
-      "reason": "The exact frontend now initializes with a null Steam React-root lookup. The browser itself still requires Steam GamepadUI CDP injection and a backend WebSocket unavailable in Framey; no working browser tab was verified.",
+      "reason": "The exact frontend now initializes with a null Steam React-root lookup. The browser itself still requires Steam GamepadUI CDP injection and a backend WebSocket unavailable in Decky panels; no working browser tab was verified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -6035,7 +6035,7 @@
         "https://github.com/jurassicplayer/decky-autosuspend"
       ],
       "status": "broken",
-      "reason": "Frontend audit failed: Cannot convert undefined or null to object. Its primary trainer workflow uses a Steam game context menu and launch-option writes, with no target in the isolated Framey panel; no trainer launch was verified.",
+      "reason": "Frontend audit failed: Cannot convert undefined or null to object. Its primary trainer workflow uses a Steam game context menu and launch-option writes, with no target in the isolated Decky panel; no trainer launch was verified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -6190,7 +6190,7 @@
         "https://github.com/rasitayaz/decky-brightness-bar.git"
       ],
       "status": "na",
-      "reason": "Not supported on Frame: Targets Steam/QAM brightness shortcuts and a global Steam overlay; neither is attached to the Framey panel.",
+      "reason": "Not supported on Frame: Targets Steam/QAM brightness shortcuts and a global Steam overlay; neither is attached to the Decky panel.",
       "blockInstall": true,
       "verification": [
         "static archive",
@@ -6213,7 +6213,7 @@
         "folder": "decky-brightness-bar"
       },
       "backend": "Python",
-      "hardware": "Targets Steam/QAM brightness shortcuts and a global Steam overlay; neither is attached to the Framey panel.",
+      "hardware": "Targets Steam/QAM brightness shortcuts and a global Steam overlay; neither is attached to the Decky panel.",
       "uiSurfaces": [
         "local/Steam routes",
         "QAM/global tabs",
@@ -6500,7 +6500,7 @@
         "https://github.com/JtdeGraaf/IsThereAnyDeal-DeckyPlugin.git"
       ],
       "status": "partial",
-      "reason": "Country settings render and select the real Frame Steam country through the read-only bridge. The published frontend attempts deal lookups with an embedded upstream API key and a Steam store CDP tab; neither was exercised in Framey. Settings writes and Steam page integration remain unverified.",
+      "reason": "Country settings render and select the real Frame Steam country through the read-only bridge. The published frontend attempts deal lookups with an embedded upstream API key and a Steam store CDP tab; neither was exercised in Decky panels. Settings writes and Steam page integration remain unverified.",
       "blockInstall": false,
       "verification": [
         "static archive",
@@ -8009,7 +8009,7 @@
         "https://github.com/xXJSONDeruloXx/OptiScaler-Bleeding-Edge"
       ],
       "status": "broken",
-      "reason": "The exact official 75,140,408-byte ZIP matches its published SHA-256 but exceeds Framey's 50 MiB managed download limit. Installation stays blocked; its OptiScaler and Proton game modifications are unverified on Frame.",
+      "reason": "The exact official 75,140,408-byte ZIP matches its published SHA-256 but exceeds Frame Control's 50 MiB managed download limit. Installation stays blocked; its OptiScaler and Proton game modifications are unverified on Frame.",
       "blockInstall": true,
       "verification": [
         "static archive",

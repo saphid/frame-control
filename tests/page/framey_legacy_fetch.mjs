@@ -40,7 +40,7 @@ for(const options of [undefined,{method:'GET'},{method:'POST',body:'fixture'}]){
 // legacy result must not silently change the modern API's failure shape.
 for(const version of [1,2]){
   const modern=window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(version,'fixture');
-  await assert.rejects(modern.fetchNoCors('https://example.invalid/private'),/unavailable in Framey/);
+  await assert.rejects(modern.fetchNoCors('https://example.invalid/private'),/unavailable in Decky panels/);
 }
 assert.equal(messages.length,startupMessages,'neither API may forward an unsupported request');
 console.log('Framey legacy fetch proof: '+JSON.stringify({passed:true,legacyFailureEnvelope:true,

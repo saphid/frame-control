@@ -15,7 +15,13 @@ UI = Path(__file__).resolve().parents[1]/'ui'
 @unittest.skipUnless(sys.platform.startswith('linux') and BROWSER, 'Linux Chrome/Chromium required')
 class CallPanel(unittest.TestCase):
     def test_opt_in_incoming_controls_audio_and_teardown(self):
-        page = (UI/'headset.html').read_text()
+        self.check_call_dialog('phonePanel')
+
+    def test_calls_remain_reachable_with_a_plugin_open(self):
+        self.check_call_dialog('pluginsView')
+
+    def check_call_dialog(self, dialog_id):
+        page = (UI/'headset.html').read_text(encoding='utf-8')
         self.assertIn('<script src="/phone-calls.js"></script>', page)
         page = page.split('refresh();refreshGames();')[0] + '</script>'
         page = page.replace('<head>', """<head><meta http-equiv="Content-Security-Policy"
@@ -50,8 +56,16 @@ class CallPanel(unittest.TestCase):
             await wait(1600);
             check(!actions.length && !visible('Answer'), 'started without opt-in');
             await click('Enable');
-            const phonePanel = byId('phonePanel');
-            phonePanel.showModal();
+            const dialog = byId('__CALL_DIALOG__');
+            const plugins = dialog.id === 'pluginsView';
+            const home = byId('calls').nextElementSibling;
+            if (plugins) {
+              byId('pluginsOpen').click();
+              deckyState = {running:true, managed:true, plugins:[{storeId:7, name:'Fixture', version:'1'}]};
+              openFrameyPanel(7, 'Fixture');
+            } else dialog.showModal();
+            const session = frameySession;
+            check(dialog.open && (!plugins || session), 'dialog did not open');
             nextState = 'incoming';
             window.scrollTo(0, document.body.scrollHeight);
             await wait(1600);
@@ -61,7 +75,7 @@ class CallPanel(unittest.TestCase):
               const b = byId(id).getBoundingClientRect();
               return document.elementFromPoint(b.x+b.width/2, b.y+b.height/2) === byId(id);
             };
-            check(reachable('callAnswer') && reachable('callDecline'), 'phone screen obscures incoming call');
+            check(reachable('callAnswer') && reachable('callDecline'), dialog.id+' obscures incoming call');
             await click('Decline');
             await wait(650);
             nextState = 'active';
@@ -72,10 +86,21 @@ class CallPanel(unittest.TestCase):
             await click('Audio');
             await wait(650);
             check(!visible('Audio') && byId('callStatus').textContent.includes('speakers connected'), 'audio status');
-            check(reachable('callHangup'), 'phone screen obscures hangup');
-            phonePanel.close();
+            check(reachable('callHangup') && getComputedStyle(byId('calls')).position === 'fixed',
+              dialog.id+' obscures hangup');
+            check(dialog.open && (!plugins || frameySession === session), 'call interrupted plugin session');
+            if (plugins) byId('pluginsClose').click();
+            else dialog.close();
             await wait(5);
-            check(!phonePanel.contains(byId('calls')), 'call controls left inside closed dialog');
+            check(!dialog.open && !dialog.contains(byId('calls')) && byId('calls').nextElementSibling === home,
+              'call controls not restored');
+            if (plugins) {
+              byId('pluginsOpen').click();
+              await wait(5);
+              check(reachable('callHangup'), 'opening Plugins during an active call obscures hangup');
+              byId('pluginsClose').click();
+              await wait(5);
+            }
             nextState = 'ready';
             await click('Hangup');
             await wait(650);
@@ -93,7 +118,7 @@ class CallPanel(unittest.TestCase):
         </script></body></html>'''
         with tempfile.TemporaryDirectory() as home:
             fixture = Path(home)/'panel.html'
-            fixture.write_text(page, encoding='utf-8')
+            fixture.write_text(page.replace('__CALL_DIALOG__', dialog_id), encoding='utf-8')
             result = run_browser([BROWSER, '--headless', '--disable-gpu', '--disable-background-networking',
                                   '--no-first-run', '--user-data-dir='+str(Path(home)/'profile'), '--dump-dom',
                                   '--window-size=1200,800', '--virtual-time-budget=10000', fixture.as_uri()+'#test-key'])

@@ -152,7 +152,7 @@ assert.equal(propertyReopen.storage.preference,undefined,'property deletion must
 assert.equal(propertyReopen.storage.length,2);
 checkEnumeration(propertyReopen.storage,{'empty-value':'',count:'0'});
 const propertySnapshot=values.get('framey-plugin-cache-v1:14');
-assert.throws(()=>{propertyReopen.storage.huge='x'.repeat(65537);},/Framey plugin cache is full/);
+assert.throws(()=>{propertyReopen.storage.huge='x'.repeat(65537);},/Decky panel cache is full/);
 assert.equal(propertyReopen.storage.huge,undefined);
 assert.equal(values.get('framey-plugin-cache-v1:14'),propertySnapshot,'rejected property write must preserve saved bytes');
 // Reserved API/prototype names never replace the methods or prototype. Their
@@ -225,7 +225,7 @@ assert.equal(reopened.storage.getItem('status-cache'),'{"online":true}');
 assert.equal(reopened.storage.length,2);
 assert.equal(reopened.storage.key(0),'status-cache');
 assert.equal(await reopened.steamStorage.GetJSON('playtime-settings'),'{"count":4}');
-assert.throws(()=>reopened.storage.setItem('huge','x'.repeat(65537)),/Framey plugin cache is full/);
+assert.throws(()=>reopened.storage.setItem('huge','x'.repeat(65537)),/Decky panel cache is full/);
 // A malformed or over-limit message from a plugin must not poison saved data.
 const savedCache=values.get('framey-plugin-cache-v1:14');
 reopened.send({type:'framey:cache:save',session,entries:{huge:'x'.repeat(65537)}});

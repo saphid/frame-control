@@ -936,6 +936,31 @@ def headset_calls(body):
     return controller.action(body)
 
 
+def _require_private_panel():
+    if not HEADSET_RUNTIME or UI_KEY == '1':
+        raise Failure('This control is available only in the local VR panel.', 403)
+
+
+def headset_shortcut(body=None):
+    """The runtime watches this preference. The Steam page never needs the UI key."""
+    _require_private_panel()
+    flag = Path.home() / '.local/share/frame-control/headset/bar-shortcut.enabled'
+    if body is not None:
+        if type(body.get('enabled')) is not bool:
+            raise Failure('Choose whether to show the Steam bar shortcut.', 400)
+        try:
+            if body['enabled']:
+                flag.touch(mode=0o600, exist_ok=False)
+            else:
+                flag.unlink(missing_ok=True)
+        except FileExistsError:
+            if flag.is_symlink() or not flag.is_file():
+                raise Failure('Could not enable the Steam bar shortcut.', 409)
+        except OSError as exc:
+            raise Failure('Could not save the Steam bar shortcut setting.', 500) from exc
+    return {'enabled': flag.is_file() and not flag.is_symlink()}
+
+
 def headset_quick(body):
     """Narrow actions for the local SteamVR panel, never exposed to the phone server."""
     if not HEADSET_RUNTIME:
@@ -3013,6 +3038,7 @@ POST = {
     "/api/framey/check": framey_check_action,
     "/api/headset": headset_action,
     "/api/headset/quick": headset_quick,
+    "/api/headset/shortcut": headset_shortcut,
     "/api/headset/calls": headset_calls,
     "/api/headset/cast": headset_cast,
     "/api/headset/phone-screen": headset_phone_screen,
@@ -3281,7 +3307,7 @@ class Handler(BaseHTTPRequestHandler):
                     plugin_id = int(path.rsplit('/', 1)[1])
                     self.send_bytes(framey_panel.panel(plugin_id), 'text/html; charset=utf-8', framey=True)
                 except (ValueError, FileNotFoundError, OSError):
-                    self.send_json({'error':'Framey panel unavailable'}, 404)
+                    self.send_json({'error':'Decky panel unavailable'}, 404)
             elif path.startswith('/framey/module/'):
                 try:
                     plugin_id, receipt, name = path.removeprefix('/framey/module/').split('/', 2)
@@ -3291,7 +3317,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_bytes(module, 'text/javascript; charset=utf-8', framey=True,
                                     headers=[('Access-Control-Allow-Origin', 'null')])
                 except (ValueError, FileNotFoundError, OSError):
-                    self.send_json({'error':'Framey module unavailable'}, 404)
+                    self.send_json({'error':'Decky module unavailable'}, 404)
             elif path.startswith('/framey-runtime/'):
                 files = {'react.js':'vendor/react-18.3.1.min.js',
                          'react-dom.js':'vendor/react-dom-18.3.1.min.js',
@@ -3301,6 +3327,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({'error':'not found'}, 404)
                 else:
                     self.send_bytes((HERE/name).read_bytes(), 'text/javascript; charset=utf-8', framey=True)
+            elif path == "/api/headset/metrics":
+                _require_private_panel()
+                import frame_headset_metrics
+                try:
+                    self.send_json(frame_headset_metrics.snapshot())
+                except frame_headset_metrics.MetricsPaused as exc:
+                    raise Failure(str(exc), 409) from exc
+            elif path == "/api/headset/shortcut":
+                self.send_json(headset_shortcut())
             elif path == "/api/headset":
                 if LOCAL:
                     raise Failure("Manage this panel from Frame Control on your computer", 400)
@@ -3352,7 +3387,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js"):
+            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js", "/headset-utilities.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]

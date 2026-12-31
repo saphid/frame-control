@@ -272,7 +272,7 @@ mapping.clear();assert.equal(dfl.findAllModules(module=>!!module.SpinnerLoaderCo
 assert.equal(dfl.createModuleMapping(module=>module.SteamOnlyClass).size,0);
 const audio=dfl.findModuleExport(value=>value.GamepadUIAudio).GamepadUIAudio;
 assert.equal(audio.available,false);
-assert.throws(()=>audio.AudioPlaybackManager.PlayAudioURL('file:///sound.wav'),/not supported in Framey/);
+assert.throws(()=>audio.AudioPlaybackManager.PlayAudioURL('file:///sound.wav'),/not supported in Decky panels/);
 assert.equal(dfl.findModuleExport(value=>value.m_GamepadUIAudioStore),undefined);
 assert.equal(dfl.findModuleExport(value=>value.toString?.().includes('().LibraryContextMenu')),undefined);
 window.DFL.Navigation.CloseSideMenus();
@@ -441,7 +441,7 @@ listeners.find(x=>x.type==='message').handler({source:parent,data:{type:'framey:
 await savedObject;
 assert.equal(await window.SteamClient.Storage.GetJSON('settings'),'{"enabled":false,"count":3}');
 assert.equal(window.localStorage.getItem('steam-client:settings'),'{"enabled":false,"count":3}');
-await assert.rejects(window.SteamClient.Storage.SetObject('large','x'.repeat(65537)),/Framey plugin cache is full/);
+await assert.rejects(window.SteamClient.Storage.SetObject('large','x'.repeat(65537)),/Decky panel cache is full/);
 await assert.rejects(window.SteamClient.Storage.SetObject('undefined',undefined),/JSON value/);
 assert.equal(window.indexedDB,undefined); // localForage must use bounded plugin storage.
 const unpatch=window.DFL.beforePatch({},'method',()=>{});

@@ -61,7 +61,7 @@ class Fail(Exception):
 class Page:
     """Minimal CDP-over-WebSocket client (text frames, no extensions)."""
 
-    def __init__(self, title="SharedJSContext"):
+    def __init__(self, title="SharedJSContext", *, overlay_key=None):
         http_client = _lazy("http").client
         split = _lazy("urlsplit")
         target = split(CDP)
@@ -84,11 +84,21 @@ class Page:
             connection.close()
         if not isinstance(pages, list):
             raise Fail(f"Steam's UI returned an unexpected page list on {CDP}")
+
+        def matches(page):
+            if overlay_key is None:
+                return page.get("title") == title
+            # Steam appends a different numeric window ID to the bar title each session.
+            from urllib.parse import parse_qs
+            address = page.get("url")
+            return (isinstance(address, str) and
+                    parse_qs(split(address).query).get("vrOverlayKey") == [overlay_key])
+
         url = next((p.get("webSocketDebuggerUrl") for p in pages
-                    if isinstance(p, dict) and p.get("title") == title
+                    if isinstance(p, dict) and matches(p)
                     and isinstance(p.get("webSocketDebuggerUrl"), str) and p.get("webSocketDebuggerUrl")), None)
         if not url:
-            raise Fail(f"no {title} page; Steam may still be starting")
+            raise Fail(f"no {overlay_key or title} page; Steam may still be starting")
         ws = split(url)
         host = ws.hostname
         port = ws.port or (443 if ws.scheme == "wss" else 80)

@@ -1,0 +1,118 @@
+<pre id="result">pending</pre>
+<script>
+let calls = 0, pending = [], timers = new Map(), nextTimer = 1, pageHidden = false;
+Object.defineProperty(document, 'hidden', {get: () => pageHidden});
+window.setTimeout = (fn, delay) => { const id = nextTimer++; timers.set(id, {fn, delay}); return id; };
+window.clearTimeout = id => timers.delete(id);
+function runTimer(delay) { const item = [...timers].find(([, t]) => t.delay === delay); if (!item) throw Error(`missing ${delay} timer`); timers.delete(item[0]); item[1].fn(); }
+// Keep the shipped API. Simulate a transport which can deliver a late reply
+// even after cancellation, or never settle at all.
+window.fetch = (path, {signal}) => {
+  if (path !== '/api/headset/metrics') throw Error('wrong endpoint');
+  calls++;
+  return new Promise((resolve, reject) => pending.push({
+    signal, reject, resolve: data => resolve({ok:true, json:async () => data})
+  }));
+};
+const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+const assert = (ok, msg) => { if (!ok) throw Error(msg); };
+</script>
+<script>__METRICS_SCRIPT__</script>
+<script>
+(async () => {
+  const open = document.querySelector('#headsetMetricsOpen'), close = document.querySelector('#headsetMetricsClose');
+  const panel = document.querySelector('#headsetMetrics'), status = document.querySelector('#headsetMetricsStatus');
+  const grid = document.querySelector('#headsetMetricsGrid');
+  assert(calls === 0 && panel.hidden, 'initially closed');
+  open.click(); await tick(); assert(calls === 1 && !panel.hidden, 'open starts one request');
+  pending.shift().resolve({cpuTicks:[200,100],gpuMHz:420,battery:{percent:0,status:'Discharging'},temperatures:[{label:'<CPU>',celsius:45.3}],fans:[{label:'fan',rpm:0}],memory:{usedBytes:2147483648,totalBytes:4294967296}});
+  await tick();
+  assert(grid.textContent.includes('0%') && grid.textContent.includes('45.3 °C') && grid.textContent.includes('0 RPM') && grid.textContent.includes('50%'), 'readings');
+  assert(grid.textContent.includes('<CPU>') && !grid.querySelector('cpu'), 'sensor labels remain text');
+  runTimer(5000); await tick(); assert(calls === 2, 'poll while open');
+  pending.shift().resolve({cpuTicks:[300,160],gpuMHz:420,battery:{percent:80},temperatures:[],fans:[],memory:null});
+  await tick();
+  assert(grid.textContent.includes('40%') && grid.textContent.includes('420 MHz'), 'CPU delta and GPU clock');
+  runTimer(5000);
+  await tick();
+  close.click(); pending.shift().resolve({battery:{percent:99},temperatures:[],fans:[],memory:null}); await tick();
+  assert(panel.hidden && !grid.textContent.includes('99%') && ![...timers.values()].some(t => t.delay === 5000), 'close discards stale result and pauses');
+  open.click(); await tick(); pending.shift().reject(Error('offline')); await tick();
+  assert(status.textContent.includes('could not be loaded'), 'error visible');
+  runTimer(5000); await tick(); pending.shift().resolve({battery:{percent:null,status:null},temperatures:[],fans:[],memory:null}); await tick();
+  assert((grid.textContent.match(/Unavailable/g) || []).length === 6, 'missing values visible');
+  pageHidden = true; document.dispatchEvent(new Event('visibilitychange'));
+  assert(![...timers.values()].some(t => t.delay === 5000), 'hidden page pauses');
+  pageHidden = false; document.dispatchEvent(new Event('visibilitychange')); await tick();
+  assert(calls === 6, 'visible page refreshes');
+  runTimer(8000); assert(status.textContent.includes('taking too long'), 'slow request visible');
+  await tick();
+  const stalled = pending.shift();
+  if ([...timers.values()].some(t => t.delay === 5000)) runTimer(5000);
+  await tick();
+  const retryCount = calls;
+  const hidden = pending.shift();
+  pageHidden = true; document.dispatchEvent(new Event('visibilitychange')); await tick();
+  const paused = timers.size === 0 && hidden?.signal?.aborted;
+  pageHidden = false; document.dispatchEvent(new Event('visibilitychange')); await tick();
+  const visibleCount = calls;
+  const closed = pending.shift();
+  close.click();
+  const stopped = timers.size === 0 && closed?.signal?.aborted;
+  open.click(); await tick();
+  assert(retryCount === 7 && visibleCount === 8 && calls === 9,
+    'requests after timeout, hide/show and reopen: ' + [retryCount, visibleCount, calls]);
+  assert(stalled.signal.aborted && paused && stopped, 'abandoned requests not cancelled');
+  const fresh = pending.shift();
+  assert(!fresh.signal.aborted && timers.size === 1, 'expected one active request and deadline');
+  fresh.resolve({battery:{percent:72},temperatures:[],fans:[],memory:null}); await tick();
+  hidden.resolve({battery:{percent:11},temperatures:[],fans:[],memory:null});
+  closed.reject(Error('late failure')); await tick();
+  assert(grid.textContent.includes('72%') && !grid.textContent.includes('11%') &&
+    timers.size === 1 && [...timers.values()][0].delay === 5000, 'late result disturbed recovery');
+
+  const sample = n => ({
+    battery:{percent:72},
+    temperatures:[{label:'CPU',celsius:48},{label:'Board',celsius:30+n}],
+    fans:[{label:'Main',rpm:1200},{label:'Aux',rpm:500+n}]
+  });
+  async function poll(data) {
+    runTimer(5000);
+    pending.shift().resolve(data);
+    await tick();
+  }
+  await poll(sample(0));
+  for (const [index, reading] of [[0, 'Board · 31 °C'], [1, 'Aux · 502 RPM']]) {
+    const summary = grid.querySelectorAll('summary')[index];
+    summary.focus();
+    summary.click();
+    await poll(sample(index+1));
+    const refreshed = grid.querySelectorAll('summary')[index];
+    assert(document.activeElement === refreshed, 'lost focus on sensor group ' + index);
+    assert(refreshed.parentElement.open && refreshed.parentElement.innerText.includes(reading),
+      'expanded readings did not refresh for group ' + index);
+    refreshed.click();
+    assert(!refreshed.parentElement.open, 'cannot collapse refreshed group ' + index);
+  }
+  runTimer(5000);
+  close.focus();
+  pending.shift().resolve(sample(3)); await tick();
+  assert(document.activeElement === close, 'poll stole focus after navigating away');
+  grid.querySelectorAll('summary')[1].focus();
+  await poll({...sample(4), temperatures:[]});
+  assert(document.activeElement === grid.querySelector('summary') &&
+    document.activeElement.parentElement.textContent.includes('Aux · 504 RPM'),
+    'fan lost focus when the temperature group disappeared');
+  await poll({...sample(4), fans:[]});
+  assert(grid.querySelectorAll('summary').length === 1 && !grid.contains(document.activeElement),
+    'missing fan group redirected focus');
+  await poll(sample(5));
+  assert(!grid.contains(document.activeElement), 'returning group stole focus');
+  grid.querySelector('summary').focus();
+  runTimer(5000);
+  close.click(); await tick();
+  pending.shift().resolve(sample(6)); await tick();
+  assert(!timers.size && document.activeElement === open, 'close did not stop polling and restore focus');
+  document.querySelector('#result').textContent = 'PASS';
+})().catch(e => document.querySelector('#result').textContent = 'FAIL: ' + e.message);
+</script></body></html>

@@ -84,7 +84,7 @@ def check(path, name):
             'installerAccepted': True, 'panelCandidate': panel_candidate,
             'note': ('Basic panel files found; frontend startup, backend discovery and VR input still need runtime tests.'
                      if panel_candidate else
-                     'Installer accepts this ZIP, but Framey cannot open its frontend as a panel.')}
+                     'Installer accepts this ZIP, but Frame Control cannot open its frontend as a Decky panel.')}
 
 
 def main(argv=None):

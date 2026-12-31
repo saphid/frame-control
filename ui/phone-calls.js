@@ -21,15 +21,15 @@
   };
   let session, token, timer, revision = 0;
 
-  // A modal phone screen makes controls outside the dialog inert, even
-  // when they have a higher z-index. Keep one set of controls and handlers.
-  const phonePanel = byId('phonePanel'), home = panel.nextElementSibling;
+  // Controls outside an open modal are inert regardless of z-index.
+  const dialogs = [byId('phonePanel'), byId('pluginsView')], home = panel.nextElementSibling;
   function placeControls() {
-    const inDialog = phonePanel.open && panel.classList.contains('inCall');
-    if (inDialog && panel.parentNode !== phonePanel) phonePanel.append(panel);
-    if (!inDialog && panel.parentNode === phonePanel) home.before(panel);
+    const dialog = panel.classList.contains('inCall') && dialogs.find(d => d.open);
+    if (dialog && panel.parentNode !== dialog) dialog.append(panel);
+    if (!dialog && panel.parentNode !== home.parentNode) home.before(panel);
   }
-  new MutationObserver(placeControls).observe(phonePanel, {attributes:true, attributeFilter:['open']});
+  const observer = new MutationObserver(placeControls);
+  for (const dialog of dialogs) observer.observe(dialog, {attributes:true, attributeFilter:['open']});
 
   function show(result) {
     const state = result.state;
