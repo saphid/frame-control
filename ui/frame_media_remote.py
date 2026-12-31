@@ -11,6 +11,7 @@ import sys
 
 import frame_media
 from frame_media_player import probe
+from frame_media_stats import mounts, storage
 
 ROOT = Path.home() / 'Videos' / 'FrameControl'
 RUNTIME = Path.home() / '.local' / 'share' / 'frame-control' / 'media'
@@ -57,7 +58,7 @@ def status():
     if not isinstance(state, dict):
         state = {'state': 'idle'}
     if not running and state.get('state') in ('playing', 'starting', 'paused'):
-        state = {'state': 'stopped', 'message': 'Player exited; check the media log if this was unexpected'}
+        state.update(state='stopped', message='Player exited; check the media log if this was unexpected')
     return dict(state, running=running)
 
 
@@ -67,8 +68,11 @@ def run(body):
     action = body.get('action')
     if action == 'list':
         files = []
+        table = mounts()
         if ROOT.exists():
-            for folder in sorted(ROOT.iterdir()):
+            # Match playback's mount even when ~/Videos points to a share.
+            # Entries below the library must still pass the link checks.
+            for folder in sorted(ROOT.resolve().iterdir()):
                 try:
                     if not re.fullmatch('[0-9a-f]{32}', folder.name) or not folder.is_dir() or folder.is_symlink():
                         continue
@@ -78,7 +82,8 @@ def run(body):
                 for path in children:
                     try:
                         if path.is_file() and not path.is_symlink() and not path.name.startswith('.'):
-                            files.append({'id': folder.name+'/'+path.name, 'name': path.name, 'bytes': path.stat().st_size})
+                            files.append({'id': folder.name+'/'+path.name, 'name': path.name,
+                                          'bytes': path.stat().st_size, 'storage': storage(path, table)})
                     except OSError:
                         continue
         return {'files': files, 'player': status()}
