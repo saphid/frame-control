@@ -343,11 +343,11 @@ class Triage:
         if SECURITY.search(f"{case['title']}\n{case['text']}"):
             return {'kind': 'security', 'status': 'pm-review', 'severity': 'critical',
                     'note': 'possible security report: PM only, never public'}
-        total = self.store.total_reporters(case['id'])
-        if case['source'] == 'x' and case['kind'] == 'idea' and \
-                total < int(self.cfg['idea_min_reporters']):
-            return {'status': 'pm-review', 'severity': 'low', 'summary': case['title'],
-                    'note': f"idea with {total} reporter(s); below the issue bar"}
+        if case['source'] == 'x' and case['kind'] == 'idea':
+            total = self.store.total_reporters(case['id'])
+            if total < int(self.cfg['idea_min_reporters']):
+                return {'status': 'pm-review', 'severity': 'low', 'summary': case['title'],
+                        'note': f"idea with {total} reporter(s); below the issue bar"}
         if case['source'] in ('discord', 'x') and case['kind'] == 'idea' and x.get('coverage') == 'exists':
             return {'status': 'pm-review', 'severity': 'low', 'summary': case['title'],
                     'note': 'idea the source says Frame Control already covers'}
@@ -474,8 +474,8 @@ class Triage:
         elif a['kind'] == 'bug':
             d.update(status='actionable')
         elif a['kind'] == 'idea':
-            enough = self.store.total_reporters(case['id']) >= int(self.cfg['idea_min_reporters'])
-            d.update(status='actionable' if public_source or discord or enough else 'pm-review', severity='low')
+            actionable = public_source or discord or self.store.total_reporters(case['id']) >= int(self.cfg['idea_min_reporters'])
+            d.update(status='actionable' if actionable else 'pm-review', severity='low')
         else:
             d.update(status='pm-review')
         held_by = sorted(self.maintainer_holds(case))

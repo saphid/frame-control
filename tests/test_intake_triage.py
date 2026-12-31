@@ -430,6 +430,17 @@ class Dedupe(Base):
         self.store.upsert({**x, 'extra': {'hash_parts': [5]}})
         self.assertEqual(self.store.total_reporters(first), 7)
 
+    def test_discord_idea_only_counts_reporters_for_the_judge(self):
+        first, _ = self.store.upsert(self.obs('a', 'idea:upload', kind='idea'))
+        self.store.upsert(self.obs('b', 'idea:upload', kind='idea', reporters=2))
+        judge = ScriptedJudge({'upload': {'kind': 'idea'}})
+        triage = tri.Triage(self.store, FakeGitHub(), judge, FakeIndex(), self.cfg)
+        with mock.patch.object(self.store, 'total_reporters', wraps=self.store.total_reporters) as count:
+            triage.run_pending()
+        count.assert_called_once_with(first)
+        self.assertEqual(judge.calls[0]['case']['reporters'], 3)
+        self.assertEqual(self.store.get(first)['status'], 'actionable')
+
     def test_model_duplicate_must_be_a_candidate(self):
         gh = FakeGitHub(issues=[{'number': 2, 'title': 'Upload stalls on Windows', 'body': 'Frame Control 0.5.0',
                                  'labels': ['bug'], 'author': 'bluefin_rider', 'is_bot': False, 'url': 'u2',
