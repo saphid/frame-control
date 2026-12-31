@@ -1101,6 +1101,64 @@ class ImportedRelease(unittest.TestCase):
         self.assertIn("2.0.0", (self.folder / "bin/run.sh").read_text())
         self.assertEqual((self.folder / "lib/libavcodec.so").read_text(), "codec 2.0.0")
 
+    def import_relative_moon(self):
+        self.import_moon()
+        server.imported_action({"action": "remove", "id": self.item})
+        (self.folder / "run.sh").chmod(0o755)
+        row = {"appid": 3200000302, "name": "Moon", "exe": '"./run.sh"',
+               "start_dir": f'"{self.folder}"', "launch_options": '--profile "Living Room"'}
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([row]))
+        self.assertEqual(self.import_app("Moon"), self.item)
+        item = self.moon_details()
+        self.assertEqual(item["status"], "ready")
+        self.assertTrue(item["launch_supported"])
+        self.assertEqual(item["launcher"]["target"], "~/Moon/run.sh")
+        return row
+
+    def test_relative_steam_exe_uses_quoted_start_dir_for_check_and_apply(self):
+        self.import_relative_moon()
+        original = self.hs["acct1_vdf"].read_bytes()
+        self.assertEqual(subprocess.check_output(["./run.sh"], cwd=self.folder), b"1.0.0\n")
+        found = self.check(link=OTHER)
+        self.assertEqual((found["folder"], found["current"]), ("~/Moon", "1.0.0"))
+        self.assertEqual(self.moon_details()["update"]["link"], OTHER)
+        self.apply(self.check())
+        self.assertEqual(subprocess.check_output(["./run.sh"], cwd=self.folder), b"2.0.0\n")
+        self.assertEqual(self.hs["acct1_vdf"].read_bytes(), original)
+
+    def test_relative_launcher_keeps_original_shortcut_fields_in_the_offer(self):
+        row = self.import_relative_moon()
+        alias = self.home / "Moon Alias"
+        alias.symlink_to(self.folder)
+        for change in ({"start_dir": f'"{alias}"'}, {"launch_options": "--other"}):
+            with self.subTest(change=change):
+                self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([row]))
+                found = self.check(link=OTHER)
+                self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([{**row, **change}]))
+                self.refuses("changed", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_relative_exe_cannot_follow_a_different_live_start_dir_during_copy(self):
+        row = self.import_relative_moon()
+        other = self.home / "Other"
+        shutil.copytree(self.folder, other)
+        self.cef_shortcuts = [dict(row)]
+        found = self.check(link=OTHER)
+
+        def redirect(src, dest):
+            self.copy(src, dest)
+            self.cef_shortcuts[0]["start_dir"] = f'"{other}"'
+
+        with mock.patch.object(frame_android, "_copy", side_effect=redirect):
+            self.refuses("changed", lambda: self.apply(found))
+
+    def test_relative_exe_does_not_authorize_apply_on_a_different_device(self):
+        self.import_relative_moon()
+        found = self.check(link=OTHER)
+        self.device = "unit-b"
+        self.refuses("not registered|changed", lambda: self.apply(found))
+        self.download.assert_not_called()
+
     def test_nested_launcher_cannot_bypass_the_app_version(self):
         self.import_moon("bin/run.sh")
         (self.folder / "VERSION").write_text("3.0.0")
@@ -1573,15 +1631,123 @@ class ImportedRelease(unittest.TestCase):
             self.tools[row["name"]] = item_id, self.revision
         return rows
 
-    def check_tool(self, name):
+    def check_tool(self, name, extra=()):
         self.item, self.revision = self.tools[name]
         exe = name.lower()
         version = "3.0.0" if name == "Moon" else "2.0.0"
-        self.zip = build(version, {"frameplayerx": None, "lib/libavcodec.so": None}, top="", exe=exe)
+        self.zip = build(version, {"frameplayerx": None, "lib/libavcodec.so": None, **dict(extra)}, top="", exe=exe)
         self.manifest = {"top": {"name": name}, "file": {"exe": exe}, "tag": "v" + version}
         result = self.check(link=f"https://apps.example.org/{exe}.json")
         self.tools[name] = self.item, self.revision
         return result
+
+    def shell_launchers(self, *, shared=True):
+        rows = self.two_launchers(shared=shared, register_sun=False)
+        folder = self.home / ("Tools" if shared else "Sun")
+        (folder / "sun").rename(folder / "run.sh")
+        rows[1].update(exe='"/bin/sh"', launch_options="./run.sh")
+        return rows
+
+    def check_moon_with_wrapper(self):
+        # Moon's ZIP would overwrite Sun's script if both use the same folder.
+        return self.check_tool("Moon", {"moon": "#!/bin/sh\necho Moon-3\n",
+                                        "run.sh": '#!/bin/sh\nexec "$(dirname "$0")/moon"\n'})
+
+    def import_shell_sun(self):
+        sun = self.import_app("Sun")
+        items = server.imported_action({"action": "refresh"})["items"]
+        item = next(row for row in items if row["id"] == sun)
+        self.assertEqual(item["status"], "ready")
+        self.assertTrue(item["launch_supported"])
+
+    def test_shell_shortcut_script_in_the_same_folder_blocks_an_offer(self):
+        rows = self.shell_launchers()
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.import_shell_sun()
+        self.assertEqual(subprocess.check_output(["/bin/sh", "./run.sh"], cwd=self.home / "Tools"), b"Sun-1\n")
+        self.refuses("folder|shared|shortcut", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+        self.assertEqual(self.moon_details()["update"]["link"], "")
+
+    def test_quoted_shell_script_on_another_account_still_claims_the_folder(self):
+        rows = self.shell_launchers()
+        script = self.home / "Tools/run.sh"
+        rows[1].update(start_dir=f'"{self.home}"', launch_options=f'"{script}" --profile "Living Room"')
+        second = self.home / ".local/share/Steam/userdata/222222/config"
+        second.mkdir(parents=True)
+        (second / "shortcuts.vdf").write_bytes(build_shortcuts_vdf(rows[1:]))
+        self.account = "222222"
+        self.import_shell_sun()
+        self.account = "111111"
+        self.refuses("folder|shared|shortcut", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_separate_shell_script_keeps_running_even_with_an_argument_in_moons_folder(self):
+        rows = self.shell_launchers(shared=False)
+        rows[1]["launch_options"] = f'./run.sh "{self.home}/Moon/run.sh"'
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.import_shell_sun()
+        self.apply(self.check_moon_with_wrapper())
+        self.assertEqual(subprocess.check_output(["/bin/sh", "./run.sh"], cwd=self.home / "Moon"), b"Moon-3\n")
+        self.assertEqual(subprocess.check_output(["/bin/sh", "./run.sh", str(self.home / "Moon/run.sh")],
+                                                 cwd=self.home / "Sun"), b"Sun-1\n")
+
+    def test_live_interpreter_and_quoted_script_alias_block_download(self):
+        rows = self.shell_launchers()
+        found = self.check_moon_with_wrapper()
+        alias = self.home / "Shared Tools"
+        alias.symlink_to(self.home / "Tools")
+        self.cef_shortcuts = [{**rows[1], "start_dir": f'"{self.home}"',
+                               "launch_options": '-e -- "./Shared Tools/run.sh" --quiet'}]
+        self.refuses("folder|shared|shortcut|changed", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_script_operand_can_be_in_exe_or_relative_to_start_dir(self):
+        rows = self.shell_launchers()
+        for exe, start_dir, options in [
+            ('"/bin/sh" -e "./run.sh"', '"~/Tools"', '--quiet'),
+            ('"/bin/sh"', '"Tools"', 'run.sh --quiet'),
+            ('"/usr/bin/env"', '"~/Tools"', 'LANG=C /bin/sh ./run.sh'),
+            ('"/usr/bin/env"', '"~/Tools"', './run.sh'),
+        ]:
+            with self.subTest(exe=exe, start_dir=start_dir, options=options):
+                self.cef_shortcuts = [dict(rows[1], exe=exe, start_dir=start_dir, launch_options=options)]
+                self.refuses("folder|shared|shortcut", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_env_program_argument_does_not_claim_the_argument_folder(self):
+        rows = self.shell_launchers(shared=False)
+        note = self.home / "Moon/notes.txt"
+        note.write_text("keep")
+        rows[1].update(exe='"/usr/bin/env"', launch_options=f'LANG=C ./run.sh "{note}"')
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.apply(self.check_moon_with_wrapper())
+        self.assertEqual(note.read_text(), "keep")
+        self.assertEqual(subprocess.check_output(["./run.sh", str(note)], cwd=self.home / "Sun"), b"Sun-1\n")
+
+    def test_ambiguous_shell_command_in_shared_working_folder_is_not_evaluated(self):
+        rows = self.shell_launchers()
+        rows[1]["launch_options"] = """-c 'echo ran > probe-marker && exec ./run.sh'"""
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.refuses("folder|shared|shortcut|installer", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_interpreter_shortcut_added_during_copy_prevents_staging(self):
+        rows = self.shell_launchers()
+        found = self.check_moon_with_wrapper()
+
+        def add_shortcut(src, dest):
+            self.copy(src, dest)
+            self.cef_shortcuts = rows[1:]
+
+        with mock.patch.object(frame_android, "_copy", side_effect=add_shortcut):
+            self.refuses("folder|shared|shortcut|changed", lambda: self.apply(found))
+        self.assertEqual(subprocess.check_output(["/bin/sh", "./run.sh"], cwd=self.home / "Tools"), b"Sun-1\n")
+
+    def test_interpreter_shortcut_added_after_staging_prevents_the_swap(self):
+        rows = self.shell_launchers()
+        self.assert_new_shortcut_blocks_swap(rows, self.check_moon_with_wrapper())
+        self.assertEqual(subprocess.check_output(["/bin/sh", "./run.sh"], cwd=self.home / "Tools"), b"Sun-1\n")
 
     def test_two_shortcuts_cannot_claim_one_unversioned_install_folder(self):
         self.two_launchers(shared=True)
@@ -1625,7 +1791,9 @@ class ImportedRelease(unittest.TestCase):
 
     def test_second_launcher_registered_after_staging_prevents_the_swap(self):
         rows = self.two_launchers(shared=True, register_sun=False)
-        found = self.check_tool("Moon")
+        self.assert_new_shortcut_blocks_swap(rows, self.check_tool("Moon"))
+
+    def assert_new_shortcut_blocks_swap(self, rows, found):
         before = snapshot_tree(self.home / "Tools")
         path, replacement = self.hs["acct1_vdf"], build_shortcuts_vdf(rows)
         change = f'        with open({str(path)!r}, "wb") as f: f.write({replacement!r})\n'

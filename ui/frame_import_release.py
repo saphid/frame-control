@@ -76,19 +76,80 @@ def require(ok, message=CHANGED):
     if not ok:
         sys.exit(message)
 
+def executable_path(token, start):
+    path = os.path.expanduser(token)
+    if "/" not in path:
+        path = shutil.which(path) if path else None
+    return os.path.realpath(os.path.join(HOME, start, path)) if path else ""
+
+def shortcut_executable(shortcut, *, selected=False):
+    # Use discovery's literal-file and quoting rules. Only a path with an
+    # explicit base can authorize replacing the selected app.
+    start = os.path.expanduser(_normalize_shortcut_start_dir(shortcut.get("start_dir")))
+    token = _parse_exec_token(shortcut.get("exe"), start)
+    if selected:
+        path = os.path.expanduser(token)
+        require("/" in path and (os.path.isabs(path) or (os.path.isabs(start) and os.path.isdir(start))))
+    return executable_path(token, start), start, token
+
+SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
+
+def is_interpreter(program):
+    return program in SHELLS or program in {"node", "ruby", "perl", "lua"} or bool(re.fullmatch(r"python[0-9.]*", program))
+
+def indirect_targets(shortcut, target, start, token):
+    # A script operand is relative to StartDir even when it has no slash.
+    # Never interpret command strings or treat arguments to a script as files.
+    program = os.path.basename(token)
+    if program != "env" and not is_interpreter(program):
+        program = os.path.basename(target)
+    if program != "env" and not is_interpreter(program):
+        return
+    raw = shortcut.get("exe") or ""
+    options = shortcut.get("launch_options") or ""
+    try:
+        args = shlex.split(options)
+        if _normalize_shortcut_exe(raw) != token:
+            words = shlex.split(raw)
+            args = words[words.index(token) + 1:] + args
+        args = iter(args)
+        if program == "env":
+            command = next((a for a in args if a not in ("--", "-i") and not re.match(r"^[A-Za-z_]\w*=", a)), "")
+            if command.startswith("-"):
+                raise ValueError
+            wrapped = executable_path(command, start)
+            yield wrapped
+            program = os.path.basename(wrapped or command)
+            if not is_interpreter(program):
+                return
+        for arg in args:
+            if arg == "--":
+                arg = next(args, "")
+                break
+            if not arg.startswith("-"):
+                break
+            if program not in SHELLS or not re.fullmatch(r"-[aefhkmnptuvxBCEHPT]+", arg):
+                raise ValueError  # e.g. sh -c, which has no literal script operand
+        else:
+            return
+        if arg and not any(c in arg for c in "$*?[`"):
+            yield os.path.realpath(os.path.join(HOME, start, os.path.expanduser(arg)))
+            return
+    except ValueError:
+        pass
+    # An opaque command tied to this install cannot establish sole ownership.
+    require(not _path_within(os.path.realpath(os.path.join(HOME, start)), ROOT)
+            and not any(root + "/" in field for field in (raw, options)),
+            "Can't identify another shortcut in this folder. Use the app's own installer.")
+
 def check_folder_ownership(rows, cef, launcher):
     # VERSION and the backup belong to the whole folder. Include shortcuts
     # that weren't imported and those Steam hasn't flushed to disk yet.
     for shortcuts in [*rows.values(), cef.get("shortcuts", [])]:
         for shortcut in shortcuts:
-            start = _normalize_shortcut_start_dir(shortcut.get("start_dir"))
-            token = _parse_exec_token(shortcut.get("exe"), start)
-            path = os.path.expanduser(token)
-            if "/" not in path:
-                path = shutil.which(path)
-            if path:
-                target = os.path.realpath(os.path.join(os.path.expanduser(start) or HOME, path))
-                require(target == launcher or not _path_within(target, ROOT),
+            target, start, token = shortcut_executable(shortcut)
+            for path in (target, *indirect_targets(shortcut, target, start, token)):
+                require(path == launcher or not _path_within(path, ROOT),
                         "Another Steam shortcut uses this app's folder. Use the app's own installer.")
 
 def check_shortcut():
@@ -104,8 +165,8 @@ def check_shortcut():
         if not matches and not required:
             continue
         require(len(matches) == 1)
-        target = matches[0].get("exe", "").strip().strip('"')
-        require(target.startswith(("/", "~/")) and os.path.realpath(os.path.expanduser(target)) == launcher)
+        target, _, _ = shortcut_executable(matches[0], selected=True)
+        require(target == launcher)
         fields.append([matches[0].get(k) for k in ("exe", "start_dir", "launch_options", "devkit_gameid")])
     require(not errors, "Couldn't check the other Steam shortcuts. Check again.")
     check_folder_ownership(rows, cef, launcher)
