@@ -134,8 +134,8 @@ def env_program(args, start):
             require(not word.startswith("-"), AMBIGUOUS)
             if search and "/" not in word:
                 literal(search)
-            return word, executable_path(literal(word), start, search)
-    return "", ""
+            return word, executable_path(literal(word), start, search), search
+    return "", "", search
 
 def script_operand(kind, args):
     # Only skip options whose arity we know. In particular, a command
@@ -143,10 +143,10 @@ def script_operand(kind, args):
     for arg in args:
         if arg == "--":
             return next(args, "")
-        if not arg.startswith("-"):
+        if not arg.startswith("-") and not (kind == "shell" and arg.startswith("+")):
             return arg
         if kind == "shell":
-            if arg in ("--noprofile", "--norc", "--posix") or re.fullmatch(r"-[aefhkmnptuvxBCEHPT]+", arg):
+            if arg in ("--noprofile", "--norc", "--posix") or re.fullmatch(r"[-+][aefhkmnptuvxBCEHPT]+", arg):
                 continue
         if kind == "python":
             if re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]+", arg):
@@ -160,7 +160,6 @@ def script_operand(kind, args):
     return None
 
 def indirect_targets(shortcut, target, start, token):
-    # A script operand is relative to StartDir even when it has no slash.
     # Never interpret command strings or treat arguments to a script as files.
     kind = launcher_kind(token, target)
     if not kind:
@@ -175,15 +174,25 @@ def indirect_targets(shortcut, target, start, token):
     except ValueError:
         sys.exit(AMBIGUOUS)
     args = iter(args)
+    search = None
     if kind == "env":
-        command, wrapped = env_program(args, start)
+        command, wrapped, search = env_program(args, start)
         yield wrapped
         kind = launcher_kind(command, wrapped)
         require(kind != "env", AMBIGUOUS)
-    if kind:
-        operand = script_operand(kind, args)
-        if operand is not None:
-            yield os.path.realpath(os.path.join(HOME, start, os.path.expanduser(literal(operand))))
+    if not kind:
+        return
+    operand = script_operand(kind, args)
+    if operand is None:
+        return
+    script = os.path.realpath(os.path.join(HOME, start, os.path.expanduser(literal(operand))))
+    yield script
+    # Bash tries a bare script in its working directory first, even if it
+    # isn't executable. Only then can PATH supply it. Steam's inherited
+    # search path need not be the same as the remote probe's.
+    if kind == "shell" and "/" not in operand and not os.path.isfile(script):
+        require(search is not None, AMBIGUOUS)
+        yield executable_path(operand, start, literal(search) if search else search)
 
 def check_folder_ownership(rows, cef, launcher):
     # VERSION and the backup belong to the whole folder. Include shortcuts
@@ -191,15 +200,18 @@ def check_folder_ownership(rows, cef, launcher):
     for shortcuts in [*rows.values(), cef.get("shortcuts", [])]:
         for shortcut in shortcuts:
             target, start, token = shortcut_executable(shortcut)
+            require(token, AMBIGUOUS)
             for path in (target, *indirect_targets(shortcut, target, start, token)):
                 require(path == launcher or not _path_within(path, ROOT),
                         "Another Steam shortcut uses this app's folder. Use the app's own installer.")
 
 def check_shortcut():
     cef = _cef_probe()
-    accounts, rows, errors = _read_vdf_accounts()
+    accounts, rows, errors = _read_vdf_accounts(strict=True)
     active = cef.get("active_account") or (accounts[0] if len(accounts) == 1 else None)
     require(active == account and account not in errors, "Steam account changed. Check again.")
+    require(not errors and isinstance(cef.get("shortcuts"), list) and not cef.get("shortcuts_incomplete"),
+            "Couldn't check the other Steam shortcuts. Check again.")
     require(appid not in cef.get("running_appids", []), "The app is running. Close it, then check again.")
     launcher = os.path.join(ROOT, exe)
     fields = []
@@ -211,7 +223,6 @@ def check_shortcut():
         target, _, _ = shortcut_executable(matches[0], selected=True)
         require(target == launcher)
         fields.append([matches[0].get(k) for k in ("exe", "start_dir", "launch_options", "devkit_gameid")])
-    require(not errors, "Couldn't check the other Steam shortcuts. Check again.")
     check_folder_ownership(rows, cef, launcher)
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 

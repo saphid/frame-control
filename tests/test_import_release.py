@@ -1803,6 +1803,197 @@ class ImportedRelease(unittest.TestCase):
         folder.mkdir(parents=True)
         return folder / "shortcuts.vdf"
 
+    def bash_search(self, sun, path):
+        return dict(sun, exe='"/usr/bin/env"', launch_options=f'PATH="{path}" /bin/bash --noprofile run.sh')
+
+    def assert_other_account_owns_script(self, sun, command, *, synced=False):
+        path = self.second_account_vdf()
+        original = build_shortcuts_vdf([sun])
+        if synced:
+            target = self.home / "synced.vdf"
+            target.write_bytes(original)
+            path.symlink_to(target)
+            self.cef_shortcuts = [sun]
+        else:
+            path.write_bytes(original)
+        self.account = "222222"
+        self.import_shell_sun()
+        self.account = "111111"
+        self.cef_shortcuts = []
+        self.assertEqual(subprocess.check_output(command, cwd=self.apps), b"Sun-1\n")
+        self.refuses("folder|shared|shortcut|installer", lambda: self.check_moon_with_wrapper(executable=True))
+        self.download.assert_not_called()
+        self.assertEqual(self.moon_details()["update"]["link"], "")
+        self.assertEqual(path.is_symlink(), synced)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_bash_finds_another_accounts_bare_script_on_env_path(self):
+        _, sun = self.nested_tools()
+        path = f"{self.folder}:/usr/bin:/bin"
+        command = ["/usr/bin/env", f"PATH={path}", "/bin/bash", "--noprofile", "run.sh"]
+        self.assert_other_account_owns_script(self.bash_search(sun, path), command)
+
+    def test_bash_search_cannot_gain_an_earlier_script_from_the_zip(self):
+        _, sun = self.nested_tools()
+        other = self.apps / "Sun"
+        other.mkdir()
+        (self.folder / "run.sh").rename(other / "run.sh")
+        path = f"{self.folder}:{other}:/usr/bin:/bin"
+        command = ["/usr/bin/env", f"PATH={path}", "/bin/bash", "--noprofile", "run.sh"]
+        self.assert_other_account_owns_script(self.bash_search(sun, path), command)
+
+    def test_bash_prefers_existing_working_directory_script_over_path(self):
+        moon, sun = self.nested_tools()
+        (self.apps / "run.sh").write_text("echo independent\n")
+        path = f"{self.folder}:/usr/bin:/bin"
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([moon, self.bash_search(sun, path)]))
+        self.apply(self.check_moon_with_wrapper(executable=True))
+        command = ["/usr/bin/env", f"PATH={path}", "/bin/bash", "--noprofile", "run.sh"]
+        self.assertEqual(subprocess.check_output(command, cwd=self.apps), b"independent\n")
+
+    def test_bash_prefers_an_earlier_independent_path_script(self):
+        moon, sun = self.nested_tools()
+        other = self.apps / "Sun"
+        other.mkdir()
+        script = other / "run.sh"
+        script.write_text("#!/bin/sh\necho independent\n")
+        script.chmod(0o755)
+        path = f"{other}:{self.folder}:/usr/bin:/bin"
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([moon, self.bash_search(sun, path)]))
+        self.apply(self.check_moon_with_wrapper(executable=True))
+        command = ["/usr/bin/env", f"PATH={path}", "/bin/bash", "--noprofile", "run.sh"]
+        self.assertEqual(subprocess.check_output(command, cwd=self.apps), b"independent\n")
+
+    def test_bash_plus_option_does_not_hide_another_accounts_script(self):
+        _, sun = self.nested_tools()
+        sun["launch_options"] = "+x Tools/run.sh"
+        self.assert_other_account_owns_script(sun, ["/bin/bash", "+x", "Tools/run.sh"])
+
+    def test_bash_end_of_options_and_data_arguments_are_not_flags(self):
+        moon, sun = self.nested_tools()
+        script = self.apps / "+x"
+        script.write_text("echo independent\n")
+        sun["launch_options"] = "-- +x Tools/run.sh"
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf([moon, sun]))
+        self.apply(self.check_moon_with_wrapper(executable=True))
+        command = ["/bin/bash", "--", "+x", "Tools/run.sh"]
+        self.assertEqual(subprocess.check_output(command, cwd=self.apps), b"independent\n")
+
+    def test_another_accounts_symlinked_vdf_cannot_hide_its_launcher(self):
+        _, sun = self.nested_tools()
+        script = self.folder / "run.sh"
+        sun.update(exe=f'"{script}"', launch_options="")
+        self.assert_other_account_owns_script(sun, [str(script)], synced=True)
+
+    def test_missing_vdf_is_distinct_from_incomplete_account_scan(self):
+        self.nested_tools()
+        path = self.second_account_vdf()
+        self.assertIn("token", self.check_moon_with_wrapper())
+        path.symlink_to(self.home / "unavailable.vdf")
+        self.refuses("shortcut|account|installer", self.check_moon_with_wrapper)
+        self.assertTrue(path.is_symlink())
+        self.download.assert_not_called()
+
+    def test_incomplete_shortcut_sources_cannot_authorize_an_update(self):
+        _, sun = self.nested_tools()
+        path = self.second_account_vdf()
+        empty = build_shortcuts_vdf([])
+        for invalid in (b"", empty[:-1], empty + build_shortcuts_vdf([sun]), build_shortcuts_vdf([{"exe": ""}])):
+            with self.subTest(size=len(invalid)):
+                path.write_bytes(invalid)
+                self.refuses("shortcut|account|installer", self.check_moon_with_wrapper)
+        path.write_bytes(empty)
+        self.cef_shortcuts = [dict(sun, exe="")]
+        self.refuses("shortcut|installer", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_linked_config_and_nonregular_shortcut_file_are_not_empty_accounts(self):
+        self.nested_tools()
+        path = self.second_account_vdf()
+        moved = self.home / "synced-config"
+        path.parent.rename(moved)
+        path.parent.symlink_to(moved, target_is_directory=True)
+        self.refuses("shortcut|account|installer", self.check_moon_with_wrapper)
+        path.parent.unlink()
+        moved.rename(path.parent)
+        path.mkdir()
+        self.refuses("shortcut|account|installer", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_unknown_bash_search_and_option_forms_are_not_script_identity(self):
+        _, sun = self.nested_tools()
+        for options in ("run.sh", "+o noclobber Tools/run.sh", "+c 'echo ran > marker'"):
+            with self.subTest(options=options):
+                self.cef_shortcuts = [dict(sun, launch_options=options)]
+                self.refuses("shortcut|installer", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_skipped_account_directory_cannot_hide_a_shortcut_before_download(self):
+        _, sun = self.nested_tools()
+        path = self.second_account_vdf()
+        path.write_bytes(build_shortcuts_vdf([]))
+        found = self.check_moon_with_wrapper(executable=True)
+        path.write_bytes(build_shortcuts_vdf([sun]))
+        account = path.parent.parent
+        moved = self.home / "synced-account"
+        account.rename(moved)
+        account.symlink_to(moved, target_is_directory=True)
+        self.refuses("shortcut|account|changed|installer", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_late_bash_launchers_in_live_steam_stop_download(self):
+        _, sun = self.nested_tools()
+        for row in (self.bash_search(sun, "Tools:/usr/bin:/bin"), dict(sun, launch_options="+x Tools/run.sh")):
+            with self.subTest(options=row["launch_options"]):
+                self.cef_shortcuts = []
+                found = self.check_moon_with_wrapper(executable=True)
+                self.cef_shortcuts = [row]
+                self.refuses("folder|shortcut|changed|installer", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_other_accounts_vdf_link_introduced_during_copy_stops_staging(self):
+        _, sun = self.nested_tools()
+        sun.update(exe=f'"{self.folder}/run.sh"', launch_options="")
+        path = self.second_account_vdf()
+        target = self.home / "synced.vdf"
+        target.write_bytes(build_shortcuts_vdf([sun]))
+        found = self.check_moon_with_wrapper(executable=True)
+        before = snapshot_tree(self.folder)
+
+        def link_after_copy(src, dest):
+            self.copy(src, dest)
+            path.symlink_to(target)
+
+        with mock.patch.object(frame_android, "_copy", side_effect=link_after_copy):
+            with self.assertRaisesRegex(frame_android.FrameError, "shortcut|account|changed|installer"):
+                self.apply(found)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(snapshot_tree(self.folder), before)
+
+    def test_bash_script_appearing_on_path_after_staging_stops_exchange(self):
+        _, sun = self.nested_tools()
+        path = self.second_account_vdf()
+        found = self.check_moon_with_wrapper(executable=True)
+        self.assert_new_shortcut_blocks_swap([self.bash_search(sun, "Tools:/bin")], found,
+                                             path=path, folder=self.folder)
+
+    def test_bash_plus_option_introduced_after_staging_stops_exchange(self):
+        _, sun = self.nested_tools()
+        sun["launch_options"] = "+x Tools/run.sh"
+        path = self.second_account_vdf()
+        found = self.check_moon_with_wrapper(executable=True)
+        self.assert_new_shortcut_blocks_swap([sun], found, path=path, folder=self.folder)
+
+    def test_other_accounts_vdf_link_after_staging_stops_exchange(self):
+        _, sun = self.nested_tools()
+        sun.update(exe=f'"{self.folder}/run.sh"', launch_options="")
+        path = self.second_account_vdf()
+        target = self.home / "synced.vdf"
+        target.write_bytes(build_shortcuts_vdf([sun]))
+        found = self.check_moon_with_wrapper(executable=True)
+        self.assert_new_shortcut_blocks_swap([sun], found, path=path, folder=self.folder, link=target)
+        self.assertTrue(path.is_symlink())
+
     def test_env_path_on_another_account_selects_a_program_in_the_shared_folder(self):
         rows = self.nested_tools()
         path = f"{self.folder}:/usr/bin:/bin"
@@ -1936,11 +2127,13 @@ class ImportedRelease(unittest.TestCase):
         rows = self.two_launchers(shared=True, register_sun=False)
         self.assert_new_shortcut_blocks_swap(rows, self.check_tool("Moon"))
 
-    def assert_new_shortcut_blocks_swap(self, rows, found, *, path=None, folder=None):
+    def assert_new_shortcut_blocks_swap(self, rows, found, *, path=None, folder=None, link=None):
         folder = folder or self.home / "Tools"
         before = snapshot_tree(folder)
         path, replacement = path or self.hs["acct1_vdf"], build_shortcuts_vdf(rows)
         change = f'        with open({str(path)!r}, "wb") as f: f.write({replacement!r})\n'
+        if link is not None:
+            change = f'        os.symlink({str(link)!r}, {str(path)!r})\n'
         script = release._REMOTE.replace("        os.sync()\n", change)
         with mock.patch.object(release, "_REMOTE", script):
             with self.assertRaisesRegex(frame_android.FrameError, "folder|directory|shared|shortcut|changed"):

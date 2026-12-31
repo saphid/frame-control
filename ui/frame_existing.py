@@ -493,7 +493,7 @@ def _run_ro(cmd, timeout=3):
         return ""
 
 
-def _parse_vdf(data):
+def _parse_vdf(data, *, strict=False):
     """Bounded pure-stdlib parser for Valve binary shortcuts.vdf."""
     if len(data) > MAX_VDF_BYTES:
         raise ValueError("shortcuts.vdf exceeds size limit")
@@ -504,7 +504,7 @@ def _parse_vdf(data):
         end = data.find(b"\x00", pos[0])
         if end < 0 or end - pos[0] > 65536:
             raise ValueError("unterminated string in shortcuts.vdf")
-        s = data[pos[0]:end].decode("utf-8", errors="replace")
+        s = data[pos[0]:end].decode("utf-8", errors="strict" if strict else "replace")
         pos[0] = end + 1
         return s
 
@@ -512,6 +512,7 @@ def _parse_vdf(data):
         if depth > MAX_VDF_DEPTH:
             raise ValueError("shortcuts.vdf nesting too deep")
         out = {}
+        seen = set()
         count = 0
         while pos[0] < n:
             t = data[pos[0]]
@@ -522,6 +523,10 @@ def _parse_vdf(data):
             if count > MAX_VDF_ENTRIES:
                 raise ValueError("shortcuts.vdf has too many entries")
             key = read_cstr()
+            if strict:
+                if key.lower() in seen:
+                    raise ValueError("duplicate key in shortcuts.vdf")
+                seen.add(key.lower())
             if t == 0x00:
                 val = read_map(depth + 1)
             elif t == 0x01:
@@ -544,9 +549,14 @@ def _parse_vdf(data):
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
             out[key] = val
+        if strict:
+            raise ValueError("truncated shortcuts.vdf")
         return out
 
-    return read_map(0)
+    result = read_map(0)
+    if strict and pos[0] != n:
+        raise ValueError("trailing data in shortcuts.vdf")
+    return result
 
 
 def _normalize_vdf_shortcut(entry):
@@ -581,7 +591,28 @@ def _normalize_vdf_shortcut(entry):
     }
 
 
-def _read_vdf_accounts():
+def _read_update_vdf(acct_dir):
+    # An absent config or file is normal. A skipped account, link, special
+    # file or read error cannot establish that an update folder is unshared.
+    import contextlib, stat
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        account = os.open(acct_dir, flags | os.O_DIRECTORY)
+        stack.callback(os.close, account)
+        try:
+            config = os.open("config", flags | os.O_DIRECTORY, dir_fd=account)
+            stack.callback(os.close, config)
+            fd = os.open("shortcuts.vdf", flags | os.O_NONBLOCK, dir_fd=config)
+            stack.callback(os.close, fd)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular shortcuts.vdf")
+        with open(fd, "rb", closefd=False) as f:
+            return f.read(MAX_VDF_BYTES + 1)
+
+
+def _read_vdf_accounts(*, strict=False):
     accounts = []
     by_account = {}
     errors = {}
@@ -596,31 +627,43 @@ def _read_vdf_accounts():
             continue
         acct_dir = os.path.join(USERDATA, acct)
         if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+            if strict:
+                errors[acct] = "unavailable Steam account directory"
             continue
         accounts.append(acct)
         vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
-        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
-            continue
-        if not _inside_home(vdf_path):
-            errors[acct] = "shortcuts.vdf resolves outside home directory"
-            continue
         try:
-            st = os.stat(vdf_path)
-            if st.st_size > MAX_VDF_BYTES:
-                errors[acct] = "shortcuts.vdf exceeds 8 MiB safety limit"
-                continue
-            with open(vdf_path, "rb") as f:
-                raw = f.read(MAX_VDF_BYTES + 1)
-            parsed = _parse_vdf(raw)
+            if strict:
+                raw = _read_update_vdf(acct_dir)
+                if raw is None:
+                    continue
+            else:
+                if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
+                    continue
+                if not _inside_home(vdf_path):
+                    errors[acct] = "shortcuts.vdf resolves outside home directory"
+                    continue
+                if os.stat(vdf_path).st_size > MAX_VDF_BYTES:
+                    errors[acct] = "shortcuts.vdf exceeds 8 MiB safety limit"
+                    continue
+                with open(vdf_path, "rb") as f:
+                    raw = f.read(MAX_VDF_BYTES + 1)
+            parsed = _parse_vdf(raw, strict=strict)
             shortcuts_map = None
             for k, v in parsed.items():
                 if str(k).lower() == "shortcuts" and isinstance(v, dict):
                     shortcuts_map = v
                     break
             items = []
+            if strict and not isinstance(shortcuts_map, dict):
+                raise ValueError("missing shortcuts in shortcuts.vdf")
             if isinstance(shortcuts_map, dict):
                 for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
                     norm = _normalize_vdf_shortcut(entry)
+                    if strict and (not norm or not norm["exe"].strip() or any(
+                            not isinstance(value, str) for key, value in entry.items()
+                            if key.lower() in ("startdir", "launchoptions"))):
+                        raise ValueError("incomplete shortcut in shortcuts.vdf")
                     if norm is not None:
                         items.append(norm)
             by_account[acct] = items
@@ -721,7 +764,8 @@ def _cef_probe():
                   source: "cef"
                 };
               }));
-              return { steam_id: rawSid, running_appids: running, shortcuts };
+              return { steam_id: rawSid, running_appids: running, shortcuts,
+                       shortcuts_incomplete: !Array.isArray(globalThis.appStore?.allApps) };
             })()"""
             send_frame(0x1, json.dumps({
                 "id": 1, "method": "Runtime.evaluate",
@@ -771,8 +815,10 @@ def _cef_probe():
                             "active_account": acct,
                             "running_appids": val.get("running_appids") or [],
                             "shortcuts": val.get("shortcuts") or [],
+                            "shortcuts_incomplete": val.get("shortcuts_incomplete") or not isinstance(val.get("shortcuts"), list),
                         }
-                    return {"running": True, "active_account": None, "running_appids": [], "shortcuts": []}
+                    return {"running": True, "active_account": None, "running_appids": [], "shortcuts": [],
+                            "shortcuts_incomplete": True}
         finally:
             try:
                 sock.close()
