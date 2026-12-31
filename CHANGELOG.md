@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Phone notifications** can now show an iPhone's notifications in the headset,
+  over Bluetooth and with no app on the iPhone. Turn it on under **iPhone** in
+  **Tools → Phone notifications**, pair, then turn on **Share System
+  Notifications** for the Frame on the iPhone. It uses Frame Notify's Bluetooth
+  code. Tested with a simulated iPhone, not yet with a real one.
+
+- **Phone notifications** no longer wait forever for KDE Connect when the KDE
+  Connect app for Android is open on the Frame. The card says what's in the way
+  and can close it. You only need KDE Connect on the phone. If phone
+  notifications are already on, restart the headset after updating. Not yet
+  tested on a Frame.
+
 - **Frame Control in VR** now has a **Plugins** sidebar for Decky panels.
   Star favourites, reopen your last plugin or check read-only **Live metrics**.
   The optional **FC** shortcut on Steam’s bottom bar starts off. Tested with

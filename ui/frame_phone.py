@@ -20,6 +20,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import selectors
 import signal
 import struct
@@ -38,8 +39,9 @@ STATE = Path.home() / ".local/state/frame-control/phone"
 VRCMD = "/opt/steamvr/bin/linuxarm64/vrcmd"
 MONITOR = ["dbus-monitor", "--session", "type='signal',path_namespace='/modules/kdeconnect'"]
 
-ACTIONS = ("status", "enable", "disable", "options", "accept", "reject", "unpair", "ring", "test")
+ACTIONS = ("status", "enable", "disable", "options", "accept", "reject", "unpair", "ring", "closeapp", "test")
 PRIVACY = ("full", "app")
+PRIVACY_CHANGED = "The shared phone setting changed. Check what’s selected and choose again."
 DEVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # What a paired phone may do on the Frame. Everything else it supports (mousepad, clipboard,
 # share, contacts, runcommand, sftp, remotekeyboard, ...) is switched off for it.
@@ -64,16 +66,26 @@ STALE = 90  # a heartbeat older than this: the worker is stuck
 
 # ---- requests -------------------------------------------------------------------
 
+def privacy_fields(body):
+    if body.get("privacy") not in PRIVACY:
+        raise ValueError('privacy must be "full" or "app"')
+    fields = {"privacy": body["privacy"]}
+    if "privacyRevision" in body:
+        revision = body["privacyRevision"]
+        if not isinstance(revision, str) or not re.fullmatch(r"initial|[0-9a-f]{32}", revision):
+            raise ValueError(PRIVACY_CHANGED)
+        fields["privacyRevision"] = revision
+    return fields
+
+
 def validate(body):
     """The request as this file acts on it; ValueError for anything else."""
     if not isinstance(body, dict) or body.get("action") not in ACTIONS:
-        raise ValueError("Choose status, enable, disable, options, accept, reject, unpair, ring or test")
+        raise ValueError("Choose status, enable, disable, options, accept, reject, unpair, ring, closeapp or test")
     action = body["action"]
     out = {"action": action}
     if action in ("enable", "options"):
-        if body.get("privacy") not in PRIVACY:
-            raise ValueError('privacy must be "full" or "app"')
-        out["privacy"] = body["privacy"]
+        out.update(privacy_fields(body))
     if action in ("accept", "reject", "unpair", "ring"):
         device = body.get("device")
         if not isinstance(device, str) or not DEVICE_ID.fullmatch(device):
@@ -549,8 +561,71 @@ def changing_config():
 
 
 def read_config():
-    c = read_json(CONFIG)
-    return {"enabled": c.get("enabled") is True, "privacy": c.get("privacy") if c.get("privacy") in PRIVACY else "full"}
+    try:
+        c = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"enabled": False, "privacy": "app"}
+    except (OSError, ValueError):
+        c = None
+    if not isinstance(c, dict) or c.get("privacy") not in PRIVACY or not isinstance(c.get("enabled"), bool):
+        return {"enabled": False, "privacy": "app", "privacyUnavailable": True}
+    config = {"enabled": c["enabled"], "privacy": c["privacy"]}
+    if "privacyRevision" in c:
+        rev = c["privacyRevision"]
+        if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{32}", rev):
+            return {"enabled": False, "privacy": "app", "privacyUnavailable": True}
+        config["privacyRevision"] = rev
+    elif c["privacy"] == "full":
+        # Older Android helpers replace this file on every save. Never
+        # promote their unversioned request when rewriting another setting.
+        config.update(privacy="app", legacyPrivacy=True)
+    return config
+
+
+def check_enable(config, body):
+    if config.get("privacyUnavailable"):
+        raise RuntimeError("Can’t read phone settings. Check storage on the Frame and try again.")
+    expected = body.get("privacyRevision")
+    if expected is not None and expected != config.get("privacyRevision", "initial"):
+        raise RuntimeError(PRIVACY_CHANGED)
+
+
+def change_settings(body, *, iphone_config=None):
+    """Both transports share this lock and revision, including same-value confirmations."""
+    action = body["action"]
+    with changing_config():
+        config = read_config()
+        if action == "disable" and iphone_config is not None:
+            # Turning off must still work if the shared file cannot be read.
+            write_json(iphone_config, {"enabled": False})
+            return None
+        if action == "enable":
+            check_enable(config, body)
+            config["privacy"] = "app"
+        elif action == "options":
+            if config.get("privacyUnavailable"):
+                raise RuntimeError("Can’t read phone settings. Check storage on the Frame and try again.")
+            if body["privacy"] == "full":
+                expected = body.get("privacyRevision")
+                enabled = config["enabled"] if iphone_config is None else read_json(iphone_config).get("enabled")
+                if enabled is not True or not expected or expected != config.get("privacyRevision"):
+                    raise RuntimeError(PRIVACY_CHANGED)
+            config["privacy"] = body["privacy"]
+        if iphone_config is None and action != "options":
+            config["enabled"] = action == "enable"
+        revision = secrets.token_hex(16)
+        write_json(CONFIG, {"enabled": config["enabled"], "privacy": config["privacy"], "privacyRevision": revision})
+        if iphone_config is not None and action == "enable":
+            write_json(iphone_config, {"enabled": True})
+        return revision
+
+
+def checked_status(result, revision):
+    # A status read can race a second window. Never give the original action
+    # the authority of the intervening write, even when both chose app-only.
+    if revision and result.get("privacyRevision") != revision:
+        raise RuntimeError(PRIVACY_CHANGED)
+    return result
 
 
 def start_vrcmd(message):
@@ -605,6 +680,36 @@ def spawn_worker():
 def start_kdeconnect():
     with contextlib.redirect_stdout(sys.stderr), agent.daemon_lock():  # stdout is our one JSON answer
         agent.start_daemon()
+
+
+def serving():
+    """KDE Connect is up, and what answers on its port is KDE Connect and not an Android app."""
+    return agent.listening() and not agent.port_holder()
+
+
+def close_android_app(wait=10):
+    """Close KDE Connect for Android on the Frame, in whichever Lepton container runs it. The app
+    and its data stay installed. Lepton stops forwarding the port a moment later."""
+    if agent.port_holder() != "android":
+        return
+    try:
+        names = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], capture_output=True, text=True,
+                               timeout=20, check=True).stdout.split()
+        candidates = [name for name in names if re.fullmatch(r"lepton[A-Za-z0-9_.-]*", name)]
+        if agent.port_holder() != "android":
+            return
+        if len(candidates) != 1:
+            raise RuntimeError("Close KDE Connect for Android on the Frame. Couldn't tell which Android instance has it open.")
+        subprocess.run(["podman", "exec", candidates[0], "/system/bin/sh", "-c", f"am force-stop {agent.ANDROID_APP}"],
+                       capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass  # reported below if it's still there
+    end = time.monotonic() + wait
+    while agent.port_holder() == "android":
+        if time.monotonic() > end:
+            raise RuntimeError("KDE Connect for Android is still open on the Frame. Close its window there, "
+                               "or restart the headset.")
+        time.sleep(0.5)
 
 
 def watch(call=None, start=None, monitor=None):
@@ -709,7 +814,7 @@ def forward(call, display, monitor):
                 display.discard_pending()
             fwd.privacy = config["privacy"]
             try:
-                if running and not agent.listening():
+                if running and not serving():
                     restarts[0] += 1
                     display.discard_pending()
                     fwd.forget_notifications()
@@ -800,7 +905,7 @@ def pump(proc, fwd, display, call, save, icons=None):
             if time.monotonic() - checked >= TICK:
                 checked = time.monotonic()
                 config = read_config()
-                if not config["enabled"] or not agent.listening():
+                if not config["enabled"] or not serving():
                     return False
                 save()
     finally:
@@ -842,9 +947,10 @@ def status(call=None):
     config, state = read_config(), read_json(STATE / "state.json")
     out = {**config, "worker": worker_running(), "daemon": False, "name": None, "pairingRequests": [], "phones": [],
            "shown": state.get("shown", 0), "skipped": state.get("skipped", 0),
-           "restarts": state.get("restarts", 0), "error": state.get("error")}
+           "restarts": state.get("restarts", 0), "error": None, "blockedBy": None}
     if not config["enabled"]:
-        return out  # nothing about phones runs while it's off
+        return out  # The worker retains its last delivery error after shutdown.
+    out["error"] = state.get("error")
     if not out["worker"]:
         spawn_worker()  # re-arm after a headset restart
         out["worker"] = True
@@ -853,7 +959,48 @@ def status(call=None):
         if not isinstance(beat, (int, float)) or time.time() - beat > STALE:
             out["error"] = "The phone notifications worker isn't responding. Turn it off and on again."
     out.update(snapshot(call or agent.dbus))
+    if not out["daemon"]:
+        out["blockedBy"] = agent.port_holder()
+        if out["blockedBy"]:
+            out["error"] = str(agent.PortTaken(out["blockedBy"]))
     return out
+
+
+def rollback_launch(proc, clients):
+    """Release only this attempt's process, unless another client took it over."""
+    # watch() takes the worker lock before the client lock. Check it first;
+    # the exclusive client lock below protects against later arrivals.
+    if worker_running():
+        return
+
+    def stop():
+        if proc.poll() is not None or read_config()["enabled"]:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+    agent.stop_if_unused(clients, stop)
+
+
+@contextlib.contextmanager
+def prepared_launch():
+    # Reserve the descriptor before starting anything. Take the client lock
+    # only on rollback, after releasing the setup daemon lock.
+    with open(agent.BASE / "clients.lock", "a") as clients:
+        launched = []
+        try:
+            yield launched.append
+        except BaseException as failure:
+            if launched:
+                try:
+                    rollback_launch(launched[0], clients)
+                except (OSError, subprocess.SubprocessError) as cleanup:
+                    raise failure from cleanup
+            raise
 
 
 def command(body, call=None):
@@ -866,27 +1013,31 @@ def command(body, call=None):
         agent.BASE.mkdir(parents=True, exist_ok=True)
         folder = os.path.expanduser(body["folder"])  # the server names it "~/..."
         try:
-            with contextlib.redirect_stdout(sys.stderr), agent.daemon_lock():
-                agent.ensure_daemon(folder, body["packages"])
+            with contextlib.redirect_stdout(sys.stderr), prepared_launch() as record, agent.daemon_lock():
+                # Reject stale requests before setup. Never hold phone.lock
+                # across installation or startup; recheck it at commit.
+                check_enable(read_config(), body)
+                try:
+                    agent.ensure_daemon(folder, body["packages"], on_launch=record)
+                except agent.PortTaken:
+                    pass  # status explains what to close, then the worker starts it
+                revision = change_settings(body)
         except agent.NeedPackages:
             raise RuntimeError("KDE Connect isn't on the Frame yet. Try again.") from None
         finally:
             agent.tidy_incoming(folder)
-        with changing_config():
-            write_json(CONFIG, {"enabled": True, "privacy": body["privacy"]})
-        return status(call)  # starts the worker
+        return checked_status(status(call), revision)
     if action in ("disable", "options"):
-        with changing_config():
-            config = read_config()
-            write_json(CONFIG, {"enabled": action == "options" and config["enabled"],
-                                "privacy": body.get("privacy", config["privacy"])})
-        return status(call)
+        revision = change_settings(body)
+        return checked_status(status(call), revision)
     if action == "test":
         show("Frame Control: phone notifications are on")
         return status(call)
     if not read_config()["enabled"]:
         raise ValueError("Turn on phone notifications first")
-    if action == "accept":
+    if action == "closeapp":
+        close_android_app()
+    elif action == "accept":
         accept(call, body["device"], body["key"])
     else:
         {"reject": reject, "unpair": unpair, "ring": ring}[action](call, body["device"])

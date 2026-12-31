@@ -36,6 +36,7 @@ PATTERNS = ["ui/*.py", "ui/*.html", "ui/*.js", "ui/*.css",
             "ui/vendor/localsend-0.4.5/README.md",
             "ui/vendor/psutil-7.2.2/aarch64.whl", "ui/vendor/psutil-7.2.2/x86_64.whl",
             "ui/vendor/psutil-7.2.2/LICENSE.txt", "ui/vendor/psutil-7.2.2/README.md",
+            "ui/vendor/frame-notify-129a9ca/*.py", "ui/vendor/frame-notify-129a9ca/LICENSE.txt", "ui/vendor/frame-notify-129a9ca/README.md",
             "ui/local-bin/ssh", "ui/framey-compatibility.json",
             "ui/apk_sources/*.py", "ui/apk_sources/github_curated.json",
             "scripts/*.sh", "scripts/build-framey-fileserver.py",
@@ -72,6 +73,12 @@ def build():
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
         required = {
+            "ui/frame_iphone.py", "ui/iphone-ui.js",
+            "ui/vendor/frame-notify-129a9ca/LICENSE.txt",
+            "ui/vendor/frame-notify-129a9ca/README.md",
+            "ui/vendor/frame-notify-129a9ca/ancs_bridge.py",
+            "ui/vendor/frame-notify-129a9ca/ancs_protocol.py",
+            "ui/vendor/frame-notify-129a9ca/ancs_service.py",
             "ui/frame_phone.py", "ui/frame_travel.py", "ui/frame_input_agent.py", "ui/phone-ui.js", "ui/travel-ui.js",
             "ui/local-bin/ssh", "ui/server.py", "ui/server_ssh.py",
             "ui/frame_backup_private.py", "ui/frame_existing.py",

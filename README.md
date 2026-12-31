@@ -118,7 +118,7 @@ planes, trains and cars, and keeps it on until you turn it off.
 
 Optional [phone notifications](docs/phone-notifications.md), off by default,
 show an Android phone's notifications and calls in the headset through the
-KDE Connect app. Turning them on copies a small worker into your headset user
+KDE Connect app, or an iPhone's over Bluetooth. Turning them on copies a small worker into your headset user
 account. The [Android beta](https://github.com/saphid/frame-control/releases/tag/android-v0.1.2-beta.2)
 also has the notification and travel settings.
 
@@ -353,7 +353,7 @@ Frame's software fits together, all checked against a real headset and labelled
 | [My Meta library](docs/meta-library.md) | Experimental: install and test Quest games your Meta account owns, with your own token |
 | [Sideloading Linux and Windows games](docs/sideloading.md) | A .zip, folder or .exe as a Steam Devkit Game, runtime detection |
 | [Install links for websites](docs/web-install.md) | `frame-control://install` links and manifests, the rules, a button to paste |
-| [Phone notifications](docs/phone-notifications.md) | Off by default: an Android phone's notifications and calls in the headset through KDE Connect; what a paired phone can do, privacy and limits |
+| [Phone notifications](docs/phone-notifications.md) | Off by default: an Android phone's notifications and calls in the headset through KDE Connect, or an iPhone's over Bluetooth; what a paired phone can do, privacy and limits |
 | [Android phone screen](docs/phone-screen.md) | Mirror a phone over trusted Wi-Fi with optional touch control. Requires Android 11+ and Wireless debugging. |
 | [Bluetooth calls](docs/headset-app.md#phone-calls-experimental) | Experimental hands-free controls in SteamVR, tested with a simulated phone. |
 | [VR comfort and HUD](docs/vr-utilities.md) · [Steam games](docs/steam-games.md) · [VR video](docs/vr-video.md) · [WebXR in Chromium](docs/webxr-chromium.md) | Installing and buying, watching VR180/360, the Chromium build |

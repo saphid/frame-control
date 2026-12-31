@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -517,7 +518,7 @@ class ChatUpdates(unittest.TestCase):
         config = mock.patch.object(phone, "CONFIG", self.bus.folder / "phone.json")
         config.start()
         self.addCleanup(config.stop)
-        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full", "privacyRevision": "a" * 32})
         self.chat["silent"] = True
         self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationPosted\n'
                   '   string "1"\n')
@@ -718,7 +719,7 @@ class OnTheFrame(unittest.TestCase):
         monitor.write_text(f"import sys, time\nsys.stdout.write({MONITOR_FIXTURE!r})\nsys.stdout.flush()\n"
                            "time.sleep(60)\n")
         self.monitor = [sys.executable, str(monitor)]
-        self.stops, self.up = [], [True]
+        self.stops, self.up, self.holder = [], [True], None  # holder: what has the port instead of KDE Connect
         self.icons = self.dir / "kdeconnect_icons"
         for module, name, value in (
                 (phone, "CONFIG", self.home / ".config/frame-control/phone.json"),
@@ -726,7 +727,7 @@ class OnTheFrame(unittest.TestCase):
                 (phone, "VRCMD", str(vrcmd)), (phone, "TICK", 0.2), (phone, "icon_folder", lambda: self.icons),
                 (agent, "BASE", self.home / "kdeconnect"), (agent, "ROOT", self.home / "kdeconnect/root"),
                 (agent, "start_daemon", lambda: self.up.__setitem__(0, True)), (agent, "listening", lambda: self.up[0]),
-                (agent, "stop_daemon", lambda: self.stops.append(1))):
+                (agent, "stop_daemon", lambda: self.stops.append(1)), (agent, "port_holder", lambda: self.holder)):
             patcher = mock.patch.object(module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -755,7 +756,7 @@ class OnTheFrame(unittest.TestCase):
 
     def test_worker_forwards_real_signals_and_keeps_kde_connect_running(self):
         bus = FakeBus()
-        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full", "privacyRevision": "a" * 32})
         worker = threading.Thread(target=phone.watch, kwargs={"call": bus.call, "monitor": self.monitor})
         worker.start()
         try:
@@ -804,6 +805,39 @@ class OnTheFrame(unittest.TestCase):
             worker.join(10)
         self.assertEqual(phone.command({"action": "status"})["restarts"], 1)
 
+    def test_an_android_app_taking_the_port_from_a_crashed_kde_connect_is_noticed(self):
+        bus = FakeBus()
+
+        def start_daemon():
+            if self.holder:
+                raise self.agent.PortTaken(self.holder)
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+        with mock.patch.object(self.agent, "start_daemon", start_daemon):
+            worker = threading.Thread(target=phone.watch, kwargs={"call": bus.call, "monitor": self.monitor})
+            worker.start()
+            try:
+                self.wait_for(lambda: len(self.shown()) == 3)
+                bus.up, self.holder = False, "android"  # our port still answers, but not as KDE Connect
+                error = lambda: phone.read_json(phone.STATE / "state.json").get("error")  # noqa: E731
+                self.wait_for(lambda: "KDE Connect app for Android is open" in (error() or ""))
+                out = phone.command({"action": "status"}, call=bus.call)
+                self.assertEqual((out["blockedBy"], "for Android" in out["error"]), ("android", True))
+                bus.up, self.holder = True, None  # closed: it recovers without being turned off and on
+                self.wait_for(lambda: error() is None)
+                self.assertIsNone(phone.command({"action": "status"}, call=bus.call)["blockedBy"])
+            finally:
+                phone.write_json(phone.CONFIG, {"enabled": False, "privacy": "full"})
+                worker.join(10)
+
+    def test_turning_on_while_the_android_app_is_open_stays_on_and_says_what_to_close(self):
+        self.holder = "android"
+        bus = FakeBus()
+        bus.up = False
+        with mock.patch.object(self.agent, "ensure_daemon", side_effect=self.agent.PortTaken("android")), \
+                mock.patch.object(self.agent, "tidy_incoming"), mock.patch.object(phone, "spawn_worker"):
+            out = phone.command({"action": "enable", "privacy": "full"}, call=bus.call)
+        self.assertEqual((out["enabled"], out["blockedBy"]), (True, "android"))
+
     def test_worker_records_a_failed_headset_message_without_its_text(self):
         phone.VRCMD = str(self.dir / "missing-vrcmd")
         phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
@@ -832,7 +866,7 @@ class OnTheFrame(unittest.TestCase):
 
     def test_enable_installs_then_turns_on_and_failures_leave_it_off(self):
         calls = []
-        with mock.patch.object(self.agent, "ensure_daemon", side_effect=lambda f, p: calls.append((f, p))), \
+        with mock.patch.object(self.agent, "ensure_daemon", side_effect=lambda f, p, **kw: calls.append((f, p))), \
                 mock.patch.object(self.agent, "tidy_incoming", side_effect=lambda f: calls.append(("tidy", f))), \
                 mock.patch.object(phone, "spawn_worker") as spawn:
             out = phone.command({"action": "enable", "privacy": "app", "folder": "~/in/x", "packages": [["a", "b"]]},
@@ -841,8 +875,9 @@ class OnTheFrame(unittest.TestCase):
             self.assertEqual(calls, [(folder, [("a", "b")]), ("tidy", folder)])
             self.assertEqual((out["enabled"], out["privacy"]), (True, "app"))
             spawn.assert_called_once()
-            phone.command({"action": "disable"}, call=FakeBus().call)
-            self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app"})
+            off = phone.command({"action": "disable"}, call=FakeBus().call)
+            self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app",
+                                                   "privacyRevision": off["privacyRevision"]})
         with mock.patch.object(self.agent, "ensure_daemon", side_effect=self.agent.NeedPackages), \
                 mock.patch.object(self.agent, "tidy_incoming"), self.assertRaisesRegex(RuntimeError, "isn't on"):
             phone.command({"action": "enable", "privacy": "full"}, call=FakeBus().call)
@@ -884,6 +919,67 @@ class OnTheFrame(unittest.TestCase):
         r = subprocess.run([sys.executable, script, '{"action": "accept", "device": "a/b"}'], capture_output=True,
                            text=True, env=env, timeout=30)
         self.assertEqual((r.returncode, json.loads(r.stdout)), (1, {"error": "Choose a phone"}))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc, as on the Frame")
+class PortHolder(unittest.TestCase):
+    """Telling the Frame's KDE Connect from an Android app Lepton forwards to its port, with a
+    real listener and a real process under the app's name."""
+
+    def setUp(self):
+        import frame_input_agent as agent
+        self.agent = agent
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(self.server.close)
+        self.answer = None  # what KDE Connect says on D-Bus
+        for name, value in (("PORT", self.server.getsockname()[1]), ("dbus", lambda *a: self.answer),
+                            ("our_daemons", lambda: [])):
+            patcher = mock.patch.object(agent, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def android_app(self):
+        app = subprocess.Popen([self.agent.ANDROID_APP, "60"], executable=shutil.which("sleep"))
+        self.addCleanup(app.wait)
+        self.addCleanup(app.kill)
+        return app
+
+    def test_who_has_the_port(self):
+        self.answer = "Steam Frame"
+        self.assertIsNone(self.agent.port_holder())
+        self.agent.start_daemon()  # KDE Connect is there: nothing to do
+        self.answer = None
+        with mock.patch.object(self.agent, "our_daemons", return_value=[123]):
+            self.assertIsNone(self.agent.port_holder(), "ours, not answering, is ours to restart")
+        self.assertEqual(self.agent.port_holder(), "other")
+        self.android_app()
+        self.assertEqual(self.agent.port_holder(), "android")
+        with self.assertRaisesRegex(self.agent.PortTaken, "for Android is open"):
+            self.agent.start_daemon()
+        self.server.close()
+        self.assertIsNone(self.agent.port_holder())
+
+    def test_closing_the_app_stops_it_in_lepton_only(self):
+        app = self.android_app()
+        asked = []
+
+        def run(argv, **_):
+            asked.append(argv)
+            if argv[1] == "exec":
+                app.kill()
+                app.wait()
+                self.server.close()
+            return subprocess.CompletedProcess(argv, 0, stdout="lepton-steamlaunch-42\nmy-database\n")
+        with mock.patch.object(phone.subprocess, "run", run):
+            phone.close_android_app()
+        self.assertEqual(asked[1:], [["podman", "exec", "lepton-steamlaunch-42", "/system/bin/sh", "-c",
+                                      "am force-stop org.kde.kdeconnect_tp"]])
+
+    def test_an_app_that_stays_open_is_an_error(self):
+        self.android_app()
+        with mock.patch.object(phone.subprocess, "run", side_effect=OSError("no podman")), \
+                self.assertRaisesRegex(RuntimeError, "still open"):
+            phone.close_android_app(wait=0)
 
 
 class Validation(unittest.TestCase):

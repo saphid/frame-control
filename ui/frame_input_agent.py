@@ -161,11 +161,53 @@ def stop_daemon():
             time.sleep(0.1)
 
 
+ANDROID_APP = "org.kde.kdeconnect_tp"  # KDE Connect for Android, when it runs on the Frame itself
+
+
+class PortTaken(RuntimeError):
+    """Something that isn't the Frame's KDE Connect has its port. `holder` is what port_holder() found."""
+    MESSAGES = {
+        "android": "The KDE Connect app for Android is open on the Frame. It blocks the KDE Connect that "
+                   "Frame Control runs there. Close it and keep it closed: you don't need it on the Frame.",
+        "other": f"Another program on the Frame is using KDE Connect's port ({PORT}). Close that program.",
+    }
+
+    def __init__(self, holder):
+        super().__init__(self.MESSAGES[holder])
+        self.holder = holder
+
+
+def android_app_running():
+    """KDE Connect for Android runs in one of the Frame's Android (Lepton) containers."""
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if path.read_bytes().split(b"\0")[0] == ANDROID_APP.encode():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def port_holder():
+    """What has KDE Connect's port when the Frame's KDE Connect doesn't: "android", "other", or None.
+
+    Lepton forwards every port an Android app opens to the Frame itself (podman's pasta with
+    `-t auto -u auto`), so KDE Connect for Android, open on the Frame, answers on our port too.
+    """
+    if not listening() or our_daemons():
+        return None
+    for wait in (0.5, 0.5, 0):  # the Frame's own daemon may be starting: its D-Bus name can lag the port
+        if dbus("/modules/kdeconnect", "org.kde.kdeconnect.daemon.announcedName") is not None:
+            return None
+        time.sleep(wait)
+    return ("android" if android_app_running() else "other") if listening() else None
+
+
 class NeedPackages(Exception):
     """This build of KDE Connect isn't unpacked and the server didn't send it (it thought it was there)."""
 
 
-def ensure_daemon(folder, packages):
+def ensure_daemon(folder, packages, *, on_launch=None):
     """Start KDE Connect: the Frame's own if it ever has one, else ours, unpacked first if needed.
 
     A copy from another Frame Control version that another device is using right
@@ -176,12 +218,15 @@ def ensure_daemon(folder, packages):
         if not folder or not Path(folder).is_dir():
             raise NeedPackages()
         install(folder, packages)
-    start_daemon()
+    start_daemon(on_launch=on_launch)
 
 
-def start_daemon():
+def start_daemon(*, on_launch=None):
     """Start whichever KDE Connect the Frame has (its own, else ours) unless one is already listening."""
     if listening():
+        holder = port_holder()
+        if holder:
+            raise PortTaken(holder)
         return
     BASE.mkdir(parents=True, exist_ok=True)
     daemon = SYSTEM_DAEMON if SYSTEM_DAEMON.exists() else ROOT / "usr/lib/kdeconnectd"
@@ -190,8 +235,10 @@ def start_daemon():
     say("starting", message="Starting KDE Connect on the Frame")
     with open(BASE / "kdeconnectd.log", "ab") as log:
         # Its own session, so it outlives this connection and serves the next one.
-        subprocess.Popen([str(daemon)], env=daemon_env(daemon), cwd=str(Path.home()), stdin=subprocess.DEVNULL,
-                         stdout=log, stderr=log, start_new_session=True)
+        proc = subprocess.Popen([str(daemon)], env=daemon_env(daemon), cwd=str(Path.home()), stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log, start_new_session=True)
+        if on_launch is not None:
+            on_launch(proc)
     for _ in range(40):
         if listening():
             return
@@ -375,6 +422,16 @@ def main():
         return run(client, name, folder, packages)
 
 
+def stop_if_unused(clients, stop):
+    """Take the client lock before the daemon lock, as on normal shutdown."""
+    try:
+        fcntl.flock(clients, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # someone is still using it
+    with daemon_lock():
+        stop()
+
+
 @contextlib.contextmanager
 def holding_daemon():
     """Keep KDE Connect in use for the block; the last user out stops it.
@@ -397,13 +454,7 @@ def holding_daemon():
             saved = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGHUP, signal.SIGTERM)} if main else {}
             try:
                 fcntl.flock(clients, fcntl.LOCK_UN)
-                try:
-                    fcntl.flock(clients, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    pass  # someone is still using it
-                else:
-                    with daemon_lock():
-                        stop_daemon()
+                stop_if_unused(clients, stop_daemon)
             finally:
                 for sig, handler in saved.items():
                     signal.signal(sig, handler)

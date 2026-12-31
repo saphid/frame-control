@@ -102,6 +102,11 @@
         "filter": ["*.whl", "LICENSE.txt", "README.md"]
       },
       {
+        "from": "../ui/vendor/frame-notify-129a9ca",
+        "to": "ui/vendor/frame-notify-129a9ca",
+        "filter": ["*.py", "LICENSE.txt", "README.md"]
+      },
+      {
         "from": "../ui/apk_sources",
         "to": "ui/apk_sources",
         "filter": [

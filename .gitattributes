@@ -14,5 +14,8 @@ tests/fixtures/** -text
 # Unified-diff context uses a literal space on otherwise empty lines.
 ui/vendor/syncthing-0.2.7/watchdog.patch text eol=lf -whitespace
 
+# Vendored iPhone Bluetooth helper: byte-exact, as in its README.
+ui/vendor/frame-notify-129a9ca/** -text -whitespace
+
 # Vendored voice input runtime: byte-exact (the tests pin its SHA-256).
 ui/vendor/transformers-4.3.2/** -text
