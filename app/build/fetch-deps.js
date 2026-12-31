@@ -8,7 +8,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
+const { execFileSync, spawnSync } = require("child_process");
 const { get, fetchWithRetry } = require("./fetch-retry");
 
 const PY = "3.12.14+20260924";
@@ -128,9 +128,28 @@ async function fetchKdeConnect() {
   console.log(`KDE Connect for the Frame: ${manifest.packages.length} packages -> ${out}`);
 }
 
+// Run once per dist invocation, including dependency cache hits. Never copy
+// checkout __pycache__ directories or try to execute a cross-target runtime.
+function stageBytecode() {
+  const output = path.join(__dirname, "deps", "ui-bytecode");
+  const ui = path.resolve(__dirname, "../../ui");
+  const minor = PY.split(".").slice(0, 2).join(".");
+  const compilers = process.platform === "win32" ? ["python"] : [`python${minor}`, "python3"];
+  fs.rmSync(output, { recursive: true, force: true });
+  for (const compiler of compilers) {
+    const result = spawnSync(compiler, ["-I", "-B", "-S", "-X", "utf8",
+      path.join(__dirname, "precompile-ui.py"), ui, output, minor], { timeout: 30000, windowsHide: true });
+    if (result.status === 0) return;
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+  fs.mkdirSync(output, { recursive: true });
+  console.warn(`No usable host CPython ${minor} compiler. Packaging Python sources without import caches.`);
+}
+
 (async () => {
   const [os, ...archs] = process.argv.slice(2);
   if (!os || !archs.length) throw new Error("usage: node build/fetch-deps.js <mac|win|linux> <arch>...");
   for (const arch of archs) await fetch(os, arch);
   await fetchKdeConnect();
+  stageBytecode();
 })().catch((e) => { console.error(e.message); process.exit(1); });
