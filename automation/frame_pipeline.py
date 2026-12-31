@@ -648,8 +648,10 @@ class Shepherd:
             if summary["state"] == "green":
                 conn.execute("UPDATE merges SET main_state = 'green' WHERE pr_number = ?", (m["pr_number"],))
         last = self.get_control(conn, "last_main_sha", "")
-        merged = conn.execute("SELECT pr_number, head_sha, merge_commit_sha FROM merges").fetchall()
-        if last and last != main_sha and merged:
+        if last and last == main_sha:
+            return None
+        merged = conn.execute("SELECT pr_number, head_sha, merge_commit_sha FROM merges").fetchall() if last else []
+        if merged:
             # Read the range before moving the marker, so a failed compare is read again next tick.
             cmp = self.gh_json(f"repos/{self.repo}/compare/{last}...{main_sha}") or {}
             shas = {s for m in merged for s in (m["head_sha"], m["merge_commit_sha"]) if s}
@@ -757,10 +759,11 @@ class Shepherd:
         if not dry_run:
             conn.execute("BEGIN IMMEDIATE")
         try:
-            paused = bool(self.get_control(conn, "paused", False))
-            lane_open, lane_reason = self.lane(conn, now)
-            live = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE state IN ('reserved', 'running')").fetchone()["c"]
-            slots = max(0, self.cfg["limits"]["max_concurrent_runs"] - live)
+            if observed:
+                paused = bool(self.get_control(conn, "paused", False))
+                lane_open, lane_reason = self.lane(conn, now)
+                live = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE state IN ('reserved', 'running')").fetchone()["c"]
+                slots = max(0, self.cfg["limits"]["max_concurrent_runs"] - live)
             for pr, checks, verified in observed:
                 num, head = pr["number"], pr["head_sha"]
                 row = conn.execute("SELECT * FROM prs WHERE number = ?", (num,)).fetchone()
@@ -826,7 +829,7 @@ class Shepherd:
             for num in already:
                 conn.execute("INSERT OR IGNORE INTO ai_review_labels(pr_number, reason, at) VALUES (?, ?, ?)",
                              (num, "already labelled", now))
-        if not dry_run and not self.get_control(conn, "paused", False):
+        if to_label and not dry_run and not self.get_control(conn, "paused", False):
             for num, labels, why in to_label:
                 if conn.execute("SELECT 1 FROM ai_review_labels WHERE pr_number = ?", (num,)).fetchone():
                     continue  # decided once; if a person took it off, it stays off
@@ -900,11 +903,13 @@ class Shepherd:
         oc = self.cfg["outside"]
         if not oc["enabled"]:
             return
+        plan.setdefault("outside", {})
+        if not raws:
+            return
         paused = bool(self.get_control(conn, "paused", False))
         lane_open, _ = self.lane(conn, now)
         live = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE state IN ('reserved', 'running')").fetchone()["c"]
         slots = max(0, self.cfg["limits"]["max_concurrent_runs"] - live - len(plan["actions"]))
-        plan.setdefault("outside", {})
         for raw in raws:
             num = int(raw["number"])
             labels = [lb.get("name") for lb in raw.get("labels") or [] if isinstance(lb, dict)]
@@ -1413,7 +1418,10 @@ class Shepherd:
 
     def status(self) -> Dict[str, Any]:
         with self.db() as conn:
-            return self._status(conn)
+            status = self._status(conn)
+            status["recent_runs"] = [dict(r) for r in conn.execute(
+                "SELECT id, state, verdict, detail FROM runs ORDER BY created_at DESC LIMIT 10")]
+            return status
 
     def _status(self, conn: sqlite3.Connection) -> Dict[str, Any]:
         return {
@@ -1422,7 +1430,6 @@ class Shepherd:
             "repair_failure_streak": self.get_control(conn, "repair_failure_streak", 0),
             "prs": [dict(r) for r in conn.execute("SELECT number, head_sha, decision, detail, repairs, stopped FROM prs ORDER BY number")],
             "live_runs": [dict(r) for r in conn.execute("SELECT id, kind, pr_number, state FROM runs WHERE state IN ('reserved', 'running')")],
-            "recent_runs": [dict(r) for r in conn.execute("SELECT id, state, verdict, detail FROM runs ORDER BY created_at DESC LIMIT 10")],
             "lane": [dict(r) for r in conn.execute("SELECT model, circuit, until, last_class FROM provider_health")],
         }
 

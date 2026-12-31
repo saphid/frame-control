@@ -103,6 +103,7 @@ class ShepherdTest(unittest.TestCase):
         self.add_pr(901, SHA_A, PENDING)
         plan = self.tick()
         self.assertEqual(self.decision(plan, 901), "pending")
+        self.assertEqual(plan["outside"], {})
         self.assertEqual(plan["actions"], [])
         self.assertEqual(self.messages(), [])
 
@@ -116,6 +117,7 @@ class ShepherdTest(unittest.TestCase):
         self.assertEqual(self.decision(plan, 902), "repair")
         self.assertEqual([a["action"] for a in plan["actions"]], ["dispatch_repair"])
         act = plan["actions"][0]
+        self.assertEqual(self.sh.status()["recent_runs"][0]["id"], act["run_id"])
         self.assertEqual((act["model"], act["provider"], act["head_sha"]), ("claude-opus-5-5", "claudeAgent", SHA_A))
         self.assertIn("ci_failed: checks", act["reason"])
         self.assertEqual(Path(act["prompt_path"]).read_text(encoding="utf-8"), f"repair #902 @ {SHA_A} attempt 1\n(none)")
@@ -966,6 +968,16 @@ class ShepherdTest(unittest.TestCase):
         self.assertFalse(any(c[1].startswith(f"repos/{REPO}/issues") for c in self.load()["calls"] if c[0] == "api"))
 
     # ---- auto-pause ----
+    def test_unchanged_main_leaves_the_marker_alone(self):
+        with self.sh.db() as conn:
+            self.sh.check_main(conn, SHA_A)
+            self.assertEqual(self.sh.get_control(conn, "last_main_sha"), SHA_A)
+            changes = conn.total_changes
+            self.assertIsNone(self.sh.check_main(conn, SHA_A))
+            self.assertEqual(conn.total_changes, changes)
+            self.sh.check_main(conn, SHA_B)
+            self.assertEqual(self.sh.get_control(conn, "last_main_sha"), SHA_B)
+
     def test_red_main_after_automated_merge_pauses(self):
         self.add_pr(925, SHA_A, GREEN, verified=True)
         self.sh.land(925, SHA_A)
