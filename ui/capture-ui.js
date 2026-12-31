@@ -109,7 +109,8 @@
     const video = { ctl: null, dec: null, gen: 0, shared: false };
     let obsState = { state: "idle" };
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
-    const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0 };
+    const shots = { list: [], cards: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0,
+      ctl: null, filling: null, reading: null, retryFailed: false, device: null, generation: null, batch: 1 };
     const autoSync = { s: null, copied: null };
     const rec = { state: "idle", timer: null };
     const clipsState = { list: [], gen: 0, exporting: new Set() };
@@ -492,35 +493,71 @@
       return g ? g.name : `App ${appid}`;
     }
 
-    async function shotBlob(id, thumb) {
+    function shotHeaders() {
+      const headers = { "X-Frame-UI": getUiKey() };
+      if (shots.device) headers["X-Frame-Device"] = shots.device;
+      if (shots.generation != null) headers["X-Frame-Shot-Generation"] = String(shots.generation);
+      return headers;
+    }
+
+    async function shotBlob(id, thumb, signal) {
       const r = await fetchFn(`/api/shots/image?id=${encodeURIComponent(id)}${thumb ? "&thumb=1" : ""}`,
-        { headers: { "X-Frame-UI": getUiKey() } });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+        { headers: shotHeaders(), signal });
+      if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`), { status: r.status });
       return r.blob();
     }
 
-    function shotThumb(id) {
+    // A redraw supersedes the cards, but the one active read may still be
+    // useful. Cache only IDs retained continuously on this headset.
+    async function readThumbs(ids, signal) {
       const thumbs = shots.thumbs;
-      if (!thumbs.has(id)) {
-        const p = shotBlob(id, true).then(b => URLApi.createObjectURL(b));
-        p.catch(() => { if (thumbs.get(id) === p) thumbs.delete(id); });
-        thumbs.set(id, p);
+      const reading = shots.reading = new Set(ids);
+      try {
+        const blobs = ids.length === 1
+          ? new Map([[ids[0], await shotBlob(ids[0], true, signal)]])
+          : await previewBatch(ids, signal);
+        if (thumbs !== shots.thumbs || (win.connDevice && win.connDevice !== shots.device)) return;
+        for (const [id, blob] of blobs) {
+          if (reading.has(id) && !thumbs.has(id)) thumbs.set(id, Promise.resolve(URLApi.createObjectURL(blob)));
+        }
+      } finally {
+        if (shots.reading === reading) shots.reading = null;
       }
+    }
+
+    async function shotThumb(id, signal) {
+      const thumbs = shots.thumbs;
+      if (!thumbs.has(id)) await readThumbs([id], signal);
       return thumbs.get(id);
     }
 
     function loadShots(quiet) {
       if (shots.loading) {
-        const again = () => loadShots();
+        const gen = shots.gen;
+        const again = () => gen === shots.gen && loadShots();
         return quiet === true ? shots.loading : shots.loading.then(again, again);
       }
       const p = readShots(quiet === true).finally(() => { if (shots.loading === p) shots.loading = null; });
       return shots.loading = p;
     }
 
+    function stopThumbs() {
+      shots.fill++;
+      shots.retryFailed = false;
+      if (!shots.reading?.size) {
+        shots.ctl?.abort();
+        shots.ctl = null;
+      }
+    }
+
     function resetShots() {
       closeMenu();
-      shots.gen++; shots.fill++; shots.loading = null; shots.list = []; shots.sig = null;
+      shots.reading?.clear();
+      stopThumbs();
+      shots.gen++; shots.loading = null; shots.list = []; shots.cards = []; shots.sig = null;
+      if ($("shotsRefresh")) $("shotsRefresh").disabled = false;
+      shots.device = shots.generation = null;
+      shots.batch = 1;
       for (const p of shots.thumbs.values()) p.then(u => URLApi.revokeObjectURL(u), () => {});
       shots.thumbs = new Map();
     }
@@ -528,40 +565,158 @@
     async function readShots(quiet) {
       const dirty = getTabDirty();
       if (dirty) dirty.shots = false;
-      const gen = shots.gen;
+      const gen = shots.gen, device = win.connDevice;
       if (!quiet && $("shotsRefresh")) $("shotsRefresh").disabled = true;
       let got;
       try {
         got = await api("/api/shots");
+        // A broken response body can arrive as an error object even on HTTP 200.
+        // Don't interpret missing fields as a headset change or an empty gallery.
+        if (!Array.isArray(got?.shots) || got.shots.some(s => typeof s?.id !== "string" || !s.id)) {
+          throw new Error("Couldn't read the screenshot list. Refresh to try again.");
+        }
       } catch (e) {
         if (gen === shots.gen) {
           if (dirty && (!quiet || shots.sig === null)) dirty.shots = true;
-          if (!quiet) { shots.sig = null; if ($("shotGrid")) failed($("shotGrid"), e); }
+          if (!quiet) { stopThumbs(); shots.cards = []; shots.sig = null; if ($("shotGrid")) failed($("shotGrid"), e); }
         }
         return;
-      } finally { if ($("shotsRefresh")) $("shotsRefresh").disabled = false; }
-      if (gen !== shots.gen) return;
+      } finally { if (gen === shots.gen && $("shotsRefresh")) $("shotsRefresh").disabled = false; }
+      if (gen !== shots.gen || (win.connDevice && win.connDevice !== (got.device || device))) return;
+      const target = got.device || device;
+      if (shots.device && (shots.device !== target || shots.generation !== got.generation)) resetShots();
+      shots.device = target;
+      shots.generation = got.generation;
+      shots.batch = target && Number.isInteger(got.generation) && got.thumbBatch === 32 ? 32 : 1;
       ({ shots: shots.list, folder: shots.folder } = got);
       const sig = JSON.stringify(shots.list.map(s => [s.id, s.saved, shotApp(s.appid)]));
-      if (sig !== shots.sig) { shots.sig = sig; drawShots(); }
+      if (sig !== shots.sig) {
+        const sameIds = shots.sig !== null && shots.cards.length === shots.list.length &&
+          shots.cards.every((card, i) => card.id === shots.list[i].id);
+        shots.sig = sig;
+        drawShots(sameIds);
+        if (!sameIds) { fillThumbs(quiet); return; }
+      }
+      if (shots.filling) {
+        // Aborting the browser fetch doesn't stop an SSH read already in progress.
+        if (!quiet) shots.retryFailed = true;
+        return;
+      }
       fillThumbs(quiet);
+    }
+
+    // Validate the entire reply before caching anything. A zero length means
+    // the individual endpoint should try the thumbnail or full screenshot.
+    async function previewBatch(ids, signal) {
+      const query = new URLSearchParams();
+      for (const id of ids) query.append("id", id);
+      const r = await fetchFn("/api/shots/thumbs?" + query, { headers: shotHeaders(), signal });
+      const size = Number(r.headers.get("Content-Length"));
+      if (!r.ok || r.headers.get("Content-Type") !== "application/octet-stream" ||
+          !Number.isInteger(size) || size < ids.length * 4 || size > ids.length * (65536 + 4)) {
+        await r.body?.cancel();
+        throw Object.assign(new Error("Preview batch unavailable"), { status: r.status });
+      }
+      const bytes = new DataView(await r.arrayBuffer());
+      let pos = 0;
+      const previews = new Map();
+      for (const id of ids) {
+        const length = bytes.getUint32(pos);
+        pos += 4;
+        if (length > 65536 || pos + length > bytes.byteLength) throw Error("Invalid preview length");
+        const data = new Uint8Array(bytes.buffer, pos, length);
+        pos += length;
+        if (length) previews.set(id, new Blob([data], { type: id.endsWith(".png") ? "image/png" : "image/jpeg" }));
+      }
+      if (pos !== bytes.byteLength || pos !== size) throw Error("Unexpected preview data");
+      return previews;
     }
 
     async function fillThumbs(quiet) {
       if (!doc) return;
-      const run = ++shots.fill;
-      if (!quiet) for (const img of doc.querySelectorAll("#shotGrid img[data-failed]")) delete img.dataset.failed;
-      for (const img of doc.querySelectorAll("#shotGrid img[data-shot]:not([src])" + (quiet ? ":not([data-failed])" : ""))) {
-        const s = shots.list[+img.dataset.shot];
-        let url;
-        try { url = await shotThumb(s.id); } catch { img.alt = "Preview failed"; img.dataset.failed = 1; }
-        if (run !== shots.fill) return;
-        if (url) img.src = url;
+      stopThumbs();
+      const run = shots.fill;
+      const current = () => run === shots.fill && (!win.connDevice || win.connDevice === shots.device);
+      const previous = shots.filling;
+      if (previous) {
+        // Restore the new grid immediately. Only new reads need to wait for
+        // the old one, which can add more retained IDs to the cache.
+        await restoreCached(quiet, current);
+        await previous;
+      }
+      if (!current()) return;
+      const ctl = shots.ctl = AbortCtl ? new AbortCtl() : null;
+      const filling = shots.filling = loadPreviews(quiet, current, ctl?.signal);
+      try { await filling; }
+      finally {
+        if (shots.filling === filling) shots.filling = shots.ctl = null;
       }
     }
 
-    function drawShots() {
+    async function restoreCached(quiet, current, cards = shots.cards) {
+      const pending = [];
+      for (const card of cards) {
+        if (card.img.src || (quiet && card.img.dataset.failed)) continue;
+        if (!quiet) delete card.img.dataset.failed;
+        const cached = shots.thumbs.get(card.id);
+        if (!cached) { pending.push(card); continue; }
+        // Don't make a retained preview wait for a newer screenshot.
+        const url = await cached;
+        if (!current()) return;
+        card.img.src = url;
+      }
+      return pending;
+    }
+
+    async function loadPreviews(quiet, current, signal) {
+      const pending = await restoreCached(quiet, current);
+      if (!pending || !current()) return;
+      // Show the first image without waiting for a whole batch on slow links.
+      let size = shots.batch;
+      for (let i = 0; i < pending.length && current();) {
+        let group = pending.slice(i, i + (i === 0 ? 1 : size));
+        i += group.length;
+        const ids = group.map(card => card.id);
+        const missing = [...new Set(ids.filter(id => !shots.thumbs.has(id)))];
+        if (missing.length > 1) {
+          // Retry only this read, once. An older or broken endpoint falls
+          // back to the original serial path for the rest of this fill.
+          for (let attempt = 0; attempt < 2 && current(); attempt++) {
+            try {
+              await readThumbs(missing, signal);
+              break;
+            } catch (error) {
+              if (error.status === 409 || !current()) return;
+              if (attempt || error.status < 500) { size = 1; break; }
+            }
+          }
+          // Show the whole batch before a missing thumbnail waits for its original.
+          if (!current()) return;
+          group = await restoreCached(quiet, current, group);
+          if (!group) return;
+        }
+        for (const card of group) {
+          if (!current()) return;
+          try {
+            const url = await shotThumb(card.id, signal);
+            if (current()) card.img.src = url;
+          } catch (error) {
+            if (!current() || error.status === 409) return;
+            card.img.alt = "Preview failed"; card.img.dataset.failed = 1;
+          }
+        }
+      }
+      if (current() && shots.retryFailed) {
+        shots.retryFailed = false;
+        return loadPreviews(false, current, signal);
+      }
+    }
+
+    function drawShots(sameIds = false) {
       const ids = new Set(shots.list.map(s => s.id));
+      if (shots.reading) {
+        for (const id of shots.reading) if (!ids.has(id)) shots.reading.delete(id);
+      }
       for (const [id, p] of shots.thumbs) {
         if (!ids.has(id)) { shots.thumbs.delete(id); p.then(u => URLApi.revokeObjectURL(u), () => {}); }
       }
@@ -580,6 +735,19 @@
               ${s.saved && !HOST.mobile ? `<span class="tag">On ${HOST.computer}</span>` : `<button class="small" data-shot-save="${i}">Save</button>`}
             </div></div>`).join("")
           : `<div class="sub">No screenshots on the Frame yet.</div>`;
+        // A saved flag or app label can change mid-read. Keep the same card
+        // objects so pending reads publish only to their replacement images.
+        const images = doc.querySelectorAll("#shotGrid img[data-shot]");
+        if (!sameIds) {
+          shots.cards = Array.from(images, (img, i) => ({id: shots.list[i].id, img}));
+        } else {
+          shots.cards.forEach((card, i) => {
+            const img = images[i];
+            if (card.img.src) img.src = card.img.src;
+            if (card.img.dataset.failed) { img.alt = card.img.alt; img.dataset.failed = 1; }
+            card.img = img;
+          });
+        }
       }
     }
 
@@ -1121,6 +1289,7 @@
     }
 
     function destroy() {
+      resetShots();
       clearTimer(liveTimer); liveTimer = null;
       clearTimer(desk.timer); desk.timer = null;
       clearTimer(rec.timer); rec.timer = null;

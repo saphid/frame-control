@@ -683,10 +683,10 @@ def shot_local_path(shot_id, device_id=None):
     return SHOTS_DIR / f"headset-{headset}" / m[1] / m[2] / m[3]
 
 
-def list_shots():
+def list_shots(*, before_send=None):
     shots = []
     device_id = agent_target()["id"]
-    for line in ssh(LIST_SHOTS, timeout=20).splitlines():
+    for line in ssh(LIST_SHOTS, timeout=20, before_send=before_send).splitlines():
         rel, _, rest = line.partition("\t")
         parts = rel.split("/")  # account/760/remote/appid/screenshots/file
         size, _, mtime = rest.partition("\t")
@@ -711,18 +711,97 @@ def list_shots():
     return {"shots": shots, "folder": str(SHOTS_DIR)}
 
 
-def shot_image(query):
+# One command for up to 32 small previews, never the full screenshots. Each
+# record is a 4-byte big-endian length and that many bytes. Zero asks the
+# client to use the individual read (including Steam's full-image fallback).
+SHOT_BATCH = 32
+SHOT_THUMB_BYTES = 64 * 1024
+SHOT_FALLBACK_BYTES = 32 * 1024 * 1024
+_shot_preview_lock = threading.Lock()
+_READ_THUMBS = b"""
+import os, sys
+limit = int(sys.argv[1])
+for path in sys.argv[2:]:
+    data = b''
+    try:
+        if os.path.isfile(path) and 0 < os.path.getsize(path) <= limit:
+            with open(path, 'rb') as f:
+                data = f.read(limit + 1)
+            if len(data) > limit:
+                data = b''
+    except OSError:
+        pass
+    sys.stdout.buffer.write(len(data).to_bytes(4, 'big') + data)
+"""
+
+
+def shot_thumbnails(query, before_send, *, check_generation=None):
+    ids = parse_qs(query, keep_blank_values=True, max_num_fields=SHOT_BATCH).get("id", [])
+    if not ids or len(set(ids)) != len(ids):
+        raise Failure("expected distinct screenshot ids", 400)
+    paths = [shot_path(i, thumb=True) for i in ids]
+    command = f"python3 -ISB - {SHOT_THUMB_BYTES} " + " ".join(paths)
+    with _shot_preview_lock:
+        if check_generation:
+            check_generation()
+        data = ssh(command, stdin=_READ_THUMBS, timeout=30, text=False, before_send=before_send)
+    if len(data) > len(ids) * (4 + SHOT_THUMB_BYTES):
+        raise Failure("oversized preview response", 502)
+    return data, "application/octet-stream"
+
+
+def shot_image(query, before_send=None, *, check_generation=None):
     q = parse_qs(query)
     shot_id = (q.get("id") or [""])[0]
     full = shot_path(shot_id)
     if q.get("thumb") == ["1"]:
         # Steam writes the thumbnail a moment after the shot; fall back to the full image.
         thumb = shot_path(shot_id, thumb=True)
-        remote = f"if [ -s {thumb} ]; then cat {thumb}; else cat {full}; fi"
+        read = f"head -c {SHOT_FALLBACK_BYTES + 1}"
+        remote = f"if [ -s {thumb} ]; then {read} {thumb}; else {read} {full}; fi"
+        with _shot_preview_lock:
+            if check_generation:
+                check_generation()
+            data = ssh(remote, timeout=30, text=False, before_send=before_send)
+        if len(data) > SHOT_FALLBACK_BYTES:
+            raise Failure("preview too large", 413)
     else:
-        remote = f"cat {full}"
+        data = ssh(f"cat {full}", timeout=30, text=False, before_send=before_send)
     ctype = "image/png" if shot_id.endswith(".png") else "image/jpeg"
-    return ssh(remote, timeout=30, text=False), ctype
+    return data, ctype
+
+
+def gallery_read(path, query, headers):
+    # reading() rejects a change during the read. Also check after connection
+    # setup, when ssh has selected its command, before it can send any paths.
+    device = headers.get("X-Frame-Device") or agent_target()["id"]
+    link = LINK
+    generation = link.gen if link else 0
+    expected = headers.get("X-Frame-Shot-Generation")
+    if path == "/api/shots/thumbs" and (not headers.get("X-Frame-Device") or expected is None):
+        raise Failure("missing preview target", 400)
+    if (not link and device != agent_target()["id"]) or (expected is not None and expected != str(generation)):
+        raise Failure("Screenshot list expired", 409)
+
+    def check_generation():
+        # A queued preview can expire while waiting for the lock. Skip setup
+        # in that case, but allow setup to establish a still-unknown route.
+        if link is not LINK or (link and link.gen != generation):
+            raise Failure("Frame Control switched headsets", 409)
+
+    def check():
+        check_generation()
+        if link and (link.routed_device or {}).get("id") != device:
+            raise Failure("Frame Control switched headsets", 409)
+
+    with reading(device):
+        if path == "/api/shots":
+            listing = list_shots(before_send=check)
+            listing.update(device=device, generation=generation, thumbBatch=SHOT_BATCH)
+            return json.dumps(listing).encode(), "application/json"
+        if path == "/api/shots/thumbs":
+            return shot_thumbnails(query, check, check_generation=check_generation)
+        return shot_image(query, check, check_generation=check_generation)
 
 
 def save_shots(body):
@@ -3591,10 +3670,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(steam_search(url.query, "details"))
             elif path == "/api/webinstall/job":
                 self.send_json(webinstall_job(url.query))
-            elif path == "/api/shots":
-                self.send_json(list_shots())
-            elif path == "/api/shots/image":
-                self.send_bytes(*shot_image(url.query))
+            elif path in ("/api/shots", "/api/shots/image", "/api/shots/thumbs"):
+                self.send_bytes(*gallery_read(path, url.query, self.headers))
             elif path == "/api/record":
                 if not HEADSET_RUNTIME:
                     _clips_here()
