@@ -1,4 +1,4 @@
-# Checking Framey without wearing the Frame
+# Checking Decky panels without wearing the Frame
 
 Use the existing paired SSH alias, directly or through lxso2. Start with the
 read-only check, then a temporary wake. A full input exercise is opt in:
@@ -59,7 +59,7 @@ pointer over it, then attempts OpenVR smooth and discrete scroll events. It
 reports region geometry, trusted pointer events, wheel events and `scrollTop`.
 No wheel event or offset change means this synthetic injection path remains
 unverified; it does not establish whether a physical controller can scroll.
-The exercise then clicks the visible **Scroll plugin down/up** buttons through
+The exercise then clicks the visible **Scroll down/up** buttons through
 the same native OpenVR pointer transport and requires the test region to move
 down and return to the top. It also holds each button through that transport,
 requires Down to move farther than a single click, and requires Up to return
@@ -130,8 +130,8 @@ the same-plugin navigation regression without a headset.
 3. **1:15–2:15:** Use the controller to open Settings, return to Panel, invoke
    **Read saved setting**, close/reopen the plugin, and confirm the value
    remains. Try controller scroll, a slider and a harmless text field in an
-   installed compatible plugin. Hold **Scroll plugin down** and then **Scroll
-   plugin up** with the controller; record continuous movement separately from
+   installed compatible plugin. Hold **Scroll down** and then **Scroll
+   up** with the controller; record continuous movement separately from
    native thumbstick or wheel scrolling. Check SteamVR's actual keyboard and Back.
 4. **2:15–3:00:** Restore the original sample setting. Switch away and back,
    close/reopen the Frame Control panel, and confirm controller input still

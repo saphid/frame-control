@@ -6,6 +6,7 @@ limit and the clean-up are the real script's behaviour. With ffmpeg installed he
 65-second DASH recording is made in Steam's file naming and exported for real.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import io
 import json
 import os
 import shlex
@@ -164,6 +165,27 @@ class Sessions(unittest.TestCase):
         self.assertLess(clip["idle"], 60)
         self.assertGreater(by["123/video/odd-name"]["idle"], 10**8)
         self.assertEqual(clips.list_recordings(self.dir / "missing"), [])
+
+    def test_clips_only_skips_rolling_tree_but_keeps_nested_video(self):
+        ud = self.dir / clips.STEAM_USERDATA
+        for account in ("123", "456"):
+            root = ud / account / "gamerecordings"
+            session(root / "clips" / f"clip_1_20261020_120{account}" / "video" / "bg")
+            session(root / "video" / "rolling")
+        full = clips.list_recordings(ud)
+        self.assertEqual(len(full), 4)
+        scan = os.scandir
+
+        def checked_scan(path):
+            self.assertNotEqual(Path(path).parts[-2:], ("gamerecordings", "video"))
+            return scan(path)
+
+        with mock.patch.object(clips.Path, "home", return_value=self.dir), \
+                mock.patch.object(os, "scandir", checked_scan), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(clips.main(["list", "--clips-only"]), 0)
+        rows = json.loads(out.getvalue())["clips"]
+        self.assertEqual([c["id"] for c in rows], [c["id"] for c in full if c["kind"] == "clip"])
+        self.assertEqual(len(rows), 2)
 
     def test_listing_marks_what_is_already_here(self):
         here = self.dir / "here"

@@ -77,7 +77,18 @@ class WS:
         head = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else
                                          bytes([0x80 | 126]) + struct.pack('>H', n) if n < 65536 else
                                          bytes([0x80 | 127]) + struct.pack('>Q', n))
-        self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        if n < 1024:  # Short messages cost less than building four translation tables.
+            self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+            return
+        # Each fourth payload byte uses the same mask byte. Translate those
+        # bytes together so large artwork doesn't loop through Python per byte.
+        frame = bytearray(head + mask)
+        start = len(frame)
+        frame.extend(data)
+        for offset, key in enumerate(mask, start):
+            table = bytes(value ^ key for value in range(256))
+            frame[offset::4] = frame[offset::4].translate(table)
+        self.s.sendall(frame)
 
     def send(self, text):
         self._send_frame(0x1, text.encode('utf-8'))

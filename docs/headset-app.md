@@ -4,7 +4,7 @@
 panel in SteamVR's dashboard. It is a way to reach Frame Control while wearing
 the headset, independent of Decky's Quick Access Menu. The panel starts only
 after you opt in; its server binds to `127.0.0.1` and it uses a normal user
-service. Installation leaves the root filesystem and Steam client unchanged.
+service. Installation leaves the root filesystem and Steam client files unchanged.
 
 [Android phone screen](phone-screen.md) mirrors an Android 11+ phone over
 trusted Wi-Fi with optional touch control. Pairing uses Wireless debugging
@@ -23,6 +23,20 @@ id, so SteamVR registers `valve.steam.desktopgame.2001947813` as a dashboard
 panel. **Show in SteamVR** requests that dashboard tab; the wearer can select
 it again from SteamVR's dashboard. Closing the panel stops its browser and
 server. The service is not enabled at boot.
+
+**Steam bar shortcut** is off by default. Turn it on to add an **FC** button
+to Steam's bottom bar while the panel runs. The button requests the same
+dashboard tab as **Show in SteamVR**. It uses Steam's local debug interface
+and needs room on the bar. If the bar has changed or the button is missing,
+select Frame Control in the dashboard. Turning the shortcut off or closing
+the panel removes the temporary button. The on/off preference survives a
+panel restart and is cleared when you remove the panel.
+
+**Live metrics** reads battery, the hottest reported sensor, fan RPM,
+CPU use, GPU clock and memory every five seconds while open. CPU use needs
+two readings. Expand **Other sensors** for individual temperatures.
+An unavailable reading means the headset didn't supply a usable value.
+These controls only read sensors and leave the fan and power settings alone.
 
 The page shows battery, free home storage and SteamVR status.
 The **Large status screen** uses large read-only values for battery, SteamVR,
@@ -43,19 +57,20 @@ It offers the version 1 read-only `capabilities` and `status` bridge from
 [the extension guide](extensions.md). Installing an extension still means
 copying its folder to the Frame; the panel does not download third-party code.
 
-The opt-in [Framey loader](framey-loader.md) hosts compatible Decky plugin
-panels and settings in a separate sandboxed iframe on this SteamVR page. The
-existing official Decky store manager installs and removes their code. The
-frontend host is browser-tested, but wearer-visible VR use remains unverified.
+Select **Plugins** to open [Decky panels](framey-loader.md). The sidebar
+lists installed plugins. Star favourites to keep them at the top or choose
+**Reopen** to return to the last plugin. **Details** shows the compatibility
+notes and the option to remove a managed plugin. The official store can
+install and update plugins when the optional Decky Loader is running.
 
-The panel also lists Decky plugins and can install, update, or remove compatible
-plugins from the official store when the opt-in managed loader is running.
-Each change asks for confirmation. The Frame VR shell does not show Decky's
-Steam Deck Quick Access Menu. Framey's separate panel can show compatible
-plugin pages, settings, local routes, and local toasts, but these controls
-still need a worn-headset check. The [compatibility table](decky-frame.md)
-separates backend loading from VR use. Authors can use the
-[Frame plugin and extension guide](frame-plugin-author.md).
+A compatible plugin's controls run in a sandboxed iframe. Its backend runs
+as your Frame user. The [compatibility table](framey-compatibility.md)
+lists the specific behavior checked for each version. See the
+[author guide](frame-plugin-author.md) for plugin and extension development.
+
+The shortcut, updated navigation and live metrics have offline browser
+and fixture checks. Steam's actual bar layout, physical controller input
+and legibility in a worn headset still need verification.
 
 The per-run UI key is passed in the URL fragment, removed from the address bar after load,
 and sent in the `X-Frame-UI` header. The key is absent from the HTTP request
@@ -127,7 +142,7 @@ Use **Tools → Frame Control in VR → Remove**. If the companion is unavailabl
 run:
 
 ```sh
-ssh frame 'systemctl --user stop frame-control-headset.service; rm -f ~/.config/systemd/user/frame-control-headset.service; systemctl --user daemon-reload; rm -rf ~/.local/share/frame-control/headset/bundle; rm -f ~/.local/share/frame-control/headset/receipt.json ~/.local/share/frame-control/headset/server.log'
+ssh frame 'systemctl --user stop frame-control-headset.service; rm -f ~/.config/systemd/user/frame-control-headset.service; systemctl --user daemon-reload; rm -rf ~/.local/share/frame-control/headset/bundle; rm -f ~/.local/share/frame-control/headset/receipt.json ~/.local/share/frame-control/headset/server.log ~/.local/share/frame-control/headset/bar-shortcut.enabled'
 ```
 
 That command removes only Frame Control's managed panel code. The Chromium

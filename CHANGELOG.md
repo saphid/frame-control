@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Frame Control in VR** now has a **Plugins** sidebar for Decky panels.
+  Star favourites, reopen your last plugin or check read-only **Live metrics**.
+  The optional **FC** shortcut on Steam’s bottom bar starts off. Tested with
+  simulated headset data. Worn-headset use still needs verification.
+
+- **Voice input** uses less temporary memory on your computer while the
+  local server sends the bundled speech runtime to the voice worker.
+
+- **Install queue** keeps keyboard focus on the same **Remove** button as
+  progress updates. You can retry a failed removal, and a delayed refresh
+  can no longer bring back a job you removed.
+
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. For a
   saved headset, the app checks the SSH key before sending the file and

@@ -280,6 +280,7 @@ VOICE_VENDOR = {"/vendor/transformers/transformers.min.js": ("transformers.min.j
                 "/vendor/transformers/ort-wasm-simd-threaded.mjs": ("ort-wasm-simd-threaded.mjs", "text/javascript; charset=utf-8"),
                 "/vendor/transformers/ort-wasm-simd-threaded.wasm": ("ort-wasm-simd-threaded.wasm", "application/wasm")}
 VOICE_MODEL_PREFIX = "/voice-model/onnx-community/whisper-tiny/"
+VOICE_MODEL_MISSING = {"error": "the speech model isn't downloaded"}
 FRAMEY_CHECK_LOCK = threading.Lock()
 _power = frame_power.Observation()
 
@@ -1013,6 +1014,31 @@ def headset_calls(body):
     return controller.action(body)
 
 
+def _require_private_panel():
+    if not HEADSET_RUNTIME or UI_KEY == '1':
+        raise Failure('This control is available only in the local VR panel.', 403)
+
+
+def headset_shortcut(body=None):
+    """The runtime watches this preference. The Steam page never needs the UI key."""
+    _require_private_panel()
+    flag = Path.home() / '.local/share/frame-control/headset/bar-shortcut.enabled'
+    if body is not None:
+        if type(body.get('enabled')) is not bool:
+            raise Failure('Choose whether to show the Steam bar shortcut.', 400)
+        try:
+            if body['enabled']:
+                flag.touch(mode=0o600, exist_ok=False)
+            else:
+                flag.unlink(missing_ok=True)
+        except FileExistsError:
+            if flag.is_symlink() or not flag.is_file():
+                raise Failure('Could not enable the Steam bar shortcut.', 409)
+        except OSError as exc:
+            raise Failure('Could not save the Steam bar shortcut setting.', 500) from exc
+    return {'enabled': flag.is_file() and not flag.is_symlink()}
+
+
 def headset_quick(body):
     """Narrow actions for the local SteamVR panel, never exposed to the phone server."""
     if not HEADSET_RUNTIME:
@@ -1041,12 +1067,12 @@ def _clips_frame(args, timeout):
     return steam_frame(*args, timeout=timeout, script="frame_clips.py")
 
 
-def list_clips():
+def list_clips(*, clips_only=False):
     _clips_here()
     try:
         device = agent_target()["id"]
         with working(device):
-            return frame_clips.list_clips(_clips_frame, device_id=device)
+            return frame_clips.list_clips(_clips_frame, device_id=device, clips_only=clips_only)
     except frame_clips.ClipError as e:
         raise Failure(str(e), e.status)
 
@@ -1096,7 +1122,8 @@ def _sync_list(listing):
 
 
 _stop_sync = threading.Event()
-autosync = frame_autosync.AutoSync(_sync_list(list_shots), _sync_shots, _sync_list(list_clips), _sync_clip,
+autosync = frame_autosync.AutoSync(_sync_list(list_shots), _sync_shots,
+                                   _sync_list(lambda: list_clips(clips_only=True)), _sync_clip,
                                    _sync_device, lambda: _work[0] > 0, offline=lambda e: unreachable(str(e)),
                                    shots_folder=SHOTS_DIR, clips_folder=frame_clips.VIDEOS_DIR)
 
@@ -3078,6 +3105,7 @@ POST = {
     "/api/framey/check": framey_check_action,
     "/api/headset": headset_action,
     "/api/headset/quick": headset_quick,
+    "/api/headset/shortcut": headset_shortcut,
     "/api/headset/calls": headset_calls,
     "/api/headset/cast": headset_cast,
     "/api/headset/phone-screen": headset_phone_screen,
@@ -3227,12 +3255,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def send_bytes(self, data, ctype, status=200, headers=(), extension=False, framey=False):
+    def _response_headers(self, length, ctype, status=200, headers=(), extension=False, framey=False):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         for name, value in headers:
             self.send_header(name, value)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         # Nobody may frame the UI (clickjacking).
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -3243,10 +3271,54 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+
+    def send_bytes(self, data, ctype, status=200, headers=(), extension=False, framey=False):
+        self._response_headers(len(data), ctype, status, headers, extension, framey)
         try:
             self.end_headers()
             self.wfile.write(data)
         except ConnectionError as e:  # Windows says ConnectionAbortedError, others BrokenPipeError
+            raise ClientGone() from e
+
+    def _send_voice_model(self, name):
+        try:
+            path = frame_voice.model_file(name)
+            if not path:
+                return self.send_json(VOICE_MODEL_MISSING, 404)
+            size = frame_voice.FILES[name][0]
+            ctype = 'application/json' if path.suffix == '.json' else 'application/octet-stream'
+            source = path.open('rb', buffering=0)
+        except FileNotFoundError:
+            return self.send_json(VOICE_MODEL_MISSING, 404)
+        self._send_voice_file(source, ctype, model_size=size)
+
+    def _send_voice_file(self, source, ctype, *, model_size=None):
+        started = False
+        try:
+            with source:
+                size = os.fstat(source.fileno()).st_size
+                # A downloaded model may have changed since the readiness check.
+                if model_size is not None and size != model_size:
+                    return self.send_json(VOICE_MODEL_MISSING, 404)
+                block = memoryview(bytearray(min(size, 256 * 1024)))
+                remaining = size
+                while remaining or not started:
+                    count = source.readinto(block[:remaining])
+                    if remaining and not count:
+                        if not started and model_size is not None:
+                            return self.send_json(VOICE_MODEL_MISSING, 404)
+                        raise OSError("voice file truncated during transfer")
+                    if not started:
+                        self._response_headers(size, ctype)
+                        started = True
+                        self.end_headers()
+                    self.wfile.write(block[:count])
+                    remaining -= count
+        except (OSError, ValueError) as e:
+            if not started:
+                raise
+            # A second response would be interpreted as part of the file.
+            self.close_connection = True
             raise ClientGone() from e
 
     def send_json(self, obj, status=200):
@@ -3302,7 +3374,7 @@ class Handler(BaseHTTPRequestHandler):
                     plugin_id = int(path.rsplit('/', 1)[1])
                     self.send_bytes(framey_panel.panel(plugin_id), 'text/html; charset=utf-8', framey=True)
                 except (ValueError, FileNotFoundError, OSError):
-                    self.send_json({'error':'Framey panel unavailable'}, 404)
+                    self.send_json({'error':'Decky panel unavailable'}, 404)
             elif path.startswith('/framey/module/'):
                 try:
                     plugin_id, receipt, name = path.removeprefix('/framey/module/').split('/', 2)
@@ -3312,7 +3384,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_bytes(module, 'text/javascript; charset=utf-8', framey=True,
                                     headers=[('Access-Control-Allow-Origin', 'null')])
                 except (ValueError, FileNotFoundError, OSError):
-                    self.send_json({'error':'Framey module unavailable'}, 404)
+                    self.send_json({'error':'Decky module unavailable'}, 404)
             elif path.startswith('/framey-runtime/'):
                 files = {'react.js':'vendor/react-18.3.1.min.js',
                          'react-dom.js':'vendor/react-dom-18.3.1.min.js',
@@ -3322,6 +3394,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({'error':'not found'}, 404)
                 else:
                     self.send_bytes((HERE/name).read_bytes(), 'text/javascript; charset=utf-8', framey=True)
+            elif path == "/api/headset/metrics":
+                _require_private_panel()
+                import frame_headset_metrics
+                try:
+                    self.send_json(frame_headset_metrics.snapshot())
+                except frame_headset_metrics.MetricsPaused as exc:
+                    raise Failure(str(exc), 409) from exc
+            elif path == "/api/headset/shortcut":
+                self.send_json(headset_shortcut())
             elif path == "/api/headset":
                 if LOCAL:
                     raise Failure("Manage this panel from Frame Control on your computer", 400)
@@ -3373,17 +3454,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes((HERE / 'setup-wizard.js').read_bytes(), 'text/javascript; charset=utf-8')
             elif path == "/community-card.js":
                 self.send_bytes((HERE / 'community-card.js').read_bytes(), 'text/javascript; charset=utf-8')
-            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js"):
+            elif path in ("/thanks-card.js", "/what-next-card.js", "/voice-input.js", "/voice-worker.js", "/phone-ui.js", "/travel-ui.js", "/phone-calls.js", "/audio-routes.js", "/headset-utilities.js"):
                 self.send_bytes((HERE / path[1:]).read_bytes(), 'text/javascript; charset=utf-8')
             elif path in VOICE_VENDOR:
                 name, ctype = VOICE_VENDOR[path]
-                self.send_bytes((HERE / 'vendor' / 'transformers-4.3.2' / name).read_bytes(), ctype)
-            elif path.startswith(VOICE_MODEL_PREFIX):
-                found = frame_voice.model_file(path[len(VOICE_MODEL_PREFIX):])
-                if not found:
-                    self.send_json({"error": "the speech model isn't downloaded"}, 404)
+                asset = HERE / 'vendor' / 'transformers-4.3.2' / name
+                if ctype == 'application/wasm':
+                    self._send_voice_file(asset.open('rb', buffering=0), ctype)
                 else:
-                    self.send_bytes(found.read_bytes(), 'application/json' if found.suffix == '.json' else 'application/octet-stream')
+                    self.send_bytes(asset.read_bytes(), ctype)
+            elif path.startswith(VOICE_MODEL_PREFIX):
+                self._send_voice_model(path[len(VOICE_MODEL_PREFIX):])
             elif path == "/api/voice":
                 self.send_json(frame_voice.state())
             elif path == "/control-center.css":

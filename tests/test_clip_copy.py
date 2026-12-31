@@ -43,7 +43,7 @@ class ClipCopyTest(unittest.TestCase):
         (self.folder / "clip_620.mp4").write_bytes(b"legacy export")
 
     def frame(self, args, timeout):
-        if args == ["list"]:
+        if args in (["list"], ["list", "--clips-only"]):
             return {"clips": [{"id": cid, "kind": "clip", "time": NOW + 5, "idle": 60} for cid in IDS]}
         self.exports.append((self.device, args[1]))
         self.payload = f"{self.device}: {args[1]}".encode()
@@ -72,7 +72,7 @@ class ClipCopyTest(unittest.TestCase):
             server.export_clip({"id": IDS[0]})
         sync = frame_autosync.AutoSync(
             server._sync_list(server.list_shots), server._sync_shots,
-            server._sync_list(server.list_clips), server._sync_clip,
+            server.autosync.list_clips, server._sync_clip,
             server._sync_device, lambda: False, shots_folder=self.folder / "shots",
             clips_folder=self.folder, path=self.folder / "auto-sync.json", clock=lambda: NOW,
             space=lambda folder: 100 * 1024**3)
@@ -89,6 +89,13 @@ class ClipCopyTest(unittest.TestCase):
                 target = frame_clips.clip_local_path(cid, device, self.folder)
                 self.assertEqual(target.read_bytes(), f"{device}: {cid}".encode())
         self.assertEqual((self.folder / "clip_620.mp4").read_bytes(), b"legacy export")
+
+    def test_only_auto_sync_requests_clips_only(self):
+        server.autosync.list_clips(self.device)
+        server._clips_frame.assert_called_once_with(["list", "--clips-only"], 60)
+        server.list_clips()
+        server._clips_frame.assert_called_with(["list"], 60)
+        self.assertEqual(self.exports, [])
 
     def test_delayed_job_refuses_a_different_headset(self):
         with mock.patch.object(server, "start_job", return_value={"job": "queued"}) as job:

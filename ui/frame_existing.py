@@ -1996,8 +1996,29 @@ def analyze_probe(probe, saved_items=(), device_id=None):
     def get_check(sc):
         return _shortcut_check_lookup(shortcut_checks, sc)
 
-    def shortcut_in_dir(sc, check, folder_path):
-        return _shortcut_in_dir(sc, check, folder_path, home=probe_home, home_aliases=home_aliases)
+    def folder_prefix(entry):
+        path = _normalize_probe_path(entry.get("path"), home=probe_home, home_aliases=home_aliases)
+        return path + "/" if path and not path.endswith("/") else path
+
+    def executable_path(sc, check):
+        path = _shortcut_resolved_exe_path(sc, check, home=probe_home, home_aliases=home_aliases)
+        resolved = check.get("resolved")
+        if isinstance(resolved, str) and resolved:
+            return path
+        return _normalize_probe_path(path, home=probe_home, home_aliases=home_aliases)
+
+    android_folders = [(entry, folder_prefix(entry)) for entry in managed_android] if active_shortcuts else []
+    android_prefixes = tuple(prefix for _, prefix in android_folders if prefix)
+    unmanaged_folders = [(entry, folder_prefix(entry)) for entry in unmanaged_android] if active_shortcuts else []
+    managed_games = []
+    external_games = []
+    for game in devkit_list:
+        if game.get("frame_control"):
+            if active_shortcuts:
+                managed_games.append((game, folder_prefix(game)))
+        elif active_shortcuts or other_shortcuts:
+            external_games.append((game, folder_prefix(game)))
+    has_folders = bool(android_folders or unmanaged_folders or managed_games or external_games)
 
     # First pass: detect FC-managed shortcuts and group external shortcuts by target
     remaining_active_shortcuts = []
@@ -2025,12 +2046,14 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             continue
 
         # Already managed by Frame Control (Android)?
-        fc_android = next(
-            (m for m in managed_android
-             if sc["appid"] == m.get("shortcut")
-             or shortcut_in_dir(sc, check, m.get("path"))),
-            None,
-        )
+        executable = executable_path(sc, check) if has_folders else ""
+        fc_android = None
+        if sc["appid"] in managed_android_shortcuts or executable.startswith(android_prefixes):
+            fc_android = next(
+                (entry for entry, prefix in android_folders
+                 if sc["appid"] == entry.get("shortcut") or (prefix and executable.startswith(prefix))),
+                None,
+            )
         if fc_android:
             already_managed.append({
                 "name": fc_android.get("label") or sc["name"],
@@ -2049,9 +2072,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             fc_devkit = next((d for d in devkit_list if d.get("frame_control") and d.get("shortcut") == sc["appid"]), None)
         else:
             fc_devkit = next(
-                (d for d in devkit_list
-                 if d.get("frame_control")
-                 and shortcut_in_dir(sc, check, d.get("path"))),
+                (game for game, prefix in managed_games if prefix and executable.startswith(prefix)),
                 None,
             )
         if fc_devkit:
@@ -2070,9 +2091,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             ext_devkit = devkit_by_id[sc["devkit_gameid"]]
         else:
             ext_devkit = next(
-                (d for d in devkit_list
-                 if not d.get("frame_control")
-                 and shortcut_in_dir(sc, check, d.get("path"))),
+                (game for game, prefix in external_games if prefix and executable.startswith(prefix)),
                 None,
             )
         if ext_devkit:
@@ -2081,8 +2100,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
 
         # Unmanaged ~/Applications/Android/<folder> shortcut?
         ext_android_dir = next(
-            (u for u in unmanaged_android
-             if shortcut_in_dir(sc, check, u.get("path"))),
+            (entry for entry, prefix in unmanaged_folders if prefix and executable.startswith(prefix)),
             None,
         )
         if ext_android_dir:
@@ -2405,24 +2423,23 @@ def analyze_probe(probe, saved_items=(), device_id=None):
     matched_other_devkit_shortcuts = {}  # devkit_id -> [(other_idx, sc, check), ...]
     claimed_other_shortcut_indices = set()
     valid_ext_devkits = [
-        d for d in devkit_list
-        if not d.get("frame_control")
-        and d.get("valid_id")
+        (d, prefix) for d, prefix in external_games
+        if d.get("valid_id")
+        and isinstance(d.get("id"), str) and d["id"]
         and not d.get("reserved")
         and not d.get("is_symlink")
         and not d.get("escapes_home")
     ]
-    valid_ext_devkit_by_id = {d["id"]: d for d in valid_ext_devkits if isinstance(d.get("id"), str)}
+    valid_ext_devkit_by_id = {d["id"]: d for d, _ in valid_ext_devkits}
     for idx, sc in enumerate(other_shortcuts):
         check = get_check(sc)
         ext_devkit = None
         if sc["devkit_gameid"] and sc["devkit_gameid"] in valid_ext_devkit_by_id:
             ext_devkit = valid_ext_devkit_by_id[sc["devkit_gameid"]]
-        else:
+        elif valid_ext_devkits:
+            executable = executable_path(sc, check)
             ext_devkit = next(
-                (d for d in valid_ext_devkits if _shortcut_matches_devkit(
-                    sc, check, d, home=probe_home, home_aliases=home_aliases,
-                )),
+                (game for game, prefix in valid_ext_devkits if prefix and executable.startswith(prefix)),
                 None,
             )
         if ext_devkit:

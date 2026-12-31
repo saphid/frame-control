@@ -51,6 +51,8 @@ LOCAL = {
 PANEL = LOCAL | {
     'ui/frame_phone_calls.py', 'ui/phone-calls.js',
     'ui/frame_headset.py', 'ui/frame_headset_runtime.py', 'ui/headset.html',
+    'ui/frame_headset_shortcut.py', 'ui/frame_headset_metrics.py', 'ui/headset-utilities.js',
+    'ui/frame_steam.py', 'ui/frame_status.py',
     'ui/frame_phone_screen.py', 'ui/frame_phone_adb.py', 'ui/frame_scrcpy.py', 'ui/phone-screen.js',
     'ui/frame_miracast_headset.py', 'ui/frame_miracast_radio.py', 'ui/frame_miracast_agent.py',
     'ui/frame_miracastview.py', 'ui/frame_wfd.py', 'ui/frame_macview.py',
@@ -256,6 +258,118 @@ assert not os.path.exists(shim_dir), shim_dir
                                      env={**os.environ, 'HOME': str(home)}, timeout=15)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn('Incomplete headset bundle', run.stderr)
+
+    @staticmethod
+    def shortcut_bundle():
+        # Use a distinct digest for each upload so rollback is observable.
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w:gz') as archive:
+            for name, data in [('ui/server.py', secrets.token_bytes(2048)),
+                               ('ui/frame_headset_runtime.py', b'# fixture'),
+                               ('ui/frame_headset_shortcut.py', b'# shortcut support'),
+                               (WRAPPER, b'#!/bin/sh\nexit 99\n')]:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o755 if name == WRAPPER else 0o644
+                archive.addfile(info, io.BytesIO(data))
+        return raw.getvalue()
+
+    def shortcut_fixture(self):
+        base = self.work / '.local/share/frame-control/headset'
+        flag = base / 'bar-shortcut.enabled'
+        profile = base / 'profile' / 'Preferences'
+        profile.parent.mkdir(parents=True)
+        profile.write_bytes(b'keep')
+        starts = []
+        reject_dashboard = False
+
+        def fake_run(args, **kwargs):
+            if args[:3] == ['systemctl', '--user', 'start']:
+                starts.append(flag.is_file())
+                (base / 'state.json').write_bytes(b'{}')
+            elif args[:3] == ['systemctl', '--user', 'stop']:
+                (base / 'state.json').unlink(missing_ok=True)
+            elif args[:2] != ['systemctl', '--user']:
+                self.assertEqual(args[1:], ['--showdashboard', 'valve.steam.desktopgame.2001947813'])
+                if reject_dashboard:
+                    return subprocess.CompletedProcess(args, 1, '', 'synthetic dashboard failure')
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        # Redirect the upload into this test's private home. Run the actual
+        # install, ownership and restart logic with no external processes.
+        script = frame_headset.APPLY.replace("'/tmp/frame-control-headset-'", "str(home/'frame-control-headset-')")
+        self.assertNotEqual(script, frame_headset.APPLY)
+
+        def apply(action, *, fail_show=False):
+            nonlocal reject_dashboard
+            reject_dashboard = fail_show
+            token = secrets.token_hex(12)
+            digest = 'none'
+            if action in ('install', 'update'):
+                payload = self.shortcut_bundle()
+                digest = hashlib.sha256(payload).hexdigest()
+                (self.work / ('frame-control-headset-' + token)).write_bytes(payload)
+            with patch.object(Path, 'home', return_value=self.work), patch('platform.machine', return_value='aarch64'), \
+                    patch.object(sys, 'argv', ['-', action, token, digest]), patch.object(subprocess, 'run', fake_run), \
+                    patch('sys.stdout', new=io.StringIO()):
+                exec(script, {})
+
+        return base, flag, profile, starts, apply
+
+    def test_fresh_install_drops_old_shortcut_consent_before_start_but_update_keeps_it(self):
+        # An older companion removes the unit, bundle and receipt, leaving
+        # the browser profile and the newer shortcut preference behind.
+        _, flag, profile, starts, apply = self.shortcut_fixture()
+        flag.touch()
+        apply('install')
+        self.assertEqual(starts, [False], 'shortcut enabled at fresh service start')
+        self.assertFalse(flag.exists(), 'fresh install inherited an earlier opt-in')
+        flag.touch()  # The user explicitly opts in again.
+        for action in ('update', 'close', 'open', 'remove'):
+            apply(action)
+        self.assertEqual(starts, [False, True, True])
+        self.assertFalse(flag.exists(), 'remove left the shortcut enabled')
+        self.assertEqual(profile.read_bytes(), b'keep')
+
+    def test_update_after_legacy_remove_and_reinstall_requires_new_shortcut_consent(self):
+        base, flag, profile, starts, apply = self.shortcut_fixture()
+        apply('install')
+        flag.touch()
+        apply('close')
+
+        # Model the old companion's removal and fresh install. It knows
+        # nothing about the external flag and only records owner and version.
+        unit = self.work / '.config/systemd/user/frame-control-headset.service'
+        receipt = base / 'receipt.json'
+        bundle = base / 'bundle'
+        unit.unlink()
+        receipt.unlink()
+        shutil.rmtree(bundle)
+        (bundle / 'ui').mkdir(parents=True)
+        (bundle / 'ui/frame_headset_runtime.py').write_bytes(b'# legacy runtime')
+        unit.write_text('[Unit]\nDescription=Frame Control headset panel\n')
+        receipt.write_text(json.dumps({'managedBy': 'Frame Control', 'version': '0123456789abcdef'}) + '\n')
+        self.assertTrue(flag.is_file())
+
+        apply('update')
+        self.assertEqual(starts, [False, False], 'legacy reinstall revived an earlier shortcut opt-in')
+        self.assertFalse(flag.exists())
+        self.assertEqual(profile.read_bytes(), b'keep')
+
+    def test_failed_current_update_restores_opted_in_panel(self):
+        base, flag, profile, starts, apply = self.shortcut_fixture()
+        apply('install')
+        flag.touch()
+        receipt = (base / 'receipt.json').read_bytes()
+        sentinel = base / 'bundle/ui/previous.py'
+        sentinel.write_bytes(b'# previous bundle')
+        with self.assertRaisesRegex(RuntimeError, 'synthetic dashboard failure'):
+            apply('update', fail_show=True)
+        self.assertEqual(starts, [False, True, True])
+        self.assertTrue(flag.is_file())
+        self.assertEqual((base / 'receipt.json').read_bytes(), receipt)
+        self.assertEqual(sentinel.read_bytes(), b'# previous bundle')
+        self.assertEqual(profile.read_bytes(), b'keep')
 
     def test_install_refuses_missing_wrapper_before_upload(self):
         calls = []

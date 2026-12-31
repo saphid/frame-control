@@ -7,6 +7,9 @@
 h2{font-size:29px;margin:25px 0 10px}p{margin:0 0 18px;color:#b9c9d6}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
 .card,.block{background:#1b3042;border:1px solid #40576c;border-radius:14px;padding:20px}.card{min-height:140px}
 .label{display:block;color:#b9c9d6;font-size:19px}.value{display:block;font-size:34px;font-weight:700;margin-top:10px}
+.home-heading{display:flex;align-items:center;flex-wrap:wrap;gap:10px;justify-content:space-between;margin-bottom:14px}
+.home-heading h1{margin:0}#barShortcut[aria-pressed=true]{background:#166343;border-color:#6adca6}
+#shortcutNotice:empty,#actionStatus:empty{display:none}
 .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.stack{display:grid;gap:12px}
 button{font:inherit;background:#23618c;color:white;border:1px solid #72baf0;border-radius:12px;padding:13px 20px;cursor:pointer;min-height:62px}
 button:focus-visible{outline:5px solid #f8d370;outline-offset:3px}button:disabled{opacity:.55;cursor:default}
@@ -24,7 +27,7 @@ iframe{display:block;width:100%;height:560px;background:#0d1925;border:1px solid
 #cast.playing h2,#cast.playing .intro{display:none}#cast.playing #castStatus{margin:0 auto 0 10px}
 #castViewer{flex:1;min-height:0;height:auto;border:0;margin:8px 0 0}
 #calls{margin-top:14px}#calls h2{margin:0}#calls p{margin:8px 0 12px}#calls [hidden]{display:none}
-#calls.ringing,#phonePanel #calls.inCall,#cast.playing ~ #calls.inCall{position:fixed;inset:auto 20px 20px;z-index:14;border:3px solid #f8d370;box-shadow:0 8px 32px #0009}
+#calls.ringing,dialog #calls.inCall,#cast.playing ~ #calls.inCall{position:fixed;inset:auto 20px 20px;z-index:14;border:3px solid #f8d370;box-shadow:0 8px 32px #0009}
 #calls.ringing h2{display:none}#calls.ringing p{font-size:30px;font-weight:700;color:white;margin-top:0}
 #callAnswer{background:#166343;border-color:#6adca6}
 #phoneCard{margin-top:14px}#phoneCard h2,#phonePanel h2{margin:0 0 10px}
@@ -38,17 +41,49 @@ iframe{display:block;width:100%;height:560px;background:#0d1925;border:1px solid
 #phoneKeys button{padding:6px}#phoneKeys button:last-child{grid-column:span 3}
 #phonePanel.playing{width:100%;max-width:none;height:100%;max-height:none;padding:8px;display:flex;flex-direction:column;background:#080e15}
 #phonePanel.playing h2{display:none}#phoneStatus{flex:1}#phoneViewer{flex:1;min-height:0;height:auto;margin:6px 0 0;border:0}
+#pluginsView[hidden],#pluginsView [hidden]{display:none}
+#pluginsView{border:0;color:inherit;width:100%;height:100%;max-width:none;max-height:none;position:fixed;inset:0;z-index:11;background:#0d1925;display:flex;flex-direction:column;padding:20px;gap:14px;overflow:auto}
+.plugins-header{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.plugins-header h2{margin:0;flex:1}
+.plugins-layout{display:grid;grid-template-columns:minmax(250px,320px) minmax(0,1fr);gap:18px;flex:1;min-height:0}
+.plugins-sidebar,.plugins-content{min-height:0;overflow:auto;overscroll-behavior:contain}.plugins-sidebar{background:#152a3b;border:1px solid #40576c;border-radius:14px;padding:14px}
+.plugins-sidebar h3{font-size:20px;margin:8px 0 12px}.plugins-sidebar .block{padding:12px;background:#1b3042}.plugins-sidebar .block strong{display:block;overflow-wrap:anywhere}
+.plugins-sidebar button{margin:6px 6px 0 0}.plugins-sidebar details{margin-top:8px}.plugins-sidebar details p{margin:8px 0;font-size:18px}
+#deckyState{margin:0;font-size:19px}#deckyState:empty{display:none}
+#deckyInstalled .block{display:grid;grid-template-columns:1fr 62px;gap:9px}
+#deckyInstalled .block>*{grid-column:1/-1;min-width:0;margin:0}
+#deckyInstalled .open-panel{grid-column:1}#deckyInstalled .star{grid-column:2;font-size:32px;line-height:1;padding:4px}
+#deckyInstalled .star[aria-pressed=true]{color:#ffdc78;background:#3c3c39;border-color:#ffdc78}
+#deckyInstalled details:not([open])+button{display:none}
+#pluginsView summary{padding:7px 0;min-height:44px;font-size:19px}
+#pluginsEmpty{padding:24px;border-radius:14px;background:#152a3b}
+#pluginsEmpty h3{margin-bottom:12px}
+#frameyPanelStatus{font-size:18px;margin:0}
+#frameyPanel .row h3{flex:1;overflow-wrap:anywhere}
+.panel-meta{display:flex;gap:12px;flex-wrap:wrap;align-items:baseline;justify-content:space-between}
+.panel-meta details[open]{width:100%}
+.plugins-content{padding:2px 8px}.plugins-content h3{margin:0}.plugins-content iframe{height:clamp(360px,calc(100vh - 264px),880px);margin-top:4px}
+#deckyStoreList .game>div{min-width:0;overflow-wrap:anywhere}
+#deckyStoreList .game button{align-self:flex-start}
+#pluginsView summary{cursor:pointer;color:#c9def0}#pluginsView input,#pluginsView select{font:inherit;color:inherit;background:#0d1925;border:1px solid #8aa7bc;border-radius:8px;padding:10px;max-width:100%}
+#pluginsView .plugin-meta{display:block;color:#b9c9d6;font-size:17px}
+@media(max-width:760px){.plugins-layout{display:block;overflow:auto}.plugins-sidebar,.plugins-content{overflow:visible}.plugins-content{padding:18px 0}#pluginsView{padding:14px}}
 @media(max-width:760px){#phonePanel .form:not([hidden]){grid-template-columns:1fr}}
 @media(max-width:720px){.cards,#statusScreen .cards{grid-template-columns:1fr}body{padding:18px}.game{display:block}.game button{margin-top:12px}}
 </style></head><body>
-<h1>Frame Control</h1><p>Your Frame, from inside SteamVR. Select this panel again from the dashboard after switching away.</p>
+<header class="home-heading"><h1>Frame Control</h1>
+  <button id="barShortcut" class="secondary" disabled aria-describedby="shortcutNotice">Steam bar shortcut</button>
+</header>
+<p id="shortcutNotice" role="status"></p>
 <div class="cards">
   <div class="card"><span class="label">Battery</span><span class="value" id="battery">…</span></div>
   <div class="card"><span class="label">Home storage free</span><span class="value" id="storage">…</span></div>
   <div class="card"><span class="label">SteamVR</span><span class="value" id="steamvr">…</span></div>
 </div>
 <p id="message" role="status" aria-live="polite"></p>
-<div class="row"><button id="refresh">Refresh status</button><button id="statusScreenOpen" class="secondary">Large status screen</button><button id="gameMode" class="secondary">Return to Game Mode</button>
+<div class="row"><button id="pluginsOpen">Plugins</button>
+  <button id="headsetMetricsOpen" aria-expanded="false" aria-controls="headsetMetrics">Live metrics</button>
+  <button id="statusScreenOpen" class="secondary">Large status screen</button><button id="refresh" class="secondary">Refresh status</button>
+  <button id="gameMode" class="secondary">Return to Game Mode</button>
   <button id="screenshot" class="secondary">Save screenshot</button><button id="record" class="secondary">Start recording</button></div>
 <p id="actionStatus" role="status" aria-live="polite"></p>
 <section id="statusScreen" role="dialog" aria-modal="true" aria-labelledby="statusScreenTitle" hidden>
@@ -62,6 +97,7 @@ iframe{display:block;width:100%;height:560px;background:#0d1925;border:1px solid
   </div>
   <p id="bigStatusMessage" class="meta" role="status" aria-live="polite">Read-only status. This view does not diagnose a crash.</p>
 </section>
+<div id="headsetUtilities"></div>
 <section class="block" id="cast" aria-labelledby="castHeading">
   <h2 id="castHeading">Wireless display <small>Experimental</small></h2>
   <p class="intro">Cast a Miracast screen directly to this Frame. Sound and control start off. Wi-Fi may briefly slow down.</p>
@@ -127,25 +163,33 @@ iframe{display:block;width:100%;height:560px;background:#0d1925;border:1px solid
 </dialog>
 <h2>Running games</h2><div class="row"><button id="gamesRefresh" class="secondary">Refresh games</button></div>
 <div id="games" class="stack" style="margin-top:12px">Loading…</div>
-<h2>Decky plugins</h2><p>Manage official store plugins here. Decky's Quick Access Menu is absent from this VR shell. Framey can show compatible plugin panels and settings below; Steam library and store page patches are unavailable.</p>
-<div class="row"><button id="deckyRefresh" class="secondary">Refresh plugins</button><button id="deckyStoreLoad" class="secondary">Open official store</button></div>
-<p id="deckyState" role="status"></p><div id="deckyInstalled" class="stack"></div>
-<div id="deckyJobPanel" class="block" hidden style="margin:14px 0"><strong id="deckyJobTitle"></strong>
-  <p id="deckyJobStatus" role="status" aria-live="polite"></p><progress id="deckyJobProgress" max="100"></progress>
-  <div class="row"><button id="deckyJobCheck" class="secondary" hidden>Check result</button></div></div>
-<div id="deckyStorePanel" hidden><div class="row" style="margin:16px 0"><label>Find a plugin <input id="deckySearch" type="search" placeholder="Name, author or description"></label>
-  <label>Show <select id="deckyStoreFilter"><option value="all">All plugins</option><option value="compatible">No known install blocker</option><option value="installed">Installed plugins</option></select></label></div>
-  <p id="deckyStoreSummary" role="status" aria-live="polite"></p><div id="deckyStoreList" class="stack"></div>
-  <div class="row" style="margin-top:14px"><button id="deckyStorePrevious" class="secondary">Previous</button><span id="deckyStorePage"></span><button id="deckyStoreNext" class="secondary">Next</button></div></div>
-<div id="frameyPanel" hidden><div class="row" style="margin-top:16px"><strong id="frameyTitle"></strong><button id="frameyClose" class="secondary">Close plugin panel</button>
-  <button id="frameyScrollUp" class="secondary">Scroll plugin up</button><button id="frameyScrollDown" class="secondary">Scroll plugin down</button></div>
-  <p><small>Hold a scroll button to keep moving through plugin content.</small></p>
-  <p id="frameyCompatibility"></p>
-  <p id="frameyPanelStatus" role="status">Loading plugin panel…</p>
-  <div id="frameyCacheWarning" class="block" hidden>
-    <p role="status">Panel settings could not be saved. They are kept for this Frame Control page only; closing or reloading it may restore older settings.</p>
-    <button id="frameyCacheRetry" class="secondary">Retry saving</button></div>
-  <iframe id="frameyFrame" title="Framey Decky plugin panel" sandbox="allow-scripts allow-popups" referrerpolicy="no-referrer"></iframe></div>
+<dialog id="pluginsView" aria-labelledby="pluginsTitle" hidden>
+  <header class="plugins-header"><button id="pluginsClose" class="secondary">← Back</button><h2 id="pluginsTitle">Decky panels</h2><button id="deckyRefresh" class="secondary">Refresh plugins</button><button id="deckyStoreLoad" class="secondary">Official store</button></header>
+  <p id="deckyState" role="status"></p>
+  <div id="deckyJobPanel" class="block" hidden><strong id="deckyJobTitle"></strong>
+    <p id="deckyJobStatus" role="status" aria-live="polite"></p><progress id="deckyJobProgress" max="100"></progress>
+    <div class="row"><button id="deckyJobCheck" class="secondary" hidden>Check result</button></div></div>
+  <div class="plugins-layout">
+    <aside class="plugins-sidebar" aria-label="Installed plugins"><h3>Installed plugins</h3><div id="deckyInstalled" class="stack"></div></aside>
+    <main class="plugins-content">
+      <div id="pluginsEmpty"><h3>Open a plugin</h3>
+        <p>Choose an installed plugin or browse the official store. Star your favourites to keep them at the top.</p>
+        <button id="pluginsResume" hidden></button>
+      </div>
+      <div id="frameyPanel" hidden><div class="row"><h3 id="frameyTitle"></h3><button id="frameyClose" class="secondary">Close panel</button>
+        <button id="frameyScrollUp" class="secondary">Scroll up</button><button id="frameyScrollDown" class="secondary">Scroll down</button></div>
+        <div class="panel-meta"><details id="pluginDetails"><summary>Details</summary><p>Hold a scroll button to keep moving through plugin content.</p><p id="frameyCompatibility"></p><p>Decky's Quick Access Menu and Steam library and store page patches are unavailable in this VR shell.</p></details>
+        <p id="frameyPanelStatus" role="status">Loading plugin panel…</p></div>
+        <div id="frameyCacheWarning" class="block" hidden><p role="status">Panel settings could not be saved. They are kept for this Frame Control page only; closing or reloading it may restore older settings.</p><button id="frameyCacheRetry" class="secondary">Retry saving</button></div>
+        <iframe id="frameyFrame" title="Decky plugin panel" sandbox="allow-scripts allow-popups" referrerpolicy="no-referrer"></iframe></div>
+      <div id="deckyStorePanel" hidden><div class="row" style="margin:16px 0"><h3>Official store</h3><button id="deckyStoreClose" class="secondary">Close store</button></div>
+        <p>Store plugins run code as your Frame user.</p><div class="row" style="margin:16px 0"><label>Find a plugin <input id="deckySearch" type="search" placeholder="Name, author or description"></label>
+        <label>Show <select id="deckyStoreFilter"><option value="all">All plugins</option><option value="compatible">No known install blocker</option><option value="installed">Installed plugins</option></select></label></div>
+        <p id="deckyStoreSummary" role="status" aria-live="polite"></p><div id="deckyStoreList" class="stack"></div>
+        <div class="row" style="margin-top:14px"><button id="deckyStorePrevious" class="secondary">Previous</button><span id="deckyStorePage"></span><button id="deckyStoreNext" class="secondary">Next</button></div></div>
+    </main>
+  </div>
+</dialog>
 <h2>Extensions</h2><p>Local additions run only when opened in the isolated panel below. They can read status but cannot change headset settings through the extension API.</p>
 <div class="row"><button id="extensionsRefresh" class="secondary">Refresh extensions</button><span id="extensionsFolder"><small></small></span></div>
 <div id="extensions" class="stack" style="margin-top:12px">Loading…</div>
@@ -157,10 +201,27 @@ if(key)try{sessionStorage.setItem('frameHeadsetKey',key);}catch(_){}
 history.replaceState(null,'',location.pathname);
 const byId=id=>document.getElementById(id);
 let latestStatus=null, activeExtension=null, recordBusy=false, statusInFlight=0;
-async function api(path,body){const response=await fetch(path,{method:body?'POST':'GET',
+async function api(path,body,signal){const response=await fetch(path,{method:body?'POST':'GET',signal,
   headers:{'X-Frame-UI':key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   const data=await response.json();if(!response.ok){const error=Error(data.error||'Frame request failed');
     error.status=response.status;throw error;}return data;}
+async function barShortcut(change){
+  const button=byId('barShortcut'), notice=byId('shortcutNotice');
+  button.disabled=true;
+  try{
+    const {enabled}=await api('/api/headset/shortcut',change);
+    if(typeof enabled!=='boolean')throw Error('Invalid shortcut setting');
+    button.setAttribute('aria-pressed',String(enabled));
+    button.textContent='Steam bar shortcut · '+(enabled?'On':'Off');
+    button.onclick=()=>barShortcut({enabled:!enabled});
+    notice.textContent=enabled?'Look for FC on Steam’s bottom bar while this panel runs. If it doesn’t appear, use the dashboard.':'';
+  }catch(_){
+    button.removeAttribute('aria-pressed');
+    button.textContent='Check Steam bar shortcut';
+    button.onclick=()=>barShortcut();
+    notice.textContent='Could not confirm the shortcut setting. Check it again or use the dashboard.';
+  }finally{button.disabled=false;}
+}
 async function refresh(){statusInFlight++;try{const status=latestStatus=await api('/api/status');
   byId('battery').textContent=status.battery?.percent==null?'Unavailable':`${status.battery.percent}%`;
   const free=status.disk?.home?.free;
@@ -225,22 +286,72 @@ function newDeckyRequestId(){return Array.from(crypto.getRandomValues(new Uint8A
 let deckyState=null, deckyStore=[], deckyStoreIndex=0, deckyStoreRequest=0, deckyStoreMessage='',
   deckyStatusRequest=0,
   activeFrameyId=null, activeFrameyReceipt=null, frameySession=null, deckyBusy=false;
+let pluginFavourites=[], lastPlugin=null;
+try{const saved=JSON.parse(localStorage.getItem('frameyPluginFavourites')||'[]');
+  if(Array.isArray(saved))pluginFavourites=saved.filter(Number.isSafeInteger);
+  const last=JSON.parse(localStorage.getItem('frameyPluginLastUsed')||'null');
+  if(Number.isSafeInteger(last))lastPlugin=last;
+}catch(_){}
+function savePluginPreferences(){try{localStorage.setItem('frameyPluginFavourites',JSON.stringify(pluginFavourites));
+  localStorage.setItem('frameyPluginLastUsed',JSON.stringify(lastPlugin));}catch(_){}}
+function pluginDetails(plugin){
+  const details=document.createElement('details'), summary=document.createElement('summary'), note=document.createElement('p');
+  const status=plugin.compatibility?.status;
+  summary.textContent='Details · '+(status==='na'?'N/A':status||'unverified');
+  note.textContent=compatibilityText(plugin);
+  details.append(summary,note);
+  return details;
+}
 function renderDeckyInstalled(){
   if(!deckyState)return;
   const list=byId('deckyInstalled');list.replaceChildren();
-  for(const plugin of deckyState.plugins||[]){const row=document.createElement('div');row.className='block';
-    const name=document.createElement('strong');name.textContent=`${plugin.name} ${plugin.version||''}`;row.append(name);
-    const note=document.createElement('p');note.textContent=compatibilityText(plugin);row.append(note);
-    if(plugin.storeId){const open=document.createElement('button');open.className='secondary';open.textContent='Open panel';
+  const favourite=plugin=>pluginFavourites.includes(plugin.storeId);
+  const plugins=[...(deckyState.plugins||[])].sort((a,b)=>Number(favourite(b))-Number(favourite(a)));
+  const resume=byId('pluginsResume');
+  resume.hidden=true;
+  for(const plugin of plugins){
+    const row=document.createElement('div');row.className='block';
+    const name=document.createElement('strong');
+    name.textContent=plugin.name;
+    const meta=document.createElement('span');meta.className='plugin-meta';
+    const recent=plugin.storeId && plugin.storeId===lastPlugin;
+    meta.textContent=[plugin.version,recent?'Last used':''].filter(Boolean).join(' · ');
+    row.append(name,meta);
+    if(plugin.storeId){
+      const open=document.createElement('button');
+      open.className='open-panel';open.textContent='Open panel';
       open.disabled=deckyBusy||deckyJobPending()||!deckyState.running;
-      open.onclick=()=>openFrameyPanel(plugin.storeId,plugin.name);row.append(open);
-      const button=document.createElement('button');button.className='danger';button.textContent='Remove';
-      button.disabled=deckyBusy||deckyJobPending()||!deckyState.managed;button.onclick=()=>deckyChange('remove',
-        {id:plugin.storeId,name:plugin.name,installedSha256:plugin.sha256});row.append(button);}
-    list.append(row);}if(!deckyState.plugins?.length)list.textContent='No managed plugins installed.';
+      open.onclick=()=>{openFrameyPanel(plugin.storeId,plugin.name);renderDeckyInstalled();};
+      if(recent){
+        resume.textContent='Reopen '+plugin.name;
+        resume.hidden=false;resume.disabled=open.disabled;resume.onclick=open.onclick;
+      }
+      const star=document.createElement('button'), pinned=favourite(plugin);
+      star.className='secondary star';star.textContent=pinned?'★':'☆';
+      star.ariaLabel=pinned?`Remove ${plugin.name} from favourites`:`Add ${plugin.name} to favourites`;
+      star.ariaPressed=String(pinned);
+      star.onclick=()=>{
+        pluginFavourites=pinned?pluginFavourites.filter(id=>id!==plugin.storeId):[...pluginFavourites,plugin.storeId];
+        savePluginPreferences();renderDeckyInstalled();
+      };
+      row.append(open,star);
+    }
+    if(plugin.compatibility?.blockInstall||plugin.compatibility?.status==='broken'){
+      const warning=document.createElement('p');warning.textContent=plugin.compatibility.reason;row.append(warning);
+    }
+    row.append(pluginDetails(plugin));
+    if(plugin.storeId){
+      const remove=document.createElement('button');remove.className='danger';remove.textContent='Remove';
+      remove.disabled=deckyBusy||deckyJobPending()||!deckyState.managed;
+      remove.onclick=()=>deckyChange('remove',{id:plugin.storeId,name:plugin.name,installedSha256:plugin.sha256});
+      row.append(remove);
+    }
+    list.append(row);
+  }
+  if(!plugins.length)list.textContent='No managed plugins installed.';
 }
 async function refreshDecky(reviewUnknown=false){const request=++deckyStatusRequest;
-  deckyState=null;
+  deckyState=null;byId('pluginsResume').hidden=true;
   byId('deckyState').textContent='Checking installed plugins…';
   byId('deckyInstalled').replaceChildren();
   byId('deckyInstalled').textContent='Checking installed plugins…';
@@ -259,7 +370,7 @@ async function refreshDecky(reviewUnknown=false){const request=++deckyStatusRequ
   const panelStale=activeFrameyId!==null&&(!state.running||!active||
     active.sha256!==activeFrameyReceipt?.sha256||active.version!==activeFrameyReceipt?.version);
   if(panelStale)closeFrameyPanel();
-  byId('deckyState').textContent=deckyState.running?'Decky loader is running. Backend loading is not a VR menu check.':
+  byId('deckyState').textContent=deckyState.running?'':
     deckyState.managed?'Decky is stopped. You can remove a managed plugin to recover, then start Decky from Frame Control on your computer.':
     'Decky is not running. Install it from Frame Control on your computer.';
   if(panelStale)byId('deckyState').textContent+=' The old plugin panel was closed; reopen it after refreshing.';
@@ -275,6 +386,7 @@ async function refreshDecky(reviewUnknown=false){const request=++deckyStatusRequ
     byId('deckyInstalled').textContent='Refresh to check installed plugins.';
     showDeckyStore();}}
 async function loadDeckyStore(){const request=++deckyStoreRequest;byId('deckyStorePanel').hidden=false;
+  byId('deckyStorePanel').scrollIntoView?.({block:'start'});
   deckyStoreMessage='Loading official Decky store…';
   deckyStore=[];deckyStoreIndex=0;showDeckyStore();
   try{const data=await api('/api/decky/store');if(request!==deckyStoreRequest)return;
@@ -302,8 +414,12 @@ function showDeckyStore(){const list=byId('deckyStoreList');list.replaceChildren
     const installed=(deckyState?.plugins||[]).find(p=>p.storeId===plugin.id);
     if(installed)button.textContent=installed.version===plugin.version?'Reinstall':'Update';
     button.disabled=deckyBusy||deckyJobPending()||!deckyState?.managed||!deckyState?.running||plugin.root||!!plugin.compatibility?.blockInstall;
-    const note=document.createElement('p');note.textContent=compatibilityText(plugin);label.append(note);
-    if(plugin.root && !plugin.compatibility?.blockInstall)label.append(' · Needs root; not supported on Frame');
+    if(plugin.root||plugin.compatibility?.blockInstall||plugin.compatibility?.status==='broken'){
+      const warning=document.createElement('p');
+      warning.textContent=plugin.root?'Needs root; not supported on Frame':compatibilityText(plugin);
+      label.append(warning);
+    }
+    label.append(pluginDetails(plugin));
     button.onclick=()=>deckyChange(installed?'update':'install',
       {...plugin,installedSha256:installed?.sha256});row.append(label,button);list.append(row);}}
 function deckyJobView(title,message,percent,failed=false){
@@ -383,18 +499,22 @@ function openFrameyPanel(id,name){
   const installed=(deckyState?.plugins||[]).find(p=>p.storeId===id);if(!installed)return;
   stopFrameyScrollHold();
   clearFrameyLoadTimer();
+  showPlugins();
+  byId('pluginDetails').open=false;
   byId('frameyCompatibility').textContent=compatibilityText(installed);
   closeFrameyEvents();
   activeFrameyId=id;activeFrameyReceipt={sha256:installed.sha256,version:installed.version};
+  lastPlugin=id;savePluginPreferences();byId('pluginsEmpty').hidden=true;byId('deckyStorePanel').hidden=true;
   showFrameyCacheStatus();
   const session=`${Date.now()}-${Math.random()}`;
   frameySession=session;byId('frameyTitle').textContent=name;
   byId('frameyPanelStatus').textContent='Loading plugin panel…';
   byId('frameyFrame').src=`/framey/panel/${id}?session=${encodeURIComponent(session)}#${session}`;
-  byId('frameyPanel').hidden=false;byId('frameyPanel').scrollIntoView();
+  byId('frameyPanel').hidden=false;
+  byId('frameyPanel').scrollIntoView?.({block:'start'});
   const timer=setTimeout(()=>{if(frameyLoadTimer===timer)frameyLoadTimer=null;
     if(activeFrameyId===id&&frameySession===session&&byId('frameyPanelStatus').textContent==='Loading plugin panel…')
-      byId('frameyPanelStatus').textContent='No compatible panel loaded. This plugin may need Steam UI features Framey cannot provide.';},12000);
+      byId('frameyPanelStatus').textContent='No compatible panel loaded. This plugin may need Steam UI features unavailable in this VR shell.';},12000);
   frameyLoadTimer=timer;
 }
 let frameyEventsActive=false,frameyRunningActive=false,frameyDownloadsActive=false;
@@ -413,8 +533,23 @@ function closeFrameyEvents(){
   frameyEventsActive=false;
 }
 function closeFrameyPanel(){stopFrameyScrollHold();clearFrameyLoadTimer();closeFrameyEvents();activeFrameyId=null;activeFrameyReceipt=null;frameySession=null;
-  showFrameyCacheStatus();byId('frameyFrame').removeAttribute('src');byId('frameyPanel').hidden=true;}
+  showFrameyCacheStatus();byId('frameyFrame').removeAttribute('src');byId('frameyPanel').hidden=true;byId('pluginsEmpty').hidden=false;}
 byId('frameyClose').onclick=closeFrameyPanel;
+function showPlugins(){
+  const view=byId('pluginsView');
+  if(!view.hidden)return;
+  if(byId('headsetMetricsOpen').getAttribute?.('aria-expanded')==='true')byId('headsetMetricsClose').click();
+  view.hidden=false;
+  view.showModal?.();
+  byId('pluginsClose').focus?.();
+}
+byId('pluginsOpen').onclick=showPlugins;
+byId('pluginsView').oncancel=event=>{event.preventDefault();byId('pluginsClose').click();};
+byId('pluginsClose').onclick=()=>{
+  closeFrameyPanel();byId('deckyStorePanel').hidden=true;
+  byId('pluginsView').close();byId('pluginsView').hidden=true;byId('pluginsOpen').focus();
+};
+byId('deckyStoreClose').onclick=()=>{byId('deckyStorePanel').hidden=true;byId('pluginsEmpty').hidden=activeFrameyId!==null;};
 function scrollFramey(direction){
   if(activeFrameyId===null||!frameySession||!['up','down'].includes(direction))return false;
   const target=byId('frameyFrame').contentWindow;if(!target)return false;
@@ -629,7 +764,7 @@ byId('statusScreenClose').onclick=()=>{byId('statusScreen').hidden=true;byId('st
 byId('statusScreenRefresh').onclick=refresh;
 window.addEventListener('keydown',event=>{if(event.key==='Escape'&&!byId('statusScreen').hidden)byId('statusScreenClose').click();});
 byId('gamesRefresh').onclick=refreshGames;byId('record').onclick=toggleRecord;byId('extensionsRefresh').onclick=refreshExtensions;
-byId('deckyRefresh').onclick=()=>refreshDecky(true);byId('deckyStoreLoad').onclick=loadDeckyStore;
+byId('deckyRefresh').onclick=()=>refreshDecky(true);byId('deckyStoreLoad').onclick=()=>{closeFrameyPanel();byId('pluginsEmpty').hidden=true;loadDeckyStore();};
 byId('deckySearch').oninput=()=>{deckyStoreIndex=0;showDeckyStore();};
 byId('deckyStoreFilter').onchange=()=>{deckyStoreIndex=0;showDeckyStore();};
 byId('deckyStorePrevious').onclick=()=>{deckyStoreIndex--;showDeckyStore();};
@@ -700,10 +835,12 @@ function wirelessDisplay(){
   update('status');
 }
 refresh();refreshGames();refreshRecord();refreshExtensions();refreshDecky();
+barShortcut();
 wirelessDisplay();
 checkDeckyJob();
 setInterval(()=>{if(!document.hidden){if(!statusInFlight)refresh();refreshRecord();}},15000);
 </script>
 <script src="/phone-calls.js"></script>
 <script src="/phone-screen.js"></script>
+<script src="/headset-utilities.js"></script>
 </body></html>

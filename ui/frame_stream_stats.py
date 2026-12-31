@@ -37,6 +37,7 @@ class Stats:
     def __init__(self, now):
         self.now, self.lock = now, threading.RLock()
         self.frames, self.inputs = OrderedDict(), OrderedDict()
+        self._pending = {}  # unmatched inputs in history order, or None to rebuild
         self.captured = self.skipped = self.dropped = 0
         self.rtt, self.decoder, self.synced = 0, '', False
         self.sequence = 0
@@ -50,10 +51,17 @@ class Stats:
             self.frames[self.sequence] = record
             while len(self.frames) > 4096:
                 self.frames.popitem(last=False)
-            for event in self.inputs.values():
-                if not event['frame'] and event['inj'] <= record['cap']:
-                    event.update(frame=self.sequence, cap=record['cap'])
-                    record['echo'] = event['id']
+            if self._pending is None:
+                # Replacing an ID keeps its original position in inputs. Restore
+                # that order once per batch so the last eligible ID wins echo.
+                self._pending = {e['id']: e for e in self.inputs.values() if not e['frame']}
+            if self._pending:
+                for event in tuple(self._pending.values()):
+                    if event['inj'] <= record['cap']:
+                        event['frame'] = self.sequence
+                        event['cap'] = record['cap']
+                        record['echo'] = event['id']
+                        del self._pending[event['id']]
             return record
 
     def report(self, message):
@@ -98,10 +106,16 @@ class Stats:
             return
         tv = _finite_int(m.get('tv')) or 0
         with self.lock:
-            self.inputs[event_id] = dict(id=event_id, kind=m.get('t', ''), tv=tv,
-                                         inj=self.now(), frame=0, cap=0)
+            event = dict(id=event_id, kind=m.get('t', ''), tv=tv, inj=self.now(), frame=0, cap=0)
+            if self._pending and event_id in self.inputs:
+                self._pending = None
+            elif self._pending is not None:
+                self._pending[event_id] = event
+            self.inputs[event_id] = event
             while len(self.inputs) > 512:
-                self.inputs.popitem(last=False)
+                evicted, _ = self.inputs.popitem(last=False)
+                if self._pending is not None:
+                    self._pending.pop(evicted, None)
 
     def summary(self):
         with self.lock:

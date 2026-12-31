@@ -2610,6 +2610,46 @@ class SyntheticHeadsetDiscoveryAndLifecycleTests(unittest.TestCase):
             self.assertEqual(snapshot_tree(home), initial_tree)
 
 
+class ShortcutFolderMatchingTests(unittest.TestCase):
+    def test_many_unrelated_folders_do_not_repeat_path_resolution(self):
+        shortcuts = [
+            dict(name=f"Game {index}", appid=2**31 + index, exe=f"~/Games/{index}/run")
+            for index in range(12)
+        ]
+        folders = [dict(path=f"~/Android/{index}", label=f"App {index}") for index in range(20)]
+        probe = dict(home="/home/demo", managed_android=folders,
+                     cef=dict(running=True, active_account="12345", shortcuts=shortcuts))
+        normalize = frame_existing._normalize_probe_path
+        with mock.patch.object(frame_existing, "_normalize_probe_path", wraps=normalize) as calls:
+            result = frame_existing.analyze_probe(probe)
+        self.assertEqual(result["counts"]["already_managed"], len(folders))
+        self.assertEqual(result["counts"]["skipped"], len(shortcuts))
+        self.assertLessEqual(calls.call_count, 3 * (len(shortcuts) + len(folders)))
+
+    def test_folder_order_resolved_target_and_rescan(self):
+        shortcut = dict(name="Game", appid=2**31, exe="./run", start_dir="~/Games/One")
+        check = dict(exists=True, resolved_start_dir="/var/home/demo/Games/One")
+        key = frame_existing._shortcut_check_key(shortcut["exe"], shortcut["start_dir"])
+        folders = [
+            dict(path="bad\npath", label="Invalid"),
+            dict(path="~/Games/On", label="Sibling"),
+            dict(path="~/Games/One/run", label="Exact file"),
+            dict(path="~/Games/./", label="Parent"),
+            dict(path="~/Games/One", label="Nested"),
+            dict(path="~/Other", shortcut=shortcut["appid"], label="By ID"),
+        ]
+        second = dict(shortcut, appid=2**31 + 1, name="Second")
+        probe = dict(home="/home/demo", home_aliases=["/var/home/demo"], managed_android=folders,
+                     cef=dict(running=True, active_account="12345", shortcuts=[shortcut, second]),
+                     shortcut_checks={key: check})
+        for resolved, expected in ((None, "Parent"), ("/home/demo/Other/run", "By ID")):
+            check["resolved"] = resolved
+            result = frame_existing.analyze_probe(probe)
+            names = [item["name"] for item in result["already_managed"]]
+            self.assertEqual(names.count(expected), 2)
+            self.assertEqual(len(names), len(folders) + 1)
+
+
 class CrossPlatformAccountTargetAndPackagingTests(unittest.TestCase):
     """Cross-platform safety, account/target isolation, and multi-platform packaging checks."""
 

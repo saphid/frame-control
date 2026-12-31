@@ -7,7 +7,7 @@ On the computer, server.py builds the shell commands below, runs them over SSH a
 copies the finished .mp4 to ~/Videos/SteamFrame (Recorder does a recording from Start
 to the copy; export_clip does a Steam clip). Nothing here needs ffmpeg on the computer.
 
-On the Frame, this file runs as `python3 - list` or `python3 - export ID` (sent on
+On the Frame, this file runs as `python3 - list [--clips-only]` or `python3 - export ID` (sent on
 stdin, like frame_steam.py, so stdlib only): it lists Steam's game recordings and
 stitches one into a single .mp4 with SteamOS's ffmpeg, copying the streams as they are.
 It prints one JSON object, or {"error": ...}.
@@ -518,8 +518,9 @@ def describe(userdata, clip_id):
             "idle": round(max(0.0, time.time() - newest), 1)}
 
 
-def list_recordings(userdata):
-    """Every Steam recording session on this Frame, newest first (runs on the Frame)."""
+def list_recordings(userdata, *, clips_only=False):
+    """Steam recordings, newest first. Auto-sync never copies the rolling buffer."""
+    kinds = ("clips",) if clips_only else KINDS
     found = []
     try:
         with os.scandir(userdata) as it:
@@ -529,7 +530,7 @@ def list_recordings(userdata):
         return []
     for account in accounts:
         root = os.path.join(userdata, account, "gamerecordings")
-        for kind in KINDS:
+        for kind in kinds:
             for folder in _sessions(os.path.join(root, kind)):
                 clip_id = "/".join([account, *os.path.relpath(folder, root).split(os.sep)])
                 try:
@@ -619,10 +620,10 @@ def remove_command(path):
 # run_frame(args, timeout) runs this file on the Frame with `args` and returns its JSON;
 # run(command, timeout) and fetch(remote, local) as for Recorder.
 
-def list_clips(run_frame, folder=None, *, device_id):
+def list_clips(run_frame, folder=None, *, device_id, clips_only=False):
     """Steam's recordings on the Frame, each marked saved if its .mp4 is already here."""
     folder = Path(folder) if folder else VIDEOS_DIR
-    answer = run_frame(["list"], 60)
+    answer = run_frame(["list", "--clips-only"] if clips_only else ["list"], 60)
     if not isinstance(answer, dict) or not isinstance(answer.get("clips"), list):
         raise ClipError("Unexpected clip list from the Frame")
     clips = []
@@ -680,11 +681,11 @@ def main(argv):
     userdata = Path.home() / STEAM_USERDATA
     try:
         if argv[:1] == ["list"]:
-            result = {"clips": list_recordings(userdata)}
+            result = {"clips": list_recordings(userdata, clips_only=argv[1:] == ["--clips-only"])}
         elif len(argv) == 2 and argv[0] == "export":
             result = export(userdata, argv[1])
         else:
-            result = {"error": "usage: frame_clips.py list | export ID"}
+            result = {"error": "usage: frame_clips.py list [--clips-only] | export ID"}
     except (ClipError, ValueError, OSError, subprocess.TimeoutExpired) as e:
         result = {"error": str(e)}
     print(json.dumps(result))

@@ -27,7 +27,7 @@
   const click=label=>{assert(button(label),'missing '+label);ReactDOM.flushSync(()=>button(label).click());};
   const checkFailure=expected=>{
     const alert=container.querySelector('[role="alert"]');
-    assert(alert?.textContent==='This Decky panel is not compatible with Framey: '+expected,
+    assert(alert?.textContent==='Frame Control could not display this plugin. '+expected,
       'render failure diagnostic lost: expected '+expected+'; got '+alert?.textContent);
     assert(container.querySelector('h1')?.textContent==='Local recovery title'&&button('Settings')&&button('Panel'),
       'render failure removed recovery navigation');

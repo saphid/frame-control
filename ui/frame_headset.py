@@ -55,6 +55,8 @@ PANEL_REQUIRED = (
     'ui/frame_pc_agent.py', 'ui/frame_pc_capture.py', 'ui/frame_stream_stats.py',
     'ui/mac-view.html',
     'ui/server.py', 'ui/server_ssh.py', 'ui/frame_headset.py', 'ui/frame_headset_runtime.py', 'ui/headset.html',
+    'ui/frame_headset_shortcut.py', 'ui/frame_headset_metrics.py', 'ui/headset-utilities.js',
+    'ui/frame_steam.py', 'ui/frame_status.py',
     'ui/local-bin/ssh', 'ui/frame_backup_private.py', 'ui/frame_existing.py',
     'ui/framey_compatibility.py', 'ui/framey-compatibility.json',
     'ui/vendor/deckyfileserver-1.2.0/aarch64.gz', 'ui/vendor/deckyfileserver-1.2.0/x86_64.gz',
@@ -164,6 +166,7 @@ try:
         shutil.rmtree(bundle)
         receipt.unlink()
         (base/'server.log').unlink(missing_ok=True)
+        (base/'bar-shortcut.enabled').unlink(missing_ok=True)
         print(json.dumps({'message':'Removed the Frame Control headset service and app bundle. Extensions and browser profile were kept.'}))
     elif action == 'close':
         if not managed(): raise RuntimeError('The headset panel is not installed by Frame Control')
@@ -203,6 +206,11 @@ try:
             systemd('stop','frame-control-headset.service')
             bundle.rename(old)
         try:
+            # Older companions leave the flag behind even after reinstalling.
+            # Only a panel with the shortcut module could have opted in.
+            previous_shortcut = old / 'ui/frame_headset_shortcut.py'
+            if action == 'install' or previous_shortcut.is_symlink() or not previous_shortcut.is_file():
+                (base/'bar-shortcut.enabled').unlink(missing_ok=True)
             stage.rename(bundle)
             unit.write_text('[Unit]\nDescription=Frame Control headset panel\nAfter=gamescope-session.target steamvr.service\n'
               '[Service]\nType=simple\nExecStart=/usr/bin/python3 -I -u '+str(bundle/'ui/frame_headset_runtime.py')+'\n'

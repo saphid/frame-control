@@ -1,14 +1,14 @@
-# Framey settings sample
+# Decky panel settings sample
 
 This is a small Decky API v2 plugin for authors. Its panel uses the official
 `@decky/api`, `@decky/ui`, and `@decky/rollup` packages. A toggle calls a Python
 backend method, stores one boolean under `decky.DECKY_PLUGIN_SETTINGS_DIR`,
 and reads it back when the panel opens. The backend rejects other keys and
 values. The frontend also shows a local toast with a React body after a
-successful save. The toast stays inside the Framey panel; it is not a Steam
+successful save. The toast stays inside the Decky panel; it is not a Steam
 system notification. A
-Framey settings tab exposes the same toggle, and a read-only quick action
-fetches the saved value without changing it. These two fields are Framey
+Decky panel settings tab exposes the same toggle, and a read-only quick action
+fetches the saved value without changing it. These two fields are panel host
 additions; Decky's own menu still uses the main panel content. The quick
 action calls the backend, so it reads the persisted setting rather than a
 browser cache. A missing file or a valid object without `enabled` reads as the
@@ -96,7 +96,7 @@ sample; live headset persistence remains unverified.
 **Reset example setting** opens a local `ConfirmModal`. **Keep setting** closes
 it without a backend call; **Reset** saves `false` through the same guarded
 write path as the toggle. This is a safe example of putting a settings change
-behind an explicit confirmation in Framey. It has not been tried with a
+behind an explicit confirmation in the Decky panel. It has not been tried with a
 physical controller in a worn headset.
 
 The Reset callback returns the save promise to `ConfirmModal`. The dialog
@@ -106,7 +106,7 @@ while pending, and stays open with an error if the save fails. Close it with
 opening a new Reset dialog. Retrying the failed dialog before reloading sends
 no write and cannot close it as a success. Only a successful save closes the
 dialog automatically and shows a success toast.
-Framey retires a confirmation's button handlers after it closes, unmounts
+The panel host retires a confirmation's button handlers after it closes, unmounts
 or completes successfully, so a retained Reset handler cannot issue another
 save. A save already sent may still finish after programmatic dismissal;
 reopen the settings view or reload to read its result.
@@ -118,7 +118,7 @@ close before it knows the result.
 The **About this setting** button opens a local detail page at
 `/framey-sample/details/saved-setting`. It demonstrates `routerHook.addRoute`,
 `Navigation.Navigate`, `useParams`, `NavigateBack`, and removal of the route in
-`onDismount`. The `:topic?` segment is optional. Framey keeps this navigation
+`onDismount`. The `:topic?` segment is optional. The panel host keeps this navigation
 inside the plugin panel; it does not open a Steam library page. Put optional
 segments at the end of the path and do not use query strings. This detail page
 has not been checked with headset controllers.
@@ -136,7 +136,7 @@ pnpm exec tsc --noEmit
 The committed `dist/index.js` is the built frontend. For a Decky release ZIP,
 put `plugin.json`, `main.py`, `py_modules/framey_decky_ipc.py`, and `dist/index.js`
 inside one top-level plugin folder. Publish it through the official Decky store if you want Frame Control's
-managed installer to offer it. Framey deliberately opens only plugins that the
+managed installer to offer it. The panel host deliberately opens only plugins that the
 official store installed and marked as owned; copying this example into the
 plugin directory does not enable its VR panel.
 
@@ -167,7 +167,7 @@ frontend behavior and physical VR input need their separate tests.
 
 Run `python3 -m unittest discover -s tests -p test_framey_sample.py` from the
 repository root. It checks backend persistence and evaluates the built bundle
-against Framey's actual host script, including the quick action's scoped
+against the actual panel host script, including the quick action's scoped
 backend call, modal cancel/confirm behavior, and local route
 registration/navigation. The fake Frame store flow is exercised by
 the repository's e2e suite. No worn-headset visibility or controller-input test
@@ -205,7 +205,7 @@ python3 scripts/framey-test-sample-browser.py \
   --browser /path/to/chrome --output /tmp/framey-sample-browser
 ```
 
-The replay loads this unchanged built frontend in the actual opaque Framey
+The replay loads this unchanged built frontend in the actual opaque Decky panel
 host through the shipped headset parent page. Its normal message handler and
 HTTP wrapper forward the rendered toggle and Reset confirmation's requests,
 including the plugin ID and pinned receipt. A private HTTP fixture connects
@@ -225,7 +225,7 @@ physical controllers, scrolling, the VR keyboard or visibility in worn VR.
 
 ## Decky 3.3.0 child IPC lifetime
 
-The sample includes the same child IPC EOF repair used by managed Framey
+The sample includes the same child IPC EOF repair used by managed Decky
 plugins. Decky 3.3.0 can spin in its child socket listener after a peer closes,
 preventing shutdown until the loader kills that plugin. The backend installs
 the bundled helper from its `_main` hook. It changes only this child process's

@@ -306,21 +306,79 @@
     const wiNext = () => { if (hooks.wiNext) hooks.wiNext(); };
 
     // ---- Install queue ----
-    let queueTimer = null;
-    async function loadQueue() {
-      clearTimer(queueTimer);
+    let queueTimer = null, queueClosed = false;
+    let queueRead = 0, queueApplied = 0, queueRefresh = 0;
+    let queueJobs = [], queueMarkup = null;
+    const pendingReads = new Map();
+    const removingJobs = new Set();
+
+    function renderQueue(jobs) {
+      queueJobs = jobs;
+      if ($("installQueue")) $("installQueue").hidden = !jobs.length;
+      if ($("queueCount")) $("queueCount").textContent = jobs.length ? `${jobs.length}` : "";
+      const list = $("queueList");
+      if (!list) return;
+      const html = jobs.map(j => `<div class="item"><div class="grow"><div class="t">${esc(j.label)}</div>
+        <div class="s">${esc(j.queued ? j.stage || "Queued" : `${j.stage || "Starting"}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`)}</div></div>
+        ${j.queued ? `<button class="small" data-unqueue="${esc(j.job)}">Remove</button>` : `<span class="tag">Installing</span>`}</div>`).join("");
+      if (html === queueMarkup) return;
+      const active = doc?.activeElement;
+      const focused = active && list.contains(active) ? active.dataset.unqueue : null;
+      list.innerHTML = html;
+      queueMarkup = html;
+      for (const button of list.querySelectorAll("[data-unqueue]")) {
+        button.disabled = removingJobs.has(button.dataset.unqueue);
+        if (button.dataset.unqueue === focused && !button.disabled) button.focus({ preventScroll: true });
+      }
+    }
+
+    function loadQueue() {
+      // Coalesce explicit refreshes at capacity. Earlier empty reads cannot cancel them.
+      queueRefresh = queueRead + 1;
+      return readQueue();
+    }
+
+    function scheduleQueue() {
+      if (queueTimer !== null) return;
+      queueTimer = setTimer(() => {
+        queueTimer = null;
+        return readQueue();
+      }, 2000);
+    }
+
+    async function readQueue() {
+      if (queueClosed) return;
+      scheduleQueue();
+      // The API can't abort a GET. Allow one overlapping poll, then reserve a
+      // third slot for a refresh, a new device, or a poll after the latest reply.
+      if (pendingReads.size >= 3) return;
+      if (pendingReads.size === 2 && pendingReads.get(queueRead) === shared.devGen && queueRefresh <= queueRead) return;
+      const request = ++queueRead, gen = shared.devGen;
+      pendingReads.set(request, gen);
       let jobs;
       try { ({ jobs } = await api("/api/queue")); } catch { jobs = null; }
-      if (jobs) {
-        if ($("installQueue")) $("installQueue").hidden = !jobs.length;
-        if ($("queueCount")) $("queueCount").textContent = jobs.length ? `${jobs.length}` : "";
-        if ($("queueList")) {
-          $("queueList").innerHTML = jobs.map(j => `<div class="item"><div class="grow"><div class="t">${esc(j.label)}</div>
-            <div class="s">${esc(j.queued ? j.stage || "Queued" : `${j.stage || "Starting"}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`)}</div></div>
-            ${j.queued ? `<button class="small" data-unqueue="${esc(j.job)}">Remove</button>` : `<span class="tag">Installing</span>`}</div>`).join("");
-        }
+      pendingReads.delete(request);
+      if (queueClosed) return;
+      if (queueRefresh > queueRead) readQueue();
+      // A slow reply can advance the view until a newer read succeeds.
+      if (request <= queueApplied) return;
+      // Normally wait two seconds from completion, as before. While a read is
+      // outstanding its timer also allows recovery from a stalled connection.
+      if (request === queueRead) {
+        clearTimer(queueTimer);
+        queueTimer = null;
       }
-      if (!jobs || jobs.length) queueTimer = setTimer(loadQueue, 2000);
+      if (gen !== shared.devGen || !jobs) {
+        queueRefresh = Math.max(queueRefresh, request);
+        scheduleQueue();
+        return;
+      }
+      queueApplied = request;
+      renderQueue(jobs);
+      if (!jobs.length && request >= queueRefresh) {
+        clearTimer(queueTimer);
+        queueTimer = null;
+      } else scheduleQueue();
     }
 
     // ---- Flatpak install ----
@@ -421,21 +479,27 @@
       catalog: false, mediaIndex: 0, start: 0, total: null, pageSize: 50, hasMore: false, browseLoaded: false,
       loading: false, error: "", detail: null, detailSeq: 0,
     };
-    let gmTimer = null;
+    let gmTimer = null, renderedOwnedFilter = null;
     let steamHls = null, steamMediaSeq = 0, steamHlsLoad = null;
 
     async function loadOwned() {
       const dirty = getTabDirty();
       if (dirty) dirty.owned = false;
       const generation = shared.devGen;
+      let previous;
       if ($("gmReload")) $("gmReload").disabled = true;
       try {
         const r = await api("/api/steam/owned");
         if (generation !== shared.devGen) return;
+        // Compare against the view at response time, including any intervening user actions.
+        if (gm.src === "owned" && gm.dl && r.download && r.download.appid === gm.dl.appid && r.country === gm.country) {
+          previous = { games: gm.owned, download: gm.dl };
+        }
         gm.owned = r.games; gm.country = r.country || gm.country; gm.dl = r.download;
         gm.byId = new Map(gm.owned.map(g => [g.id, g]));
       } catch (e) {
         if (generation !== shared.devGen) return;
+        renderedOwnedFilter = null;
         if (dirty) dirty.owned = true;
         if (!gm.owned && $("gmGrid")) failed($("gmGrid"), e);
         if (!e.offline) log("Steam library: " + e.message, "e");
@@ -450,7 +514,10 @@
       }
       clearTimer(gm.poll);
       if (d) gm.poll = setTimer(loadOwned, doc && doc.hidden ? 30000 : 5000);
-      renderChips(); filterGames(true); renderHome();
+      if (!previous || !updateOwnedProgress(previous)) {
+        renderChips(); filterGames(true);
+      }
+      renderHome();
       if ($("steamDetail")?.open && gm.detail && $("steamDetailActions")) {
         $("steamDetailActions").innerHTML = gameButtons(gm.detail.id, gm.detail.name, gm.detail.free === true, true);
       }
@@ -511,7 +578,7 @@
       const key = String(id).match(/^(sub|bundle)_(\d+)$/);
       const storeUrl = key ? `https://store.steampowered.com/${key[1]}/${key[2]}/` : `https://store.steampowered.com/app/${id}/`;
       const open = `<button class="small" data-gm="store" data-id="${id}" data-name="${esc(name)}" title="Open the Steam store page in the headset">Store in headset</button>`;
-      if (d && d.appid === id) return `<span class="tag">${d.paused ? "Paused" : "Downloading"} ${d.percent ?? 0}%</span>`;
+      if (d && d.appid === id) return `<span class="tag">${downloadLabel(d)}</span>`;
       if (g && g.installed) return (detail ? `<span class="tag">Installed</span>` : "") +
         `<button class="play small" data-launch="${id}" data-name="${esc(name)}">▶ Play</button>` +
         (detail && !nativeVROnly ? `<button class="small" data-mod="${id}" data-name="${esc(name)}" title="Flat-to-VR mod for Unreal Engine games">VR mod</button>` : "");
@@ -546,6 +613,52 @@
       gm.shown += next.length;
       gm.shownBySource[gm.src] = gm.shown;
       if ($("gmMore")) $("gmMore").hidden = gm.shown >= gm.results.length;
+    }
+
+    function downloadLabel(d) {
+      return `${d.paused ? "Paused" : "Downloading"} ${d.percent ?? 0}%`;
+    }
+
+    function ownedFilter() {
+      return JSON.stringify([shared.devGen, gm.q, ...gm.filters.owned]);
+    }
+
+    // Steam returns fresh, flat JSON records. Check all fields, including new
+    // metadata, so matching IDs alone can never keep a stale card.
+    function sameFields(a, b, progress) {
+      const keys = Object.keys(a);
+      if (keys.length !== Object.keys(b).length) return false;
+      for (const key of keys) {
+        if (a[key] !== b[key] && !(progress.includes(key) && Object.hasOwn(b, key))) return false;
+      }
+      return true;
+    }
+
+    function updateOwnedProgress(previous) {
+      const grid = $("gmGrid"), d = gm.dl;
+      if (!gm.shown || grid?.children?.length !== gm.shown || gm.byId.size !== gm.owned.length ||
+          renderedOwnedFilter !== ownedFilter() || previous.games?.length !== gm.owned.length ||
+          !Number.isFinite(d.percent ?? 0) || !sameFields(previous.download, d, ["percent", "bps", "eta"]) ||
+          !gm.owned.every((g, i) => sameFields(previous.games[i], g, ["pct"])) ||
+          grid.querySelector("button:disabled, :focus")) return false;
+
+      const covers = grid.querySelectorAll(".steam-art img");
+      if (covers.length !== gm.shown) return false;
+      const index = gm.results.findIndex(g => g.id === d.appid);
+      if (index >= 0 && index < gm.shown) {
+        const card = grid.children[index], bar = card.querySelector(".bar i"), label = card.querySelector(".row .tag");
+        if (!bar || !label) return false;
+        if (d.percent !== previous.download.percent) {
+          label.textContent = downloadLabel(d);
+          bar.style.width = `${d.percent ?? 0}%`;
+        }
+      }
+      gm.results = gm.results.map(g => gm.byId.get(g.id));
+      // A full render also retries covers that fell back or failed to load.
+      covers.forEach((img, i) => {
+        if (!img.hasAttribute("data-fallback")) img.parentElement.outerHTML = steamArt(gm.results[i], "", esc);
+      });
+      return true;
     }
 
     function filterGames(keepScroll) {
@@ -590,6 +703,7 @@
       const n = Math.max(store && gm.pageSize ? gm.pageSize : 48, keepScroll ? gm.shown : 0);
       if ($("gmGrid")) $("gmGrid").innerHTML = "";
       gm.shown = 0; moreGames(n);
+      renderedOwnedFilter = store ? null : ownedFilter();
       if (!gm.results.length && $("gmGrid")) {
         $("gmGrid").innerHTML = `<div class="sub">${store
           ? "Nothing matches this selection. Try more compatibility ratings on this page, the next page, or a different type or search."
@@ -1182,7 +1296,10 @@
       }).join("");
     }
 
-    function renderLibrary() {
+    // Refreshes replace the app arrays. Remember only which records the grid
+    // shows, never detached cards or a second, hidden copy of the library.
+    let libraryView = null;
+    function renderLibrary(textOnly = false) {
       const q = libState.q.trim().toLowerCase(), f = libState.filter;
       const shownManaged = f === "imported" ? [] : androidApps.filter(a =>
         (f === "all" || (f === "vr" ? a.vr && !a.flatscreen : f === "flat" ? !(a.vr && !a.flatscreen) : a.running))
@@ -1191,6 +1308,29 @@
         (f === "all" || f === "imported" || (f === "vr" ? item.vr === true : f === "flat" ? item.vr !== true : item.running))
         && (!q || `${item.name} ${item.package || ""} ${item.source_label || ""} ${item.flatpak_id || ""} ${item.devkit_id || ""} ${item.steam_account || ""} ${item.location || ""}`.toLowerCase().includes(q)));
       const total = androidApps.length + importedApps.length;
+      const box = $("andApps"), dirty = getTabDirty();
+      const previous = libraryView;
+      libraryView = null;
+      const stable = box && shared.online !== false && !androidPending.size && !importedPending.size
+        && !dirty?.android && !dirty?.imported;
+      const sameLibrary = textOnly && stable && previous && !androidInFlight && !importedInFlight && previous.gen === shared.devGen
+        && previous.android === androidApps && previous.imported === importedApps && previous.filter === f;
+      const shown = [...shownManaged, ...shownImported];
+      const next = stable ? { gen: shared.devGen, android: androidApps, imported: importedApps,
+        filter: f, q, shown, managed: shownManaged.length } : null;
+      if (sameLibrary && q.startsWith(previous.q) && shown.length && box.childElementCount === previous.shown.length) {
+        // A longer substring query can only remove matches. Verify the DOM
+        // still corresponds to the last render before removing anything.
+        const cards = Array.from(box.children);
+        if (cards.every((card, i) => i < previous.managed
+          ? card.dataset.pkg === previous.shown[i].package
+          : card.dataset.impCard === previous.shown[i].id)) {
+          const keep = new Set(shown);
+          cards.forEach((card, i) => { if (!keep.has(previous.shown[i])) card.remove(); });
+          libraryView = next;
+          return;
+        }
+      }
       const vr = androidApps.filter(a => a.vr && !a.flatscreen).length + importedApps.filter(i => i.vr === true).length;
       const running = androidApps.filter(a => a.running).length + importedApps.filter(i => i.running).length;
       const summaryBits = [`${androidApps.length} installed`];
@@ -1201,13 +1341,14 @@
       if ($("andCount")) $("andCount").textContent = String(total);
       if ($("libFilterLabel")) $("libFilterLabel").textContent = f === "all" ? "Filters" : ({ vr: "VR", flat: "Flat-screen", running: "Running", imported: "Imported" })[f];
       $("libFilters")?.querySelectorAll("[data-lib]").forEach(b => b.setAttribute("aria-pressed", b.dataset.lib === f));
-      if ($("andApps")) {
+      if (box) {
         const cards = [...shownManaged.map(libCard), ...shownImported.map(importedLibCard)];
-        $("andApps").innerHTML = cards.length ? cards.join("")
+        box.innerHTML = cards.length ? cards.join("")
           : total ? `<div class="lib-empty"><h2>Nothing matches</h2><p>Try another filter.</p></div>`
           : `<div class="lib-empty"><h2>No Android apps yet</h2><p>Find VR games, emulators and video apps in the store, drop an .apk on Send to Frame, or import apps already sideloaded on this Frame.</p><div class="lib-empty-actions"><button class="action" data-store-go="browse">Open the store</button><button type="button" data-import-existing>Import existing apps</button></div></div>`;
       }
-      renderImportedShortcuts();
+      if (!sameLibrary) renderImportedShortcuts();
+      libraryView = next;
     }
 
     function updateExistingImportSelection() {
@@ -1614,6 +1755,7 @@
     }
 
     function clearOnSwitch() {
+      renderedOwnedFilter = null;
       sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
       $("appDetail")?.close();
       gm.loading = false; gm.error = ""; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
@@ -1622,7 +1764,7 @@
       gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = ""; gm.owned = null; gm.byId = new Map();
       gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 }; gm.seq++;
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
-      androidLoaded = false; latestTitleIds.clear();
+      androidLoaded = false; latestTitleIds.clear(); libraryView = null;
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
@@ -1638,11 +1780,29 @@
       if ($("queueList")) {
         $("queueList").addEventListener("click", async e => {
           const b = e.target.closest("[data-unqueue]");
-          if (!b) return;
+          if (!b || b.disabled || queueClosed) return;
+          const job = b.dataset.unqueue, gen = shared.devGen;
+          if (removingJobs.has(job)) return;
+          removingJobs.add(job);
           b.disabled = true;
-          try { const d = await api("/api/queue", { action: "remove", job: b.dataset.unqueue }); toast(d.message); }
-          catch (err) { toast(err.message, true); }
-          loadQueue();
+          try {
+            const d = await api("/api/queue", { action: "remove", job });
+            if (queueClosed || gen !== shared.devGen) return;
+            queueApplied = queueRead; // Discard every snapshot taken before the removal.
+            renderQueue(queueJobs.filter(j => j.job !== job));
+            toast(d.message);
+          } catch (err) {
+            if (!queueClosed && gen === shared.devGen && !err.stale) toast(err.message, true);
+          } finally {
+            removingJobs.delete(job);
+            if (!queueClosed) {
+              // A poll may have replaced the original button while Remove was pending.
+              for (const button of $("queueList").querySelectorAll("[data-unqueue]")) {
+                if (button.dataset.unqueue === job) button.disabled = false;
+              }
+              loadQueue();
+            }
+          }
         });
       }
       if ($("fpInstall")) $("fpInstall").onclick = () => { const id = $("fpId").value.trim(); if (id) { installFlatpak(id); $("fpId").value = ""; } };
@@ -1852,7 +2012,7 @@
       }
       if ($("appDetail")) $("appDetail").addEventListener("close", () => { sourceState.detailRequest++; });
       if ($("libFilters")) $("libFilters").onclick = e => { const b = e.target.closest("[data-lib]"); if (b) { libState.filter = b.dataset.lib; if ($("libFilterMenu")) $("libFilterMenu").open = false; renderLibrary(); } };
-      if ($("libQ")) $("libQ").oninput = e => { libState.q = e.target.value; renderLibrary(); };
+      if ($("libQ")) $("libQ").oninput = e => { libState.q = e.target.value; renderLibrary(true); };
       if ($("andApps")) $("andApps").addEventListener("click", e => { if (e.target.closest("[data-store-go]")) showAndroidTab("browse"); });
       if ($("androidRetry")) $("androidRetry").onclick = loadAndroid;
       if ($("existingImportClose")) $("existingImportClose").onclick = closeExistingImport;
@@ -2145,6 +2305,7 @@
     }
 
     function destroy() {
+      queueClosed = true;
       clearTimer(queueTimer); queueTimer = null;
       clearTimer(gm.poll); gm.poll = null;
       clearTimer(gmTimer); gmTimer = null;

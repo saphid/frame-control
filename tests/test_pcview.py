@@ -774,6 +774,48 @@ class AdapterTests(unittest.TestCase):
             stats.add(cap=10000001)
         self.assertEqual(len(stats.frames), 4096)
 
+    def test_stats_reused_ids_keep_history_order_and_wait_for_capture(self):
+        now = 10
+        stats = Stats(lambda: now)
+        for i in (8, 3, 5):
+            stats.input(dict(i=i))
+        self.assertEqual(stats.add(cap=10)['echo'], 5)
+        # Replacing a settled ID preserves its original position. The newest
+        # injection can be too late for this capture, even with an older ID.
+        now = 20
+        for i in (3, 8, 3):
+            stats.input(dict(i=i))
+        now = 30
+        stats.input(dict(i=1))
+        self.assertEqual(stats.add(cap=19, echo=99)['echo'], 99)
+        self.assertEqual(stats.add(cap=20)['echo'], 3)
+        self.assertEqual(stats.add(cap=15)['echo'], 0)
+        self.assertEqual(stats.add(cap=30)['echo'], 1)
+        self.assertEqual([(e['id'], e['frame']) for e in stats.snapshot()['inputs']],
+                         [(8, 3), (3, 3), (5, 1), (1, 5)])
+        self.assertEqual(stats.add(cap=31)['echo'], 0)
+
+    def test_stats_pending_eviction_and_nonmonotonic_injection(self):
+        now = 1
+        stats = Stats(lambda: now)
+        stats.input(dict(i=1))
+        now = 50
+        for i in range(2, 514):
+            stats.input(dict(i=i))
+        self.assertEqual(stats.add(cap=1)['echo'], 0)  # only the evicted ID would qualify
+        now = 10
+        stats.input(dict(i=2))
+        self.assertEqual(stats.add(cap=10)['echo'], 2)
+        stats.input(dict(i=1))  # evict settled 2, reinsert previously evicted 1
+        self.assertEqual(stats.add(cap=10)['echo'], 1)
+        stats.sequence = 0xffffffff
+        self.assertEqual(stats.add(cap=50)['echo'], 513)
+        events = stats.snapshot()['inputs']
+        self.assertEqual([e['id'] for e in events], [*range(3, 514), 1])
+        self.assertTrue(all(e['frame'] == 1 for e in events[:-1]))
+        self.assertEqual(events[-1]['frame'], 3)
+        self.assertEqual(stats.add(cap=51)['echo'], 0)
+
     def test_stats_ignore_malformed_nonfinite_and_bool_reports(self):
         stats = Stats(lambda: 10000000)
         f1 = stats.add(cap=10000001)

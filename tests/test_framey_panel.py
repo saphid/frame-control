@@ -80,6 +80,7 @@ class Panel(unittest.TestCase):
     def test_only_exact_syncthing_panel_loads_http_facade(self):
         digest = framey_panel.frame_decky_store.SYNCTHING_DIGEST
         with patch.object(framey_panel,'_owned_dist',return_value=(None,b'export default () => null;',digest)):
+            self.assertIn(b'<title>Decky panel</title>',framey_panel.panel(64))
             self.assertIn(b'data-syncthing-http="1"',framey_panel.panel(64))
             self.assertNotIn(b'data-syncthing-http',framey_panel.panel(81))
         with patch.object(framey_panel,'_owned_dist',return_value=(None,b'export default () => null;','a'*64)):

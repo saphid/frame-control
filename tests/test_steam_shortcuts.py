@@ -3,6 +3,7 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -15,6 +16,38 @@ SPEC.loader.exec_module(shortcuts)
 
 
 class SteamShortcutsHardeningTests(unittest.TestCase):
+    def test_send_frame_matches_wire_bytes_and_draws_a_new_mask_each_time(self):
+        ws = object.__new__(shortcuts.WS)
+        ws.s = Mock()
+        sizes = [0, 1, 3, 4, 5, 125, 126, 127, 1023, 1024, 1025, 65535, 65536, 65537, 2**21 + 3]
+        masks = [bytes([i, 0xff, 0x80, 0]) for i in range(len(sizes))]
+        with patch.object(shortcuts.os, 'urandom', side_effect=masks) as random:
+            for n, mask in zip(sizes, masks):
+                with self.subTest(size=n):
+                    data = (bytes(range(256)) * (n // 256 + 1))[:n]
+                    opcode = 0xA if n <= 125 else 0x1
+                    ws._send_frame(opcode, data)
+                    length = (bytes([0x80 | n]) if n < 126 else
+                              struct.pack('>BH', 0xfe, n) if n < 65536 else struct.pack('>BQ', 0xff, n))
+                    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                    ws.s.sendall.assert_called_once_with(bytes([0x80 | opcode]) + length + mask + masked)
+                    ws.s.reset_mock()
+        self.assertEqual(random.call_count, len(sizes))
+        self.assertTrue(all(call.args == (4,) for call in random.call_args_list))
+
+    def test_artwork_send_failure_closes_without_retry(self):
+        for error in (TimeoutError(), ConnectionResetError()):
+            sock = Mock()
+            sock.recv.return_value = b'HTTP/1.1 101 Switching Protocols\r\n\r\n'
+            sock.sendall.side_effect = [None, error]
+            with self.subTest(error=error), \
+                    patch.object(shortcuts, 'target_ws', return_value='ws://synthetic:80/test'), \
+                    patch.object(shortcuts.socket, 'create_connection', return_value=sock):
+                with self.assertRaises(type(error)):
+                    shortcuts.evaluate('x' * 65536)
+                self.assertEqual(sock.sendall.call_count, 2)  # handshake and a single request
+                sock.close.assert_called_once()
+
     def test_ws_handshake_eof_raises_and_closes_socket_instead_of_looping(self):
         fake_sock = Mock()
         fake_sock.recv.side_effect = [b'HTTP/1.1 101 Switching', b'']
