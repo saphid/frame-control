@@ -29,7 +29,7 @@ LINK = frame_existing.UPDATE_LINKS["frameplayerx.sh"]
 OTHER = "https://apps.example.org/moon/frame-control.json"
 
 
-def build(version, extra=(), top="frameplayerx/", exe="frameplayerx.sh"):
+def build(version, extra=(), top="frameplayerx/", exe="frameplayerx.sh", *, executables=()):
     out = io.BytesIO()
     files = {exe: "#!/bin/sh\necho " + version, "frameplayerx": "binary " + version,
              "lib/libavcodec.so": "codec " + version, "VERSION": version + "\n", **dict(extra)}
@@ -38,7 +38,8 @@ def build(version, extra=(), top="frameplayerx/", exe="frameplayerx.sh"):
             if text is None:
                 continue
             info = zipfile.ZipInfo(top + name)
-            info.external_attr = (stat.S_IFREG | (0o755 if name in (exe, "frameplayerx") else 0o644)) << 16
+            mode = 0o755 if name in (exe, "frameplayerx", *executables) else 0o644
+            info.external_attr = (stat.S_IFREG | mode) << 16
             z.writestr(info, text)
     return out.getvalue()
 
@@ -1614,10 +1615,10 @@ class ImportedRelease(unittest.TestCase):
                 self.zip = data
                 self.refuses(pattern, lambda: self.apply(self.check()))
 
-    def two_launchers(self, *, shared, register_sun=True):
+    def two_launchers(self, *, shared, register_sun=True, parent=None):
         rows = []
         for appid, name in ((3200000302, "Moon"), (3200000303, "Sun")):
-            folder = self.home / ("Tools" if shared else name)
+            folder = (parent or self.home) / ("Tools" if shared else name)
             folder.mkdir(exist_ok=True)
             exe = folder / name.lower()
             exe.write_text(f"#!/bin/sh\necho {name}-1\n")
@@ -1631,11 +1632,12 @@ class ImportedRelease(unittest.TestCase):
             self.tools[row["name"]] = item_id, self.revision
         return rows
 
-    def check_tool(self, name, extra=()):
+    def check_tool(self, name, extra=(), *, executables=()):
         self.item, self.revision = self.tools[name]
         exe = name.lower()
         version = "3.0.0" if name == "Moon" else "2.0.0"
-        self.zip = build(version, {"frameplayerx": None, "lib/libavcodec.so": None, **dict(extra)}, top="", exe=exe)
+        self.zip = build(version, {"frameplayerx": None, "lib/libavcodec.so": None, **dict(extra)},
+                         top="", exe=exe, executables=executables)
         self.manifest = {"top": {"name": name}, "file": {"exe": exe}, "tag": "v" + version}
         result = self.check(link=f"https://apps.example.org/{exe}.json")
         self.tools[name] = self.item, self.revision
@@ -1648,10 +1650,11 @@ class ImportedRelease(unittest.TestCase):
         rows[1].update(exe='"/bin/sh"', launch_options="./run.sh")
         return rows
 
-    def check_moon_with_wrapper(self):
+    def check_moon_with_wrapper(self, *, executable=False):
         # Moon's ZIP would overwrite Sun's script if both use the same folder.
         return self.check_tool("Moon", {"moon": "#!/bin/sh\necho Moon-3\n",
-                                        "run.sh": '#!/bin/sh\nexec "$(dirname "$0")/moon"\n'})
+                                        "run.sh": '#!/bin/sh\nexec "$(dirname "$0")/moon"\n'},
+                               executables=("run.sh",) if executable else ())
 
     def import_shell_sun(self):
         sun = self.import_app("Sun")
@@ -1732,6 +1735,146 @@ class ImportedRelease(unittest.TestCase):
         self.refuses("folder|shared|shortcut|installer", self.check_moon_with_wrapper)
         self.download.assert_not_called()
 
+    def nested_tools(self):
+        self.apps = self.home / "Apps"
+        self.apps.mkdir(exist_ok=True)
+        rows = self.two_launchers(shared=True, register_sun=False, parent=self.apps)
+        self.folder = self.apps / "Tools"
+        (self.folder / "sun").rename(self.folder / "run.sh")
+        rows[1].update(exe='"/bin/bash"', start_dir=f'"{self.apps}"', launch_options='--noprofile "Tools/run.sh"')
+        return rows
+
+    def test_bash_flag_and_parent_start_dir_do_not_hide_another_apps_script(self):
+        rows = self.nested_tools()
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.import_shell_sun()
+        self.assertEqual(subprocess.check_output(["/bin/bash", "--noprofile", "Tools/run.sh"], cwd=self.apps),
+                         b"Sun-1\n")
+        self.refuses("folder|shared|shortcut", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+        self.assertEqual(self.moon_details()["update"]["link"], "")
+
+    def test_interpreter_flags_in_exe_and_options_resolve_script_from_parent(self):
+        rows = self.nested_tools()
+        (self.folder / "run.py").write_text("print('Sun-1')\n")
+        for exe, options in [
+            ('"/bin/bash" --noprofile "Tools/run.sh"', "--quiet"),
+            ('"/bin/bash"', '--norc -e -- "Tools/run.sh" --quiet'),
+            ('"/usr/bin/python3"', '-B "Tools/run.py" --verbose'),
+            ('"/usr/bin/python3" -B', '-W ignore Tools/run.py'),
+            ('"/usr/bin/env"', 'LANG=C bash --noprofile Tools/run.sh'),
+        ]:
+            with self.subTest(exe=exe, options=options):
+                self.cef_shortcuts = [dict(rows[1], exe=exe, launch_options=options)]
+                self.refuses("folder|shared|shortcut", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def test_script_in_another_folder_can_take_an_installed_data_file_as_an_argument(self):
+        rows = self.nested_tools()
+        sun = self.apps / "Sun"
+        sun.mkdir()
+        (self.folder / "run.sh").rename(sun / "run.sh")
+        note = self.folder / "notes.txt"
+        note.write_text("mine")
+        rows[1]["launch_options"] = f'--noprofile Sun/run.sh "{note}"'
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.import_shell_sun()
+        command = ["/bin/bash", "--noprofile", "Sun/run.sh", str(note)]
+        self.assertEqual(subprocess.check_output(command, cwd=self.apps), b"Sun-1\n")
+        self.apply(self.check_moon_with_wrapper())
+        self.assertEqual(subprocess.check_output(command, cwd=self.apps), b"Sun-1\n")
+        self.assertEqual(note.read_text(), "mine")
+
+    def test_opaque_command_from_parent_is_not_evaluated_or_assumed_independent(self):
+        rows = self.nested_tools()
+        for exe, options in [
+            ('"/bin/bash"', """-c 'echo ran > probe-marker && exec Tools/run.sh'"""),
+            ('"/bin/bash"', '--noprofile "$APP/run.sh"'),
+            ('"/usr/bin/env"', 'PATH="$APP:/bin" run.sh'),
+        ]:
+            with self.subTest(options=options):
+                rows[1].update(exe=exe, launch_options=options)
+                self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+                self.refuses("folder|shared|shortcut|installer", self.check_moon_with_wrapper)
+        self.download.assert_not_called()
+
+    def second_account_vdf(self):
+        folder = self.home / ".local/share/Steam/userdata/222222/config"
+        folder.mkdir(parents=True)
+        return folder / "shortcuts.vdf"
+
+    def test_env_path_on_another_account_selects_a_program_in_the_shared_folder(self):
+        rows = self.nested_tools()
+        path = f"{self.folder}:/usr/bin:/bin"
+        rows[1].update(exe='"/usr/bin/env"', start_dir=f'"{self.folder}"', launch_options=f'PATH="{path}" run.sh')
+        self.second_account_vdf().write_bytes(build_shortcuts_vdf(rows[1:]))
+        self.account = "222222"
+        self.import_shell_sun()
+        self.assertEqual(subprocess.check_output(["/usr/bin/env", f"PATH={path}", "run.sh"], cwd=self.folder),
+                         b"Sun-1\n")
+        self.account = "111111"
+        self.refuses("folder|shared|shortcut", lambda: self.check_moon_with_wrapper(executable=True))
+        self.download.assert_not_called()
+
+    def test_env_path_uses_first_executable_and_ignores_later_data_arguments(self):
+        rows = self.nested_tools()
+        sun = self.apps / "Sun"
+        sun.mkdir()
+        (sun / "run.sh").write_text("#!/bin/sh\necho independent\n")
+        (sun / "run.sh").chmod(0o755)
+        rows[1].update(exe='"/usr/bin/env"', launch_options='PATH=Sun:Tools run.sh Tools/run.sh')
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.apply(self.check_moon_with_wrapper(executable=True))
+        self.assertEqual(subprocess.check_output(["/usr/bin/env", "PATH=Sun:Tools", "run.sh", "Tools/run.sh"],
+                                                 cwd=self.apps), b"independent\n")
+
+    def test_env_path_cannot_gain_a_new_earlier_launcher_from_the_zip(self):
+        rows = self.nested_tools()
+        sun = self.apps / "Sun"
+        sun.mkdir()
+        (self.folder / "run.sh").rename(sun / "run.sh")
+        rows[1].update(exe='"/usr/bin/env"', launch_options='PATH=Tools:Sun run.sh')
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.assertEqual(subprocess.check_output(["/usr/bin/env", "PATH=Tools:Sun", "run.sh"], cwd=self.apps),
+                         b"Sun-1\n")
+        self.refuses("folder|shared|shortcut|installer", lambda: self.check_moon_with_wrapper(executable=True))
+        self.download.assert_not_called()
+
+    def test_live_env_search_paths_cannot_hide_a_launcher_before_download(self):
+        rows = self.nested_tools()
+        alias = self.apps / "Other Name"
+        alias.symlink_to(self.folder)
+        for path, start in [("Tools:/bin", self.apps), ("./Missing:Tools", self.apps),
+                            ('"Other Name":/bin', self.apps), (":/bin", self.folder), ("", self.folder)]:
+            with self.subTest(path=path):
+                self.cef_shortcuts = []
+                found = self.check_moon_with_wrapper()
+                self.cef_shortcuts = [dict(rows[1], exe='"/usr/bin/env"', start_dir=f'"{start}"',
+                                           launch_options=f'PATH={path} run.sh')]
+                self.refuses("folder|shared|shortcut|changed", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_flagged_shell_shortcut_added_during_copy_stops_the_update(self):
+        rows = self.nested_tools()
+        found = self.check_moon_with_wrapper()
+        before = snapshot_tree(self.folder)
+
+        def add_shortcut(src, dest):
+            self.copy(src, dest)
+            self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+
+        with mock.patch.object(frame_android, "_copy", side_effect=add_shortcut):
+            with self.assertRaisesRegex(frame_android.FrameError, "folder|shared|shortcut|changed"):
+                self.apply(found)
+        self.assertEqual(snapshot_tree(self.folder), before)
+
+    def test_other_accounts_env_path_added_after_staging_prevents_exchange(self):
+        rows = self.nested_tools()
+        rows[1].update(exe='"/usr/bin/env"', launch_options=f'PATH="{self.folder}:/bin" run.sh')
+        path = self.second_account_vdf()
+        path.write_bytes(build_shortcuts_vdf([]))
+        self.assert_new_shortcut_blocks_swap(rows[1:], self.check_moon_with_wrapper(), path=path, folder=self.folder)
+
     def test_interpreter_shortcut_added_during_copy_prevents_staging(self):
         rows = self.shell_launchers()
         found = self.check_moon_with_wrapper()
@@ -1793,17 +1936,18 @@ class ImportedRelease(unittest.TestCase):
         rows = self.two_launchers(shared=True, register_sun=False)
         self.assert_new_shortcut_blocks_swap(rows, self.check_tool("Moon"))
 
-    def assert_new_shortcut_blocks_swap(self, rows, found):
-        before = snapshot_tree(self.home / "Tools")
-        path, replacement = self.hs["acct1_vdf"], build_shortcuts_vdf(rows)
+    def assert_new_shortcut_blocks_swap(self, rows, found, *, path=None, folder=None):
+        folder = folder or self.home / "Tools"
+        before = snapshot_tree(folder)
+        path, replacement = path or self.hs["acct1_vdf"], build_shortcuts_vdf(rows)
         change = f'        with open({str(path)!r}, "wb") as f: f.write({replacement!r})\n'
         script = release._REMOTE.replace("        os.sync()\n", change)
         with mock.patch.object(release, "_REMOTE", script):
             with self.assertRaisesRegex(frame_android.FrameError, "folder|directory|shared|shortcut|changed"):
                 self.apply(found)
         self.assertEqual(path.read_bytes(), replacement)
-        self.assertEqual(snapshot_tree(self.home / "Tools"), before)
-        self.assertFalse((self.home / "Tools.frame-control-backup").exists())
+        self.assertEqual(snapshot_tree(folder), before)
+        self.assertFalse(folder.with_name(folder.name + ".frame-control-backup").exists())
 
     def test_shared_folder_and_damaged_copy_are_refused(self):
         found = self.check()

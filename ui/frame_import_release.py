@@ -76,11 +76,22 @@ def require(ok, message=CHANGED):
     if not ok:
         sys.exit(message)
 
-def executable_path(token, start):
+AMBIGUOUS = "Can't identify another shortcut's program. Use the app's own installer."
+
+def executable_path(token, start, search=None):
     path = os.path.expanduser(token)
-    if "/" not in path:
-        path = shutil.which(path) if path else None
-    return os.path.realpath(os.path.join(HOME, start, path)) if path else ""
+    if "/" in path:
+        return os.path.realpath(os.path.join(HOME, start, path))
+    if not path:
+        return ""
+    # A ZIP could add a command earlier in the search order. Stop at the
+    # first executable or the first candidate the update could change.
+    directories = os.get_exec_path() if search is None else search.split(os.pathsep)
+    for directory in directories:
+        candidate = os.path.realpath(os.path.join(HOME, start, directory, path))
+        if _path_within(candidate, ROOT) or (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            return candidate
+    return ""
 
 def shortcut_executable(shortcut, *, selected=False):
     # Use discovery's literal-file and quoting rules. Only a path with an
@@ -94,16 +105,65 @@ def shortcut_executable(shortcut, *, selected=False):
 
 SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
 
-def is_interpreter(program):
-    return program in SHELLS or program in {"node", "ruby", "perl", "lua"} or bool(re.fullmatch(r"python[0-9.]*", program))
+def launcher_kind(token, target):
+    for program in (os.path.basename(token), os.path.basename(target)):
+        if program == "env":
+            return "env"
+        if program in SHELLS:
+            return "shell"
+        if re.fullmatch(r"python[0-9.]*", program):
+            return "python"
+        if program in {"node", "ruby", "perl", "lua"}:
+            return "script"
+    return None
+
+def literal(value):
+    require(value and not any(c in value for c in "$*?[`"), AMBIGUOUS)
+    return value
+
+def env_program(args, start):
+    search = None
+    for word in args:
+        if word in ("-i", "--ignore-environment"):
+            search = os.defpath
+        elif word.startswith("PATH="):
+            search = word[5:]
+        elif word == "--" or re.match(r"^[A-Za-z_]\w*=", word):
+            continue
+        else:
+            require(not word.startswith("-"), AMBIGUOUS)
+            if search and "/" not in word:
+                literal(search)
+            return word, executable_path(literal(word), start, search)
+    return "", ""
+
+def script_operand(kind, args):
+    # Only skip options whose arity we know. In particular, a command
+    # string (-c) is not a filename and must never be evaluated.
+    for arg in args:
+        if arg == "--":
+            return next(args, "")
+        if not arg.startswith("-"):
+            return arg
+        if kind == "shell":
+            if arg in ("--noprofile", "--norc", "--posix") or re.fullmatch(r"-[aefhkmnptuvxBCEHPT]+", arg):
+                continue
+        if kind == "python":
+            if re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]+", arg):
+                continue
+            if arg in ("-W", "-X", "--check-hash-based-pycs"):
+                require(next(args, None) is not None, AMBIGUOUS)
+                continue
+            if arg.startswith(("-W", "-X")):
+                continue
+        sys.exit(AMBIGUOUS)
+    return None
 
 def indirect_targets(shortcut, target, start, token):
     # A script operand is relative to StartDir even when it has no slash.
     # Never interpret command strings or treat arguments to a script as files.
-    program = os.path.basename(token)
-    if program != "env" and not is_interpreter(program):
-        program = os.path.basename(target)
-    if program != "env" and not is_interpreter(program):
+    kind = launcher_kind(token, target)
+    if not kind:
         return
     raw = shortcut.get("exe") or ""
     options = shortcut.get("launch_options") or ""
@@ -112,35 +172,18 @@ def indirect_targets(shortcut, target, start, token):
         if _normalize_shortcut_exe(raw) != token:
             words = shlex.split(raw)
             args = words[words.index(token) + 1:] + args
-        args = iter(args)
-        if program == "env":
-            command = next((a for a in args if a not in ("--", "-i") and not re.match(r"^[A-Za-z_]\w*=", a)), "")
-            if command.startswith("-"):
-                raise ValueError
-            wrapped = executable_path(command, start)
-            yield wrapped
-            program = os.path.basename(wrapped or command)
-            if not is_interpreter(program):
-                return
-        for arg in args:
-            if arg == "--":
-                arg = next(args, "")
-                break
-            if not arg.startswith("-"):
-                break
-            if program not in SHELLS or not re.fullmatch(r"-[aefhkmnptuvxBCEHPT]+", arg):
-                raise ValueError  # e.g. sh -c, which has no literal script operand
-        else:
-            return
-        if arg and not any(c in arg for c in "$*?[`"):
-            yield os.path.realpath(os.path.join(HOME, start, os.path.expanduser(arg)))
-            return
     except ValueError:
-        pass
-    # An opaque command tied to this install cannot establish sole ownership.
-    require(not _path_within(os.path.realpath(os.path.join(HOME, start)), ROOT)
-            and not any(root + "/" in field for field in (raw, options)),
-            "Can't identify another shortcut in this folder. Use the app's own installer.")
+        sys.exit(AMBIGUOUS)
+    args = iter(args)
+    if kind == "env":
+        command, wrapped = env_program(args, start)
+        yield wrapped
+        kind = launcher_kind(command, wrapped)
+        require(kind != "env", AMBIGUOUS)
+    if kind:
+        operand = script_operand(kind, args)
+        if operand is not None:
+            yield os.path.realpath(os.path.join(HOME, start, os.path.expanduser(literal(operand))))
 
 def check_folder_ownership(rows, cef, launcher):
     # VERSION and the backup belong to the whole folder. Include shortcuts
