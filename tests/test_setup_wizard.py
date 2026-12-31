@@ -287,6 +287,11 @@ class SetupKeysAndConfigTests(unittest.TestCase):
                 self.assertEqual(st2["next_alias"], "frame-2")
 
 
+def no_names(host, port):
+    """Looks up nothing: on a network with a Frame, `frame.local` is that Frame."""
+    return None if host[0].isalpha() else host
+
+
 class SetupDiscoveryAndPairingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -314,7 +319,8 @@ class SetupDiscoveryAndPairingTests(unittest.TestCase):
     def test_discover_headsets_reports_mdns_and_port_reachability(self):
         with tempfile.TemporaryDirectory() as d:
             ssh_dir = Path(d) / "ssh"
-            with mock.patch.object(discovery, "discover_devkit", return_value=[{"host": None, "ips": ["127.0.0.1"], "prefill": []}]):
+            with mock.patch.object(discovery, "discover_devkit", return_value=[{"host": None, "ips": ["127.0.0.1"], "prefill": []}]), \
+                    mock.patch.object(fs, "_resolve_ip", no_names):
                 res = fs.discover_headsets(
                     port=self.ssh_port,
                     devkit_port=self.devkit_port,
@@ -1022,6 +1028,7 @@ class SetupServerEndpointsTests(unittest.TestCase):
             mock.patch.object(self.srv, "FRAME", "frame"),
             mock.patch.object(fs, "DEVKIT_PORT", self.devkit_port),
             mock.patch.object(fs, "verify_key_login", return_value=True),
+            mock.patch.object(fs, "_resolve_ip", no_names),
             mock.patch.object(discovery, "discover_devkit", return_value=[]),
         ]
         for p in self.patches:
