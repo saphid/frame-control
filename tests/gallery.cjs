@@ -372,6 +372,69 @@ test('retained previews appear on current cards before a newer read finishes', a
   await f.verify();
 });
 
+for (const batch of [false, true]) {
+  for (const change of ['list', 'recovery', 'generation']) {
+    test(`${batch ? 'batch' : 'single'}: cached previews during a slow read and ${change}`, async () => {
+      let release, held, polls = 0;
+      // The first single and the next 32 images finish. Hold the final one or two.
+      const f = fixture(batch ? 35 : 34, req => {
+        if (!held && f.requests.length === 3) {
+          held = req;
+          return new Promise(resolve => { release = resolve; });
+        }
+      }, false, (path, listing) => {
+        if (++polls === 2 && change === 'recovery') throw Error('lost list');
+        return structuredClone(listing);
+      });
+      await f.ui.loadShots();
+      await tick();
+      assert.equal(held.batch, batch);
+      const old = f.images, original = old.map(img => img.src);
+      const cached = new Map(f.listing.shots.slice(0, 33).map((s, i) => [s.id, original[i]]));
+      assert.deepEqual(held.ids, f.listing.shots.slice(33).map(s => s.id));
+      assert.ok([...cached.values()].every(url => f.live.has(url)));
+      if (change === 'list') {
+        if (batch) f.listing.shots.pop();
+        else f.listing.shots.reverse();
+      } else if (change === 'generation') {
+        f.listing.generation++;
+      } else {
+        await f.ui.loadShots();
+        assert.match(f.markup, /lost list/);
+      }
+      await f.ui.loadShots(change !== 'recovery');
+      await tick();
+      const current = f.images;
+      try {
+        assert.notEqual(current, old);
+        assert.equal(f.requests.length, 3);
+        assert.equal(held.signal.aborted, change === 'generation');
+        const expected = f.listing.shots.map(s => change === 'generation' ? undefined : cached.get(s.id));
+        assert.deepEqual(current.map(img => img.src), expected);
+        assert.equal(f.live.size, change === 'generation' ? 0 : 33);
+      } finally {
+        release();
+        await tick();
+        await f.ui.shots.filling;
+      }
+      assert.deepEqual(old.map(img => img.src), original);
+      assert.ok(old.every(img => !img.dataset.failed));
+      assert.equal(f.images, current);
+      if (change === 'generation') {
+        const fresh = f.requests.slice(3);
+        assert.ok(fresh.every(req => req.generation === '2'));
+        assert.deepEqual(fresh.flatMap(req => req.ids), f.listing.shots.map(s => s.id));
+      } else {
+        assert.equal(f.requests.length, 3);
+        for (const [i, s] of f.listing.shots.entries()) {
+          if (cached.has(s.id)) assert.equal(current[i].src, cached.get(s.id));
+        }
+      }
+      await f.verify();
+    });
+  }
+}
+
 test('a retained batch with one missing thumbnail falls back only for the missing ID', async () => {
   const {f, held, finish} = await pendingPreview(true, {dropDuplicates: false});
   const [b, c, d, e] = held.ids;

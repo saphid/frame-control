@@ -635,21 +635,25 @@
     async function fillThumbs(quiet) {
       if (!doc) return;
       stopThumbs();
-      // Let a retained read populate the cache, or a cancelled read settle,
-      // before starting any more work for the latest grid.
       const run = shots.fill;
-      if (shots.filling) await shots.filling;
-      if (run !== shots.fill) return;
+      const current = () => run === shots.fill && (!win.connDevice || win.connDevice === shots.device);
+      const previous = shots.filling;
+      if (previous) {
+        // Restore the new grid immediately. Only new reads need to wait for
+        // the old one, which can add more retained IDs to the cache.
+        await restoreCached(quiet, current);
+        await previous;
+      }
+      if (!current()) return;
       const ctl = shots.ctl = AbortCtl ? new AbortCtl() : null;
-      const filling = shots.filling = loadPreviews(quiet, run, ctl?.signal);
+      const filling = shots.filling = loadPreviews(quiet, current, ctl?.signal);
       try { await filling; }
       finally {
         if (shots.filling === filling) shots.filling = shots.ctl = null;
       }
     }
 
-    async function loadPreviews(quiet, run, signal) {
-      const current = () => run === shots.fill && (!win.connDevice || win.connDevice === shots.device);
+    async function restoreCached(quiet, current) {
       const pending = [];
       for (const card of shots.cards) {
         if (card.img.src || (quiet && card.img.dataset.failed)) continue;
@@ -661,6 +665,12 @@
         if (!current()) return;
         card.img.src = url;
       }
+      return pending;
+    }
+
+    async function loadPreviews(quiet, current, signal) {
+      const pending = await restoreCached(quiet, current);
+      if (!pending || !current()) return;
       // Show the first image without waiting for a whole batch on slow links.
       let size = shots.batch;
       for (let i = 0; i < pending.length && current();) {
@@ -694,7 +704,7 @@
       }
       if (current() && shots.retryFailed) {
         shots.retryFailed = false;
-        return loadPreviews(false, run, signal);
+        return loadPreviews(false, current, signal);
       }
     }
 
