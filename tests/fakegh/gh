@@ -13,13 +13,9 @@ $FAKEGH_NEW_ID (default 9001) without adding it to the listing, like GitHub's li
 lagging a fresh draft. With jq installed, --jq filters a response the way gh does
 (raw strings, compact JSON)."""
 import json
-import hashlib
 import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import parse_qs
 
 args = sys.argv[1:]
 with open(os.environ["FAKEGH_LOG"], "a") as f:
@@ -105,7 +101,11 @@ sample_runs = {506: 'sample_runtime', 507: 'sample_browser'}
 
 def answer(response, fallback):
     """Print response through --jq when jq is here, else the fixed fallback text."""
+    import shutil
+
     if jq and shutil.which("jq"):
+        import subprocess
+
         out = subprocess.run(["jq", "-r", "-c", jq], input=json.dumps(response),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         sys.stdout.write(out.stdout)
@@ -124,6 +124,8 @@ if method == "GET" and endpoint.startswith(repo + "git/ref/tags/"):
 elif method == "GET" and endpoint == repo + "git/tags/" + tag_object:
     print(json.dumps({"object": {"type": "commit", "sha": commit}}))
 elif method == "GET" and endpoint.startswith(repo + "actions/workflows/"):
+    from urllib.parse import parse_qs
+
     path, _, query = endpoint.partition("?")
     workflow = path.split("/")[5]
     branch = parse_qs(query).get("branch", [""])[0]
@@ -270,6 +272,8 @@ elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[le
         sys.exit("gh: Not Found (HTTP 404)")
     answer(found[0], json.dumps(found[0]))
     if os.environ.get("FAKEGH_AFTER_FINAL_GET") and Path(os.environ["FAKEGH_UPLOAD"]).exists():
+        import subprocess
+
         sys.stdout.flush()
         env = os.environ.copy()
         step = Path(env.pop("FAKEGH_AFTER_FINAL_GET"))
@@ -277,6 +281,8 @@ elif method == "GET" and endpoint.startswith(repo + "releases/") and endpoint[le
                                 capture_output=True, text=True, timeout=15)
         step.with_suffix(".json").write_text(json.dumps([result.returncode, result.stderr]))
 elif method == "POST" and endpoint.startswith("https://uploads.github.com/" + repo + "releases/"):
+    import hashlib
+
     release_id = int(endpoint.split("/releases/")[1].split("/")[0])
     release = next(item for item in releases if item["id"] == release_id)
     if endpoint.endswith("?name=SHA256SUMS"):
