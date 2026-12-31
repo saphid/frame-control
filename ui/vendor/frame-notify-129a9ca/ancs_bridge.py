@@ -114,7 +114,7 @@ class AdapterProblem(RuntimeError):
         self.reason = reason   # "no_adapter", "ambiguous" or "powered_off"
 
 
-def pick_adapter(objects, name=None):
+def pick_adapter(objects, name=None, *, require_power=True):
     adapters = sorted(str(path) for path, interfaces in objects.items()
                       if ADAPTER in interfaces and ADVERTISING_MANAGER in interfaces)
     if name:
@@ -129,7 +129,7 @@ def pick_adapter(objects, name=None):
     else:
         raise AdapterProblem("ambiguous",
                              f"found {len(adapters)} LE-capable adapters; pass --adapter hciN")
-    if not bool(objects[path][ADAPTER].get("Powered", False)):
+    if require_power and not bool(objects[path][ADAPTER].get("Powered", False)):
         raise AdapterProblem("powered_off",
                              f"adapter {path} is not powered; this script does not power it on")
     return path
@@ -326,6 +326,7 @@ class PairSession:
         self.agent_manager = dbus.Interface(bus.get_object(BLUEZ, "/org/bluez"), AGENT_MANAGER)
         self.manager = dbus.Interface(bus.get_object(BLUEZ, "/"), OBJECT_MANAGER)
         self.advertisement = None
+        self.advertising_failed = False
         self.agent = None
         self.agent_registered = False
         self.saved_properties = {}
@@ -385,12 +386,17 @@ class PairSession:
         self.advertisement.register(self.advertising_manager, self.on_advertisement_ready,
                                     self.on_advertisement_error)
 
-    def on_advertisement_ready(self):
-        if self.stopped or self.device_path is not None or self.window_timer is not None:
+    def start_window_timer(self):
+        if self.window_timer is not None:
             return
         self.window_started = time.monotonic()
         self.window_timer = self.glib.timeout_add_seconds(PAIR_WINDOW_SECONDS,
                                                           self.on_window_closed)
+
+    def on_advertisement_ready(self):
+        if self.stopped or self.device_path is not None or self.window_timer is not None:
+            return
+        self.start_window_timer()
         # The agent can receive or even accept a request while registration is pending.
         if self.pending is not None or self.accepted_device is not None:
             return
@@ -406,11 +412,19 @@ class PairSession:
         return max(0, int(PAIR_WINDOW_SECONDS - (time.monotonic() - self.window_started)))
 
     def on_advertisement_error(self, error):
+        if self.stopped or self.device_path is not None:
+            return  # the approved bond is already being verified
         print("[ANCS] Could not advertise ANCS solicitation:", error,
               file=sys.stderr, flush=True)
+        if self.accepted_device is not None:
+            # The phone has found us. Wait only for its approved bond.
+            self.advertising_failed = True
+            return
         self.fail("advertising", str(error))
 
     def on_window_closed(self):
+        if self.window_timer is None:
+            return False
         self.window_timer = None
         print("[ANCS] No pairing completed within the window; stopping", file=sys.stderr,
               flush=True)
@@ -426,7 +440,10 @@ class PairSession:
         if self.clear_prompt() is not None or (self.accepted_device and not self.device_path):
             self.accepted_device = None
             print("\n[ANCS] BlueZ cancelled the pairing request", file=sys.stderr, flush=True)
-            self.notify("prompt_expired")
+            if self.advertising_failed:
+                self.fail("advertising")
+            else:
+                self.notify("prompt_expired")
 
     def fail(self, reason="error", detail=""):
         self.failed = True
@@ -487,6 +504,8 @@ class PairSession:
             return False
         if accepted:
             self.accepted_device = device
+            # Registration can still be pending. Never extend an existing window.
+            self.start_window_timer()
         pending[0 if accepted else 1]()
         return True
 
@@ -733,7 +752,7 @@ class Bridge:
         self.begin_connection()
 
     def on_advertisement_error(self, error):
-        if self.stopped:
+        if self.stopped or self.adapter_unavailable(error):
             return
         print("[ANCS] Could not advertise ANCS solicitation:", error,
               file=sys.stderr, flush=True)
@@ -835,7 +854,14 @@ class Bridge:
         if self.stopped or self.connecting is not attempt:
             return
         self.connecting = None
+        if self.adapter_unavailable(error):
+            return
         print("[ANCS] Connect failed:", error, file=sys.stderr, flush=True)
+
+    def adapter_unavailable(self, error):
+        if getattr(error, "get_dbus_name", lambda: None)() == "org.bluez.Error.NotReady":
+            self.status("not_ready")
+        return self.stopped
 
     def reset_session(self):
         if not (self.subscribed or self.subscribing or self.active or self.queue):
@@ -930,6 +956,8 @@ class Bridge:
         self.status("listening")
 
     def on_subscribe_error(self, error):
+        if self.adapter_unavailable(error):
+            return
         self.subscribing = False
         print("[ANCS] Could not subscribe:", error, file=sys.stderr, flush=True)
         self.status("subscribe_failed", str(error))

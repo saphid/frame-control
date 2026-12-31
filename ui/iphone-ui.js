@@ -24,7 +24,13 @@
   // [what to say, [[action, label, extra attributes], ...]] for each state of the helper.
   function view(s) {
     const phone = s.phone || 'your iPhone';
-    const pair = ['pair', 'Pair an iPhone'], again = ['pair', 'Pair again'], forget = ['forget', 'Forget this iPhone',
+    const recovery = (action, label) => [action, label,
+      /^[0-9a-f]{32}$/.test(s[action + '_id'] || '')
+        ? ` data-action-id="${s[action + '_id']}"` + (s.address ? ` data-address="${esc(s.address)}"` : '')
+        : ' disabled title="Update Frame Control and restart the Frame"'];
+    const pair = recovery('start_pairing', 'Pair an iPhone'), again = recovery('start_pairing', 'Pair again');
+    const retry = recovery('retry_connection', 'Try again');
+    const forget = ['forget', 'Forget this iPhone',
       s.address ? ` data-address="${esc(s.address)}"` : ' disabled'];
     const prompt = /^[0-9a-f]{32}$/.test(s.prompt || '') ? ` data-prompt="${s.prompt}"` : ' disabled';
     const cancel = ['cancel_attempt', 'Cancel', /^[0-9a-f]{32}$/.test(s.attempt || '')
@@ -32,8 +38,8 @@
     switch (s.enabled ? s.state : 'off') {
       case 'off': return ['Off. Needs no app on the iPhone.', []];
       case 'no_bluetooth': return s.reason === 'powered_off'
-        ? ['Bluetooth is off on the Frame.', [['poweron', 'Turn on Bluetooth']]]
-        : ['The Frame’s Bluetooth isn’t available.', [['retry', 'Try again']]];
+        ? ['Bluetooth is off on the Frame.', [recovery('power_on_adapter', 'Turn on Bluetooth')]]
+        : ['The Frame’s Bluetooth isn’t available.', [retry]];
       case 'unpaired': return ['On. No iPhone paired yet.', [pair]];
       case 'blocked': return ['Notifications paused. Remove the previous iPhone in Bluetooth settings now. Check storage and turn notifications off before signing out.', []];
       case 'forgetting': return ['Stopping notifications and removing the iPhone…', []];
@@ -45,7 +51,7 @@
       case 'connected': return [`${phone} is connected. Shown ${s.shown || 0}, skipped ${s.skipped || 0} (rate limit).`, [forget]];
       case 'needs_repair': return s.reason === 'not_paired'
         ? [`${phone} is no longer paired with the Frame.`, [again, forget]]
-        : [`${phone} isn’t sharing notifications. ${SHARE}`, [['retry', 'Try again'], again, forget]];
+        : [`${phone} isn’t sharing notifications. ${SHARE}`, [retry, again, forget]];
       case 'pair_conflict': {
         if (![s.attempt, s.list_id].every(id => /^[0-9a-f]{32}$/.test(id || ''))) {
           return ['Update Frame Control and restart the Frame to choose from the paired phones.', [cancel]];
@@ -65,7 +71,7 @@
       case 'pair_done': return [`${phone} is paired. One last step: ${SHARE} If the switch isn’t there, turn the iPhone’s Bluetooth off and on.`, [['dismiss', 'Done']]];
       case 'pair_failed':
         if (s.reason === 'unverified') return ['Couldn’t verify the paired iPhone. Notifications are paused. Pair again to retry.', [again]];
-        if (s.reason === 'interrupted') return ['Pairing cancelled. Notifications are paused. Pair again to resume.', [again]];
+        if (s.reason === 'interrupted') return ['Pairing was cancelled or interrupted. Notifications are paused. Pair again to resume.', [again]];
         if (s.reason === 'storage') return ['Pairing wasn’t saved. Notifications are paused. Check storage on the Frame and pair again.', [again]];
         if (s.reason === 'unsaved') return ['Pairing was refused. Check storage and remove the previous iPhone in Bluetooth settings now. It may reconnect if the worker restarts.', []];
         return [FAILED[s.reason] || 'Pairing didn’t finish.', [again, ['dismiss', 'Close']]];

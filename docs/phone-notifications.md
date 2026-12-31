@@ -112,6 +112,9 @@ real iPhone ourselves yet.**
 Good to know:
 
 - The Frame and the iPhone need to be in Bluetooth range. Wi-Fi doesn't matter.
+- If Bluetooth turns off, choose **Turn on Bluetooth** or turn it back on
+  in the Frame's settings. Frame Control resumes looking for the saved phone
+  when Bluetooth returns.
 - Only notifications that arrive while connected show, each one once.
 - Notifications the iPhone delivers quietly, for example during a Focus, show too.
 - A call shows as a notification from Phone. You can't answer it from there.
@@ -122,9 +125,10 @@ Good to know:
   choose **Forget This Device** on the iPhone.
 - If the Frame cannot save a new pairing, notifications pause. Check storage
   and pair again. A Bluetooth bond can remain even when setup fails.
-- If you cancel after confirming the code, the previous phone stays paused,
-  including after a restart. Choose **Pair again** to resume.
+- If pairing stops after you confirm the code, the previous phone stays
+  paused, including after a restart. Choose **Pair again** to resume.
 - **Cancel** applies only to the pairing attempt shown in that window.
+  **Pair** and **Try again** expire when the iPhone status changes.
   **Remove** and **My iPhone isn’t listed** apply only to the list you saw.
   If pairing or the list changed, check the latest choices and try again.
   If these controls are unavailable with an older worker, update Frame

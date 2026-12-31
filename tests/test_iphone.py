@@ -143,7 +143,7 @@ class OnTheFrame(unittest.TestCase):
                              {"enabled": False, "privacy": "app", "state": "off", "error": None})
             spawn.assert_not_called()
             with self.assertRaisesRegex(ValueError, "Turn on"):
-                iphone.command({"action": "pair"})
+                iphone.command({"action": "start_pairing", "action_id": PROMPT})
             on = iphone.command({"action": "enable", "privacy": "full"})
             spawn.assert_called_once()
         self.assertEqual((on["enabled"], on["privacy"], on["state"]), (True, "app", "starting"))
@@ -226,7 +226,7 @@ class OnTheFrame(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env), self.worker(None):
             self.wait_state("unpaired")
-            iphone.command({"action": "pair"})
+            iphone.command({"action": "start_pairing", "action_id": iphone.status()["start_pairing_id"]})
             self.wait_state("pair_confirm")
             self.assertIn({"set": "Pairable", "to": 1}, said)
             self.assertEqual(iphone.status()["code"], "048213")
@@ -286,7 +286,7 @@ class Server(unittest.TestCase):
                                  {"ancs_bridge.py", "ancs_service.py", "ancs_protocol.py", "LICENSE.txt"})
                 self.assertEqual((vendor / "LICENSE.txt").read_bytes(), (VENDOR / "LICENSE.txt").read_bytes())
                 with self.assertRaises(self.server.Failure) as caught:
-                    self.server.iphone({"action": "pair"})
+                    self.server.iphone({"action": "start_pairing", "action_id": PROMPT})
             self.assertEqual(caught.exception.status, 409)
 
 

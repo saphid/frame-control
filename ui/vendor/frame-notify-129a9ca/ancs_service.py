@@ -3,21 +3,24 @@
 Frame Control starts it with `ancs_bridge.py --service`.
 It talks to its parent with one JSON object per line, every value a string:
 
-  stdout (events)   {"event":"hello","version":"3"}
+  stdout (events)   {"event":"hello","version":"5"}
                     {"event":"state","state":<state>, ...fields}    the current state, in full
                     {"event":"fatal","message":...}                 then it exits
 
-  stdin (commands)  {"command":"pair"}  dismiss
+  stdin (commands)  {"command":"start_pairing","action_id":"<id>"}
+                    {"command":"retry_connection","action_id":"<id>","address":"AA:BB:CC:DD:EE:FF"}
+                    {"command":"power_on_adapter","action_id":"<id>"}
                     {"command":"pair_unlisted","attempt":"<id>","list_id":"<id>"}
                     {"command":"cancel_attempt","attempt":"<id>"}
                     {"command":"confirm","prompt":"<id>","code":"<six digits>"}
                     {"command":"reject","prompt":"<id>"}
                     {"command":"forget","address":"AA:BB:CC:DD:EE:FF"}
-                    power_on  retry  status  quit  and
+                    dismiss  status  quit  and
                     {"command":"remove_listed","attempt":"<id>","list_id":"<id>","address":"AA:BB:CC:DD:EE:FF"}
                     {"command":"clear_notifications","ids":"ancs-<key>,ancs-<key>"}   clear on the
                     iPhone what the Frame has cleared (ids as the notifications were sent)
 
+Pair, Retry and Power require the offered command, action_id and address (when present).
 Live pairing states carry one attempt ID from conflict discovery through verification.
 States, in the order a phone normally goes through them:
 
@@ -53,7 +56,7 @@ from ancs_bridge import (ADAPTER, ADDRESS_PATTERN, BLUEZ, DEVICE, OBJECT_MANAGER
                          Bridge, ID_PREFIX, PairSession, pick_adapter)
 from ancs_protocol import SeenNotifications
 
-PROTOCOL_VERSION = "4"
+PROTOCOL_VERSION = "5"
 BRIDGE_RESTART_SECONDS = 5
 PERMISSION_RETRY_SECONDS = 15
 REPAIR_AFTER_SECONDS = 30
@@ -62,8 +65,19 @@ MAXIMUM_LINE_BYTES = 65536
 MAXIMUM_CONFLICTS = 3
 MAXIMUM_CLEARED = 200
 SEEN_FILE = "seen_notifications.json"
-COMMANDS = ("pair", "pair_unlisted", "cancel_attempt", "confirm", "reject", "remove_listed", "dismiss",
-            "forget", "power_on", "retry", "status", "clear_notifications", "quit")
+RECOVERY_COMMANDS = ("start_pairing", "retry_connection", "power_on_adapter")
+COMMANDS = (*RECOVERY_COMMANDS, "pair_unlisted", "cancel_attempt", "confirm", "reject", "remove_listed",
+            "dismiss", "forget", "status", "clear_notifications", "quit")
+
+
+def recovery_actions(state, reason):
+    if state == "no_bluetooth":
+        return ("power_on_adapter",) if reason == "powered_off" else ("retry_connection",)
+    if state == "needs_repair" and reason != "not_paired":
+        return ("start_pairing", "retry_connection")
+    if state in ("unpaired", "connecting", "needs_repair") or (state == "pair_failed" and reason != "unsaved"):
+        return ("start_pairing",)
+    return ()
 
 
 def state_directory(environ=None):
@@ -102,7 +116,12 @@ class PhoneConfig:
     def pairing_incomplete(self):
         try:
             with open(self.pairing_guard, "rb") as guard:
-                return {b"cancelled": "interrupted", b"unverified": "unverified"}.get(guard.read(11), "storage")
+                # The empty guard is created before accepting the code. It
+                # proves only that setup started, not that saving failed.
+                marker = guard.read(11)
+                if marker in (b"", b"cancelled"):
+                    return "interrupted"
+                return "unverified" if marker == b"unverified" else "storage"
         except FileNotFoundError:
             return False
         except OSError:
@@ -234,10 +253,13 @@ class Service:
         self.conflicts = []
         self.background = None       # latest state that is not part of a pairing
         self.current = None          # latest state sent to the parent
+        self.offers = {}
         self.sticky = None           # a pairing result that stays on screen until dismissed
         self.repair_timer = None
         self.restart_timer = None
         self.power_timer = None
+        self.power_match = None
+        self.powered_off = False
         self.last_bridge_problem = None
         self.quiet_retry = False     # retrying a refused subscription without changing the screen
         self.loop = None
@@ -270,11 +292,18 @@ class Service:
         return {name: str(value) for name, value in fields.items() if value is not None}
 
     def publish(self, state, fields, force=False):
-        if not force and self.current == (state, fields):
-            return
-        self.current = (state, fields)
+        actions = recovery_actions(state, fields.get("reason"))
+        if actions and self.phone:
+            fields = {**self.phone_fields(), **fields}
+        if self.current == (state, fields):
+            if not force:
+                return
+        else:
+            self.current = (state, fields)
+            self.offers = {action: uuid.uuid4().hex for action in actions}
         event = {"event": "state", "state": state}
         event.update(fields)
+        event.update({action + "_id": token for action, token in self.offers.items()})
         self.emit(event)
 
     def phone_fields(self):
@@ -286,6 +315,9 @@ class Service:
 
     def start(self):
         self.emit({"event": "hello", "version": PROTOCOL_VERSION})
+        self.power_match = self.bus.add_signal_receiver(
+            self.on_adapter_changed, signal_name="PropertiesChanged", dbus_interface=PROPERTIES,
+            bus_name=BLUEZ, arg0=ADAPTER, path_keyword="path")
         self.begin()
 
     def begin(self):
@@ -299,10 +331,14 @@ class Service:
             self.set_state("no_bluetooth", reason="no_bluez", detail=str(error))
             return
         try:
-            self.adapter_path = pick_adapter(objects, self.adapter_name)
+            self.adapter_path = pick_adapter(objects, self.adapter_name, require_power=False)
         except AdapterProblem as problem:
             self.adapter_path = None
             self.set_state("no_bluetooth", reason=problem.reason, detail=str(problem))
+            return
+        self.powered_off = not objects[self.adapter_path][ADAPTER].get("Powered", False)
+        if self.powered_off:
+            self.set_state("no_bluetooth", reason="powered_off")
             return
         incomplete = self.config.pairing_incomplete()
         if incomplete:
@@ -359,7 +395,13 @@ class Service:
 
     def on_bridge_status(self, state, detail=""):
         fields = self.phone_fields()
-        if state == "listening":
+        if state == "not_ready":
+            try:
+                adapter = self.manager.GetManagedObjects().get(self.adapter_path, {}).get(ADAPTER, {})
+            except self.dbus.DBusException:
+                return
+            self.on_adapter_changed(ADAPTER, adapter, [], path=self.adapter_path)
+        elif state == "listening":
             self.cancel_repair_timer()
             self.last_bridge_problem = None
             self.quiet_retry = False
@@ -416,7 +458,7 @@ class Service:
 
     # ---- pairing -----------------------------------------------------------------------------
 
-    def cmd_pair(self, _message):
+    def cmd_start_pairing(self, _message):
         if self.pair is not None or self.phase is not None or (self.phone and self.phone.get("removing")):
             return
         if self.adapter_path is None:
@@ -543,6 +585,10 @@ class Service:
             try:
                 self.config.save(address, alias)
             except OSError:
+                try:
+                    self.config.guard_pairing(b"storage")
+                except OSError:
+                    pass  # the original guard still blocks the previous phone
                 self.finish_with("pair_failed", reason="storage")
                 return
             self.phone = {"address": address.upper(), "name": alias}
@@ -584,7 +630,9 @@ class Service:
         if (self.pair is not None and self.pair.prompt_id and message.get("prompt") == self.pair.prompt_id
                 and re.fullmatch(r"[0-9]{6}", self.pair.prompt_code or "") and message.get("code") == self.pair.prompt_code):
             self.phone = None
-            self.background = ("unpaired", {})
+            # Agent1.Cancel may clear the accepted device before the page
+            # cancels. The previous phone stays suspended either way.
+            self.background = ("pair_failed", {"reason": "interrupted"})
             try:
                 self.config.guard_pairing()
             except OSError:
@@ -604,17 +652,8 @@ class Service:
     def cmd_cancel_attempt(self, message):
         if self.attempt is None or message.get("attempt") != self.attempt:
             return
-        confirmed = self.pair is not None and self.pair.accepted_device is not None
         self.end_pairing()
         self.sticky = None
-        if confirmed:
-            try:
-                self.config.guard_pairing(b"cancelled")
-            except OSError:
-                self.set_state("pair_failed", reason="storage")
-                return
-            self.set_state("pair_failed", reason="interrupted")
-            return
         self.resume()
 
     def resume(self):
@@ -668,33 +707,56 @@ class Service:
 
     # ---- Bluetooth power ---------------------------------------------------------------------
 
-    def cmd_power_on(self, _message):
+    def on_adapter_changed(self, interface, changed, _invalidated, path=None):
+        if (self.power_match is None or interface != ADAPTER or path != self.adapter_path
+                or "Powered" not in changed or (self.phone and self.phone.get("removing"))):
+            return
+        if changed["Powered"]:
+            if self.powered_off:
+                if self.power_timer:
+                    self.glib.source_remove(self.power_timer)
+                    self.power_timer = None
+                self.begin()
+            return
+        if self.powered_off or (self.current and self.current[1].get("reason") == "unsaved"):
+            return
+        self.powered_off = True
+        self.stop_bridge()
+        self.reset_retry()
+        if self.pair and self.pair.accepted_device:
+            try:
+                self.config.guard_pairing(b"unverified")
+            except OSError:
+                pass  # the existing guard still blocks the prior phone
+        self.end_pairing()
+        self.sticky = None
+        self.set_state("no_bluetooth", reason="powered_off")
+
+    def cmd_power_on_adapter(self, _message):
         """Turns the adapter on, but only because the user pressed the button for it."""
         try:
             objects = self.manager.GetManagedObjects()
-            adapters = sorted(str(path) for path, interfaces in objects.items()
-                              if ADAPTER in interfaces)
-            path = "/org/bluez/" + self.adapter_name if self.adapter_name else (
-                adapters[0] if adapters else None)
-            if path is None or path not in adapters:
-                self.set_state("no_bluetooth", reason="no_adapter",
-                               detail="no Bluetooth adapter was found")
+            path = self.adapter_path
+            if (not self.powered_off or ADAPTER not in objects.get(path, {})
+                    or objects[path][ADAPTER].get("Powered")):
+                self.begin()
                 return
             self.dbus.Interface(self.bus.get_object(BLUEZ, path), PROPERTIES).Set(
                 ADAPTER, "Powered", self.dbus.Boolean(True))
         except self.dbus.DBusException as error:
             self.set_state("no_bluetooth", reason="powered_off", detail=str(error))
             return
-        if self.power_timer is None:
+        if self.powered_off and self.power_timer is None:
             self.power_timer = self.glib.timeout_add_seconds(POWER_ON_SETTLE_SECONDS,
                                                              self.after_power_on)
 
     def after_power_on(self):
         self.power_timer = None
-        self.begin()
+        if self.powered_off:
+            self.begin()
         return False
 
-    def cmd_retry(self, _message):
+    def cmd_retry_connection(self, _message):
         if not self.showing_pairing() and not (self.phone and self.phone.get("removing")):
             self.reset_retry()
             self.begin()
@@ -734,6 +796,13 @@ class Service:
         if command not in COMMANDS:
             print(f"[ANCS] Ignoring unknown command {command!r}", file=sys.stderr, flush=True)
             return
+        if command in RECOVERY_COMMANDS:
+            if (command not in self.offers or self.offers[command] != message.get("action_id")
+                    or message.get("address") != self.current[1].get("address")):
+                return
+            # Consume before dispatch, even when the next state looks identical.
+            self.offers.clear()
+            self.current = None
         getattr(self, "cmd_" + command)(message)
 
     def on_stdin_closed(self):
@@ -742,6 +811,9 @@ class Service:
             self.loop.quit()
 
     def stop(self):
+        if self.power_match is not None:
+            self.power_match.remove()
+            self.power_match = None
         self.end_pairing()
         self.stop_bridge()
         if self.power_timer:

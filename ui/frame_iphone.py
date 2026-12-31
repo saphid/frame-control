@@ -33,11 +33,11 @@ HELPER = Path(__file__).resolve().parent / "vendor/frame-notify-129a9ca/ancs_bri
 CONFIG = Path.home() / ".config/frame-control/iphone.json"
 STATE = Path.home() / ".local/state/frame-control/iphone"
 
-# This file's actions that go to the helper, by its name for them.
-COMMANDS = {"pair": "pair", "pair_unlisted": "pair_unlisted", "remove_listed": "remove_listed", "confirm": "confirm",
-            "reject": "reject", "cancel_attempt": "cancel_attempt", "dismiss": "dismiss", "forget": "forget",
-            "poweron": "power_on", "retry": "retry"}
-ACTIONS = ("status", "enable", "disable", "options", *COMMANDS)
+# Use distinct names so older workers and helpers reject actions with IDs
+# instead of treating them as bare pair, retry or power commands.
+RECOVERY_ACTIONS = ("start_pairing", "retry_connection", "power_on_adapter")
+ACTIONS = ("status", "enable", "disable", "options", *RECOVERY_ACTIONS, "pair_unlisted", "remove_listed",
+           "confirm", "reject", "cancel_attempt", "dismiss", "forget")
 ADDRESS = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
 CALLS = "com.apple.mobilephone"
 MAX_LINE = 65536
@@ -56,6 +56,10 @@ def validate(body):
     if not isinstance(body, dict) or body.get("action") not in ACTIONS:
         raise ValueError(f"Choose {', '.join(ACTIONS[:-1])} or {ACTIONS[-1]}")
     out = {"action": body["action"]}
+    if out["action"] in RECOVERY_ACTIONS:
+        if not isinstance(body.get("action_id"), str) or not re.fullmatch(r"[0-9a-f]{32}", body["action_id"]):
+            raise ValueError("Check the current iPhone status and try again.")
+        out["action_id"] = body["action_id"]
     if out["action"] in ("cancel_attempt", "pair_unlisted", "remove_listed"):
         if not isinstance(body.get("attempt"), str) or not re.fullmatch(r"[0-9a-f]{32}", body["attempt"]):
             raise ValueError("Check the current pairing request.")
@@ -66,7 +70,7 @@ def validate(body):
         out["list_id"] = body["list_id"]
     if out["action"] in ("enable", "options"):
         out.update(phone.privacy_fields(body))
-    if out["action"] in ("remove_listed", "forget"):
+    if out["action"] in ("remove_listed", "forget") or (out["action"] in RECOVERY_ACTIONS and "address" in body):
         if not isinstance(body.get("address"), str) or not ADDRESS.fullmatch(body["address"]):
             raise ValueError("Choose a phone")
         out["address"] = body["address"]
@@ -289,6 +293,9 @@ class Worker:
             return {**self.state, "shown": self.display.shown, "skipped": self.display.skipped, "error": self.error}
         request = validate(request)
         action = request["action"]
+        if action in RECOVERY_ACTIONS and (request["action_id"] != self.state.get(action + "_id")
+                or request.get("address") != self.state.get("address")):
+            raise ValueError("The iPhone status changed. Check it and try again.")
         if action in ("pair_unlisted", "remove_listed"):
             if (self.state["state"] != "pair_conflict" or request["attempt"] != self.state.get("attempt")
                     or request["list_id"] != self.state.get("list_id")):
@@ -308,7 +315,7 @@ class Worker:
         if action == "forget" and (self.state["state"] not in ("connected", "connecting", "needs_repair", "forget_failed")
                 or request["address"].upper() != self.state.get("address", "").upper()):
             raise ValueError("The iPhone changed. Check the current phone and try again.")
-        self.send(COMMANDS[action], **{k: v for k, v in request.items() if k != "action"})
+        self.send(action, **{k: v for k, v in request.items() if k != "action"})
         if action in ("forget", "confirm", "reject", "cancel_attempt"):
             self.display.discard_pending()
         if action == "forget":

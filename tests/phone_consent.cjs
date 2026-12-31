@@ -402,10 +402,35 @@ test('manual removal instructions stay visible when shared settings also fail', 
 });
 
 test('interrupted pairing offers a fresh pairing without blaming storage', async () => {
-  const p = await page({ state: 'pair_failed', reason: 'interrupted' });
+  const p = await page({ state: 'pair_failed', reason: 'interrupted', start_pairing_id: 'd'.repeat(32) });
   assert.match(p.el('iphoneStatus').textContent, /cancelled/i);
   assert.doesNotMatch(p.el('iphoneStatus').textContent, /storage/i);
-  assert.match(p.el('iphoneButtons').innerHTML, /data-iphone-action="pair"/);
+  assert.match(p.el('iphoneButtons').innerHTML, /data-iphone-action="start_pairing"/);
+});
+
+for (const [action, state, reason] of [
+  ['start_pairing', 'unpaired'], ['start_pairing', 'connecting'], ['start_pairing', 'needs_repair'],
+  ['retry_connection', 'needs_repair'], ['retry_connection', 'no_bluetooth'], ['power_on_adapter', 'no_bluetooth', 'powered_off'],
+]) {
+  test(action + ' uses the rendered ' + state + ' request and phone', async () => {
+    const target = state === 'unpaired' || state === 'no_bluetooth' ? undefined : address;
+    const action_id = 'd'.repeat(32);
+    const p = await page({ state, reason, address: target, [action + '_id']: action_id });
+    Object.assign(p.saved.iphone, { address: '02:00:00:00:00:02', [action + '_id']: 'e'.repeat(32) });
+    p.click(action);
+    await flush();
+    assert.deepEqual(p.posts, [{ url: '/api/iphone', device: 'A', action, action_id, ...(target ? { address } : {}) }]);
+  });
+}
+
+test('an older helper cannot offer an unbound recovery action', async () => {
+  for (const [state, reason] of [['unpaired'], ['needs_repair'], ['no_bluetooth', 'powered_off']]) {
+    const p = await page({ state, reason });
+    for (const action of ['start_pairing', 'retry_connection', 'power_on_adapter']) p.click(action);
+    await flush();
+    assert.deepEqual(p.posts, []);
+    assert.match(p.el('iphoneButtons').innerHTML, /restart the Frame/);
+  }
 });
 
 test('a lost enable reply keeps the queued choice until iPhone status confirms activation', async () => {
@@ -550,10 +575,10 @@ for (const adding of ['phone', 'iphone']) {
   }
 }
 
-for (const action of ['test', 'retry']) {
+for (const action of ['test', 'retry_connection']) {
   for (const switched of [true, false]) {
     test('Show waits for ' + action + (switched ? ' across A to B and back' : ' and accepts edits once it finishes'), async () => {
-      const p = await page({ android: action === 'test' });
+      const p = await page({ android: action === 'test', retry_connection_id: 'd'.repeat(32) });
       const finish = p.hold(action, { phase: 'afterCommit' });
       p.click(action);
       assert.equal(p.el('phonePrivacy').disabled, true);
@@ -580,10 +605,10 @@ for (const action of ['test', 'retry']) {
   }
 }
 
-for (const [action, state] of [['forget', 'connected'], ['pair', 'unpaired'], ['cancel_attempt', 'pair_open'],
+for (const [action, state] of [['forget', 'connected'], ['start_pairing', 'unpaired'], ['cancel_attempt', 'pair_open'],
   ['closeapp', 'connected'], ['disable', 'connected']]) {
   test('Show recovers without hiding a failed ' + action, async () => {
-    const p = await page({ android: action === 'closeapp', state, attempt: 'c'.repeat(32) });
+    const p = await page({ android: action === 'closeapp', state, attempt: 'c'.repeat(32), start_pairing_id: 'd'.repeat(32) });
     const finish = p.hold(action);
     p.click(action);
     assert.equal(p.el('phonePrivacy').disabled, true);
@@ -699,16 +724,16 @@ test('returning to the old app revision cannot verify an interrupted restriction
 });
 
 test('a change event arriving after Show is disabled cannot queue a write or claim a save', async () => {
-  const p = await page();
-  const finish = p.hold('retry');
-  p.click('retry');
+  const p = await page({ retry_connection_id: 'd'.repeat(32) });
+  const finish = p.hold('retry_connection');
+  p.click('retry_connection');
   p.lateChange('app');
   assert.equal(p.el('phonePrivacy').value, 'full');
   assert.doesNotMatch(p.el('phonePrivacyStatus').textContent, /saving|confirmed/i);
   p.switchTo('B');
   await finish();
   await p.reopen();
-  assert.deepEqual(p.posts.map(r => [r.device, r.action]), [['A', 'retry']]);
+  assert.deepEqual(p.posts.map(r => [r.device, r.action]), [['A', 'retry_connection']]);
   assert.equal(p.el('phonePrivacy').value, 'full');
 });
 

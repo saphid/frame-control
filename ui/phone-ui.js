@@ -343,8 +343,12 @@
     if (iphone) $('iphoneButtons').addEventListener('click', e => {
       const button = e.target.closest('button[data-iphone-action]');
       if (!button || button.disabled) return;
-      const { iphoneAction: action, address, code, prompt, attempt, listId } = button.dataset;
-      if (action === 'removeold' || action === 'pairanyway') return;
+      const { iphoneAction: action, address, code, prompt, attempt, listId, actionId } = button.dataset;
+      if (['removeold', 'pairanyway', 'pair', 'retry', 'poweron'].includes(action)) return;
+      if (['start_pairing', 'retry_connection', 'power_on_adapter'].includes(action)) {
+        if (!/^[0-9a-f]{32}$/.test(actionId || '')) return;
+        return run('iphone', { action, action_id: actionId, ...(address ? { address } : {}) });
+      }
       if (action === 'remove_listed' || action === 'pair_unlisted') {
         if (!/^[0-9a-f]{32}$/.test(attempt || '') || !/^[0-9a-f]{32}$/.test(listId || '')) return;
         return run('iphone', { action, attempt, list_id: listId, ...(action === 'remove_listed' ? { address } : {}) });
