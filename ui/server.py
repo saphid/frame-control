@@ -734,20 +734,22 @@ for path in sys.argv[2:]:
 """
 
 
-def shot_thumbnails(query, before_send):
+def shot_thumbnails(query, before_send, *, check_generation=None):
     ids = parse_qs(query, keep_blank_values=True, max_num_fields=SHOT_BATCH).get("id", [])
     if not ids or len(set(ids)) != len(ids):
         raise Failure("expected distinct screenshot ids", 400)
     paths = [shot_path(i, thumb=True) for i in ids]
     command = f"python3 -ISB - {SHOT_THUMB_BYTES} " + " ".join(paths)
     with _shot_preview_lock:
+        if check_generation:
+            check_generation()
         data = ssh(command, stdin=_READ_THUMBS, timeout=30, text=False, before_send=before_send)
     if len(data) > len(ids) * (4 + SHOT_THUMB_BYTES):
         raise Failure("oversized preview response", 502)
     return data, "application/octet-stream"
 
 
-def shot_image(query, before_send=None):
+def shot_image(query, before_send=None, *, check_generation=None):
     q = parse_qs(query)
     shot_id = (q.get("id") or [""])[0]
     full = shot_path(shot_id)
@@ -757,6 +759,8 @@ def shot_image(query, before_send=None):
         read = f"head -c {SHOT_FALLBACK_BYTES + 1}"
         remote = f"if [ -s {thumb} ]; then {read} {thumb}; else {read} {full}; fi"
         with _shot_preview_lock:
+            if check_generation:
+                check_generation()
             data = ssh(remote, timeout=30, text=False, before_send=before_send)
         if len(data) > SHOT_FALLBACK_BYTES:
             raise Failure("preview too large", 413)
@@ -778,8 +782,15 @@ def gallery_read(path, query, headers):
     if (not link and device != agent_target()["id"]) or (expected is not None and expected != str(generation)):
         raise Failure("Screenshot list expired", 409)
 
+    def check_generation():
+        # A queued preview can expire while waiting for the lock. Skip setup
+        # in that case, but allow setup to establish a still-unknown route.
+        if link is not LINK or (link and link.gen != generation):
+            raise Failure("Frame Control switched headsets", 409)
+
     def check():
-        if link is not LINK or (link and (link.gen != generation or (link.routed_device or {}).get("id") != device)):
+        check_generation()
+        if link and (link.routed_device or {}).get("id") != device:
             raise Failure("Frame Control switched headsets", 409)
 
     with reading(device):
@@ -788,8 +799,8 @@ def gallery_read(path, query, headers):
             listing.update(device=device, generation=generation, thumbBatch=SHOT_BATCH)
             return json.dumps(listing).encode(), "application/json"
         if path == "/api/shots/thumbs":
-            return shot_thumbnails(query, check)
-        return shot_image(query, check)
+            return shot_thumbnails(query, check, check_generation=check_generation)
+        return shot_image(query, check, check_generation=check_generation)
 
 
 def save_shots(body):

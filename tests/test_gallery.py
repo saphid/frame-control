@@ -4,7 +4,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -43,6 +45,52 @@ class Gallery(unittest.TestCase):
             with self.assertRaises(server.Failure):
                 self.read(query(1), headers)
         server.ssh.assert_not_called()
+
+    def test_obsolete_queued_previews_skip_setup(self):
+        sent = mock.Mock()
+
+        def setup(command, *, before_send, **kwargs):
+            before_send()
+            sent(command)
+            return b"preview"
+
+        server.ssh.side_effect = setup
+        for path, ids in (("/api/shots/image", query(1) + "&thumb=1"), ("/api/shots/thumbs", query(2))):
+            with self.subTest(path=path), mock.patch.object(server, "_shot_preview_lock") as gate:
+                queued, admit = threading.Event(), threading.Event()
+
+                def enter():
+                    queued.set()
+                    self.assertTrue(admit.wait(5))
+
+                gate.__enter__.side_effect = enter
+                self.link.gen = 7
+                server.ssh.reset_mock()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    result = pool.submit(server.gallery_read, path, ids, self.headers)
+                    try:
+                        self.assertTrue(queued.wait(5))
+                        self.link.gen += 2  # switched away and back while waiting
+                    finally:
+                        admit.set()
+                    with self.assertRaises(server.Failure) as error:
+                        result.result(timeout=5)
+                self.assertEqual(error.exception.status, 409)
+                sent.assert_not_called()
+                server.ssh.assert_not_called()
+
+    def test_preview_route_can_become_known_during_setup(self):
+        def setup(command, *, before_send, **kwargs):
+            self.link.routed_device = {"id": "a"}
+            before_send()
+            return payload
+
+        server.ssh.side_effect = setup
+        for path, ids, payload in (("/api/shots/image", query(1) + "&thumb=1", b"a"),
+                                   ("/api/shots/thumbs", query(2), b"\x00\x00\x00\x01a" * 2)):
+            with self.subTest(path=path):
+                self.link.routed_device = None
+                self.assertEqual(server.gallery_read(path, ids, self.headers)[0], payload)
 
     def test_switch_before_dispatch_and_during_read(self):
         def switched(command, *, before_send, **kwargs):
