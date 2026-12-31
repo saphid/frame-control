@@ -1,0 +1,13 @@
+[Unit]
+Description=Run one pending read-only Frame Control hardware check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/frame-queue/automation/frame_queue.py tick
+UMask=0077
+TimeoutStartSec=90
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/frame-queue

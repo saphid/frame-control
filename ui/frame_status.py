@@ -46,14 +46,20 @@ def num(path, scale=1.0):
         return None
 
 
-def battery():
+def battery(*, system_only=False):
     # Prefer the documented Frame fuel gauge over controller/peripheral batteries.
+    gauge = "max1720x_bat_7-36"
     supplies = sorted(glob.glob("/sys/class/power_supply/*"),
-                      key=lambda d: (os.path.basename(d) != "max1720x_bat_7-36", d))
+                      key=lambda d: (os.path.basename(d) != gauge, d))
     for d in supplies:
         if read(d + "/type") != "Battery":
             continue
-        if read(d + "/scope") == "Device" or read(d + "/present") == "0":
+        scope = read(d + "/scope")
+        if scope == "Device" or read(d + "/present") == "0":
+            continue
+        # A display can fall back to an unnamed supply. Unattended work needs
+        # positive identification even when the Frame fuel gauge disappears.
+        if system_only and os.path.basename(d) != gauge and scope != "System":
             continue
 
         def value(name, scale=1, minimum=None, maximum=None):
@@ -353,7 +359,7 @@ def performance():
     return out
 
 
-def status(*, basic=False):
+def status(*, basic=False, system_only=False):
     procs = process_names()
     return {
         "time": time.time(),
@@ -361,7 +367,7 @@ def status(*, basic=False):
         "hostname": socket.gethostname(),
         "os": os_release(),
         "uptime": uptime(),
-        "battery": battery(),
+        "battery": battery(system_only=system_only),
         "power": power_source(),
         "disk": {"root": disk("/"), "home": disk("/home")},
         "memory": memory(),

@@ -11,6 +11,7 @@ checks the packaged app. A SteamOS VM may come later
 | Unit tests (`tests/*.py`) | `python3 -m unittest discover -s tests` | Python 3 and Node.js | Parsing, validation, request guards; SSH and HTTP are mocked |
 | Fake Frame (`tests/e2e`) | `scripts/e2e.sh` | Linux with Docker | The real server and scripts against a container that behaves like a Frame |
 | [Frame simulator](#frame-simulator) | `scripts/frame-sim.sh up` | Docker | The app, scripts and smoke test by hand against a long-running fake Frame on `frame-sim` |
+| [Hardware queue](#hardware-queue) | `frame-queue enqueue status --ref "$GITHUB_SHA"` | Trusted Linux worker paired with a Frame | Run short read-only checks when the headset is idle |
 | Headset smoke test | `scripts/frame-smoke.sh` | A Frame on the `frame` alias | Install, launch and remove on the real device, recorded with its BUILD_ID |
 | [Windows test VM](#windows-test-vm) | `scripts/windows-vm.sh` | A Linux machine with KVM and Docker | The Windows build on a real Windows desktop, against a real Frame when needed |
 
@@ -302,6 +303,72 @@ the right things and handles the answers. It says nothing about SteamVR, Proton,
 FEX, Android or how the headset performs. Use the headset smoke test for those.
 The desktop panel list stays empty (the fake has no `xprop` or `xwininfo`), and
 so does Android, as on the fake Frame.
+
+## Hardware queue
+
+Run `automation/install-frame-queue.sh` from a trusted checkout on the Linux
+computer that has the paired `frame` SSH alias and its verified host key. Add
+`~/.local/bin` to PATH. The systemd user timer checks for work every minute,
+including after a reboot if the account has lingering enabled. An empty queue
+makes no SSH connection. Only a fresh installation starts the timer
+automatically. If initial activation failed or an old installation still has
+an `activation-pending` marker, run `frame-queue resume` when ready. Upgrades
+leave the timer setting alone regardless of job history. A `review-hold`
+file in the queue state directory blocks activation and checks.
+
+Keep operator checks in `~/.local/share/frame-queue/automation/frame_checks/`.
+Upgrades leave that directory in place and swap only the managed worker
+and checks using Linux directory exchange. A busy worker or a name collision
+stops the update. The worker also refuses to run a name present in both
+directories. A worker already waiting for SQLite can finish an unchanged
+check at its old path. The installed worker ignores those legacy files.
+The installer moves superseded and withdrawn copies out of the old worker's
+search path. Rerun the installer after an interruption.
+
+A trusted CI step on that computer can submit work and finish immediately.
+Keep the returned job ID with the build. The built-in `status` check verifies
+the SteamOS build, battery, memory, storage and SteamVR state.
+
+```sh
+job=$(frame-queue enqueue status --ref "$GITHUB_SHA" | jq -er .id)
+frame-queue list
+# In a later step on the same worker
+frame-queue result "$job"
+```
+
+`result` prints JSON and exits **0** for passed, **1** for failed or cancelled,
+and **2** for queued or running. Use `list --json` for a snapshot. Pass
+`--issue 123` when submitting work to track results by issue. Repeating the
+same check, issue and ref returns the same job. For an intentional rerun use
+a new ref, such as `"$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"`. The ref labels the
+request. The worker runs only the installed check and records its SHA-256.
+It refuses changed or missing code. Never expose this worker's credentials,
+state or installation to untrusted PR jobs.
+
+The worker tries one job at a time in submission order. It takes the shared
+headset lock and checks standby, proximity, battery and running games before
+and after the check. The headset must report at least 20% on its own battery.
+Only the Frame fuel gauge or a battery explicitly marked as a system supply
+can satisfy this check.
+Steam's running list, game processes and active Lepton containers all count
+as activity. Offline, busy or unknown conditions leave the job queued.
+Failures remain visible and the next job gets its turn. A crash can repeat
+a read, so checks must be safe to repeat. A lost lock cannot produce a pass.
+
+To add a check, install a reviewed Python file in
+`automation/frame_checks/` and rerun the installer. Use a lowercase name
+with letters, digits, underscores or hyphens. It runs on the headset with
+isolated Python and a 25-second timeout. Keep subprocesses in the check's
+process group so the worker can stop and reap them before giving up the lock.
+Exit zero on success and print a short, non-sensitive UTF-8 result. Keep installs, launches, input and account
+changes out of this queue. Release qualification still needs the separate
+headset smoke test.
+
+`frame-queue cancel ID` cancels a queued request. Use `frame-queue pause`
+to record a pause and disable the timer. In-flight work can finish.
+`frame-queue resume` reloads the units, enables the timer and clears the
+pause after success. Both commands use the installed queue. Its private
+SQLite file in `~/.local/state/frame-queue/` retains the backlog and results.
 
 ## Headset smoke test
 

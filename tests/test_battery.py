@@ -74,6 +74,20 @@ class Battery(unittest.TestCase):
         self.assertIsNone(self.probe(dict(scope='Device', capacity=99)))
         self.assertIsNone(self.probe(dict(present=0, capacity=99)))
 
+    def test_unattended_checks_require_the_gauge_or_explicit_system_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            supply = Path(tmp) / 'other'
+            supply.mkdir()
+            (supply / 'type').write_text('Battery')
+            (supply / 'capacity').write_text('85')
+            with mock.patch.object(status.glob, 'glob', return_value=[str(supply)]):
+                for scope in (None, 'Unknown', 'Device', 'System'):
+                    if scope:
+                        (supply / 'scope').write_text(scope)
+                    with self.subTest(scope=scope):
+                        self.assertEqual(bool(status.battery(system_only=True)), scope == 'System')
+                        self.assertEqual(bool(status.battery()), scope != 'Device')
+
     def test_permission_failure_affects_only_one_sensor(self):
         actual_open = open
         def guarded(path, *args, **kwargs):
