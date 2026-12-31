@@ -278,6 +278,7 @@ class PairSession:
         self.watch_id = None
         self.prompt_timer = None
         self.window_timer = None
+        self.link_timer = None
         self.device_path = None
         self.address = None
         self.status = None
@@ -462,15 +463,18 @@ class PairSession:
             self.glib.source_remove(self.window_timer)
             self.window_timer = None
         self.notify("paired", self.address, str(props.get("Alias", "device")))
-        self.glib.timeout_add_seconds(LINK_CHECK_SECONDS, self.check_link)
+        self.link_timer = self.glib.timeout_add_seconds(LINK_CHECK_SECONDS, self.check_link)
 
     def check_link(self):
+        if self.link_timer is None:
+            return False  # cancelled while this callback was already queued
         self.checks += 1
         try:
             status = link_status(self.manager.GetManagedObjects(), self.device_path)
         except self.dbus.DBusException as error:
             print("[ANCS] Could not inspect the paired device:", error,
                   file=sys.stderr, flush=True)
+            self.link_timer = None
             self.fail("error", str(error))
             return False
         if status != self.status:
@@ -480,6 +484,7 @@ class PairSession:
             self.status = status
         if status != "ancs" and self.checks < LINK_CHECKS:
             return True
+        self.link_timer = None
         self.result = status
         self.report()
         self.notify("finished", status, self.address)
@@ -513,6 +518,9 @@ class PairSession:
     def stop(self):
         self.clear_prompt()
         self.accepted_device = None
+        if self.link_timer is not None:
+            self.glib.source_remove(self.link_timer)
+            self.link_timer = None
         if self.window_timer:
             self.glib.source_remove(self.window_timer)
             self.window_timer = None
@@ -944,11 +952,23 @@ class Bridge:
         self.end_lookup_if_done()
 
     def write_control_point(self, request, error_handler=None):
+        # Each attribute request, including the separate app-name lookup,
+        # has its own response parser. Data can arrive before the write reply.
+        session, response = self.session, self.response
+
+        def failed(error):
+            if self.stopped or self.session != session:
+                return
+            if error_handler is not None:
+                error_handler(error)
+            elif response is not None and self.response is response:
+                self.on_write_error(error)
+
         self.dbus.Interface(self.bus.get_object(BLUEZ, self.control_path),
                             CHARACTERISTIC).WriteValue(
             self.dbus.Array(request, signature="y"),
             self.dbus.Dictionary({"type": self.dbus.String("request")}, signature="sv"),
-            reply_handler=lambda: None, error_handler=error_handler or self.on_write_error)
+            reply_handler=lambda: None, error_handler=failed)
 
     def request_app_name(self, app_identifier, attributes):
         """Asks the iPhone for an app's display name; False if the request cannot be made."""

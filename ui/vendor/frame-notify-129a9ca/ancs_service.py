@@ -472,13 +472,13 @@ class Service:
         self.paired_alias = None
         session = self.pair_factory(self.bus, self.glib, self.dbus, self.adapter_path,
                                     hooks=PairHooks(self))
-        session.loop = CallbackLoop(self.on_pair_ended)
+        session.loop = CallbackLoop(lambda: self.on_pair_ended(session))
         self.pair = session
         try:
             session.start()
         except (RuntimeError, self.dbus.DBusException) as error:
             session.failure = ("error", str(error))
-            self.on_pair_ended()
+            self.on_pair_ended(session)
 
     def on_pair_opened(self, seconds):
         self.set_pairing_state("pair_open", seconds=seconds, name="Frame")
@@ -495,9 +495,8 @@ class Service:
         self.paired_alias = alias
         self.set_pairing_state("pair_verify", phone=alias, address=address)
 
-    def on_pair_ended(self):
-        session = self.pair
-        if session is None:
+    def on_pair_ended(self, session):
+        if session is not self.pair:
             return
         result, address, failure = session.result, session.address, session.failure
         alias = self.paired_alias or "iPhone"
@@ -527,6 +526,7 @@ class Service:
         self.phase = None
         self.conflicts = []
         if session is not None:
+            session.loop = None
             session.stop()
 
     def finish_with(self, state, **fields):

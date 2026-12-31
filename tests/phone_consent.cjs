@@ -98,6 +98,9 @@ async function page({ shared, android = false, state = 'needs_repair', privacy =
     },
     choose(value) {
       assert.equal(el('phonePrivacy').disabled, false);
+      this.lateChange(value);
+    },
+    lateChange(value) {
       el('phonePrivacy').value = value;
       fire('phonePrivacychange');
     },
@@ -105,7 +108,8 @@ async function page({ shared, android = false, state = 'needs_repair', privacy =
     async reopen() { navigate('#tools'); navigate('#phone'); await flush(); },
     switchTo(device) { ctx.connDevice = device; vm.runInContext('devGen++', ctx); },
     click(action, card = 'iphone') {
-      if (action === 'enable') return fire(card + 'Toggleclick');
+      if (action === 'test') return fire('phoneTestclick');
+      if (action === 'enable' || action === 'disable') return fire(card + 'Toggleclick');
       const id = action === 'closeapp' ? 'phoneRequests' : 'iphoneButtons';
       const tag = el(id).innerHTML.match(/<button [^>]+>/g)?.find(t => t.includes('-action="' + action + '"'));
       if (!tag || /\bdisabled\b/.test(tag)) return;
@@ -394,15 +398,128 @@ for (const older of ['phone', 'iphone']) {
   });
 }
 
-for (const action of ['retry', 'enable', 'options']) {
+for (const adding of ['phone', 'iphone']) {
+  test('an interrupted first ' + adding + ' activation warns if the queued restriction did not stick', async () => {
+    const a = await page({ state: 'off', privacy: 'full' });
+    const reply = a.hold('enable', { phase: 'afterCommit' });
+    a.click('enable', adding);
+    const other = await page({ shared: a.saved });
+    other.choose('full');
+    await flush();
+    a.choose('app');
+    a.switchTo('B');
+    a.card.reset();
+    await reply();
+    assert.doesNotMatch(a.visibleText(), /couldn’t verify/i);
+    a.switchTo('A');
+    await a.reopen();
+    assert.equal(a.el('phonePrivacy').value, 'full');
+    assert.match(a.visibleText(), /couldn’t verify/i);
+    assert.deepEqual(a.posts.map(r => [r.device, r.action]), [['A', 'enable']]);
+    a.choose('app');
+    await flush();
+    assert.equal(a.saved.privacy, 'app');
+    assert.doesNotMatch(a.visibleText(), /couldn’t verify/i);
+  });
+
+  for (const outcome of ['failed', 'competing', 'success']) {
+    for (const switched of [false, true]) {
+      test('adding ' + adding + ' keeps Show unavailable during ' + outcome + (switched ? ' with switch' : ''), async () => {
+        const a = await page({ android: adding === 'iphone', state: adding === 'phone' ? 'connected' : 'off' });
+        const reply = a.hold('enable', { phase: outcome === 'failed' ? 'normal' : 'afterCommit' });
+        a.click('enable', adding);
+        if (outcome === 'competing') {
+          const other = await page({ shared: a.saved });
+          other.choose('full');
+          await flush();
+          assert.equal(a.saved.privacy, 'full');
+        }
+        assert.equal(a.el('phonePrivacy').disabled, true);
+        a.lateChange('app');
+        assert.equal(a.el('phonePrivacy').value, 'full');
+        assert.doesNotMatch(a.el('phonePrivacyStatus').textContent, /saving|confirmed/i);
+        if (switched) {
+          a.switchTo('B');
+          a.card.reset();
+          await a.reopen();
+        }
+        await reply(outcome !== 'failed');
+        if (switched) a.switchTo('A');
+        await a.reopen();
+        const expected = outcome === 'success' && switched ? 'app' : 'full';
+        assert.equal(a.saved.privacy, expected);
+        assert.equal(a.saved[adding].enabled, outcome !== 'failed');
+        assert.equal(a.el('phonePrivacy').disabled, false);
+        assert.equal(a.el('phonePrivacy').value, expected);
+        if (outcome === 'failed' && !switched) assert.match(a.visibleText(), /save failed/i);
+        if (expected === 'full') a.choose('app');
+        await flush();
+        a.confirmApp();
+        await flush();
+        assert.match(a.el('phonePrivacyStatus').textContent, /app name only confirmed/i);
+        assert.equal(a.saved.privacy, 'app');
+        assert.ok(a.posts.every(r => r.device === 'A'));
+        assert.equal(a.posts.filter(r => r.action === 'enable').length, 1);
+      });
+    }
+  }
+}
+
+for (const action of ['test', 'retry']) {
+  for (const switched of [true, false]) {
+    test('Show waits for ' + action + (switched ? ' across A to B and back' : ' and accepts edits once it finishes'), async () => {
+      const p = await page({ android: action === 'test' });
+      const finish = p.hold(action, { phase: 'afterCommit' });
+      p.click(action);
+      assert.equal(p.el('phonePrivacy').disabled, true);
+      assert.equal(p.el('phonePrivacy').value, 'full');
+      assert.doesNotMatch(p.el('phonePrivacyStatus').textContent, /saving|confirmed/i);
+      if (switched) {
+        p.switchTo('B');
+        p.card.reset();
+        await p.reopen();
+      }
+      await finish();
+      if (switched) {
+        p.switchTo('A');
+        await p.reopen();
+      }
+      assert.equal(p.saved.privacy, 'full');
+      assert.equal(p.el('phonePrivacy').disabled, false);
+      p.choose('app');
+      await flush();
+      assert.equal(p.saved.privacy, 'app');
+      assert.deepEqual(p.posts.map(r => [r.device, r.action]), [['A', action], ['A', 'options']]);
+      assert.ok(!p.notices.some(text => /confirmed/i.test(text)));
+    });
+  }
+}
+
+for (const [action, state] of [['forget', 'connected'], ['pair', 'unpaired'], ['cancel', 'pair_open'],
+  ['closeapp', 'connected'], ['disable', 'connected']]) {
+  test('Show recovers without hiding a failed ' + action, async () => {
+    const p = await page({ android: action === 'closeapp', state });
+    const finish = p.hold(action);
+    p.click(action);
+    assert.equal(p.el('phonePrivacy').disabled, true);
+    await finish(false);
+    assert.match(p.visibleText(), /save failed/i);
+    assert.equal(p.el('phonePrivacy').disabled, false);
+    assert.equal(p.el('phonePrivacy').value, 'full');
+    assert.equal(p.posts.length, 1);
+  });
+}
+
+for (const action of ['enable', 'options']) {
   test('latest app-only choice survives delayed ' + action + ' with Android off', async () => {
-    const p = await page({ state: action === 'enable' ? 'off' : 'needs_repair',
+    const p = await page({ state: action === 'enable' ? 'off' : 'connected',
       privacy: action === 'options' ? 'app' : 'full' });
     const finish = p.hold(action);
     if (action === 'options') p.choose('full');
     else p.click(action);
     p.choose('app');
-    assert.equal(p.posts.length, 1, 'serialize writes');
+    assert.equal(p.posts.length, action === 'options' ? 2 : 1,
+      'only an in-flight full-text grant can be superseded immediately');
     await finish();
     await p.reopen();
     assert.equal(p.saved.privacy, 'app');
@@ -435,11 +552,74 @@ test('a failed save cannot look like confirmed app-only after polling', async ()
   assert.ok(['phoneError', 'iphoneError'].some(id => !p.el(id).hidden && p.el(id).textContent));
 });
 
-test('a queued privacy change for A never follows the user to B', async () => {
+for (const android of [true, false]) {
+  test('app-only reaches A before switching while a full reply is held, Android on: ' + android, async () => {
+    const p = await page({ android, state: 'connected', privacy: 'app' });
+    const full = p.hold('options', { phase: 'afterCommit' });
+    p.choose('full');
+    assert.equal(p.saved.privacy, 'full');
+    p.choose('app');
+    p.switchTo('B');
+    p.card.reset();
+    await full();
+    p.switchTo('A');
+    await p.reopen();
+    assert.deepEqual(p.posts.map(r => [r.device, r.privacy]), [['A', 'full'], ['A', 'app']]);
+    assert.equal(p.saved.privacy, 'app');
+    assert.equal(p.el('phonePrivacy').value, 'app');
+    assert.ok(!p.notices.some(text => /confirmed/i.test(text)));
+  });
+}
+
+test('failed restriction stays visible on A after switching away during a full save', async () => {
+  const p = await page({ state: 'connected', privacy: 'app' });
+  const full = p.hold('options', { phase: 'afterCommit' });
+  p.choose('full');
+  const restrict = p.hold('options');
+  p.choose('app');
+  assert.match(p.el('phonePrivacyStatus').textContent, /saving/i);
+  p.switchTo('B');
+  p.card.reset();
+  await restrict(false);
+  await full();
+  assert.doesNotMatch(p.visibleText(), /couldn’t verify|save failed/i);
+  p.switchTo('A');
+  await p.reopen();
+  assert.equal(p.saved.privacy, 'full');
+  assert.equal(p.el('phonePrivacy').value, 'full');
+  assert.match(p.visibleText(), /couldn’t verify|save failed/i);
+  assert.equal(p.posts.length, 2, 'never replay against either headset');
+  assert.ok(!p.notices.some(text => /confirmed/i.test(text)));
+});
+
+test('returning to the old app revision cannot verify an interrupted restriction', async () => {
+  const p = await page({ state: 'connected', privacy: 'app' });
+  const full = p.hold('options');
+  p.choose('full');
+  const restrict = p.hold('options');
+  p.choose('app');
+  p.switchTo('B');
+  p.card.reset();
+  p.switchTo('A');
+  await p.reopen();  // neither request has committed
+  await restrict(false);
+  await full();
+  await p.reopen();
+  assert.equal(p.saved.privacy, 'full');
+  assert.match(p.visibleText(), /couldn’t verify/i);
+  p.choose('app');
+  await flush();
+  assert.equal(p.saved.privacy, 'app');
+  assert.doesNotMatch(p.visibleText(), /couldn’t verify/i);
+});
+
+test('a change event arriving after Show is disabled cannot queue a write or claim a save', async () => {
   const p = await page();
   const finish = p.hold('retry');
   p.click('retry');
-  p.choose('app');
+  p.lateChange('app');
+  assert.equal(p.el('phonePrivacy').value, 'full');
+  assert.doesNotMatch(p.el('phonePrivacyStatus').textContent, /saving|confirmed/i);
   p.switchTo('B');
   await finish();
   await p.reopen();

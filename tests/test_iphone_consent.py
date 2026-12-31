@@ -2,6 +2,7 @@
 import sandbox  # noqa: F401  (before the UI modules)
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -109,6 +110,33 @@ class Consent(unittest.TestCase):
         self.session.check_link()
         self.config.save.assert_called_once_with(A, "Test phone")
         self.assertEqual(self.status()["state"], "pair_done")
+
+    def test_cancelled_link_check_cannot_end_a_new_pairing(self):
+        self.open_pairing()
+        self.prompt(A)
+        self.send("confirm")
+        cancel = self.request("cancel")  # issued during pair_wait, delivered during pair_verify
+        self.session.glib.timeout_add_seconds.return_value = 703
+        self.paired(A)
+        check = self.session.glib.timeout_add_seconds.call_args.args[1]
+        old_loop = self.session.loop
+        self.assertEqual(self.status()["state"], "pair_verify")
+        self.helper.handle_line(cancel)
+        self.assertEqual(self.status()["reason"], "interrupted")
+        with self.subTest(stage="timer removed"):
+            self.session.glib.source_remove.assert_any_call(703)
+        self.open_pairing()
+        accepted = self.prompt(B, "234567")
+        prompt = self.status()["prompt"]
+        self.assertFalse(check())  # an already dispatched callback must also be harmless
+        old_loop.quit()
+        self.assertEqual(self.status()["state"], "pair_confirm")
+        self.assertEqual(self.status()["prompt"], prompt)
+        self.send("confirm")
+        accepted.assert_called_once()
+        self.paired(B)
+        self.session.check_link()
+        self.assertEqual((self.status()["state"], self.status()["address"]), ("pair_done", B))
 
     def test_no_answer_means_no_consent_even_for_the_prompting_phone(self):
         self.open_pairing()
@@ -313,6 +341,53 @@ class Consent(unittest.TestCase):
         self.notify("FRESH", session=bridge.session)
         self.display.poll()
         self.assertEqual(self.launched, ["Fixture: FRESH — BODY"])
+
+    def attribute_writes(self):
+        calls = self.pending_subscriptions()
+        calls[0]["reply_handler"]()
+        calls[1]["reply_handler"]()
+        bridge = self.helper.bridge
+        bridge.forward = mock.Mock()
+        writes = []
+        self.helper.manager.WriteValue.side_effect = lambda *args, **kw: writes.append(kw["error_handler"])
+        return bridge, calls, writes
+
+    @staticmethod
+    def attribute_reply(uid, app=b""):
+        fields = ((0, app), (1, b"TITLE"), (2, b""), (3, b"BODY"), (5, b"20261231T100000"))
+        return struct.pack("<BI", 0, uid) + b"".join(struct.pack("<BH", i, len(v)) + v for i, v in fields)
+
+    def test_retired_write_error_cannot_drop_alert_after_reconnect(self):
+        bridge, calls, writes = self.attribute_writes()
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 1))
+        bridge.refresh({"Connected": False})
+        bridge.refresh({"Connected": True, "ServicesResolved": True})
+        calls[2]["reply_handler"]()
+        calls[3]["reply_handler"]()
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 2))
+        writes[0](RuntimeError("disconnected"))
+        bridge.on_data(self.attribute_reply(2))
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [2])
+
+    def test_each_write_owns_only_its_response_even_within_one_connection(self):
+        bridge, _, writes = self.attribute_writes()
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 1))
+        bridge.on_data(self.attribute_reply(1, b"fixture"))
+        writes[0](RuntimeError("late attribute error during app lookup"))
+        bridge.forward.assert_not_called()
+        bridge.on_data(b"\x01fixture\x00\x00\x04\x00Test")
+        bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, 2))
+        writes[1](RuntimeError("late app lookup error"))
+        bridge.on_data(self.attribute_reply(2))
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [1, 2])
+
+    def test_current_write_failure_advances_to_the_next_alert(self):
+        bridge, _, writes = self.attribute_writes()
+        for uid in (1, 2):
+            bridge.on_event(struct.pack("<BBBBI", 0, 0, 0, 1, uid))
+        writes[0](RuntimeError("current request failed"))
+        bridge.on_data(self.attribute_reply(2))
+        self.assertEqual([c.args[0] for c in bridge.forward.call_args_list], [2])
 
     def test_old_data_success_cannot_subscribe_the_new_session_twice(self):
         calls = self.pending_subscriptions()

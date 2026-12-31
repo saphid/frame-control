@@ -8,13 +8,15 @@ see LICENSE.txt.
 
 | File | Frame Control SHA-256 | Upstream SHA-256 |
 | --- | --- | --- |
-| ancs_bridge.py | 027108daceb03f5a014926b97ee43fb3c87eda8f1cd59a09ca145a1fe6acff9e | aad1f964175373459721a21d0e4b237cef0f3a7fdabb201ca42705598bc2ba86 |
+| ancs_bridge.py | 8328ae8466da04122cbe888175a6afaaf38d305ed6eba3f63465a56e249c3adb | aad1f964175373459721a21d0e4b237cef0f3a7fdabb201ca42705598bc2ba86 |
 | ancs_protocol.py | be4b1874113b6d6c93a7254ddb8393b10ed77702027812d1b1ad58c08e112b06 | be4b1874113b6d6c93a7254ddb8393b10ed77702027812d1b1ad58c08e112b06 |
-| ancs_service.py | 3cdae345caf3963e7340b58908f605d2cabaf698ee3f577e7d9de5a570a1ba57 | d9b0f95bf5b41bdefd2c124d73199d53cdd3fd407b90f69b1006177c3ee50757 |
+| ancs_service.py | a564a8ed38cfd55bf16b2f9e9c897240cde0734837ad4126d355e889182a355d | d9b0f95bf5b41bdefd2c124d73199d53cdd3fd407b90f69b1006177c3ee50757 |
 
 The local bridge tracks which device the user approved and tags notifications
-with their connection session. It ignores superseded connection and
-subscription replies. The local service uses version 2 of the worker
+with their connection session. It ignores superseded connection, subscription
+and attribute write replies. Cancelling pairing stops the link check, and
+only the active pairing session can complete setup.
+The local service uses version 2 of the worker
 protocol. It checks the prompt ID and code, requires the displayed address for
 Forget and reports each removal attempt. When writable, markers outside
 the phone directory prevent reconnection during removal or replacement.

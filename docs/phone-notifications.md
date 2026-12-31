@@ -23,6 +23,15 @@ revision. If the checks disagree or fail, check the current choice and try
 again before streaming. Confirmation describes the setting at the time of
 the check. A later choice in another window can change it during a stream.
 
+While turning on a second phone type or waiting for an action such as
+**Try again**, the **Show** menu is unavailable. Wait for it to become
+available, then check the current choice before changing it.
+If you choose **App name only** while a full-text save is in progress, Frame
+Control sends the restriction immediately to the selected headset. If you
+switch headsets before the reply arrives, return to the original headset and
+confirm its setting before sharing. The change never follows you to the other
+headset.
+
 **Using several versions?** Update Frame Control on every device, close older
 copies and restart the Frame before relying on this protection. An older
 client can overwrite the setting and an older worker can still show full text.

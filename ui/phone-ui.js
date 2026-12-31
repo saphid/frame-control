@@ -64,6 +64,7 @@
     const cards = iphone ? ['phone', 'iphone'] : ['phone'];
     const open = () => location.hash === '#phone';
     const active = () => cards.find(card => last[card]?.enabled);
+    const interrupted = new Map();
     let target, last, errors, busy, timer, sequence = 0;
     let confirmed, revision, draft, saving, pending, reconfirmed;
 
@@ -77,20 +78,30 @@
       $('phoneTest').disabled = busy || !last.phone?.enabled;
       $('phoneRequests').inert = $('phonePhones').inert = busy;
       if (iphone) $('iphoneButtons').inert = busy;
-      // An off reply from just one card doesn't mean changes can stay local.
-      selector.disabled = !confirmed || !online() || (!active() && cards.some(card => !last[card]));
-      selector.value = pending || saving || draft || confirmed || '';
+      // Only an options write can be superseded immediately. The first
+      // activation also accepts edits because it starts with app names only.
+      const firstEnable = saving?.action === 'enable' && !active();
+      const waiting = busy && saving?.action !== 'options' && !firstEnable;
+      selector.disabled = waiting || !confirmed || !online() || (!active() && cards.some(card => !last[card]));
+      selector.value = pending || saving?.privacy || draft || confirmed || '';
       if (confirmApp) {
         confirmApp.hidden = !active() || selector.value !== 'app';
         confirmApp.disabled = busy || selector.disabled || confirmed !== 'app';
       }
-      if (note) note.textContent = pending && !busy ? 'Checking whether notifications turned on…'
+      if (note) note.textContent = waiting ? 'Wait for this action to finish before changing Show.'
+        : pending && !busy ? 'Checking whether notifications turned on…'
         : pending || saving ? 'Saving…' : !confirmed ? 'Checking…'
+        : interrupted.has(target.device) ? 'Couldn’t verify app name only. Check the setting before sharing.'
         : reconfirmed && reconfirmed === revision && confirmed === 'app' && active() ? 'App name only confirmed.'
         : draft && !active() ? 'Applies when turned on.' : '';
     }
 
     function reset() {
+      // A switch invalidates the reply. Warn on return until we can read
+      // back the restriction, without replaying it on either headset.
+      if (pending === 'app' || (saving?.action === 'options' && saving.privacy === 'app')) {
+        interrupted.set(target.device, revision);
+      }
       ++sequence;
       target = getContext();
       last = {};
@@ -144,13 +155,22 @@
 
     async function run(card, body, reconfirm = false) {
       if (!current()) return reset();
-      if (busy || !last[card] || !online()) return controls();
+      if (!last[card] || !online()) return controls();
+      if (busy) {
+        if (body.action !== 'options' || reconfirm) return;
+        if (body.privacy !== 'app' || saving?.action !== 'options' || saving.privacy !== 'full') {
+          pending = body.privacy;
+          return controls();
+        }
+        // Restrict immediately while the original headset is selected.
+        // The new revision invalidates a late grant and sequence retires its reply.
+      }
       const mine = ++sequence;
       let expected = revision;
       reconfirmed = null;
       busy = true;
       while (true) {
-        saving = body.privacy;
+        saving = body.privacy ? body : null;
         pending = null;
         controls();
         try {
@@ -169,6 +189,7 @@
           revision = result.privacyRevision;
           show(card, result);
           if (request.privacy && confirmed !== request.privacy) throw new Error('Couldn’t save what to show. Try again.');
+          if (request.privacy) interrupted.delete(target.device);
           if (reconfirm && !pending) {
             // The write reply itself can have waited behind a newer choice.
             // Keep Saving visible until both fresh reads verify that exact write.
@@ -249,6 +270,10 @@
       confirmed = complete && choices.size === 1 && revisions.size === 1 ? [...choices][0] : null;
       revision = confirmed ? [...revisions][0] : null;
       const reliable = !!confirmed && replies.every(r => r.s && !r.s.error && !r.s.legacyPrivacy);
+      // The old app-only revision can still be superseded by the outstanding grant.
+      if (reliable && confirmed === 'app' && revision && revision !== interrupted.get(target.device)) {
+        interrupted.delete(target.device);
+      }
       if (!reliable || !enabled || revision !== reconfirmed) reconfirmed = null;
       return { enabled, complete, reliable };
     }
@@ -293,12 +318,11 @@
     }
     selector.addEventListener('change', () => {
       if (!current()) return reset();
-      if (!online()) return controls();
+      if (selector.disabled || !online()) return controls();
+      if (active()) return run(active(), { action: 'options', privacy: selector.value });
       if (busy) {
         pending = selector.value;
         controls();
-      } else if (active()) {
-        return run(active(), { action: 'options', privacy: selector.value });
       } else draft = selector.value;
     });
     $('phoneTest').addEventListener('click', () => run('phone', { action: 'test' }));
