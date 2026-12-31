@@ -451,6 +451,50 @@ class TitleTransfer(unittest.TestCase):
             self.assertEqual((live / 'player.sav').read_bytes(), b'personal save')
             self.assertEqual(metadata.read_bytes(), b'winner metadata')
 
+    def test_devkit_utils_sync_from_a_read_only_install(self):
+        # A Nix store or a read-only mount: no file or folder there is writable, and the
+        # copy on the Frame keeps those modes.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / 'home'
+            home.mkdir()
+            source = Path(tmp) / 'devkit-utils'
+            (source / 'devkit_utils').mkdir(parents=True)
+            synced = home / 'devkit-utils' / 'devkit_utils' / 'tool.py'
+            staging = home / '.devkit-utils.frame-control'
+
+            def release(text):
+                subprocess.run(['chmod', '-R', 'u+w', source], check=True)
+                (source / 'devkit_utils' / 'tool.py').write_text(text)
+                subprocess.run(['chmod', '-R', 'a-w', source], check=True)
+
+            def remote(command, input=None, timeout=120):
+                result = subprocess.run(['sh', '-ec', command], cwd=home, input=input, text=True,
+                                        capture_output=True, timeout=timeout)
+                if result.returncode:
+                    raise FrameError(result.stderr)
+                return result.stdout
+
+            def copy(command, **kwargs):
+                command[command.index('-e') + 1] = """sh -c 'shift; exec "$@"' sh"""
+                return subprocess.run(command, cwd=home, **kwargs)
+
+            with mock.patch.object(frame_titles, 'UTILS_LOCAL', str(source)), \
+                    mock.patch.object(frame_titles, 'ssh', remote), \
+                    mock.patch.object(frame_titles.frame_host, 'run_ssh', copy):
+                for text in ('first', 'second'):  # the second sync has to replace the first one's files
+                    release(text)
+                    self.assertTrue(frame_titles.ensure_utils())
+                    self.assertEqual(synced.read_text(), text)
+                    self.assertFalse(staging.exists())
+                    self.assertFalse(frame_titles.ensure_utils())
+                # What a sync from before this fix left on the Frame: read-only staging and files.
+                release('third')
+                shutil.copytree(source, staging)
+                subprocess.run(['chmod', '-R', 'a-w', home / 'devkit-utils'], check=True)
+                self.assertTrue(frame_titles.ensure_utils())
+                self.assertEqual(synced.read_text(), 'third')
+                self.assertFalse(staging.exists())
+
     def test_failed_reinstall_preserves_playable_build_and_save_until_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

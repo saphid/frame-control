@@ -651,9 +651,13 @@ def _ensure_utils():
         return False
     # Merge rather than replace: Valve's own client may have put newer files there.
     tmp = f'.{UTILS}.frame-control'
-    ssh(f'rm -rf {tmp}', timeout=30)
+    # The copy keeps this computer's file modes. From a read-only install (a Nix store, a
+    # read-only mount) the Frame's copies are read-only too, and it can then neither delete
+    # the staging folder nor overwrite the last sync. So make them writable: this copy,
+    # and whatever an earlier sync left behind.
+    ssh(f'chmod -R u+w {tmp} {UTILS} 2>/dev/null || true; rm -rf {tmp}', timeout=30)
     _copy_tree(UTILS_LOCAL, tmp, timeout=300)
-    ssh(f'mkdir -p {UTILS} && cp -R {tmp}/. {UTILS}/ && rm -rf {tmp} {UTILS}/__pycache__ '
+    ssh(f'chmod -R u+w {tmp} && mkdir -p {UTILS} && cp -R {tmp}/. {UTILS}/ && rm -rf {tmp} {UTILS}/__pycache__ '
         f'&& echo {stamp} > {UTILS}/{STAMP}', timeout=60)
     return True
 
