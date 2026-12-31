@@ -605,6 +605,7 @@ def phone(body):
 
 
 IPHONE_FILES = ("frame_iphone.py", "frame_phone.py", "frame_input_agent.py",
+                "vendor/frame-notify-129a9ca/LICENSE.txt",
                 *(f"vendor/frame-notify-129a9ca/{name}.py" for name in ("ancs_bridge", "ancs_service", "ancs_protocol")))
 
 

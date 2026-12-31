@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in BlueZ/ANCS-to-Frame-Notify bridge for a paired iPhone.
+"""Frame Control adaptation of Frame Notify's BlueZ/ANCS bridge (see README.md).
 
 Requires the Linux distribution's dbus-python and PyGObject bindings. The bridge
 itself never pairs devices or changes adapter configuration; use --list to
@@ -273,6 +273,8 @@ class PairSession:
         self.agent_registered = False
         self.saved_properties = {}
         self.pending = None
+        self.prompt_id = self.prompt_device = self.prompt_code = None
+        self.accepted_device = None
         self.watch_id = None
         self.prompt_timer = None
         self.window_timer = None
@@ -360,7 +362,8 @@ class PairSession:
         self.fail("agent")
 
     def on_agent_cancelled(self):
-        if self.clear_prompt() is not None:
+        if self.clear_prompt() is not None or (self.accepted_device and not self.device_path):
+            self.accepted_device = None
             print("\n[ANCS] BlueZ cancelled the pairing request", file=sys.stderr, flush=True)
             self.notify("prompt_expired")
 
@@ -383,10 +386,12 @@ class PairSession:
         return f"{props.get('Alias', 'device')} ({props.get('Address', device)})"
 
     def ask(self, device, question, accept, reject, code=None):
-        if self.pending is not None:
+        if self.pending is not None or self.accepted_device is not None:
             reject()
             return
         self.pending = (accept, reject)
+        self.prompt_id = uuid.uuid4().hex
+        self.prompt_device, self.prompt_code = str(device), code
         if self.hooks is not None and hasattr(self.hooks, "confirm"):
             # Driven by a program: it shows the code and answers through answer().
             props = self.device_props(device)
@@ -410,13 +415,17 @@ class PairSession:
             self.glib.source_remove(self.prompt_timer)
             self.prompt_timer = None
         pending, self.pending = self.pending, None
+        self.prompt_id = self.prompt_device = self.prompt_code = None
         return pending
 
     def answer(self, accepted):
         """Answers the pending pairing request; False when none is waiting."""
+        device = self.prompt_device
         pending = self.clear_prompt()
         if pending is None:
             return False
+        if accepted:
+            self.accepted_device = device
         pending[0 if accepted else 1]()
         return True
 
@@ -427,9 +436,7 @@ class PairSession:
             print("Please answer y or n: ", end="", flush=True)
             return True
         self.watch_id = None   # returning False below removes this source
-        pending = self.clear_prompt()
-        if pending:
-            pending[0 if answer else 1]()
+        self.answer(answer)
         return False
 
     def on_prompt_timeout(self):
@@ -444,7 +451,7 @@ class PairSession:
     def on_properties_changed(self, interface, changed, _invalidated, path=None):
         path = str(path)
         if (interface != DEVICE or not bool(changed.get("Paired", False)) or
-                self.device_path or not path.startswith(self.adapter_path + "/")):
+                self.device_path or path != self.accepted_device or not path.startswith(self.adapter_path + "/")):
             return
         self.device_path = path
         props = self.device_props(path)
@@ -505,6 +512,7 @@ class PairSession:
 
     def stop(self):
         self.clear_prompt()
+        self.accepted_device = None
         if self.window_timer:
             self.glib.source_remove(self.window_timer)
             self.window_timer = None
@@ -576,7 +584,7 @@ class Bridge:
         self.control_path = None
         self.subscribed = False
         self.subscribing = False
-        self.connecting = False
+        self.connecting = None
         self.queue = deque()
         self.queued = set()
         self.removed = set()
@@ -718,23 +726,33 @@ class Bridge:
         if not bool(props.get("Connected", False)):
             self.reported_unavailable = False
             self.reset_session()
-            if not self.connecting:
-                self.connecting = True
+            if self.connecting is None:
+                self.connecting = attempt = object()
                 print("[ANCS] Connecting to paired iPhone...", flush=True)
                 self.status("connecting")
                 self.dbus.Interface(self.device_proxy, DEVICE).Connect(
-                    reply_handler=self.on_connected, error_handler=self.on_connect_error)
+                    reply_handler=lambda: self.on_connected(attempt),
+                    error_handler=lambda error: self.on_connect_error(attempt, error))
             return
+        # BlueZ can publish Connected and finish both subscriptions before
+        # replying to Connect. The property supersedes the outstanding call.
+        self.connecting = None
         if bool(props.get("ServicesResolved", False)):
             self.discover()
 
-    def on_connected(self):
-        self.connecting = False
+    def on_connected(self, attempt):
+        if self.stopped or self.connecting is not attempt:
+            return
+        self.connecting = None
+        if self.subscribed or self.subscribing:
+            return
         print("[ANCS] Bluetooth connected; waiting for GATT services", flush=True)
         self.status("waiting")
 
-    def on_connect_error(self, error):
-        self.connecting = False
+    def on_connect_error(self, attempt, error):
+        if self.stopped or self.connecting is not attempt:
+            return
+        self.connecting = None
         print("[ANCS] Connect failed:", error, file=sys.stderr, flush=True)
 
     def reset_session(self):
@@ -802,12 +820,24 @@ class Bridge:
         self.control_path = paths[CONTROL_POINT_UUID]
         self.subscribing = True
         # Data Source must be ready before Notification Source starts sending UIDs.
-        self.dbus.Interface(self.bus.get_object(BLUEZ, self.data_path), CHARACTERISTIC).StartNotify(
-            reply_handler=self.on_data_ready, error_handler=self.on_subscribe_error)
+        self.subscribe(self.data_path, self.on_data_ready)
+
+    def subscribe(self, path, ready):
+        # BlueZ can complete either request after disconnect, even when the
+        # next connection uses the same characteristic paths.
+        session = self.session
+
+        def current(callback):
+            def complete(*args):
+                if not self.stopped and self.subscribing and self.session == session:
+                    callback(*args)
+            return complete
+
+        self.dbus.Interface(self.bus.get_object(BLUEZ, path), CHARACTERISTIC).StartNotify(
+            reply_handler=current(ready), error_handler=current(self.on_subscribe_error))
 
     def on_data_ready(self):
-        self.dbus.Interface(self.bus.get_object(BLUEZ, self.source_path), CHARACTERISTIC).StartNotify(
-            reply_handler=self.on_source_ready, error_handler=self.on_subscribe_error)
+        self.subscribe(self.source_path, self.on_source_ready)
 
     def on_source_ready(self):
         self.subscribing = False
@@ -1053,7 +1083,7 @@ class Bridge:
         # notification it already has. Without one, the id is only good for this connection.
         notification_id = (f"{ID_PREFIX}{key}" if key is not None
                            else f"{ID_PREFIX}{self.session}-{uid}")
-        event = {"type": "notification", "id": notification_id,
+        event = {"type": "notification", "id": notification_id, "session": self.session,
                  "app": app, "title": title, "message": message,
                  "timestamp": timestamp, "toast": "false" if quiet else "true"}
         if silent:

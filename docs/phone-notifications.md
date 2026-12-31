@@ -7,8 +7,25 @@ both are off until you turn them on.
 - [Android](#android) works over Wi-Fi with the KDE Connect app.
 - [iPhone](#iphone) works over Bluetooth, with no app on the iPhone.
 
-**Show** applies to both: choose **App name only** to keep titles and text out
-of the headset view.
+**Show** applies to both. Turning either on starts with **App name only**.
+Frame Control applies a choice to include text only after the headset confirms
+activation. If the reply is lost, check the setting again.
+
+Before streaming, check that the card is on and choose **App name only**.
+Wait for **Checking…** and **Saving…** to clear. Choose **Confirm app name only**
+and wait for **App name only confirmed.** With a keyboard, Tab from **Show**
+to the button and press Enter. Wait for any visible alert to finish.
+
+Selecting the same menu item again does not save a new choice. The confirmation
+button saves it again so the Frame can reject older full-text requests from
+other updated windows. Frame Control then checks both cards against the saved
+revision. If the checks disagree or fail, check the current choice and try
+again before streaming. Confirmation describes the setting at the time of
+the check. A later choice in another window can change it during a stream.
+
+**Using several versions?** Update Frame Control on every device, close older
+copies and restart the Frame before relying on this protection. An older
+client can overwrite the setting and an older worker can still show full text.
 
 ## Android
 
@@ -51,6 +68,8 @@ then can't start, and the card used to say "Waiting for KDE Connect on the
 Frame" for good. The Android app can't show notifications in SteamVR either.
 
 1. Choose **Close KDE Connect for Android** in the card. The app stays installed.
+   If several Android instances are running, Frame Control leaves them alone.
+   Close KDE Connect in its window on the Frame.
 2. Within about 5 seconds the card shows the name the Frame uses.
 3. In KDE Connect on the phone, pair with that name. A pairing with the Android
    app on the Frame doesn't count.
@@ -87,8 +106,18 @@ Good to know:
 - Notifications the iPhone delivers quietly, for example during a Focus, show too.
 - A call shows as a notification from Phone. You can't answer it from there.
 - After the headset restarts, open **Tools → Phone notifications** once.
-- **Forget this iPhone** also removes its pairing from the Frame. Then choose
-  **Forget This Device** on the iPhone.
+- **Forget this iPhone** stops forwarding and asks the Frame to remove the
+  pairing. If removal fails, try again or remove the phone in the Frame's
+  Bluetooth settings and choose **Forget this iPhone** again. After removal,
+  choose **Forget This Device** on the iPhone.
+- If the Frame cannot save a new pairing, notifications pause. Check storage
+  and pair again. A Bluetooth bond can remain even when setup fails.
+- If you cancel after confirming the code, the previous phone stays paused,
+  including after a restart. Choose **Pair again** to resume.
+- If the card warns that a change could not be saved, **remove the previous
+  iPhone in the Frame's Bluetooth settings immediately**. Check storage and
+  turn notifications off. An old pairing can reconnect after a restart if the
+  Frame could not save the change.
 - If you installed Frame Notify itself, use one or the other. Frame Control won't
   turn this on while Frame Notify is running.
 
@@ -145,11 +174,27 @@ You can always remove the Frame from the phone's KDE Connect app instead.
 - Notification content, phone numbers and contact names are shown, never stored
   or sent anywhere else: the worker keeps only how many it showed or skipped and
   the last error, in `~/.local/state/frame-control/phone/state.json` on the Frame.
-- The setting is `~/.config/frame-control/phone.json` on the Frame.
-- For an iPhone, the Frame also keeps the paired iPhone's name and Bluetooth
-  address, and a hash and time for each notification already shown (90 days, no
-  text), in `~/.local/state/frame-control/iphone`. **Forget this iPhone** removes
-  the name and address. The setting is `~/.config/frame-control/iphone.json`.
+- The shared setting is `~/.config/frame-control/phone.json` on the Frame.
+  Current workers show at most the app name if the file is missing, unreadable
+  or written by an older helper without a revision. The Android on/off choice
+  survives migration from a valid older file.
+  Each saved choice has a revision. A client requesting full text must send
+  the current `privacyRevision` with its `options` command. Enabling starts
+  a new revision. An older client can still select app-only or turn off
+  notifications. For a setting without a revision, choose **Confirm app name
+  only** in the updated client before selecting full text.
+- The Frame keeps the iPhone's name and Bluetooth address in
+  `~/.local/state/frame-control/iphone` until removal succeeds. A saved
+  removal or replacement marker prevents reconnection. If both the record
+  and marker cannot be written, Frame Control tries to turn off automatic
+  startup in `~/.config/frame-control/iphone.json`. If that also fails, the
+  worker blocks forwarding and tries to leave a temporary block for this
+  login. Neither temporary measure survives a headset restart.
+- The Bluetooth helper records a hash and timestamp in that state directory
+  when it forwards a dated notification to the worker. This prevents repeats
+  even if the alert never reaches the display. Adding an entry removes entries
+  older than 90 days and keeps at most the newest 2,000. Without another
+  addition, older entries can remain. The list contains no notification text.
 - While phone notifications are on, KDE Connect keeps running on the Frame and
   can be found by devices on the same network, as it is while the keyboard and
   trackpad are in use. **Turn off** stops it (unless the keyboard and trackpad
@@ -176,10 +221,11 @@ You can always remove the Frame from the phone's KDE Connect app instead.
 **iPhone and the Android app conflict (31 December 2026).** Neither has been
 tried on a Frame or with a real phone by us.
 
-- iPhone: the Bluetooth code ran unmodified against a simulated Bluetooth service
-  and iPhone (`tests/bluez_sim.py`): pairing with the code, connecting, one
-  notification shown, an older one skipped, and forgetting the phone. On a real
-  Frame we only checked that its Bluetooth offers what the code needs.
+- The adapted Bluetooth code ran against a simulated iPhone and Bluetooth
+  service (`tests/bluez_sim.py`). A simulated display received the pairing code
+  and two distinct alerts, one before **Done** and one after. The worker skipped
+  an older alert and a duplicate. Forget removed the simulated pairing. On a
+  real Frame we only checked that its Bluetooth offers what the code needs.
 - Android app conflict: Lepton, the Frame's Android layer, forwards the ports its
   apps open (read from its own network script on a real Frame). Finding, reporting
   and closing the app was tested with a stand-in process and port.

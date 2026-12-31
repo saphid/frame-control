@@ -1,0 +1,704 @@
+"""Synthetic phone consent regressions. No daemon, sockets, processes or notification logs."""
+import sandbox  # noqa: F401  (before the UI modules)
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+UI = Path(__file__).resolve().parents[1] / "ui"
+with mock.patch.object(sys, "path", [str(UI), *sys.path]):
+    import frame_iphone as iphone
+    import frame_phone as phone
+
+with mock.patch.object(sys, "path", [str(iphone.HELPER.parent), *sys.path]):
+    import ancs_bridge as blue
+    import ancs_service as service
+
+ADAPTER = "/org/bluez/hci99"
+A, B = "02:00:00:00:00:01", "02:00:00:00:00:02"
+
+
+def device(address):
+    return ADAPTER + "/dev_" + address.replace(":", "_")
+
+
+class Consent(unittest.TestCase):
+    def setUp(self):
+        # Keep the real helper's line protocol. Buffer commands so the phone or
+        # prompt can change between the worker's checks and the helper's reply.
+        self.launched = []
+        self.now = 0
+        self.slot = mock.Mock(returncode=0)
+        self.slot.poll.return_value = None
+        self.display = phone.Display(start=lambda text: self.launched.append(text) or self.slot,
+                                     clock=lambda: self.now)
+        self.worker = iphone.Worker(self.display, folder=Path(sandbox.HOME))
+        self.worker.privacy = "full"  # explicit synthetic opt-in for queue and withdrawal checks
+        self.worker.helper = mock.Mock(stdin=io.BytesIO())
+        self.objects = {ADAPTER: {blue.ADAPTER: {"Powered": True}, blue.ADVERTISING_MANAGER: {}}}
+        for address in (A, B):
+            path = device(address)
+            self.objects[path] = {blue.DEVICE: {"Address": address, "Alias": "Test phone", "Paired": False}}
+            self.objects[path + "/service1"] = {blue.SERVICE: {"UUID": blue.SERVICE_UUID, "Device": path}}
+        bus, dbus = mock.Mock(), mock.Mock(DBusException=RuntimeError)
+        bus.get_object.side_effect = lambda _, path: path
+        manager = mock.Mock()
+        manager.GetManagedObjects.return_value = self.objects
+        self.remove = manager.RemoveDevice
+        dbus.Interface.side_effect = lambda path, iface: (
+            mock.Mock(GetAll=lambda name: self.objects[path][name]) if path in (device(A), device(B)) else manager)
+        self.config = mock.Mock(directory=sandbox.HOME)
+        self.config.pairing_incomplete.return_value = False
+        self.config.load.return_value = None
+        self.helper = service.Service(bus, mock.Mock(), dbus, None, self.config, self.emit, bridge_factory=mock.Mock())
+        self.helper.start()
+
+    def emit(self, event):
+        line = json.dumps(event).encode() + b"\n"
+        with mock.patch.object(iphone.os, "read", return_value=line):
+            self.worker.read_helper()
+
+    def status(self):
+        return self.worker.handle({"action": "status"})
+
+    def request(self, action):
+        status = self.status()
+        fields = {"confirm": ("prompt", "code"), "reject": ("prompt",), "forget": ("address",)}.get(action, ())
+        body = {"action": action, **{k: status[k] for k in fields if k in status}}
+        pipe = self.worker.helper.stdin
+        start = pipe.tell()
+        self.worker.handle(iphone.validate(body))
+        return pipe.getvalue()[start:]
+
+    def send(self, action):
+        self.helper.handle_line(self.request(action))
+
+    def open_pairing(self):
+        # Suppress registration/advertising only. The real session receives the callbacks below.
+        with mock.patch.object(blue.PairSession, "start"):
+            self.send("pair")
+        self.session = self.helper.pair
+        self.helper.on_pair_opened(300)
+
+    def prompt(self, address=A, code="012345"):
+        accept = mock.Mock()
+        self.session.ask(device(address), "", accept, mock.Mock(), code=code)
+        self.assertEqual(self.status()["state"], "pair_confirm")
+        return accept
+
+    def paired(self, address):
+        path = device(address)
+        self.objects[path][blue.DEVICE]["Paired"] = True
+        self.session.on_properties_changed(blue.DEVICE, {"Paired": True}, [], path=path)
+
+    def test_only_the_accepted_device_can_be_verified_and_saved(self):
+        self.open_pairing()
+        accepted = self.prompt()
+        self.paired(B)
+        self.assertEqual(self.status()["state"], "pair_confirm")
+        accepted.assert_not_called()
+        self.send("confirm")
+        accepted.assert_called_once()
+        self.paired(B)
+        self.config.save.assert_not_called()
+        self.paired(A)
+        self.assertEqual(self.status()["address"], A)
+        self.session.check_link()
+        self.config.save.assert_called_once_with(A, "Test phone")
+        self.assertEqual(self.status()["state"], "pair_done")
+
+    def test_no_answer_means_no_consent_even_for_the_prompting_phone(self):
+        self.open_pairing()
+        self.prompt()
+        self.paired(A)
+        self.assertEqual(self.status()["state"], "pair_confirm")
+
+    def test_unrelated_pairing_cannot_finish_verification(self):
+        self.open_pairing()
+        self.prompt()
+        self.paired(B)
+        if self.status()["state"] == "pair_verify":
+            self.session.check_link()
+        self.config.save.assert_not_called()
+        self.assertEqual(self.status()["state"], "pair_confirm")
+
+    def test_unbound_requests_are_rejected_before_delivery(self):
+        for body in ({"action": "confirm", "code": "012345"}, {"action": "forget"},
+                     {"action": "forget", "address": "invalid"}):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                iphone.validate(body)
+
+    def test_buffered_confirmation_cannot_approve_a_replacement_prompt(self):
+        self.open_pairing()
+        for address, code in ((B, "123456"), (B, "012345"), (A, "012345")):
+            with self.subTest(address=address, code=code):
+                first = self.prompt()
+                delayed = self.request("confirm")
+                self.session.on_agent_cancelled()
+                second = self.prompt(address, code)
+                self.helper.handle_line(delayed)
+                first.assert_not_called()
+                second.assert_not_called()
+                self.session.on_agent_cancelled()
+
+    def test_helper_checks_code_at_delivery_and_accepts_the_matching_answer_once(self):
+        self.open_pairing()
+        accepted = self.prompt()
+        line = self.request("confirm")
+        self.helper.handle_line(json.dumps({**json.loads(line), "code": "654321"}))
+        accepted.assert_not_called()
+        self.helper.handle_line(line)
+        self.helper.handle_line(line)
+        accepted.assert_called_once()
+
+    def test_cancel_after_acceptance_retires_the_device(self):
+        self.open_pairing()
+        self.prompt()
+        self.send("confirm")
+        self.session.on_agent_cancelled()
+        self.paired(A)
+        self.assertEqual(self.status()["state"], "pair_open")
+
+    def test_delayed_rejection_leaves_the_next_prompt_usable(self):
+        self.open_pairing()
+        self.prompt()
+        delayed = self.request("reject")
+        self.session.on_agent_cancelled()
+        accepted = self.prompt()
+        self.helper.handle_line(delayed)
+        self.send("confirm")
+        accepted.assert_called_once()
+
+    def test_live_session_delivers_before_done_and_keeps_queued_alerts_across_done(self):
+        self.open_pairing()
+        self.prompt()
+        self.send("confirm")
+        self.paired(A)
+        self.session.check_link()
+        self.helper.bridge.session = "live"
+        self.helper.on_bridge_status("listening")
+        self.assertEqual(self.status()["state"], "pair_done")
+        self.notify("OLD", session="retired")
+        self.display.poll()
+        self.assertEqual(self.launched, [])
+        self.notify("FIRST", session="live")
+        self.display.poll()
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY"])
+        self.notify("NEXT", session="live")
+        self.send("dismiss")
+        self.assertEqual(self.status()["state"], "connected")
+        self.release()
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY", "Fixture: NEXT — BODY"])
+
+    def replace_phone(self, directory, *, writable):
+        config = service.PhoneConfig(directory)
+        config.save(A, "Previous phone")
+        self.objects[device(A)][blue.DEVICE]["Paired"] = True
+        self.helper.config = config
+        self.helper.begin()
+        self.assertEqual(self.status()["address"], A)
+        self.send("pair")
+        self.assertEqual(self.status()["state"], "pair_conflict")
+        with mock.patch.object(blue.PairSession, "start"):
+            self.send("pairanyway")
+        self.session = self.helper.pair
+        self.helper.on_pair_opened(300)
+        accepted = self.prompt(B)
+        self.send("confirm")
+        accepted.assert_called_once()
+        self.paired(B)
+        if writable:
+            self.session.check_link()
+        else:
+            with mock.patch.object(config, "save", side_effect=PermissionError("read-only")):
+                self.session.check_link()
+        result = self.status()
+        if not writable:
+            with self.subTest(stage="before restart"):
+                self.assertIsNone(self.helper.bridge, "neither phone may forward after an unsaved replacement")
+        self.helper.stop()
+        bridges = mock.Mock()
+        self.helper = service.Service(self.helper.bus, mock.Mock(), self.helper.dbus, None,
+                                      service.PhoneConfig(directory), self.emit, bridge_factory=bridges)
+        self.helper.start()
+        return result, bridges
+
+    def test_failed_replacement_save_does_not_claim_success_or_resume_the_previous_phone(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, bridges = self.replace_phone(str(Path(root) / "frame-notify"), writable=False)
+            with self.subTest(stage="pairing"):
+                self.assertNotIn(result["state"], ("pair_done", "connected", "connecting"))
+                self.assertTrue(result.get("reason") or result.get("error"))
+            with self.subTest(stage="restart"):
+                bridges.assert_not_called()
+                self.remove.assert_not_called()
+
+    def test_saved_replacement_reconnects_only_to_the_confirmed_phone(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, bridges = self.replace_phone(str(Path(root) / "frame-notify"), writable=True)
+            self.assertEqual((result["state"], result["address"]), ("pair_done", B))
+            self.assertEqual(self.status()["address"], B)
+            self.assertEqual(bridges.call_count, 1)
+            self.assertEqual(bridges.call_args.args[3], B)
+
+    def test_cancelled_replacement_stays_suspended_without_reporting_a_storage_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = str(Path(root) / "frame-notify")
+            self.helper.config = service.PhoneConfig(folder)
+            self.helper.config.save(A, "Previous phone")
+            self.objects[device(A)][blue.DEVICE]["Paired"] = True
+            self.helper.begin()
+            self.send("pair")
+            with mock.patch.object(blue.PairSession, "start"):
+                self.send("pairanyway")
+            self.session = self.helper.pair
+            self.prompt(B)
+            self.send("confirm")
+            self.assertEqual(self.status()["state"], "pair_wait")
+            self.send("cancel")
+            self.helper.stop()
+            bridges = mock.Mock()
+            self.helper = service.Service(self.helper.bus, mock.Mock(), self.helper.dbus, None,
+                                          service.PhoneConfig(folder), self.emit, bridge_factory=bridges)
+            self.helper.start()
+            bridges.assert_not_called()
+            self.assertEqual(self.status()["reason"], "interrupted")
+            self.open_pairing()
+            self.prompt(B)
+            self.send("confirm")
+            self.paired(B)
+            self.session.check_link()
+            self.assertEqual(service.PhoneConfig(folder).load()["address"], B)
+            self.assertFalse(self.helper.config.pairing_incomplete())
+
+    def connect(self, address=A):
+        self.config.load.return_value = {"address": address, "name": "Test phone"}
+        self.objects[device(address)][blue.DEVICE]["Paired"] = True
+        self.helper.begin()
+        self.helper.bridge.session = address
+        self.helper.on_bridge_status("listening")
+        self.assertEqual(self.status()["address"], address)
+
+    def pending_subscriptions(self):
+        # Use the actual two-stage subscription, with GATT ready and advertising omitted.
+        path = device(A)
+        self.objects[path][blue.DEVICE].update(Paired=True, Connected=True, ServicesResolved=True)
+        service_path = path + "/service1"
+        for name, uuid in (("data", blue.DATA_SOURCE_UUID), ("source", blue.NOTIFICATION_SOURCE_UUID),
+                           ("control", blue.CONTROL_POINT_UUID)):
+            self.objects[service_path + "/" + name] = {blue.CHARACTERISTIC: {"UUID": uuid, "Service": service_path}}
+        callbacks = []
+        self.helper.manager.StartNotify.side_effect = lambda **kw: callbacks.append(kw)
+        self.helper.bridge_factory = lambda *args, **kw: blue.Bridge(*args, solicit=False)
+        self.config.load.return_value = {"address": A, "name": "Test phone"}
+        self.helper.begin()
+        self.assertEqual(len(callbacks), 1)
+        return callbacks
+
+    def test_late_source_success_cannot_claim_connected_or_skip_resubscription(self):
+        calls = self.pending_subscriptions()
+        calls[0]["reply_handler"]()  # data ready, source still pending
+        bridge = self.helper.bridge
+        bridge.refresh({"Connected": False})
+        calls[1]["reply_handler"]()
+        self.assertNotEqual(self.status()["state"], "connected")
+        bridge.refresh({"Connected": True, "ServicesResolved": True})
+        self.assertEqual(len(calls), 3)
+        calls[2]["reply_handler"]()
+        calls[3]["reply_handler"]()
+        self.assertEqual(self.status()["state"], "connected")
+        self.notify("FRESH", session=bridge.session)
+        self.display.poll()
+        self.assertEqual(self.launched, ["Fixture: FRESH — BODY"])
+
+    def test_old_data_success_cannot_subscribe_the_new_session_twice(self):
+        calls = self.pending_subscriptions()
+        bridge = self.helper.bridge
+        bridge.refresh({"Connected": False})
+        bridge.refresh({"Connected": True, "ServicesResolved": True})
+        self.assertEqual(len(calls), 2)
+        calls[0]["reply_handler"]()
+        self.assertEqual(len(calls), 2)
+        calls[1]["reply_handler"]()
+        calls[2]["reply_handler"]()
+        self.assertEqual(self.status()["state"], "connected")
+
+    def test_late_connect_success_cannot_silence_a_listening_session(self):
+        calls = self.pending_subscriptions()
+        bridge = self.helper.bridge
+        connect = mock.Mock()
+        original = bridge.dbus.Interface.side_effect
+        bridge.dbus.Interface.side_effect = lambda path, iface: connect if iface == blue.DEVICE else original(path, iface)
+        bridge.refresh({"Connected": False})
+        late = connect.Connect.call_args.kwargs["reply_handler"]
+        bridge.refresh({"Connected": True, "ServicesResolved": True})
+        calls[1]["reply_handler"]()
+        calls[2]["reply_handler"]()
+        self.notify("FIRST", session=bridge.session)
+        self.release()
+        late()
+        bridge.periodic_refresh()
+        self.notify("NEXT", session=bridge.session)
+        self.release()
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY", "Fixture: NEXT — BODY"])
+        self.assertEqual(self.status()["state"], "connected")
+        self.assertEqual(self.status()["session"], bridge.session)
+
+    def test_late_subscription_error_after_forget_cannot_restart_the_retired_bridge(self):
+        calls = self.pending_subscriptions()
+        calls[0]["reply_handler"]()
+        self.send("forget")
+        self.assertEqual(self.status()["state"], "unpaired")
+        calls[1]["error_handler"](RuntimeError("late"))
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assertIsNone(self.helper.bridge)
+
+    def test_late_subscription_failure_cannot_stop_the_replacement_bridge(self):
+        calls = self.pending_subscriptions()
+        calls[0]["reply_handler"]()
+        self.send("retry")
+        calls[2]["reply_handler"]()
+        calls[3]["reply_handler"]()
+        session = self.status()["session"]
+        calls[1]["error_handler"](RuntimeError("old subscription"))
+        self.assertEqual(self.status()["state"], "connected")
+        self.assertEqual(self.status()["session"], session)
+
+    def test_forget_cannot_remove_a_replacement_phone_with_the_same_name(self):
+        self.connect(A)
+        delayed = self.request("forget")
+        self.connect(B)
+        with self.assertRaises(ValueError):
+            self.worker.handle({"action": "forget", "address": A})
+        self.helper.handle_line(delayed)
+        self.remove.assert_not_called()
+        self.config.clear.assert_not_called()
+        self.assertEqual(self.status()["address"], B)
+        self.send("forget")
+        self.remove.assert_called_once_with(device(B))
+
+    def test_failed_removal_stops_forwarding_and_keeps_a_retry_target(self):
+        self.connect()
+        bridge = self.helper.bridge
+        self.remove.side_effect = [RuntimeError("refused"), None]
+        self.send("forget")
+        bridge.stop.assert_called_once()
+        self.remove.assert_called_once_with(device(A))
+        failed = self.status()
+        self.assertNotIn(failed["state"], ("connected", "unpaired"))
+        self.assertEqual(failed["address"], A)
+        self.assertTrue(failed.get("error") or failed.get("reason"))
+        self.send("forget")
+        self.assertEqual(self.remove.call_args_list, [mock.call(device(A))] * 2)
+        self.assertEqual(self.status()["state"], "unpaired")
+
+    def test_each_refused_forget_leaves_an_addressed_retry_without_restarting(self):
+        self.connect()
+        self.remove.side_effect = [RuntimeError("refused"), RuntimeError("refused"), None]
+        for attempt in (1, 2):
+            self.send("forget")
+            self.assertEqual(self.remove.call_count, attempt)
+            self.assertEqual(self.status()["state"], "forget_failed")
+            self.assertEqual(self.status()["address"], A)
+            self.assertIsNone(self.helper.bridge)
+        self.send("forget")
+        self.assertEqual(self.remove.call_args_list, [mock.call(device(A))] * 3)
+        self.assertEqual(self.status()["state"], "unpaired")
+
+    def test_if_neither_removal_record_is_writable_the_worker_turns_off(self):
+        self.connect()
+        self.config.guard_removal.side_effect = PermissionError("read-only")
+        self.config.save.side_effect = PermissionError("read-only")
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(iphone, "CONFIG", Path(root) / "iphone.json"), \
+                mock.patch.object(iphone, "spawn_worker") as spawn, mock.patch.object(iphone, "ask") as ask:
+            phone.write_json(iphone.CONFIG, {"enabled": True})
+            self.send("forget")
+            self.assertFalse(self.worker.refresh_settings())
+            status = iphone.command({"action": "status"})
+            self.assertFalse(status["enabled"])
+            self.assertIn("Bluetooth settings", status["error"])
+            spawn.assert_not_called()
+            ask.assert_not_called()
+        self.remove.assert_not_called()
+
+    def forget_without_storage(self, root):
+        self.worker.folder = Path(root)
+        config = service.PhoneConfig(str(Path(root) / "frame-notify"))
+        config.save(A, "Test phone")
+        self.objects[device(A)][blue.DEVICE]["Paired"] = True
+        self.helper.config = config
+        self.helper.begin()
+        self.helper.bridge.session = "before"
+        self.helper.on_bridge_status("listening")
+        stale = self.request("retry")
+        with mock.patch.object(config, "guard_removal", side_effect=PermissionError()), \
+                mock.patch.object(config, "save", side_effect=PermissionError()), \
+                mock.patch.object(phone, "write_json", side_effect=PermissionError()):
+            self.send("forget")
+        self.assertEqual(self.status()["reason"], "unsaved")
+        self.assertIsNone(self.helper.bridge)
+        return stale
+
+    def test_buffered_retry_cannot_undo_forget_when_every_write_failed(self):
+        with tempfile.TemporaryDirectory() as root:
+            retry = self.forget_without_storage(root)
+            self.helper.bridge_factory.reset_mock()
+            self.helper.handle_line(retry)
+            self.helper.bridge_factory.assert_not_called()
+            self.assertEqual(self.status()["reason"], "unsaved")
+            self.send("forget")  # storage recovered, explicit removal remains possible
+            self.remove.assert_called_once_with(device(A))
+            self.assertEqual(self.status()["state"], "unpaired")
+
+    def test_helper_exit_does_not_restart_forwarding_from_an_unrevoked_disk_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.forget_without_storage(root)
+            with mock.patch.object(iphone.os, "read", return_value=b""):
+                self.assertFalse(self.worker.read_helper())
+            with mock.patch.object(iphone, "runtime_dir", return_value=Path(root)), \
+                    mock.patch.object(iphone, "STATE", Path(root)), mock.patch.object(iphone, "answers", return_value=False), \
+                    mock.patch.object(iphone.os, "set_blocking"), mock.patch.object(iphone.subprocess, "Popen") as launch:
+                self.worker.start_helper()
+            launch.assert_not_called()
+            self.assertEqual(self.status()["reason"], "unsaved")
+
+    def test_fresh_worker_in_same_login_does_not_trust_the_unrevoked_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.forget_without_storage(root)
+            self.worker = iphone.Worker(self.display, folder=Path(root))
+            with mock.patch.object(iphone, "runtime_dir", return_value=Path(root)), \
+                    mock.patch.object(iphone, "STATE", Path(root)), mock.patch.object(iphone, "answers", return_value=False), \
+                    mock.patch.object(iphone.os, "set_blocking"), mock.patch.object(iphone.subprocess, "Popen") as launch:
+                self.worker.start_helper()
+            launch.assert_not_called()
+            self.assertEqual(self.status()["reason"], "unsaved")
+
+    def test_unwritable_phone_record_cannot_reauthorize_forwarding_on_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = str(Path(root) / "frame-notify")
+            config = service.PhoneConfig(directory)
+            config.save(A, "Test phone")
+            self.objects[device(A)][blue.DEVICE]["Paired"] = True
+            self.helper.config = config
+            self.helper.begin()
+            self.helper.bridge.session = "before"
+            self.helper.on_bridge_status("listening")
+            with mock.patch.object(config, "save", side_effect=PermissionError("read-only")):
+                self.send("forget")
+            failure = self.status()
+            self.assertIsNone(self.helper.bridge)
+            self.notify("RETIRED", session="before")
+            self.display.poll()
+            self.assertEqual(self.launched, [])
+
+            # All in-memory state is lost. The original record can be read again.
+            self.worker = iphone.Worker(phone.Display(start=mock.Mock()), folder=Path(root))
+            self.worker.helper = mock.Mock(stdin=io.BytesIO())
+            bridges = mock.Mock()
+            self.helper = service.Service(self.helper.bus, mock.Mock(), self.helper.dbus, None,
+                                          service.PhoneConfig(directory), self.emit, bridge_factory=bridges)
+            self.helper.start()
+            bridges.assert_not_called()
+            self.assertEqual(failure["state"], "forget_failed")
+            self.assertTrue(failure.get("reason"))
+            self.assertNotEqual(failure["reason"], "remove_failed", "distinguish storage failure from Bluetooth refusal")
+            self.assertEqual(self.status()["state"], "forget_failed")
+            self.assertEqual(self.status()["address"], A)
+            self.remove.assert_not_called()
+            self.send("forget")
+            self.remove.assert_called_once_with(device(A))
+            self.assertEqual(self.status()["state"], "unpaired")
+            self.assertIsNone(service.PhoneConfig(directory).load())
+
+    def test_restart_after_failed_removal_does_not_reconnect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.helper.config = service.PhoneConfig(directory)
+            self.helper.config.save(A, "Test phone")
+            self.objects[device(A)][blue.DEVICE]["Paired"] = True
+            self.helper.begin()
+            self.remove.side_effect = RuntimeError("refused")
+            self.send("forget")
+            self.helper.config = service.PhoneConfig(directory)
+            self.helper.begin()
+            self.assertIsNone(self.helper.bridge)
+            self.assertEqual(self.status()["state"], "forget_failed")
+            del self.objects[device(A)]  # removed in settings
+            self.send("forget")
+            self.assertIsNone(self.helper.config.load())
+            self.assertEqual(self.status()["state"], "unpaired")
+
+    def notify(self, marker, app_id="fixture", session=A):
+        event = {"session": session, "type": "notification", "app": "Fixture", "app_id": app_id, "title": marker, "message": "BODY"}
+        self.worker.notified(mock.Mock(recv=mock.Mock(return_value=json.dumps(event).encode() + b"\n")))
+
+    def release(self, result="succeeded"):
+        self.slot.poll.return_value = 0
+        self.slot.communicate.return_value = (result, None)
+        self.display.poll()
+        self.now += self.display.RETRY + 1
+        self.display.poll()
+
+    def test_unreadable_shared_settings_cannot_expose_text_between_app_only_alerts(self):
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(phone, "CONFIG", Path(root) / "phone.json"), \
+                mock.patch.object(iphone, "CONFIG", Path(root) / "iphone.json"):
+            phone.write_json(phone.CONFIG, {"enabled": False, "privacy": "app"})
+            phone.write_json(iphone.CONFIG, {"enabled": True})
+            self.connect()
+
+            def alert(marker):
+                if self.worker.refresh_settings():
+                    self.notify(marker)
+                    self.release()
+
+            read = Path.read_text
+
+            def deny_shared(path, *args, **kwargs):
+                if path == phone.CONFIG:
+                    raise PermissionError("shared settings unavailable")
+                return read(path, *args, **kwargs)
+
+            alert("BEFORE")
+            self.assertEqual(self.launched, ["Notification from Fixture"])
+            with mock.patch.object(Path, "read_text", deny_shared):
+                alert("DURING")
+            alert("AFTER")
+            self.assertIn(len(self.launched), (2, 3))  # suppression or app-only while uncertain
+            self.assertEqual(set(self.launched), {"Notification from Fixture"})
+            self.assertFalse(phone.read_config()["enabled"])
+
+    def test_forget_retires_queued_text_calls_and_busy_retries(self):
+        self.connect()
+        self.notify("FIRST")
+        self.display.poll()
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY"])
+        self.notify("NEXT")
+        self.notify("CALL", iphone.CALLS)
+        self.send("forget")
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.release("KeyInUse")
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY"])
+        self.assertFalse(self.display.busy())
+
+    def test_successful_overlay_cannot_release_queued_text_after_forget(self):
+        self.connect()
+        self.notify("FIRST")
+        self.display.poll()
+        self.notify("NEXT")
+        self.send("forget")
+        self.release()
+        self.assertEqual(self.launched, ["Fixture: FIRST — BODY"])
+
+    def test_late_arrival_from_a_retired_session_is_dropped(self):
+        self.connect(A)
+        self.send("forget")
+        self.connect(B)
+        self.notify("OLD", session=A)
+        self.display.poll()
+        self.assertEqual(self.launched, [])
+        self.notify("NEW", session=B)
+        self.display.poll()
+        self.assertEqual(self.launched, ["Fixture: NEW — BODY"])
+
+    def test_reject_withdraws_a_code_while_pairing_stays_open(self):
+        self.display.add(False, "HELD")
+        self.display.poll()
+        self.open_pairing()
+        self.prompt()
+        self.send("reject")
+        self.release()
+        self.assertEqual(self.launched, ["HELD"])
+        self.assertEqual(self.status()["state"], "pair_open")
+
+    def test_cancel_withdraws_the_old_code_but_allows_a_later_one(self):
+        self.display.add(False, "HELD")
+        self.display.poll()
+        self.open_pairing()
+        self.prompt(B, "234567")
+        self.send("cancel")
+        self.release()
+        self.assertEqual(self.launched, ["HELD"])
+        self.open_pairing()
+        self.prompt(A, "345678")
+        self.display.poll()
+        self.assertIn("345678", self.launched[-1])
+
+    def test_expired_code_is_not_retried(self):
+        self.open_pairing()
+        self.prompt()
+        self.display.poll()
+        self.assertIn("012345", self.launched[0])
+        self.session.on_prompt_timeout()
+        self.release("KeyInUse")
+        self.assertEqual(len(self.launched), 1)
+
+
+@unittest.skipIf(phone.agent is None, "requires the Linux phone module")
+class AndroidConsent(unittest.TestCase):
+    def test_keyboard_can_use_the_daemon_again_after_the_conflict_clears(self):
+        with mock.patch.object(phone.agent, "listening", return_value=True), \
+                mock.patch.object(phone.agent, "port_holder", side_effect=["android", None]), \
+                mock.patch.object(phone.subprocess, "Popen") as spawn:
+            with self.assertRaises(phone.agent.PortTaken) as conflict:
+                phone.agent.start_daemon()
+            self.assertEqual(conflict.exception.holder, "android")
+            phone.agent.start_daemon()
+        spawn.assert_not_called()
+
+    def test_status_reports_the_conflict_without_stopping_anything(self):
+        with mock.patch.object(phone, "read_config", return_value={"enabled": True, "privacy": "app"}), \
+                mock.patch.object(phone, "read_json", return_value={}), \
+                mock.patch.object(phone, "worker_running", return_value=True), \
+                mock.patch.object(phone, "snapshot", return_value={"daemon": False}), \
+                mock.patch.object(phone.agent, "port_holder", return_value="android"), \
+                mock.patch.object(phone.subprocess, "run") as run:
+            out = phone.command({"action": "status"}, call=mock.Mock())
+        self.assertEqual(out["blockedBy"], "android")
+        run.assert_not_called()
+
+    def test_stop_only_while_android_still_holds_the_port(self):
+        for initial in (None, "other", "android"):
+            with self.subTest(initial=initial):
+                holder, stopped = initial, []
+
+                def run(argv, **kwargs):
+                    nonlocal holder
+                    if argv[1] == "exec":
+                        stopped.append(argv[2])
+                        holder = None
+                    return mock.Mock(stdout="lepton-1\nunrelated\n")
+
+                with mock.patch.object(phone.agent, "port_holder", side_effect=lambda: holder), \
+                        mock.patch.object(phone.subprocess, "run", run):
+                    phone.close_android_app(wait=0)
+                self.assertEqual(stopped, ["lepton-1"] if initial == "android" else [])
+
+    def test_conflict_clearing_during_listing_cancels_even_an_unambiguous_close(self):
+        with mock.patch.object(phone.agent, "port_holder", side_effect=["android", None]), \
+                mock.patch.object(phone.subprocess, "run", return_value=mock.Mock(stdout="lepton-1\n")) as run:
+            phone.close_android_app(wait=0)
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["ps"])
+
+    def test_ambiguous_android_instances_require_manual_close_in_either_order(self):
+        for blocker in ("lepton-1", "lepton-2"):
+            with self.subTest(blocker=blocker):
+                stopped = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == "exec" and "force-stop" in " ".join(argv):
+                        stopped.append(argv[2])
+                    return mock.Mock(stdout="lepton-1\nunrelated\nlepton-2\n")
+
+                def holder():
+                    return None if blocker in stopped else "android"
+
+                with mock.patch.object(phone.agent, "port_holder", side_effect=holder), \
+                        mock.patch.object(phone.subprocess, "run", run):
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, r"(?i)close"):
+                            phone.close_android_app(wait=0)
+                    finally:
+                        self.assertEqual(stopped, [], "a global conflict cannot identify the right container")

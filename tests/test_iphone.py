@@ -25,7 +25,8 @@ import frame_iphone as iphone  # noqa: E402
 import frame_phone as phone  # noqa: E402
 
 VENDOR = iphone.HELPER.parent
-SAM = {"type": "notification", "id": "ancs-1", "app": "Messages", "app_id": "com.apple.MobileSMS",
+PROMPT = "a" * 32
+SAM = {"session": "fixture", "type": "notification", "id": "ancs-1", "app": "Messages", "app_id": "com.apple.MobileSMS",
        "title": "Sam", "message": "See you at 6", "toast": "true"}
 
 
@@ -36,19 +37,21 @@ def has_dbus():
 
 
 class Vendored(unittest.TestCase):
-    def test_helper_is_the_pinned_upstream_code(self):
+    def test_helper_matches_the_documented_local_pins(self):
         pins = dict(re.findall(r"\| (ancs_\w+\.py) \| ([0-9a-f]{64}) \|", (VENDOR / "README.md").read_text("utf-8")))
         self.assertEqual(sorted(pins), sorted(p.name for p in VENDOR.glob("*.py")))
         for name, digest in pins.items():
             self.assertEqual(hashlib.sha256((VENDOR / name).read_bytes()).hexdigest(), digest, name)
+        self.assertEqual(hashlib.sha256((VENDOR / "LICENSE.txt").read_bytes()).hexdigest(),
+                         "971df854eed4f5dfe8d98329c41cb45cd89ee9e00c614ba8e70cdba8d5a0e4e7")
 
 
 class Requests(unittest.TestCase):
     def test_validation(self):
-        self.assertEqual(iphone.validate({"action": "confirm", "code": "048213", "x": 1}),
-                         {"action": "confirm", "code": "048213"})
+        self.assertEqual(iphone.validate({"action": "confirm", "prompt": PROMPT, "code": "048213", "x": 1}),
+                         {"action": "confirm", "prompt": PROMPT, "code": "048213"})
         for bad in (None, {}, {"action": "quit"}, {"action": "enable"}, {"action": "options", "privacy": "all"},
-                    {"action": "confirm"}, {"action": "confirm", "code": "12345"}, {"action": "removeold"},
+                    {"action": "confirm"}, {"action": "confirm", "prompt": PROMPT, "code": "12345"}, {"action": "removeold"},
                     {"action": "removeold", "address": "AA:BB"}):
             with self.subTest(body=bad), self.assertRaises(ValueError):
                 iphone.validate(bad)
@@ -73,15 +76,12 @@ class OnTheFrame(unittest.TestCase):
     """The worker and CLI with a temp home, a fake vrcmd and a fake or real helper."""
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="fi", dir="/tmp"))  # short: a Unix socket's path is limited
+        self.dir = Path(tempfile.mkdtemp(prefix="fi"))  # short: a Unix socket's path is limited
         self.addCleanup(shutil.rmtree, self.dir)
-        self.home, self.log, self.got = self.dir / "home", self.dir / "vrcmd.log", self.dir / "commands.log"
-        vrcmd = self.dir / "vrcmd"
-        vrcmd.write_text(f"#!{sys.executable}\nimport sys\nopen({str(self.log)!r}, 'a').write(sys.argv[2] + '\\n')\n"
-                         "print('succeeded')\n")
-        vrcmd.chmod(0o755)
+        self.home, self.got = self.dir / "home", self.dir / "commands.log"
+        self.messages = []
         for module, name, value in (
-                (phone, "CONFIG", self.home / ".config/frame-control/phone.json"), (phone, "VRCMD", str(vrcmd)),
+                (phone, "CONFIG", self.home / ".config/frame-control/phone.json"),
                 (iphone, "CONFIG", self.home / ".config/frame-control/iphone.json"),
                 (iphone, "STATE", self.home / ".local/state/frame-control/iphone"),
                 (iphone, "RESTART", 0.2), (iphone, "runtime_dir", lambda: self.dir)):
@@ -99,7 +99,13 @@ class OnTheFrame(unittest.TestCase):
     @contextlib.contextmanager
     def worker(self, command):
         phone.write_json(iphone.CONFIG, {"enabled": True})
-        thread = threading.Thread(target=iphone.watch, args=(command,))
+        phone.write_json(phone.CONFIG, {"enabled": False, "privacy": "full", "privacyRevision": "a" * 32})
+
+        def display(text):
+            self.messages.append(text)
+            return mock.Mock(returncode=0, poll=lambda: 0, communicate=lambda: ("succeeded", None))
+
+        thread = threading.Thread(target=iphone.watch, args=(command, display))
         with mock.patch.object(iphone, "spawn_worker"):
             thread.start()
             try:
@@ -110,7 +116,7 @@ class OnTheFrame(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def shown(self):
-        return self.log.read_text("utf-8").splitlines() if self.log.exists() else []
+        return self.messages
 
     def commands(self):
         return self.got.read_text("utf-8").splitlines() if self.got.exists() else []
@@ -134,24 +140,26 @@ class OnTheFrame(unittest.TestCase):
     def test_off_starts_nothing(self):
         with mock.patch.object(iphone, "spawn_worker") as spawn:
             self.assertEqual(iphone.command({"action": "status"}),
-                             {"enabled": False, "privacy": "full", "state": "off", "error": None})
+                             {"enabled": False, "privacy": "app", "state": "off", "error": None})
             spawn.assert_not_called()
             with self.assertRaisesRegex(ValueError, "Turn on"):
                 iphone.command({"action": "pair"})
-            on = iphone.command({"action": "enable", "privacy": "app"})
+            on = iphone.command({"action": "enable", "privacy": "full"})
             spawn.assert_called_once()
         self.assertEqual((on["enabled"], on["privacy"], on["state"]), (True, "app", "starting"))
-        self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app"}, "Android stays off")
+        self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app",
+                                               "privacyRevision": on["privacyRevision"]}, "Android stays off")
 
     def test_only_the_shown_code_is_confirmed(self):
-        with self.worker(self.helper({"state": "pair_confirm", "phone": "Sam's iPhone", "code": "048213"})):
+        with self.worker(self.helper({"state": "pair_confirm", "prompt": PROMPT, "phone": "Sam's iPhone", "code": "048213"})):
             self.wait_state("pair_confirm")
-            with self.assertRaisesRegex(RuntimeError, "code changed"):
-                iphone.command({"action": "confirm", "code": "111111"})
-            out = iphone.command({"action": "confirm", "code": "048213"})
-            self.assertEqual((out["code"], out["phone"]), ("048213", "Sam's iPhone"))
             self.wait_for(lambda: self.shown())
-        self.assertEqual(self.commands(), ["start", '{"command": "confirm"}'])
+            with self.assertRaisesRegex(RuntimeError, "code changed"):
+                iphone.command({"action": "confirm", "prompt": PROMPT, "code": "111111"})
+            out = iphone.command({"action": "confirm", "prompt": PROMPT, "code": "048213"})
+            self.assertEqual((out["code"], out["phone"]), ("048213", "Sam's iPhone"))
+        self.assertEqual([json.loads(line) for line in self.commands()[1:]],
+                         [{"command": "confirm", "prompt": PROMPT, "code": "048213"}])
         self.assertIn("048213", self.shown()[0])
 
     def test_old_phones_are_listed_and_removed_by_address(self):
@@ -162,7 +170,7 @@ class OnTheFrame(unittest.TestCase):
         self.assertEqual(self.commands()[1:], ['{"command": "remove_conflict", "address": "AA:BB:CC:DD:EE:FF"}'])
 
     def test_privacy_applies_to_the_next_message(self):
-        with self.worker(self.helper({"state": "connected", "phone": "Sam's iPhone"})):
+        with self.worker(self.helper({"state": "connected", "session": "fixture", "phone": "Sam's iPhone"})):
             self.wait_state("connected")
             self.post(SAM)
             self.wait_for(lambda: iphone.status()["shown"] == 1)
@@ -219,24 +227,30 @@ class OnTheFrame(unittest.TestCase):
             self.wait_state("pair_confirm")
             self.assertIn({"set": "Pairable", "to": 1}, said)
             self.assertEqual(iphone.status()["code"], "048213")
-            iphone.command({"action": "confirm", "code": "048213"})
+            self.wait_for(lambda: iphone.status()["shown"] == 1)  # the code
+            iphone.command({"action": "confirm", "prompt": iphone.status()["prompt"], "code": "048213"})
             self.wait_state("pair_done")
             self.assertEqual(iphone.status()["ancs"], "yes")
+            self.wait_for(lambda: {"listening": True} in said)
+            notify(uid=10, title="EARLY_TITLE", message="EARLY_BODY")
+            self.wait_for(lambda: iphone.status()["shown"] == 2)
+            self.assertEqual(iphone.status()["state"], "pair_done")
+            self.assertEqual(self.shown()[1:], ["Messages: EARLY_TITLE — EARLY_BODY"])
             iphone.command({"action": "dismiss"})
             self.wait_state("connected")
             self.assertEqual(said[-2:] if {"listening": True} not in said[-2:] else said[-3:-1],
                              [{"set": "Pairable", "to": 0}, {"set": "PairableTimeout", "to": 0}])
-            self.wait_for(lambda: iphone.status()["shown"] == 1)  # the code
             notify(uid=1, title="Mum", message="Old news", flags=4)  # already on the iPhone
+            notify(uid=11, title="EARLY_TITLE", message="EARLY_BODY")  # same attributes, new connection-local ID
             notify(uid=2, title="Sam", message="See you at 6")
-            self.wait_for(lambda: iphone.status()["shown"] == 2)
-            iphone.command({"action": "forget"})
+            self.wait_for(lambda: iphone.status()["shown"] == 3)
+            iphone.command({"action": "forget", "address": iphone.status()["address"]})
             self.wait_state("unpaired")
             self.assertTrue(any("removed" in s for s in said))
-        self.assertEqual(self.shown()[1:], ["Messages: Sam — See you at 6"])
+        self.assertEqual(self.shown()[1:], ["Messages: EARLY_TITLE — EARLY_BODY", "Messages: Sam — See you at 6"])
         for path in self.home.rglob("*"):
             if path.is_file():
-                self.assertNotRegex(path.read_text(errors="replace"), "See you|Sam|Old news", path)
+                self.assertNotRegex(path.read_text(errors="replace"), "See you|Sam|Old news|EARLY_TITLE|EARLY_BODY", path)
 
 
 class Server(unittest.TestCase):
@@ -249,7 +263,7 @@ class Server(unittest.TestCase):
 
     def test_bad_requests_are_400_and_nothing_runs(self):
         with mock.patch.object(self.server, "ssh") as ssh, self.assertRaises(self.server.Failure) as caught:
-            self.server.iphone({"action": "confirm", "code": "$(reboot)"})
+            self.server.iphone({"action": "confirm", "prompt": PROMPT, "code": "$(reboot)"})
         self.assertEqual(caught.exception.status, 400)
         ssh.assert_not_called()
 
@@ -263,12 +277,14 @@ class Server(unittest.TestCase):
                                       env={**os.environ, "HOME": home}).stdout
             with mock.patch.object(self.server, "ssh", side_effect=ssh):
                 self.assertEqual(self.server.iphone({"action": "status"})["state"], "off")
+                copy, = (Path(home) / ".cache/frame-control/iphone").iterdir()
+                vendor = copy / VENDOR.relative_to(ROOT / "ui")
+                self.assertEqual({p.name for p in vendor.iterdir()},
+                                 {"ancs_bridge.py", "ancs_service.py", "ancs_protocol.py", "LICENSE.txt"})
+                self.assertEqual((vendor / "LICENSE.txt").read_bytes(), (VENDOR / "LICENSE.txt").read_bytes())
                 with self.assertRaises(self.server.Failure) as caught:
                     self.server.iphone({"action": "pair"})
             self.assertEqual(caught.exception.status, 409)
-            copy, = (Path(home) / ".cache/frame-control/iphone").iterdir()
-            self.assertEqual({p.name for p in (copy / iphone.HELPER.parent.relative_to(ROOT / "ui")).iterdir()},
-                             {"ancs_bridge.py", "ancs_service.py", "ancs_protocol.py"})
 
 
 if __name__ == "__main__":

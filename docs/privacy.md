@@ -358,13 +358,26 @@ Those requests carry no id. To stop it, set
 
 ## Phone notifications
 
-With [phone notifications](phone-notifications.md) on, your phone's
-notification content, phone numbers and contact names are shown in the
-headset, not stored or sent anywhere else: not to Frame Control's analytics,
-reports or your computer. On the Frame, the worker keeps only how many it showed
-or skipped and its last error. For an iPhone, the Frame also keeps the paired
-iPhone's name and Bluetooth address until you forget it, and a hash and time
-(no text) for each notification shown, for 90 days.
+With [phone notifications](phone-notifications.md) on, the headset can show
+notification text, phone numbers and contact names. Frame Control does not
+store that content or send it to analytics, reports or your computer. The
+worker keeps counts of alerts shown or skipped and its last error.
+
+Current workers ignore requests for full text saved without a settings revision.
+Older clients and workers may still expose text. Before streaming, update every
+client, restart the Frame and use **Confirm app name only** on the phone
+notifications page.
+
+The Frame keeps a paired iPhone's name and Bluetooth address until removal
+succeeds. If Bluetooth refuses removal, forwarding stays stopped and you can
+retry with the saved address. If the Frame cannot save the change, a temporary
+block may last only until the worker restarts or you sign out. Remove the old
+iPhone in Bluetooth settings immediately if you see this warning.
+
+To avoid repeats, the Bluetooth helper saves a hash and timestamp on the Frame
+when it forwards a dated notification to the worker, even if the headset never
+displays it. Each new entry removes entries older than 90 days and limits the
+list to the newest 2,000. Older entries can remain until another entry arrives.
 
 ## Phone screens and calls in VR
 

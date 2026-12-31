@@ -1,13 +1,16 @@
-"""Bluetooth helper that Frame Notify starts and drives: pairing and the iPhone bridge.
+"""Frame Control adaptation of Frame Notify's Bluetooth helper (see README.md).
 
-Run it with `ancs_bridge.py --service`. It is meant to be started by Frame Notify, not by hand.
+Frame Control starts it with `ancs_bridge.py --service`.
 It talks to its parent with one JSON object per line, every value a string:
 
-  stdout (events)   {"event":"hello","version":"1"}
+  stdout (events)   {"event":"hello","version":"2"}
                     {"event":"state","state":<state>, ...fields}    the current state, in full
                     {"event":"fatal","message":...}                 then it exits
 
-  stdin (commands)  {"command":"pair"}  pair_anyway  cancel  confirm  reject  dismiss  forget
+  stdin (commands)  {"command":"pair"}  pair_anyway  cancel  dismiss
+                    {"command":"confirm","prompt":"<id>","code":"<six digits>"}
+                    {"command":"reject","prompt":"<id>"}
+                    {"command":"forget","address":"AA:BB:CC:DD:EE:FF"}
                     power_on  retry  status  quit  and
                     {"command":"remove_conflict","address":"AA:BB:CC:DD:EE:FF"}
                     {"command":"clear_notifications","ids":"ancs-<key>,ancs-<key>"}   clear on the
@@ -18,13 +21,15 @@ States, in the order a phone normally goes through them:
   no_bluetooth      reason = no_bluez | no_adapter | ambiguous | powered_off | no_le, detail
   unpaired          no phone is paired yet
   connecting        phone, address, detail   looking for the paired phone
-  connected         phone, address           listening for notifications
+  connected         phone, address, session  listening for notifications
+  forget_failed     phone, address, reason   forwarding stopped, removal needs a retry
   needs_repair      phone, address, reason = not_allowed | no_ancs | not_paired, detail
   pair_conflict     count, name1/address1 ... name3/address3   paired phones that may be in the way
   pair_open         seconds, name, detail    the pairing window is open; the phone taps "Frame"
-  pair_confirm      phone, code, seconds     compare the code with the one on the phone
+  pair_confirm      phone, code, prompt, seconds     compare the code with the one on the phone
+  pair_wait         waiting for the accepted phone to finish pairing
   pair_verify       phone, address           paired; checking for a notification-capable link
-  pair_done         phone, address, ancs = yes | no          (stays until "dismiss")
+  pair_done         phone, address, ancs = yes | no, session while listening (stays until "dismiss")
   pair_failed       reason = timeout | classic_only | advertising | agent | error, detail, phone
                                                              (stays until "dismiss")
 
@@ -43,7 +48,7 @@ from ancs_bridge import (ADAPTER, BLUEZ, DEVICE, OBJECT_MANAGER, PROPERTIES, Ada
                          Bridge, ID_PREFIX, PairSession, pick_adapter)
 from ancs_protocol import SeenNotifications
 
-PROTOCOL_VERSION = "1"
+PROTOCOL_VERSION = "2"
 BRIDGE_RESTART_SECONDS = 5
 PERMISSION_RETRY_SECONDS = 15
 REPAIR_AFTER_SECONDS = 30
@@ -75,6 +80,30 @@ class PhoneConfig:
     def __init__(self, directory):
         self.directory = directory
         self.path = os.path.join(directory, "phone.json")
+        # The phone directory can become unwritable independently of its parent.
+        # This empty sibling keeps an old phone.json from authorizing a restart.
+        self.guard = os.path.normpath(directory) + ".removing"
+        self.pairing_guard = os.path.normpath(directory) + ".pairing"
+
+    def guard_removal(self):
+        os.close(os.open(self.guard, os.O_CREAT | os.O_WRONLY, 0o600))
+
+    def guard_pairing(self, cancelled=False):
+        # Suspend the previous phone before approving its replacement. A
+        # crash or failed save must never restore the old consent.
+        fd = os.open(self.pairing_guard, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as guard:
+            if cancelled:
+                guard.write(b"cancelled")
+
+    def pairing_incomplete(self):
+        try:
+            with open(self.pairing_guard, "rb") as guard:
+                return "interrupted" if guard.read(10) == b"cancelled" else "storage"
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return "storage"  # cannot exclude an interrupted replacement
 
     def load(self):
         try:
@@ -86,21 +115,36 @@ class PhoneConfig:
         if not isinstance(address, str) or not ADDRESS_PATTERN.fullmatch(address):
             return None
         name = data.get("name")
-        return {"address": address.upper(), "name": name if isinstance(name, str) and name else "iPhone"}
+        try:
+            os.stat(self.guard)
+            guarded = True
+        except FileNotFoundError:
+            guarded = False
+        except OSError:
+            guarded = True
+        return {"address": address.upper(), "name": name if isinstance(name, str) and name else "iPhone",
+                "removing": guarded or data.get("removing") is True}
 
-    def save(self, address, name):
+    def save(self, address, name, *, removing=False):
         os.makedirs(self.directory, mode=0o700, exist_ok=True)
         temporary = self.path + ".tmp"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump({"address": address.upper(), "name": name}, stream)
+            json.dump({"address": address.upper(), "name": name, "removing": removing}, stream)
         os.replace(temporary, self.path)
+        if not removing:
+            try:
+                os.remove(self.pairing_guard)
+            except FileNotFoundError:
+                pass
 
     def clear(self):
-        try:
-            os.remove(self.path)
-        except FileNotFoundError:
-            pass
+        # The phone record already says removing=True when we reach this point.
+        for path in (self.guard, self.path):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
 
 
 def find_phone_devices(objects, stored_address=None):
@@ -194,6 +238,13 @@ class Service:
         self.background = (state, self.clean(fields))
         if not self.showing_pairing():
             self.publish(state, self.background[1])
+        elif self.sticky and self.sticky[0] == "pair_done":
+            # Done only dismisses the instructions. Publish the live session
+            # as soon as ANCS subscribes and withdraw it on disconnect.
+            visible = dict(self.sticky[1])
+            if state == "connected":
+                visible["session"] = self.background[1]["session"]
+            self.publish("pair_done", visible)
 
     def set_pairing_state(self, state, **fields):
         self.publish(state, self.clean(fields))
@@ -226,6 +277,8 @@ class Service:
 
     def begin(self):
         """(Re)check Bluetooth and, when a phone is remembered, start looking for it."""
+        if self.phone and self.phone.get("removing"):
+            return  # a stale retry must not reload an unrevoked record
         self.stop_bridge()
         try:
             objects = self.manager.GetManagedObjects()
@@ -238,6 +291,11 @@ class Service:
             self.adapter_path = None
             self.set_state("no_bluetooth", reason=problem.reason, detail=str(problem))
             return
+        incomplete = self.config.pairing_incomplete()
+        if incomplete:
+            self.phone = None
+            self.set_state("pair_failed", reason=incomplete)
+            return
         self.phone = self.config.load()
         if self.phone is None:
             self.set_state("unpaired")
@@ -246,10 +304,13 @@ class Service:
 
     def start_bridge(self):
         self.stop_bridge()
+        if self.phone.get("removing"):
+            self.set_state("forget_failed", reason="remove_failed", **self.phone_fields())
+            return
         bridge = self.bridge_factory(self.bus, self.glib, self.dbus, self.phone["address"],
                                      self.socket_path, solicit=True)
-        bridge.on_status = self.on_bridge_status
-        bridge.loop = CallbackLoop(self.on_bridge_failed)
+        bridge.on_status = lambda *args: self.on_bridge_status(*args) if self.bridge is bridge else None
+        bridge.loop = CallbackLoop(lambda: self.on_bridge_failed() if self.bridge is bridge else None)
         bridge.seen = self.seen
         self.bridge = bridge
         if not self.quiet_retry:
@@ -272,6 +333,7 @@ class Service:
         bridge, self.bridge = self.bridge, None
         if bridge is not None:
             bridge.on_status = None
+            bridge.loop = None
             bridge.stop()
 
     def stop_bridge(self):
@@ -288,7 +350,7 @@ class Service:
             self.cancel_repair_timer()
             self.last_bridge_problem = None
             self.quiet_retry = False
-            self.set_state("connected", **fields)
+            self.set_state("connected", session=self.bridge.session, **fields)
         elif self.quiet_retry and state != "subscribe_failed":
             return   # still waiting for the phone to allow notifications: keep that message
         elif state in ("connecting", "waiting", "disconnected"):
@@ -342,7 +404,7 @@ class Service:
     # ---- pairing -----------------------------------------------------------------------------
 
     def cmd_pair(self, _message):
-        if self.pair is not None or self.phase is not None:
+        if self.pair is not None or self.phase is not None or (self.phone and self.phone.get("removing")):
             return
         if self.adapter_path is None:
             self.begin()
@@ -388,9 +450,12 @@ class Service:
 
     def remove_device(self, address):
         """Removes a paired device from BlueZ; returns whether BlueZ accepted."""
-        for path, interfaces in self.manager.GetManagedObjects().items():
+        objects = self.manager.GetManagedObjects()
+        for path, interfaces in objects.items():
             props = interfaces.get(DEVICE)
             if props is not None and str(props.get("Address", "")).upper() == address.upper():
+                if not str(path).startswith(self.adapter_path + "/"):
+                    return False
                 try:
                     self.dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path),
                                         ADAPTER).RemoveDevice(path)
@@ -399,7 +464,8 @@ class Service:
                     print(f"[ANCS] Could not remove {address}: {error}", file=sys.stderr,
                           flush=True)
                     return False
-        return False
+        # A retry after removal in Bluetooth settings can find the bond already gone.
+        return ADAPTER in objects.get(self.adapter_path, {})
 
     def open_pairing(self):
         self.phase = None
@@ -418,7 +484,8 @@ class Service:
         self.set_pairing_state("pair_open", seconds=seconds, name="Frame")
 
     def on_pair_confirm(self, phone, code, seconds):
-        self.set_pairing_state("pair_confirm", phone=phone, code=code or "", seconds=seconds)
+        self.set_pairing_state("pair_confirm", phone=phone, prompt=self.pair.prompt_id,
+                               code=code or "", seconds=seconds)
 
     def on_pair_prompt_expired(self):
         self.set_pairing_state("pair_open", seconds=self.pair.seconds_left() if self.pair else 0,
@@ -438,8 +505,9 @@ class Service:
         if result in ("ancs", "gatt"):
             try:
                 self.config.save(address, alias)
-            except OSError as error:
-                print(f"[ANCS] Could not remember the phone: {error}", file=sys.stderr, flush=True)
+            except OSError:
+                self.finish_with("pair_failed", reason="storage")
+                return
             self.phone = {"address": address.upper(), "name": alias}
             self.finish_with("pair_done", phone=alias, address=address,
                              ancs="yes" if result == "ancs" else "no")
@@ -467,20 +535,41 @@ class Service:
         self.sticky = (state, fields)
         self.publish(state, fields)
 
-    def cmd_confirm(self, _message):
-        if self.pair is not None:
+    def cmd_confirm(self, message):
+        if (self.pair is not None and self.pair.prompt_id and message.get("prompt") == self.pair.prompt_id
+                and re.fullmatch(r"[0-9]{6}", self.pair.prompt_code or "") and message.get("code") == self.pair.prompt_code):
+            self.phone = None
+            self.background = ("unpaired", {})
+            try:
+                self.config.guard_pairing()
+            except OSError:
+                self.pair.answer(False)
+                self.end_pairing()
+                self.finish_with("pair_failed", reason="unsaved")
+                return
             self.pair.answer(True)
+            self.set_pairing_state("pair_wait")
 
-    def cmd_reject(self, _message):
-        if self.pair is not None and self.pair.answer(False):
+    def cmd_reject(self, message):
+        if (self.pair is not None and self.pair.prompt_id and message.get("prompt") == self.pair.prompt_id
+                and self.pair.answer(False)):
             self.set_pairing_state("pair_open", seconds=self.pair.seconds_left(), name="Frame",
                                    detail="rejected")
 
     def cmd_cancel(self, _message):
         if self.pair is None and self.phase is None:
             return
+        confirmed = self.pair is not None and self.pair.accepted_device is not None
         self.end_pairing()
         self.sticky = None
+        if confirmed:
+            try:
+                self.config.guard_pairing(cancelled=True)
+            except OSError:
+                self.set_state("pair_failed", reason="storage")
+                return
+            self.set_state("pair_failed", reason="interrupted")
+            return
         self.resume()
 
     def resume(self):
@@ -499,16 +588,37 @@ class Service:
         self.sticky = None
         self.publish_background()
 
-    def cmd_forget(self, _message):
-        self.end_pairing()
-        self.sticky = None
+    def cmd_forget(self, message):
+        if (self.showing_pairing() or not self.phone or
+                message.get("address", "").upper() != self.phone["address"].upper()):
+            self.cmd_status({})
+            return
         self.stop_bridge()
-        phone = self.phone or self.config.load()
-        if phone is not None and self.adapter_path is not None:
-            self.remove_device(phone["address"])
-        self.config.clear()
-        self.phone = None
         self.reset_retry()
+        # The worker shows "forgetting" for each attempt, even when the last
+        # attempt failed for the same reason. Always send this attempt's result.
+        self.current = None
+        # Persist a retry target, never an instruction to reconnect on restart.
+        self.phone["removing"] = True
+        try:
+            self.config.guard_removal()
+            guarded = True
+        except OSError:
+            guarded = False
+        try:
+            self.config.save(self.phone["address"], self.phone["name"], removing=True)
+        except OSError:
+            self.set_state("forget_failed", reason="storage" if guarded else "unsaved", **self.phone_fields())
+            return
+        try:
+            if not self.adapter_path or not self.remove_device(self.phone["address"]):
+                self.set_state("forget_failed", reason="remove_failed", **self.phone_fields())
+                return
+            self.config.clear()
+        except (OSError, self.dbus.DBusException):
+            self.set_state("forget_failed", reason="remove_failed", **self.phone_fields())
+            return
+        self.phone = None
         self.set_state("unpaired")
 
     # ---- Bluetooth power ---------------------------------------------------------------------
@@ -540,7 +650,7 @@ class Service:
         return False
 
     def cmd_retry(self, _message):
-        if self.pair is None and self.phase is None:
+        if not self.showing_pairing() and not (self.phone and self.phone.get("removing")):
             self.reset_retry()
             self.begin()
 

@@ -129,7 +129,7 @@ test('buttons send the action and the phone', async () => {
   await card.refresh();
   els.phonePrivacy.value = 'app';
   await els.phoneToggle.handlers.click();
-  assert.deepEqual(calls.at(-1), ['/api/phone', { action: 'enable', privacy: 'app' }]);
+  assert.deepEqual(calls.at(-1), ['/api/phone', { action: 'enable', privacy: 'app', privacyRevision: 'initial' }]);
   env.reply = { enabled: true, privacy: 'app', phones: [], pairingRequests: [{ id: 'pixel_1', name: 'Pixel', key: '822d5c02' }] };
   await card.refresh();
   assert.equal(els.phoneToggle.textContent, 'Turn off');

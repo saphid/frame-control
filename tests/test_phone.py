@@ -518,7 +518,7 @@ class ChatUpdates(unittest.TestCase):
         config = mock.patch.object(phone, "CONFIG", self.bus.folder / "phone.json")
         config.start()
         self.addCleanup(config.stop)
-        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full", "privacyRevision": "a" * 32})
         self.chat["silent"] = True
         self.pump(f'signal time=1 path={self.path}; interface={phone.NOTIFICATIONS}; member=notificationPosted\n'
                   '   string "1"\n')
@@ -756,7 +756,7 @@ class OnTheFrame(unittest.TestCase):
 
     def test_worker_forwards_real_signals_and_keeps_kde_connect_running(self):
         bus = FakeBus()
-        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full"})
+        phone.write_json(phone.CONFIG, {"enabled": True, "privacy": "full", "privacyRevision": "a" * 32})
         worker = threading.Thread(target=phone.watch, kwargs={"call": bus.call, "monitor": self.monitor})
         worker.start()
         try:
@@ -866,7 +866,7 @@ class OnTheFrame(unittest.TestCase):
 
     def test_enable_installs_then_turns_on_and_failures_leave_it_off(self):
         calls = []
-        with mock.patch.object(self.agent, "ensure_daemon", side_effect=lambda f, p: calls.append((f, p))), \
+        with mock.patch.object(self.agent, "ensure_daemon", side_effect=lambda f, p, **kw: calls.append((f, p))), \
                 mock.patch.object(self.agent, "tidy_incoming", side_effect=lambda f: calls.append(("tidy", f))), \
                 mock.patch.object(phone, "spawn_worker") as spawn:
             out = phone.command({"action": "enable", "privacy": "app", "folder": "~/in/x", "packages": [["a", "b"]]},
@@ -875,8 +875,9 @@ class OnTheFrame(unittest.TestCase):
             self.assertEqual(calls, [(folder, [("a", "b")]), ("tidy", folder)])
             self.assertEqual((out["enabled"], out["privacy"]), (True, "app"))
             spawn.assert_called_once()
-            phone.command({"action": "disable"}, call=FakeBus().call)
-            self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app"})
+            off = phone.command({"action": "disable"}, call=FakeBus().call)
+            self.assertEqual(phone.read_config(), {"enabled": False, "privacy": "app",
+                                                   "privacyRevision": off["privacyRevision"]})
         with mock.patch.object(self.agent, "ensure_daemon", side_effect=self.agent.NeedPackages), \
                 mock.patch.object(self.agent, "tidy_incoming"), self.assertRaisesRegex(RuntimeError, "isn't on"):
             phone.command({"action": "enable", "privacy": "full"}, call=FakeBus().call)

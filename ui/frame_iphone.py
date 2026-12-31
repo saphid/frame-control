@@ -2,7 +2,7 @@
 
 An iPhone shares its notifications with a paired Bluetooth LE accessory (Apple's
 Notification Center Service, ANCS), with no app on the iPhone. The Bluetooth side is
-Frame Notify's helper (ui/vendor/frame-notify-*, MIT, unmodified): it pairs, connects and
+adapted from Frame Notify's helper (ui/vendor/frame-notify-*, MIT): it pairs, connects and
 reads the notifications. A detached worker (--watch) runs that helper, answers this file's
 CLI over a private socket, and shows each notification with SteamVR's `vrcmd --notify`
 through frame_phone's Display. Off unless turned on; see docs/phone-notifications.md.
@@ -42,6 +42,7 @@ ADDRESS = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
 CALLS = "com.apple.mobilephone"
 MAX_LINE = 65536
 RESTART = 5  # seconds before starting a helper that stopped
+BLOCKED = "auto-start-blocked"  # empty fallback marker in the private runtime directory
 OTHER_APP = ("Frame Notify is running on the Frame and already uses the iPhone's Bluetooth connection. "
              "Stop it before turning this on.")
 
@@ -52,13 +53,15 @@ def validate(body):
         raise ValueError(f"Choose {', '.join(ACTIONS[:-1])} or {ACTIONS[-1]}")
     out = {"action": body["action"]}
     if out["action"] in ("enable", "options"):
-        if body.get("privacy") not in phone.PRIVACY:
-            raise ValueError('privacy must be "full" or "app"')
-        out["privacy"] = body["privacy"]
-    if out["action"] == "removeold":
+        out.update(phone.privacy_fields(body))
+    if out["action"] in ("removeold", "forget"):
         if not isinstance(body.get("address"), str) or not ADDRESS.fullmatch(body["address"]):
             raise ValueError("Choose a phone")
         out["address"] = body["address"]
+    if out["action"] in ("confirm", "reject"):
+        if not isinstance(body.get("prompt"), str) or not re.fullmatch(r"[0-9a-f]{32}", body["prompt"]):
+            raise ValueError("Wait for a new pairing request and check your iPhone.")
+        out["prompt"] = body["prompt"]
     if out["action"] == "confirm":
         if not isinstance(body.get("code"), str) or not re.fullmatch(r"[0-9]{6}", body["code"]):
             raise ValueError("Wait for the code and compare it with your iPhone.")
@@ -70,12 +73,7 @@ def validate(body):
 
 def read_config():
     """On or off is the iPhone's own; what a message may show is one choice for every phone."""
-    return {"enabled": phone.read_json(CONFIG).get("enabled") is True, "privacy": phone.read_config()["privacy"]}
-
-
-def save_privacy(privacy):
-    with phone.changing_config():
-        phone.write_json(phone.CONFIG, {"enabled": phone.read_config()["enabled"], "privacy": privacy})
+    return {**phone.read_config(), "enabled": phone.read_json(CONFIG).get("enabled") is True}
 
 
 def runtime_dir():
@@ -139,7 +137,7 @@ def message(event, privacy):
 
     app, title, body = text("app") or "iPhone", text("title"), text("message")
     urgent = event.get("app_id") == CALLS
-    if privacy == "app":
+    if privacy != "full":
         return urgent, f"Notification from {app}"
     # The helper repeats the app as a missing title, and the title as a missing message.
     parts = [title if title != app else "", body if body not in (title, app) else ""]
@@ -152,13 +150,19 @@ def message(event, privacy):
 class Worker:
     def __init__(self, display, command=None, folder=None):
         self.display, self.command, self.folder = display, command, folder or sockets()
-        self.state, self.error, self.privacy = {"state": "starting"}, None, "full"
+        self.state, self.error, self.privacy = {"state": "starting"}, None, "app"
         self.helper, self.buffer, self.restart_at = None, b"", 0.0
         self.fatal = None
 
     # -- the helper --
 
     def start_helper(self):
+        if self.state.get("reason") == "unsaved":
+            return
+        if (self.folder / BLOCKED).exists():
+            self.state = {"state": "blocked", "reason": "unsaved"}
+            self.restart_at = float("inf")
+            return
         if answers(runtime_dir() / "frame-notify.sock"):
             self.state, self.error = {"state": "starting"}, OTHER_APP
             self.restart_at = time.monotonic() + RESTART
@@ -213,14 +217,34 @@ class Worker:
             if event.get("event") == "fatal":
                 self.fatal = "The Frame's Bluetooth helper couldn't start."
             elif event.get("event") == "state":
-                asked = self.state.get("code")
+                previous = self.state
                 self.state = {k: v for k, v in event.items() if k != "event" and isinstance(v, str)}
-                if self.state["state"] == "pair_confirm" and self.state.get("code") != asked:
+                # Only one phone or pairing prompt can own this display at a time.
+                if any(previous.get(k) != self.state.get(k) for k in ("session", "prompt", "address")):
+                    self.display.discard_pending()
+                if self.state.get("reason") == "unsaved":
+                    # The saved identity cannot be trusted. If even the app
+                    # config is read-only, block auto-start for this login.
+                    try:
+                        phone.write_json(CONFIG, {"enabled": False, "removal_failed": True})
+                    except OSError:
+                        with contextlib.suppress(OSError):
+                            (self.folder / BLOCKED).touch(mode=0o600)
+                elif self.state["state"] == "unpaired" and previous["state"] == "forgetting":
+                    with contextlib.suppress(OSError):
+                        (self.folder / BLOCKED).unlink(missing_ok=True)
+                if (self.state["state"] == "pair_confirm" and self.state.get("code")
+                        and self.state.get("prompt") != previous.get("prompt")):
                     self.display.add(True, f"iPhone pairing code: {self.state.get('code')}. "
                                            "If the iPhone shows the same code, confirm it in Frame Control.")
         if chunk:
             return True
         self.stop_helper()
+        self.display.discard_pending()
+        if self.state.get("reason") == "unsaved":
+            self.restart_at = float("inf")
+            self.error = "The helper stopped. Remove the iPhone in Bluetooth settings now."
+            return False
         self.state, self.error = {"state": "starting"}, self.fatal or "The iPhone helper stopped. Starting it again."
         self.restart_at = time.monotonic() + (30 if self.fatal else RESTART)
         return False
@@ -232,7 +256,9 @@ class Worker:
             event = json.loads(read_line(connection))
         except (OSError, ValueError):
             return
-        if isinstance(event, dict) and event.get("type") == "notification":
+        if (isinstance(event, dict) and event.get("type") == "notification"
+                and self.state["state"] in ("connected", "pair_done") and event.get("session")
+                and event["session"] == self.state.get("session")):
             self.display.add(*message(event, self.privacy))
 
     def answer(self, connection):
@@ -250,9 +276,21 @@ class Worker:
         action = request["action"]
         if action == "status":
             return {**self.state, "shown": self.display.shown, "skipped": self.display.skipped, "error": self.error}
-        if action == "confirm" and (self.state.get("state"), self.state.get("code")) != ("pair_confirm", request["code"]):
+        request = validate(request)
+        if self.state.get("reason") == "unsaved" and action != "forget":
+            raise ValueError("Remove the iPhone in Bluetooth settings now.")
+        if action in ("confirm", "reject") and (self.state["state"] != "pair_confirm"
+                or request["prompt"] != self.state.get("prompt")
+                or (action == "confirm" and request["code"] != self.state.get("code"))):
             raise ValueError("The code changed. Compare the new one with your iPhone.")
-        self.send(COMMANDS[action], **({"address": request["address"]} if action == "removeold" else {}))
+        if action == "forget" and (self.state["state"] not in ("connected", "connecting", "needs_repair", "forget_failed")
+                or request["address"].upper() != self.state.get("address", "").upper()):
+            raise ValueError("The iPhone changed. Check the current phone and try again.")
+        self.send(COMMANDS[action], **{k: v for k, v in request.items() if k != "action"})
+        if action in ("forget", "confirm", "reject", "cancel"):
+            self.display.discard_pending()
+        if action == "forget":
+            self.state = {"state": "forgetting"}
         return {}
 
     # -- the loop --
@@ -327,6 +365,8 @@ def spawn_worker():
 def status():
     out = {**read_config(), "state": "off", "error": None}
     if not out["enabled"]:
+        if phone.read_json(CONFIG).get("removal_failed"):
+            out["error"] = "Notifications turned off. Remove the iPhone in Bluetooth settings before turning them on again."
         return out  # nothing about iPhones runs while it's off
     answer = ask({"action": "status"})
     if answer is None:
@@ -344,12 +384,11 @@ def command(body):
     if action == "enable":
         if not read_config()["enabled"] and answers(runtime_dir() / "frame-notify.sock"):
             raise RuntimeError(OTHER_APP)
-        save_privacy(body["privacy"])
-        phone.write_json(CONFIG, {"enabled": True})
-    elif action == "disable":
-        phone.write_json(CONFIG, {"enabled": False})
-    elif action == "options":
-        save_privacy(body["privacy"])
+    if action in ("enable", "disable", "options"):
+        revision = phone.change_settings(body, iphone_config=CONFIG)
+        if action == "disable":
+            (runtime_dir() / "frame-control-iphone" / BLOCKED).unlink(missing_ok=True)
+        return phone.checked_status(status(), revision)
     elif action != "status":
         if not read_config()["enabled"]:
             raise ValueError("Turn on iPhone notifications first")

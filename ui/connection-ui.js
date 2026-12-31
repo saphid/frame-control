@@ -254,6 +254,7 @@
 
     function invalidateStatus() {
       shared.devGen++;
+      win.framePhoneCard?.reset();
       shared.state = null;
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };

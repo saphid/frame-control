@@ -666,7 +666,11 @@
   </section><section class="panel" id="phone" style="margin:20px 0;padding:16px">
     <h2>Phone notifications</h2>
     <p class="sub">See your phone's notifications and calls in the headset.</p>
-    <div class="row"><label>Show <select id="phonePrivacy"><option value="full">App, title and text</option><option value="app">App name only</option></select></label></div>
+    <div class="row">
+      <label>Show <select id="phonePrivacy"><option value="full">App, title and text</option><option value="app">App name only</option></select></label>
+      <button type="button" class="small" id="phoneConfirmApp" aria-describedby="phonePrivacyStatus" hidden>Confirm app name only</button>
+      <span id="phonePrivacyStatus" role="status" aria-atomic="true"></span>
+    </div>
     <p class="hint">Notification text shows in captures and streams: choose App name only while streaming. <a href="https://github.com/saphid/frame-control/blob/main/docs/phone-notifications.md" target="_blank" rel="noopener noreferrer">Setup and limits</a></p>
     <div class="shelf-head"><h3 id="phoneAndroid">Android</h3><span class="spacer"></span><button class="small" id="phoneTest" disabled>Send a test notification</button><button class="small" id="phoneToggle" aria-describedby="phoneAndroid">Turn on</button></div>
     <p id="phoneStatus" role="status">Checking…</p>
@@ -4708,16 +4712,12 @@ api("/api/host").then(h => {
 </script>
 <script src="/wireless-traffic.js"></script>
 <script src="/phone-ui.js"></script>
-<script>
-const phoneCard = FramePhoneUI.mount({document, api, online: () => online === true, location});
-window.addEventListener("hashchange", () => phoneCard.refresh());
-phoneCard.refresh();
-</script>
 <script src="/iphone-ui.js"></script>
 <script>
-const iphoneCard = FrameIPhoneUI.mount({document, api, online: () => online === true, location});
-window.addEventListener("hashchange", () => iphoneCard.refresh());
-iphoneCard.refresh();
+window.framePhoneCard = FramePhoneUI.mount({document, api, location, iphone: FrameIPhoneUI,
+  online: () => online === true, getContext: () => ({device: window.connDevice, generation: devGen})});
+window.addEventListener("hashchange", () => window.framePhoneCard.refresh());
+window.framePhoneCard.refresh();
 </script>
 <script src="/nxnative.js"></script>
 <script>FrameNxNative.mount({document, api, mobile: () => !!HOST.mobile, onInstallApk: openInstallChooser, onInstalled: () => { loadAndroid(); loadTitles(); }});</script>
