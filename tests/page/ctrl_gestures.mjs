@@ -1,6 +1,7 @@
 // Control on the live view (tap, drag, hold, scroll, type), run in node against the real
 // modules ui/input-pad.js and ui/capture-ui.js with a fake canvas and a fake server.
 import { createRequire } from "module";
+import assert from "node:assert/strict";
 const require = createRequire(import.meta.url);
 const InputPad = require("../../ui/input-pad.js");
 const CaptureUI = require("../../ui/capture-ui.js");
@@ -10,7 +11,7 @@ const tick = (ms = 0) => new Promise(r => setTimeout(r, ms));
 function page({ mode = "abs", rect = { left: 0, top: 0, width: 640, height: 360 }, api } = {}) {
   const target = { panel: { window: 42, display: ":1" } };
   const sent = [];
-  const canvas = { width: 1280, height: 720, getBoundingClientRect: () => rect, classList: { toggle() {} } };
+  const canvas = { width: 1280, height: 720, getBoundingClientRect: () => rect, classList: { toggle() {} }, focus() {} };
   const desk = {
     get panels() { return target.panel ? [target.panel] : []; },
     loaded: true,
@@ -42,6 +43,9 @@ function page({ mode = "abs", rect = { left: 0, top: 0, width: 640, height: 360 
   const at = (id, x, y) => ({ pointerId: id, clientX: x, clientY: y });
   return {
     ctrl: ui.ctrl,
+    badge: canvas,
+    ctrlToggle: ui.ctrlToggle,
+    ctrlMoveBy: ui.ctrlMoveBy,
     sent,
     target,
     ctrlTouchDown: ui.ctrlTouchDown,
@@ -161,6 +165,60 @@ function page({ mode = "abs", rect = { left: 0, top: 0, width: 640, height: 360 
   p.ctrlKeyEvent(42, true);
   p.ctrlRelease(); await tick(10);
   if (!(p.sent.at(-1).key === 42 && p.sent.at(-1).down === false && !p.ctrl.keys.size)) fail("key release " + JSON.stringify(p.sent));
+}
+{
+  const delivered = [];
+  let ready = false;
+  const viewer = page({ api: async (_path, body) => {
+    if (!ready) return { state: "starting", sent: false };
+    delivered.push(...body.events);
+    return { state: "ready", sent: true };
+  } });
+  viewer.ctrlButton("left", true);
+  await tick();
+  viewer.ctrlText("pending");
+  viewer.ctrlKeyEvent(28, true);
+  viewer.ctrlMoveBy(8, 4);
+  viewer.ctrlToggle(false);
+  viewer.ctrlText("late");
+  ready = true;
+  await tick(350);
+  assert.deepEqual(delivered, [{ button: "left", down: false }, { key: 28, down: false }],
+    "switching Control off during startup keeps only releases");
+  viewer.destroy();
+}
+{
+  const delivered = [];
+  let finish;
+  const viewer = page({ api: async (_path, body) => {
+    if (!body) return { state: "ready" };
+    if (!finish) return new Promise(resolve => { finish = resolve; });
+    delivered.push(...body.events);
+    return { state: "ready", sent: true };
+  } });
+  viewer.ctrlText("previous");
+  viewer.ctrlToggle(false);
+  viewer.ctrlToggle(true);
+  viewer.ctrlText("current");
+  finish({ state: "starting", sent: false });
+  await tick();
+  assert.deepEqual(delivered.map(event => event.text), ["current"],
+    "a late retry must not replay text in a new Control session");
+  viewer.destroy();
+}
+{
+  const starts = [];
+  const viewer = page({ api: () => new Promise(resolve => starts.push(resolve)) });
+  viewer.ctrlToggle(false);
+  viewer.ctrlToggle(true);
+  viewer.ctrlToggle(false);
+  viewer.ctrlToggle(true);
+  starts[1]({ state: "error", message: "Input permission denied" });
+  await tick();
+  starts[0]({ state: "ready" });
+  await tick();
+  assert.equal(viewer.badge.textContent, "Input permission denied", "an old start cannot mask the current error");
+  viewer.destroy();
 }
 // A long queue sheds moves and old scrolls, never a release.
 {
