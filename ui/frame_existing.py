@@ -783,7 +783,7 @@ def _cef_probe():
 
 
 '''
-REMOTE_PROBE_BODY = REMOTE_STEAM_PROBE + r'''
+_REMOTE_DISCOVERY = r'''
 def _list_apk_entries(folder):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
@@ -1130,6 +1130,8 @@ def _scan_flatpaks():
     return out
 
 
+'''
+REMOTE_SHORTCUT_PATHS = r'''
 def _parse_exec_token(raw_exec, start_dir=""):
     if not isinstance(raw_exec, str) or not raw_exec.strip():
         return ""
@@ -1186,6 +1188,8 @@ def _shortcut_check_key(exe, start_dir=""):
     return f"{_normalize_shortcut_exe(exe)}\x00{_normalize_shortcut_start_dir(start_dir)}"
 
 
+'''
+REMOTE_PROBE_BODY = REMOTE_STEAM_PROBE + _REMOTE_DISCOVERY + REMOTE_SHORTCUT_PATHS + r'''
 def _inspect_apk_dir(folder):
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
         return None, 0, None, False, []

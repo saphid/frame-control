@@ -76,12 +76,28 @@ def require(ok, message=CHANGED):
     if not ok:
         sys.exit(message)
 
+def check_folder_ownership(rows, cef, launcher):
+    # VERSION and the backup belong to the whole folder. Include shortcuts
+    # that weren't imported and those Steam hasn't flushed to disk yet.
+    for shortcuts in [*rows.values(), cef.get("shortcuts", [])]:
+        for shortcut in shortcuts:
+            start = _normalize_shortcut_start_dir(shortcut.get("start_dir"))
+            token = _parse_exec_token(shortcut.get("exe"), start)
+            path = os.path.expanduser(token)
+            if "/" not in path:
+                path = shutil.which(path)
+            if path:
+                target = os.path.realpath(os.path.join(os.path.expanduser(start) or HOME, path))
+                require(target == launcher or not _path_within(target, ROOT),
+                        "Another Steam shortcut uses this app's folder. Use the app's own installer.")
+
 def check_shortcut():
     cef = _cef_probe()
     accounts, rows, errors = _read_vdf_accounts()
     active = cef.get("active_account") or (accounts[0] if len(accounts) == 1 else None)
     require(active == account and account not in errors, "Steam account changed. Check again.")
     require(appid not in cef.get("running_appids", []), "The app is running. Close it, then check again.")
+    launcher = os.path.join(ROOT, exe)
     fields = []
     for shortcuts, required in ((rows.get(account, []), True), (cef.get("shortcuts", []), False)):
         matches = [s for s in shortcuts if s.get("appid") == appid]
@@ -89,8 +105,10 @@ def check_shortcut():
             continue
         require(len(matches) == 1)
         target = matches[0].get("exe", "").strip().strip('"')
-        require(target.startswith(("/", "~/")) and os.path.realpath(os.path.expanduser(target)) == os.path.join(ROOT, exe))
+        require(target.startswith(("/", "~/")) and os.path.realpath(os.path.expanduser(target)) == launcher)
         fields.append([matches[0].get(k) for k in ("exe", "start_dir", "launch_options", "devkit_gameid")])
+    require(not errors, "Couldn't check the other Steam shortcuts. Check again.")
+    check_folder_ownership(rows, cef, launcher)
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 def digest(path):
@@ -522,7 +540,8 @@ def _remote(app, archive=None, sha256=None, stamp=None, timeout=60):
                   stamp=stamp, backup_suffix=BACKUP_SUFFIX, max_entries=frame_titles.MAX_ENTRIES,
                   max_unpacked=frame_titles.MAX_UNPACKED, version_pattern=VERSION.pattern, offered=app.get("offered"),
                   account=app["account"], appid=app["appid"], wrapper=app["wrapper"])
-    script = existing.REMOTE_STEAM_PROBE + "".join(f"{key} = {value!r}\n" for key, value in params.items()) + _REMOTE
+    script = existing.REMOTE_STEAM_PROBE + existing.REMOTE_SHORTCUT_PATHS
+    script += "".join(f"{key} = {value!r}\n" for key, value in params.items()) + _REMOTE
     try:
         return json.loads(frame_android.ssh("python3 -", input=script, timeout=timeout).strip().splitlines()[-1])
     except FrameError as e:
@@ -650,6 +669,8 @@ def apply(plan, device_id=None, report=lambda stage, percent=None: None):
         return item
 
     name = live()["name"]
+    if _remote(app)["stamp"] != plan["stamp"]:
+        raise ConflictError(CHANGED)
     archive = f".cache/frame-control-update-{secrets.token_hex(8)}.zip"
     with tempfile.TemporaryDirectory(prefix=f"{TMP_PREFIX}{os.getpid()}-") as tmp:
         report("Downloading", 0)

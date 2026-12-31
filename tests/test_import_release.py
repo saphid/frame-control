@@ -1556,6 +1556,87 @@ class ImportedRelease(unittest.TestCase):
                 self.zip = data
                 self.refuses(pattern, lambda: self.apply(self.check()))
 
+    def two_launchers(self, *, shared, register_sun=True):
+        rows = []
+        for appid, name in ((3200000302, "Moon"), (3200000303, "Sun")):
+            folder = self.home / ("Tools" if shared else name)
+            folder.mkdir(exist_ok=True)
+            exe = folder / name.lower()
+            exe.write_text(f"#!/bin/sh\necho {name}-1\n")
+            exe.chmod(0o755)
+            rows.append({"appid": appid, "name": name, "exe": f'"{exe}"', "start_dir": f'"{folder}"'})
+        registered = rows if register_sun else rows[:1]
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(registered))
+        self.tools = {}
+        for row in registered:
+            item_id = self.import_app(row["name"])
+            self.tools[row["name"]] = item_id, self.revision
+        return rows
+
+    def check_tool(self, name):
+        self.item, self.revision = self.tools[name]
+        exe = name.lower()
+        version = "3.0.0" if name == "Moon" else "2.0.0"
+        self.zip = build(version, {"frameplayerx": None, "lib/libavcodec.so": None}, top="", exe=exe)
+        self.manifest = {"top": {"name": name}, "file": {"exe": exe}, "tag": "v" + version}
+        result = self.check(link=f"https://apps.example.org/{exe}.json")
+        self.tools[name] = self.item, self.revision
+        return result
+
+    def test_two_shortcuts_cannot_claim_one_unversioned_install_folder(self):
+        self.two_launchers(shared=True)
+        for name in ("Sun", "Moon"):
+            with self.subTest(name=name):
+                self.refuses("folder|directory|shared|shortcut", lambda: self.check_tool(name))
+        self.download.assert_not_called()
+        self.assertFalse((self.home / "Tools/VERSION").exists())
+        rows = server.imported_action({"action": "refresh"})["items"]
+        self.assertEqual([x["update"]["link"] for x in rows if x["name"] in ("Moon", "Sun")], ["", ""])
+
+    def test_separate_install_folders_keep_independent_versions_and_offers(self):
+        self.two_launchers(shared=False)
+        self.assertIn("token", self.check_tool("Sun"))
+        self.apply(self.check_tool("Moon"))
+        self.assertEqual((self.home / "Moon/VERSION").read_text().strip(), "3.0.0")
+        self.assertEqual(subprocess.check_output([self.home / "Sun/sun"], text=True).strip(), "Sun-1")
+        sun = self.check_tool("Sun")
+        self.assertIsNone(sun["current"])
+        self.assertIn("token", sun)
+
+    def test_new_shortcut_sharing_the_folder_invalidates_an_offer_before_download(self):
+        rows = self.two_launchers(shared=True, register_sun=False)
+        found = self.check_tool("Moon")
+        self.hs["acct1_vdf"].write_bytes(build_shortcuts_vdf(rows))
+        self.refuses("folder|directory|shared|shortcut|changed", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_unimported_shortcut_in_another_account_also_shares_the_folder(self):
+        rows = self.two_launchers(shared=True, register_sun=False)
+        second = self.home / ".local/share/Steam/userdata/222222/config"
+        second.mkdir(parents=True)
+        (second / "shortcuts.vdf").write_bytes(build_shortcuts_vdf(rows[1:]))
+        self.refuses("folder|directory|shared|shortcut", lambda: self.check_tool("Moon"))
+
+    def test_live_shortcut_through_an_alias_shares_the_folder_before_steam_writes_it(self):
+        rows = self.two_launchers(shared=True, register_sun=False)
+        (self.home / "Alias").symlink_to(self.home / "Tools")
+        self.cef_shortcuts = [{**rows[1], "exe": '"./sun"', "start_dir": '"~/Alias"'}]
+        self.refuses("folder|directory|shared|shortcut", lambda: self.check_tool("Moon"))
+
+    def test_second_launcher_registered_after_staging_prevents_the_swap(self):
+        rows = self.two_launchers(shared=True, register_sun=False)
+        found = self.check_tool("Moon")
+        before = snapshot_tree(self.home / "Tools")
+        path, replacement = self.hs["acct1_vdf"], build_shortcuts_vdf(rows)
+        change = f'        with open({str(path)!r}, "wb") as f: f.write({replacement!r})\n'
+        script = release._REMOTE.replace("        os.sync()\n", change)
+        with mock.patch.object(release, "_REMOTE", script):
+            with self.assertRaisesRegex(frame_android.FrameError, "folder|directory|shared|shortcut|changed"):
+                self.apply(found)
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertEqual(snapshot_tree(self.home / "Tools"), before)
+        self.assertFalse((self.home / "Tools.frame-control-backup").exists())
+
     def test_shared_folder_and_damaged_copy_are_refused(self):
         found = self.check()
         with mock.patch.object(frame_android, "_copy", side_effect=lambda s, d: (self.home / d).write_bytes(b"cut")):

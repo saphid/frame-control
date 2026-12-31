@@ -1152,7 +1152,7 @@
     let androidInFlight = null, importedInFlight = null;
     let latestTitleIds = new Set();
     const androidPending = new Set();
-    const importedPending = new Set();
+    const importedPending = new Map();  // app ID → action that owns its buttons
     const importedLinks = new Map();  // typed update links, kept when the details are drawn again
     let detailHeadset = null, detailRevision = null;
     const linkKey = (headset, id) => `${headset}:${id}`;
@@ -1238,10 +1238,11 @@
 
     function reconcilePublisherDraft(key, item, revision) {
       const edit = importedLinks.get(key);
-      if (!edit || edit.checking || edit.revision === revision) return;
-      // Only a receipt for our own submission can identify a lost reply.
-      // An identical URL can also belong to a different window or reimport.
-      if (revision && edit.uncertain?.ids.includes(item.update_request_id)) {
+      if (!edit || edit.revision === revision) return;
+      // A pending Check retains its own draft. Only a matching receipt can
+      // carry that draft to a different revision before the reply arrives.
+      if (revision && item.update_request_id && (edit.checking === item.update_request_id
+          || edit.uncertain?.ids.includes(item.update_request_id))) {
         confirmPublisherSave(edit, revision);
       } else if (item.update) {
         importedLinks.delete(key);
@@ -1324,7 +1325,7 @@
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
 
-    async function updateImportedApp(id, name, generation) {
+    async function updateImportedApp(id, name, operation) {
       const headset_id = detailHeadset, revision = detailRevision;
       if (!headset_id || headset_id !== importedMeta.target?.headset_id) return;
       const draft = linkKey(headset_id, id);
@@ -1338,35 +1339,43 @@
         request.update_request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
           byte => byte.toString(16).padStart(2, "0")).join("");
         edit.value = request.link;
-        edit.checking = true;
+        edit.checking = request.update_request_id;
       }
       let found;
       try {
         found = await act(`Check ${name} for updates`, () => api("/api/imported", request));
       } finally {
-        if (edit) edit.checking = false;
+        if (edit) delete edit.checking;
       }
-      if (generation !== shared.devGen || (edit && importedLinks.get(draft) !== edit)) return;
+      if (importedPending.get(id) !== operation) return;
       const current = headset_id === importedMeta.target?.headset_id && importedApps.find(x => x.id === id);
+      const displayed = importedLinks.get(draft);
       const listed = current?.update_revision ?? null;
       const saved = found?.update_revision ?? revision;
       // Record the save for this draft even if a temporary list error or
       // account switch has made the app unavailable for confirmation.
       if (edit && (!found || found.error)) {
+        if (edit.revision !== revision) return;  // already identified by a list
         const pending = edit.uncertain ??= { changes, ids: [] };
         pending.ids.push(request.update_request_id);
         if (pending.ids.length > 8) pending.ids.shift();
-        if (current) reconcilePublisherDraft(draft, current, listed);
+        if (displayed !== edit && displayed && !displayed.changes && edit.changes > pending.changes) {
+          displayed.recovery = edit.value;
+        } else if (current) reconcilePublisherDraft(draft, current, listed);
         return;
       }
       if (edit && saved !== revision) {
         confirmPublisherSave(edit, saved);
+        // A list without a receipt may have shown this save as a new row.
+        // Keep any input made on that row, even an explicit clear.
+        if (displayed?.revision === saved && !displayed.changes) importedLinks.set(draft, edit);
         if (current && listed === revision) {
           current.update_revision = saved;
           if (current.update) current.update.link = found.source ?? request.link;
         }
       }
-      if (!found?.token || !current?.update || (listed !== revision && (!edit || listed !== saved))
+      if (operation.generation !== shared.devGen || (edit && importedLinks.get(draft) !== edit)
+          || !found?.token || !current?.update || (listed !== revision && (!edit || listed !== saved))
           || edit?.changes !== changes || installedImportedId !== id || !$("installedDetail")?.open) return;
       const size = found.size ? ` (${Math.max(1, Math.round(found.size / 1e6))} MB)` : "";
       if (!confirmFn(`Update ${name} on Frame ${headset_id}?\n\nInstalled version: ${found.current || "unknown"}\nNew version: ${found.available || "unknown"}\nPublisher's app: ${found.publisher_name}\nInstall link: ${found.source}\nDownload from: ${found.host}${size}\nFile: ${found.file}\nFolder on the Frame: ${found.folder}\n\nClose the app first. Files missing from the download are kept. The previous version goes in ${found.backup}, replacing the last unchanged backup.`)) return;
@@ -1620,8 +1629,15 @@
         if (seq !== importedSeq || priorList !== importedApps) {
           // A read already in flight at import time shares our sequence.
           // If it replaced the list, only a fresh read can order the two snapshots.
-          await loadImported({ fresh: true });
-          if (gen !== shared.devGen) return;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const result = await loadImported({ fresh: true });
+            if (gen !== shared.devGen) return;
+            if (result !== "superseded" || ids.every(id => importedApps.some(item => item.id === id))) break;
+            // A publisher save may invalidate even a post-import read.
+            // Retry once and keep the tab dirty if changes continue.
+            const dirty = getTabDirty();
+            if (dirty) dirty.imported = true;
+          }
         } else {
           importedSeq++;
           importedApps = Array.isArray(res.items) ? res.items : importedApps;
@@ -1676,7 +1692,7 @@
       const promise = (async () => {
         try {
           const res = await api("/api/imported");
-          if (seq !== importedSeq || gen !== shared.devGen) return;
+          if (seq !== importedSeq || gen !== shared.devGen) return "superseded";
           importedApps = Array.isArray(res.items) ? res.items : [];
           importedMeta = {
             target: res.target || null,
@@ -1691,7 +1707,7 @@
             else $("installedDetail").close();
           }
         } catch (e) {
-          if (seq !== importedSeq || gen !== shared.devGen || e.stale) return;
+          if (seq !== importedSeq || gen !== shared.devGen || e.stale) return "superseded";
           if (dirty) dirty.imported = true;
         } finally {
           if (importedInFlight && importedInFlight.seq === seq) importedInFlight = null;
@@ -2192,7 +2208,8 @@
             if (action === "remove") {
               if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference in Frame Control is removed. The app, its original launcher, and its saves stay on the Frame.`)) return;
             }
-            importedPending.add(id);
+            const operation = { generation: actionGeneration };
+            importedPending.set(id, operation);
             impBtn.disabled = true;
             const originalLabel = impBtn.textContent;
             if (action === "launch") { impBtn.textContent = "Wait…"; impBtn.ariaBusy = "true"; }
@@ -2212,7 +2229,7 @@
                   renderFirstDay();
                 }
               } else if (action === "update") {
-                await updateImportedApp(id, name, actionGeneration);
+                await updateImportedApp(id, name, operation);
               } else if (action === "launch") {
                 await act(`Open ${name}`, () => api("/api/imported", { action: "launch", id }), null);
                 if (actionGeneration === shared.devGen) {
@@ -2223,7 +2240,7 @@
             } finally {
               impBtn.disabled = false;
               if (action === "launch") { impBtn.textContent = originalLabel; impBtn.ariaBusy = "false"; }
-              if (actionGeneration === shared.devGen) {
+              if (importedPending.get(id) === operation) {
                 importedPending.delete(id);
                 if (androidLoaded) renderLibrary();
                 else renderImportedShortcuts();

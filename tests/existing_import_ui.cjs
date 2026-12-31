@@ -487,14 +487,14 @@ test('imported native app: checks on request, updates only what was confirmed, a
   assert.equal(calls.filter(b => b.action === 'apply-release').length, 1);
 });
 
-async function moonDetails(check, { mobile = false, apply, android, refresh, importResult } = {}) {
+async function moonDetails(check, { mobile = false, apply, android, refresh, importResult, list } = {}) {
   let headset = '1234567890abcdef';
   let item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
     update_revision: '1'.repeat(32),
     launcher: { method: 'steam_shortcut', appid: 3200000302, target: '~/Moon/run.sh' }, launch_supported: true,
     update: { builtin: false, link: 'https://apps.example.org/moon.json' } };
-  const replaceSaved = (revision, link, { requestId, status = 'ready' } = {}) => {
-    item = { ...item, update_revision: revision, update_request_id: requestId, status,
+  const replaceSaved = (revision, link, { requestId, status = 'ready', name = item.name } = {}) => {
+    item = { ...item, name, update_revision: revision, update_request_id: requestId, status,
       update: status === 'ready' ? { builtin: false, link } : null };
   };
   const snapshotItem = () => ({ ...item, update: item.update && { ...item.update } });
@@ -513,6 +513,7 @@ async function moonDetails(check, { mobile = false, apply, android, refresh, imp
       if (body?.action === 'import') sunImported = true;
       if (sunImported) items.push({ ...sun, update: { ...sun.update } });
       const snapshot = { items, target: { headset_id: headset } };
+      if (!body && list) return list(snapshot);
       if (body?.action === 'import' && importResult) return importResult(snapshot);
       return body?.action === 'refresh' && refresh ? refresh(snapshot) : snapshot;
     }
@@ -564,6 +565,15 @@ async function moonDetails(check, { mobile = false, apply, android, refresh, imp
     headset = id;
     await open();
   };
+  const changeRoute = () => {
+    // Changing only the address invalidates API responses without clearing the store.
+    const device = { id: 'unit-a', name: 'Frame' };
+    const previous = { phase: 'connected', device, route_generation: 1, devices_rev: 1, now: 0 };
+    Object.assign(f.connUI.link, { s: previous, phase: previous.phase, device: device.id, rev: 1 });
+    const generation = f.shared.devGen;
+    f.connUI.onConnection({ ...previous, phase: 'connecting', route_generation: 2 });
+    assert.equal(f.shared.devGen, generation + 1);
+  };
   const importSun = async () => {
     storeUI.existingScan.token = 'scan';
     storeUI.existingScan.selected.add(sun.id);
@@ -572,7 +582,7 @@ async function moonDetails(check, { mobile = false, apply, android, refresh, imp
   };
   const restore = () => f.el('restoreImportedLink').onclick();
   return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, restore, storeUI,
-    refreshSunThenOpenMoon, switchDevice, importSun };
+    refreshSunThenOpenMoon, switchDevice, changeRoute, importSun, f };
 }
 
 test('native check and apply identify the headset displayed in details', async () => {
@@ -963,6 +973,172 @@ for (const value of ['https://apps.example.org/next.json', '']) {
     });
   }
 }
+
+test('a replacement reference displays its own publisher while the old Check is pending', async () => {
+  const { page, finish } = await heldPublisherCheck('https://apps.example.org/old-draft.json');
+  const replacement = 'https://apps.example.org/newapp.json';
+  page.replaceSaved('3'.repeat(32), replacement, { name: 'Moon Reloaded' });
+  await page.storeUI.loadImported();
+  const pending = page.html();
+  await finish();
+  assert.match(pending, /id="installedTitle">Moon Reloaded</);
+  assert.ok(pending.includes('value="' + replacement + '"'));
+  await page.checkRedrawn(replacement, '3'.repeat(32));
+});
+
+function assertActionsReady(page) {
+  assert.equal(page.storeUI.importedPending.size, 0);
+  const buttons = page.html().match(/<button [^>]*data-imp="[^"]+"[^>]*>/g);
+  assert.equal(buttons.length, 4);
+  for (const button of buttons) assert.doesNotMatch(button, /disabled|aria-busy/);
+}
+
+for (const value of ['https://apps.example.org/next.json', '']) {
+  const change = value ? 'edit' : 'clear';
+  for (const lost of [false, true]) {
+    test('a ' + (lost ? 'lost' : 'successful') + ' old Check preserves the ' + change + ' made on a reimport', async () => {
+      const { page, finish } = await heldPublisherCheck();
+      const revision = '3'.repeat(32);
+      page.replaceSaved(revision, 'https://apps.example.org/newapp.json', { name: 'Moon Reloaded' });
+      await page.storeUI.loadImported();
+      assert.match(page.html(), /id="installedTitle">Moon Reloaded</);
+      page.edit(value);
+      await finish({ lost });
+      await page.open();
+      assert.doesNotMatch(page.html(), /id="restoreImportedLink"/);
+      await page.checkRedrawn(value, revision);
+    });
+  }
+
+  test('a new route during Check retains the ' + change + ' on the same headset and releases its actions', async () => {
+    const { page, source, revision, requestId, finish } = await heldPublisherCheck(value, { android: s => s });
+    page.replaceSaved(revision, source, { requestId });
+    page.changeRoute();
+    await finish({ lost: true }); // api discards the previous route's reply.
+    await page.open();
+    await page.storeUI.loadAndroid();
+    assert.ok(page.html().includes('value="' + value + '"'));
+    assertActionsReady(page);
+    await page.checkRedrawn(value, revision);
+  });
+
+  test('a new route during Apply releases all actions without losing the ' + change, async () => {
+    const { page, revision, finish } = await applyAfterUnchangedRefresh();
+    page.edit(value);
+    page.changeRoute();
+    await finish();
+    await page.open();
+    assert.equal(page.prompts.length, 1);
+    assertActionsReady(page);
+    await page.checkRedrawn(value, revision);
+  });
+
+  test('an import remains visible when Check supersedes its fresh read during a later ' + change, async () => {
+    const android = deferred(), importing = deferred(), check = deferred();
+    const reading = deferred(), reconcile = deferred();
+    let reads = 0, checks = 0;
+    const page = await moonDetails(() => ++checks === 1 ? check.promise : { message: 'Up to date' }, {
+      android: async snapshot => { await android.promise; return snapshot; },
+      importResult: async snapshot => { await importing.promise; return { ...snapshot, message: 'Imported 1' }; },
+      list: async snapshot => {
+        if (snapshot.items.some(x => x.name === 'Sun')) {
+          reads++;
+          reading.resolve();
+          await reconcile.promise;
+        }
+        return snapshot;
+      },
+    });
+    const loading = page.storeUI.loadAndroid();
+    const adding = page.importSun();
+    page.storeUI.closeExistingImport();
+    page.storeUI.openInstalledImported(page.storeUI.importedApps[0].id);
+    const source = 'https://apps.example.org/saved.json', revision = '2'.repeat(32);
+    page.edit(source);
+    const checking = page.click('update');
+    page.edit(value);
+    page.replaceSaved(revision, source, { requestId: page.calls[0].update_request_id });
+    android.resolve();
+    await loading;
+    assert.equal(page.storeUI.importedApps.length, 1);
+    importing.resolve();
+    await reading.promise;
+    check.resolve({ source, update_revision: revision, token: 'plan' });
+    await checking;
+    reconcile.resolve();
+    await adding;
+    assert.match(page.f.el('andApps').innerHTML, /<strong>Sun<\/strong>/);
+    assert.equal(page.f.connUI.tabDirty.imported, false);
+    assert.ok(reads <= 2, 'a single supersession needs at most one retry');
+    assert.equal(page.prompts.length, 0);
+    await page.checkRedrawn(value, revision);
+  });
+}
+
+test('repeated publisher saves bound import retries and leave a missed refresh dirty', async () => {
+  const android = deferred(), importing = deferred();
+  let reads = 0, revision, source;
+  const page = await moonDetails(() => ({ source, update_revision: revision }), {
+    android: async snapshot => { await android.promise; return snapshot; },
+    importResult: async snapshot => { await importing.promise; return snapshot; },
+    list: async snapshot => {
+      if (snapshot.items.length === 2 && ++reads <= 2) {
+        revision = String(reads + 1).repeat(32);
+        source = 'https://apps.example.org/update-' + reads + '.json';
+        page.edit(source);
+        await page.click('update');
+        page.replaceSaved(revision, source);
+      }
+      return snapshot;
+    },
+  });
+  const loading = page.storeUI.loadAndroid();
+  page.storeUI.existingScan.token = 'scan';
+  page.storeUI.existingScan.selected.add('imp_bbbbbbbbbbbbbbbb');
+  const adding = page.storeUI.confirmExistingImport();
+  android.resolve();
+  await loading;
+  importing.resolve();
+  await adding;
+  assert.equal(reads, 2);
+  assert.equal(page.f.connUI.tabDirty.imported, true);
+  await page.storeUI.loadImported();
+  assert.match(page.f.el('andApps').innerHTML, /<strong>Sun<\/strong>/);
+  assert.equal(page.f.connUI.tabDirty.imported, false);
+  await page.checkRedrawn(source, revision);
+});
+
+test('a successful Check from a superseded route cannot authorize an unedited offer', async () => {
+  const { page, source, revision, requestId, finish } = await heldPublisherCheck();
+  page.changeRoute();
+  page.replaceSaved(revision, source, { requestId });
+  await page.open();
+  await finish();
+  assertActionsReady(page);
+  await page.checkRedrawn(source, revision);
+});
+
+test('a late Check from a different device cannot retire a newer Check for the same ID', async () => {
+  const old = deferred(), current = deferred();
+  let first = true;
+  const page = await moonDetails(() => {
+    if (!first) return current.promise;
+    first = false;
+    return old.promise;
+  });
+  const prior = page.click('update');
+  await page.switchDevice('fedcba0987654321');
+  const next = page.click('update');
+  old.resolve({ token: 'obsolete', update_revision: '2'.repeat(32) });
+  await prior;
+  assert.equal(page.storeUI.importedPending.size, 1);
+  await page.open();
+  assert.match(page.html(), /data-imp="update"[^>]+disabled/);
+  current.resolve({ message: 'Up to date' });
+  await next;
+  assert.equal(page.prompts.length, 0);
+  assertActionsReady(page);
+});
 
 test('an unavailable row cannot authorize an unedited offer', async () => {
   const { page, source, revision, finish } = await heldPublisherCheck();
