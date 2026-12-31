@@ -1711,35 +1711,78 @@
       }
       metaShareNote(d.sharing);
     }
-    function renderMetaApps() {
-      if ($("metaCount")) $("metaCount").textContent = metaLib.connected ? `${metaLib.apps.length} app${metaLib.apps.length === 1 ? "" : "s"}` : "";
-      if (!metaLib.connected) { if ($("metaApps")) $("metaApps").innerHTML = ""; return; }
-      const installed = new Set(androidApps.map(a => a.package));
-      if ($("metaApps")) {
-        $("metaApps").innerHTML = metaLib.apps.length ? metaLib.apps.map(a => {
-          const bits = [a.size ? questSize(a.size) : "", a.data_files ? `OBB ${questSize(a.data_size)}` : "",
-            a.version ? `v${a.version}${a.version_code != null ? ` (${a.version_code})` : ""}` : "",
-            a.min_sdk != null ? `minimum API ${a.min_sdk}` : "", a.package || "package unknown"];
-          const line = bits.filter(Boolean).join(" · ");
-          const problem = a.problem ? `<div class="s v-no" title="${esc(a.problem)}">${esc(a.problem)}</div>` : "";
-          const incompatible = a.incompatible ? `<div class="s v-no" title="${esc(a.incompatible)}">Not compatible with the Frame: ${esc(a.incompatible)}</div>` : "";
-          const skipped = (a.skipped_files || []).length
-            ? `<div class="s v-maybe" title="${esc(a.skipped_files.join("\n"))}">Not installed: ${a.skipped_files.length} required data file${a.skipped_files.length === 1 ? "" : "s"} (${esc(a.skipped_files.join(", "))}); the game may not run without ${a.skipped_files.length === 1 ? "it" : "them"}.</div>` : "";
-          const v = a.verdict && META_VERDICT[a.verdict.verdict];
-          const verdict = v ? `<div class="s ${v[0]}" title="${esc((a.verdict.lines || []).join("\n"))}">Community: ${v[1]}</div>` : "";
-          const r = metaLib.results.get(a.package);
-          const result = r ? `<div class="s">${esc(r)}</div>` : "";
-          const busy = installing.has("meta:" + a.id) ? " disabled" : "", waits = queued.has("meta:" + a.id);
-          const on = installed.has(a.package);
-          const can = a.package && !a.problem && !a.incompatible;
-          return `<div class="item"><div class="grow"><div class="t">${esc(a.title)}</div><div class="s" title="${esc(line)}">${esc(line)}</div>${problem}${incompatible}${skipped}${verdict}${result}</div>
+    function metaRow(a, installed) {
+      const bits = [a.size ? questSize(a.size) : "", a.data_files ? `OBB ${questSize(a.data_size)}` : "",
+        a.version ? `v${a.version}${a.version_code != null ? ` (${a.version_code})` : ""}` : "",
+        a.min_sdk != null ? `minimum API ${a.min_sdk}` : "", a.package || "package unknown"];
+      const line = bits.filter(Boolean).join(" · ");
+      const problem = a.problem ? `<div class="s v-no" title="${esc(a.problem)}">${esc(a.problem)}</div>` : "";
+      const incompatible = a.incompatible ? `<div class="s v-no" title="${esc(a.incompatible)}">Not compatible with the Frame: ${esc(a.incompatible)}</div>` : "";
+      const skipped = (a.skipped_files || []).length
+        ? `<div class="s v-maybe" title="${esc(a.skipped_files.join("\n"))}">Not installed: ${a.skipped_files.length} required data file${a.skipped_files.length === 1 ? "" : "s"} (${esc(a.skipped_files.join(", "))}); the game may not run without ${a.skipped_files.length === 1 ? "it" : "them"}.</div>` : "";
+      const v = a.verdict && META_VERDICT[a.verdict.verdict];
+      const verdict = v ? `<div class="s ${v[0]}" title="${esc((a.verdict.lines || []).join("\n"))}">Community: ${v[1]}</div>` : "";
+      const r = metaLib.results.get(a.package);
+      const result = r ? `<div class="s">${esc(r)}</div>` : "";
+      const busy = installing.has("meta:" + a.id) ? " disabled" : "", waits = queued.has("meta:" + a.id);
+      const on = installed.has(a.package);
+      const can = a.package && !a.problem && !a.incompatible;
+      return `<div class="item"><div class="grow"><div class="t">${esc(a.title)}</div><div class="s" title="${esc(line)}">${esc(line)}</div>${problem}${incompatible}${skipped}${verdict}${result}</div>
             ${on ? `<span class="tag">On the Frame</span>` : ""}
             ${waits ? `<span class="tag">Queued</span>` : ""}
             ${can ? `<button class="small" data-meta-install="${esc(a.id)}"${busy}>${on ? "Install again" : "Install"}</button>
             <button class="small" data-meta-install="${esc(a.id)}" data-test="1"${busy} title="Install, start it, watch it for about 30 s and record whether it ran">Install and test</button>` : ""}
             ${on ? `<button class="small" data-meta-test="${esc(a.package)}"${busy} title="Start it again, watch it for about 30 s and record whether it ran">Test again</button>` : ""}</div>`;
-        }).join("") : `<div class="sub">No Quest apps in this Meta account.</div>`;
+    }
+
+    // Library and inventory refreshes own the list order. Between refreshes
+    // only job transitions and new package results change the rows.
+    let metaView = null;
+    function metaJobs() {
+      const jobs = new Map();
+      for (const key of installing) {
+        if (typeof key === "string" && key.startsWith("meta:")) jobs.set(key, "running");
       }
+      // Test again can finish on the same key. The next install poll can
+      // restore the queue badge without restoring the disabled buttons.
+      for (const key of queued) {
+        if (typeof key === "string" && key.startsWith("meta:")) jobs.set(key, jobs.has(key) ? "queued" : "queued-only");
+      }
+      return jobs;
+    }
+
+    function renderMetaApps() {
+      metaView = null;
+      const list = $("metaApps");
+      if ($("metaCount")) $("metaCount").textContent = metaLib.connected ? `${metaLib.apps.length} app${metaLib.apps.length === 1 ? "" : "s"}` : "";
+      if (!list) return;
+      if (!metaLib.connected) { list.innerHTML = ""; return; }
+      const installed = new Set(androidApps.map(a => a.package));
+      list.innerHTML = metaLib.apps.length ? metaLib.apps.map(a => metaRow(a, installed)).join("")
+        : `<div class="sub">No Quest apps in this Meta account.</div>`;
+      metaView = { gen: shared.devGen, apps: metaLib.apps, android: androidApps, jobs: metaJobs() };
+    }
+
+    function renderMetaProgress(resultPackage) {
+      const list = $("metaApps");
+      if (!metaView || !metaLib.connected || metaView.gen !== shared.devGen || metaView.apps !== metaLib.apps
+          || metaView.android !== androidApps || list?.childElementCount !== metaLib.apps.length) return renderMetaApps();
+
+      // Another install can start or leave the queue between this job's polls.
+      const jobs = metaJobs(), changed = new Set();
+      for (const [key, state] of jobs) if (metaView.jobs.get(key) !== state) changed.add(key);
+      for (const key of metaView.jobs.keys()) if (!jobs.has(key)) changed.add(key);
+      if (!changed.size && resultPackage === undefined) return;
+
+      const installed = new Set(androidApps.map(a => a.package));
+      metaLib.apps.forEach((app, index) => {
+        if (!changed.has("meta:" + app.id) && (resultPackage === undefined || app.package !== resultPackage)) return;
+        const row = list.children[index], focused = doc?.activeElement;
+        const button = focused && row.contains(focused) ? Array.from(row.querySelectorAll("button")).indexOf(focused) : -1;
+        row.outerHTML = metaRow(app, installed);
+        if (button >= 0) list.children[index].querySelectorAll("button")[button]?.focus({ preventScroll: true });
+      });
+      metaView.jobs = jobs;
     }
     async function loadMeta(refreshFlag = false) {
       let d;
@@ -1755,6 +1798,7 @@
     }
 
     function clearOnSwitch() {
+      metaView = null;
       renderedOwnedFilter = null;
       sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
       $("appDetail")?.close();
@@ -2263,6 +2307,7 @@
             catch (e) { toast(e.message, true); }
           } finally { metaDisconnecting = false; $("metaDisconnect").disabled = false; }
           $("metaAck").checked = false; $("metaToken").disabled = $("metaConnect").disabled = $("metaSignIn").disabled = true;
+          metaView = null;
           metaLib.results.clear(); loadMeta();
         };
       }
@@ -2275,6 +2320,8 @@
           if (b.dataset.metaTest) {
             const pkg = b.dataset.metaTest, key = "meta:" + (metaLib.apps.find(a => a.package === pkg) || {}).id;
             if (!confirmFn("Test it now?\n\nIt opens in the headset for about 30 seconds and records whether it stays up.")) return;
+            // With duplicate packages the clicked button can belong to another ID.
+            metaView = null;
             b.disabled = true;
             const r = await runJob(`Test ${pkg}`, key, () => api("/api/meta", { action: "test", package: pkg }));
             if (r && r.message) metaLib.results.set(pkg, r.message);
@@ -2286,10 +2333,13 @@
           if (test && !confirmFn(`Install and test ${app.title}?\n\nFrame Control starts it in the headset (twice if it has game data to add), `
             + "watches it for about 30 seconds and records whether it ran.")) return;
           b.disabled = true;
+          // Only the clicked button changed. Reconcile this row on the next
+          // poll even if the start fails before any poll sees the job.
+          metaView?.jobs.set("meta:" + app.id, "starting");
           const r = await runJob(`${test ? "Install and test" : "Install"} ${app.title} from Meta`, "meta:" + app.id,
             () => api("/api/meta", { action: "install", app: app.id, test, allowDowngrade: $("metaOlder").checked }),
             j => {
-              renderMetaApps(); if (j.queued || j.done) return;
+              renderMetaProgress(); if (j.queued || j.done) return;
               bar.hidden = false; bar.dataset.owner = "meta:" + app.id;
               if (j.stage) $("metaState").textContent = `${app.title}: ${j.stage}`; bar.value = j.percent ?? 0;
             });
@@ -2299,7 +2349,10 @@
           if (r == null) {
             try { metaLib.apps = (await api("/api/meta?library=1")).apps || []; } catch {}
           }
-          loadAndroid(); renderMetaApps(); if (test) loadReports();
+          loadAndroid();
+          if (r == null) renderMetaApps();
+          else renderMetaProgress(app.package);
+          if (test) loadReports();
         });
       }
     }
