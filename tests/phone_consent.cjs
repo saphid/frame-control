@@ -352,6 +352,26 @@ test('a late change event cannot queue full while app-only is being saved', asyn
   assert.equal(p.saved.privacy, 'app');
 });
 
+for (const action of ['remove_listed', 'pair_unlisted']) {
+  test(action + ' carries the displayed attempt and list even after the helper moves on', async () => {
+    const attempt = 'a'.repeat(32), list_id = 'b'.repeat(32);
+    const p = await page({ state: 'pair_conflict', attempt, list_id, old: [{ address }] });
+    Object.assign(p.saved.iphone, { attempt: 'c'.repeat(32), list_id: 'd'.repeat(32) });
+    p.click(action);
+    await flush();
+    assert.deepEqual(p.posts, [{ url: '/api/iphone', device: 'A', action, attempt, list_id,
+      ...(action === 'remove_listed' ? { address } : {}) }]);
+  });
+}
+
+test('a legacy conflict list offers no unbound removal or bypass', async () => {
+  const p = await page({ state: 'pair_conflict', attempt: 'a'.repeat(32), old: [{ address }] });
+  for (const action of ['removeold', 'pairanyway', 'remove_listed', 'pair_unlisted']) p.click(action);
+  await flush();
+  assert.deepEqual(p.posts, []);
+  assert.match(p.el('iphoneStatus').textContent, /restart/i);
+});
+
 for (const state of ['pair_conflict', 'pair_open', 'pair_wait']) {
   test('Cancel identifies the rendered pairing attempt in ' + state, async () => {
     const attempt = 'a'.repeat(32);

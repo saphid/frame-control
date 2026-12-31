@@ -7,13 +7,14 @@ It talks to its parent with one JSON object per line, every value a string:
                     {"event":"state","state":<state>, ...fields}    the current state, in full
                     {"event":"fatal","message":...}                 then it exits
 
-  stdin (commands)  {"command":"pair"}  pair_anyway  dismiss
+  stdin (commands)  {"command":"pair"}  dismiss
+                    {"command":"pair_unlisted","attempt":"<id>","list_id":"<id>"}
                     {"command":"cancel_attempt","attempt":"<id>"}
                     {"command":"confirm","prompt":"<id>","code":"<six digits>"}
                     {"command":"reject","prompt":"<id>"}
                     {"command":"forget","address":"AA:BB:CC:DD:EE:FF"}
                     power_on  retry  status  quit  and
-                    {"command":"remove_conflict","address":"AA:BB:CC:DD:EE:FF"}
+                    {"command":"remove_listed","attempt":"<id>","list_id":"<id>","address":"AA:BB:CC:DD:EE:FF"}
                     {"command":"clear_notifications","ids":"ancs-<key>,ancs-<key>"}   clear on the
                     iPhone what the Frame has cleared (ids as the notifications were sent)
 
@@ -26,13 +27,14 @@ States, in the order a phone normally goes through them:
   connected         phone, address, session  listening for notifications
   forget_failed     phone, address, reason   forwarding stopped, removal needs a retry
   needs_repair      phone, address, reason = not_allowed | no_ancs | not_paired, detail
-  pair_conflict     count, name1/address1 ... name3/address3   paired phones that may be in the way
+  pair_conflict     list_id, count, name1/address1 ... name3/address3   paired phones that may be in the way
   pair_open         seconds, name, detail    the pairing window is open; the phone taps "Frame"
   pair_confirm      phone, code, prompt, seconds     compare the code with the one on the phone
   pair_wait         waiting for the accepted phone to finish pairing
   pair_verify       phone, address           paired; checking for a notification-capable link
   pair_done         phone, address, ancs = yes | no, session while listening (stays until "dismiss")
-  pair_failed       reason = timeout | classic_only | advertising | agent | error, detail, phone
+  pair_failed       reason = timeout | classic_only | advertising | agent | unverified | conflicts |
+                             remove_failed | error, detail, phone
                                                              (stays until "dismiss")
 
 The phone that completed pairing is remembered in phone.json in Frame Notify's state directory, so
@@ -47,11 +49,11 @@ import signal
 import sys
 import uuid
 
-from ancs_bridge import (ADAPTER, BLUEZ, DEVICE, OBJECT_MANAGER, PROPERTIES, AdapterProblem,
+from ancs_bridge import (ADAPTER, ADDRESS_PATTERN, BLUEZ, DEVICE, OBJECT_MANAGER, PROPERTIES, AdapterProblem,
                          Bridge, ID_PREFIX, PairSession, pick_adapter)
 from ancs_protocol import SeenNotifications
 
-PROTOCOL_VERSION = "3"
+PROTOCOL_VERSION = "4"
 BRIDGE_RESTART_SECONDS = 5
 PERMISSION_RETRY_SECONDS = 15
 REPAIR_AFTER_SECONDS = 30
@@ -60,8 +62,7 @@ MAXIMUM_LINE_BYTES = 65536
 MAXIMUM_CONFLICTS = 3
 MAXIMUM_CLEARED = 200
 SEEN_FILE = "seen_notifications.json"
-ADDRESS_PATTERN = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
-COMMANDS = ("pair", "pair_anyway", "cancel_attempt", "confirm", "reject", "remove_conflict", "dismiss",
+COMMANDS = ("pair", "pair_unlisted", "cancel_attempt", "confirm", "reject", "remove_listed", "dismiss",
             "forget", "power_on", "retry", "status", "clear_notifications", "quit")
 
 
@@ -91,18 +92,17 @@ class PhoneConfig:
     def guard_removal(self):
         os.close(os.open(self.guard, os.O_CREAT | os.O_WRONLY, 0o600))
 
-    def guard_pairing(self, cancelled=False):
+    def guard_pairing(self, marker=b""):
         # Suspend the previous phone before approving its replacement. A
         # crash or failed save must never restore the old consent.
         fd = os.open(self.pairing_guard, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as guard:
-            if cancelled:
-                guard.write(b"cancelled")
+            guard.write(marker)
 
     def pairing_incomplete(self):
         try:
             with open(self.pairing_guard, "rb") as guard:
-                return "interrupted" if guard.read(10) == b"cancelled" else "storage"
+                return {b"cancelled": "interrupted", b"unverified": "unverified"}.get(guard.read(11), "storage")
         except FileNotFoundError:
             return False
         except OSError:
@@ -129,6 +129,8 @@ class PhoneConfig:
                 "removing": guarded or data.get("removing") is True}
 
     def save(self, address, name, *, removing=False):
+        if not isinstance(address, str) or not ADDRESS_PATTERN.fullmatch(address):
+            raise ValueError("Invalid Bluetooth address")
         os.makedirs(self.directory, mode=0o700, exist_ok=True)
         temporary = self.path + ".tmp"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -228,9 +230,8 @@ class Service:
         self.pair = None
         self.attempt = None
         self.phase = None            # "conflict" while waiting for the user to choose
+        self.list_id = None
         self.conflicts = []
-        self.skip_conflicts = False
-        self.paired_alias = None
         self.background = None       # latest state that is not part of a pairing
         self.current = None          # latest state sent to the parent
         self.sticky = None           # a pairing result that stays on screen until dismissed
@@ -424,7 +425,6 @@ class Service:
                 return
         self.sticky = None
         self.attempt = uuid.uuid4().hex
-        self.skip_conflicts = False
         self.reset_retry()
         self.stop_bridge()
         # The bridge is stopped now, so the state to return to after a cancel is not "connected".
@@ -432,33 +432,58 @@ class Service:
                            else ("unpaired", {}))
         self.check_conflicts()
 
+    def conflict_failed(self, reason):
+        self.end_pairing()
+        self.finish_with("pair_failed", reason=reason)
+        if self.phone is not None:
+            self.start_bridge()
+
     def check_conflicts(self):
+        # A failed lookup must retire the old choices and leave the GLib
+        # command watch alive for a fresh pairing attempt.
+        try:
+            objects = self.manager.GetManagedObjects()
+        except self.dbus.DBusException:
+            self.conflict_failed("conflicts")
+            return
         stored = self.phone["address"] if self.phone else None
-        self.conflicts = [] if self.skip_conflicts else find_phone_devices(
-            self.manager.GetManagedObjects(), stored)
+        self.conflicts = find_phone_devices(objects, stored)
         if not self.conflicts:
             self.open_pairing()
             return
         self.phase = "conflict"
-        fields = {"count": len(self.conflicts)}
+        # Removing one phone can change the choices without ending the attempt.
+        self.list_id = uuid.uuid4().hex
+        fields = {"list_id": self.list_id, "count": len(self.conflicts)}
         for index, device in enumerate(self.conflicts[:MAXIMUM_CONFLICTS], start=1):
             fields[f"name{index}"] = device["name"]
             fields[f"address{index}"] = device["address"]
         self.set_pairing_state("pair_conflict", **fields)
 
-    def cmd_pair_anyway(self, _message):
-        if self.phase == "conflict":
-            self.skip_conflicts = True
-            self.check_conflicts()
+    def current_list(self, message):
+        return (self.phase == "conflict" and message.get("attempt") == self.attempt
+                and message.get("list_id") == self.list_id)
 
-    def cmd_remove_conflict(self, message):
+    def cmd_pair_unlisted(self, message):
+        if self.current_list(message):
+            self.open_pairing()
+
+    def cmd_remove_listed(self, message):
+        if not self.current_list(message):
+            return
         address = message.get("address", "")
         # Only a device that was offered on screen can be removed.
         match = next((device for device in self.conflicts[:MAXIMUM_CONFLICTS]
                       if device["address"].upper() == address.upper()), None)
-        if self.phase != "conflict" or match is None:
+        if match is None or not ADDRESS_PATTERN.fullmatch(address):
             return
-        self.remove_device(match["address"])
+        try:
+            removed = self.remove_device(match["address"])
+        except self.dbus.DBusException:
+            removed = False
+        if not removed:
+            self.conflict_failed("remove_failed")
+            return
         self.check_conflicts()
 
     def remove_device(self, address):
@@ -482,7 +507,8 @@ class Service:
 
     def open_pairing(self):
         self.phase = None
-        self.paired_alias = None
+        self.list_id = None
+        self.conflicts = []
         session = self.pair_factory(self.bus, self.glib, self.dbus, self.adapter_path,
                                     hooks=PairHooks(self))
         session.loop = CallbackLoop(lambda: self.on_pair_ended(session))
@@ -505,14 +531,13 @@ class Service:
                                name="Frame", detail="expired")
 
     def on_pair_paired(self, address, alias):
-        self.paired_alias = alias
         self.set_pairing_state("pair_verify", phone=alias, address=address)
 
     def on_pair_ended(self, session):
         if session is not self.pair:
             return
         result, address, failure = session.result, session.address, session.failure
-        alias = self.paired_alias or "iPhone"
+        alias = session.alias or "iPhone"
         self.end_pairing()
         if result in ("ancs", "gatt"):
             try:
@@ -530,6 +555,11 @@ class Service:
             self.finish_with("pair_failed", reason="classic_only", phone=alias)
         else:
             reason, detail = failure or ("error", "")
+            if reason == "unverified":
+                try:
+                    self.config.guard_pairing(b"unverified")
+                except OSError:
+                    reason = "storage"
             self.finish_with("pair_failed", reason=reason, detail=detail)
         if self.phone is not None:
             self.start_bridge()
@@ -538,6 +568,7 @@ class Service:
         session, self.pair = self.pair, None
         self.attempt = None
         self.phase = None
+        self.list_id = None
         self.conflicts = []
         if session is not None:
             session.loop = None
@@ -578,7 +609,7 @@ class Service:
         self.sticky = None
         if confirmed:
             try:
-                self.config.guard_pairing(cancelled=True)
+                self.config.guard_pairing(b"cancelled")
             except OSError:
                 self.set_state("pair_failed", reason="storage")
                 return

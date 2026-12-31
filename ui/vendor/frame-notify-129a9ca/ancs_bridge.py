@@ -48,6 +48,7 @@ NOTIFICATION_TIMEOUT_SECONDS = 15
 APP_NAME_TIMEOUT_SECONDS = 8
 APP_NAME_COOLDOWN_SECONDS = 3   # let a late app-name fragment arrive before the next request
 ID_PREFIX = "ancs-"             # the ids this bridge gives the notifications it forwards
+ADDRESS_PATTERN = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
 KEY_ID = re.compile(r"[0-9a-f]{24}")
 SESSION_ID = re.compile(r"[0-9a-f]{12}-([0-9]{1,10})")
 LOOKUP_LIMIT = 300              # older iPhone notifications that may be looked up to clear one
@@ -56,6 +57,22 @@ LOOKUP_LIMIT = 300              # older iPhone notifications that may be looked 
 def paired_devices(objects):
     return [(str(path), props[DEVICE]) for path, props in objects.items()
             if DEVICE in props and bool(props[DEVICE].get("Paired", False))]
+
+
+def device_address(props):
+    address = props.get("Address")
+    return address.upper() if isinstance(address, str) and ADDRESS_PATTERN.fullmatch(address) else None
+
+
+def verified_device(objects, path, expected):
+    """Resolve a unique bond at the approved path, keeping any address already known."""
+    props = objects.get(path, {}).get(DEVICE, {})
+    address = device_address(props)
+    if not props.get("Paired") or not address or (expected and address != expected):
+        return None
+    if any(other != path and device_address(device) == address for other, device in paired_devices(objects)):
+        return None
+    return props
 
 
 def remote_services(objects, device_path):
@@ -321,6 +338,7 @@ class PairSession:
         self.link_timer = None
         self.device_path = None
         self.address = None
+        self.alias = None
         self.status = None
         self.checks = 0
         self.result = None
@@ -498,13 +516,12 @@ class PairSession:
             return
         self.device_path = path
         props = self.device_props(path)
-        self.address = str(props.get("Address", path))
-        print(f"[ANCS] Paired with {props.get('Alias', 'device')} ({self.address}). "
-              "Checking for an LE/GATT link...", flush=True)
+        self.address = device_address(props)
+        print("[ANCS] Paired. Checking the device and LE/GATT link...", flush=True)
         if self.window_timer:
             self.glib.source_remove(self.window_timer)
             self.window_timer = None
-        self.notify("paired", self.address, str(props.get("Alias", "device")))
+        self.notify("paired", self.address, str(props.get("Alias", "iPhone")))
         self.link_timer = self.glib.timeout_add_seconds(LINK_CHECK_SECONDS, self.check_link)
 
     def check_link(self):
@@ -512,13 +529,23 @@ class PairSession:
             return False  # cancelled while this callback was already queued
         self.checks += 1
         try:
-            status = link_status(self.manager.GetManagedObjects(), self.device_path)
+            objects = self.manager.GetManagedObjects()
         except self.dbus.DBusException as error:
             print("[ANCS] Could not inspect the paired device:", error,
                   file=sys.stderr, flush=True)
             self.link_timer = None
-            self.fail("error", str(error))
+            self.fail("unverified", str(error))
             return False
+        # Services can outlive their device. Verify the approved path and its
+        # current bond in the same snapshot used to inspect the link.
+        props = verified_device(objects, self.device_path, self.address)
+        if props is None or props.get("Adapter", self.adapter_path) != self.adapter_path:
+            self.link_timer = None
+            self.fail("unverified")
+            return False
+        self.address = device_address(props)
+        self.alias = str(props.get("Alias") or "iPhone")
+        status = link_status(objects, self.device_path)
         if status != self.status:
             print("[ANCS] Link:", {"none": "no GATT services yet",
                                    "gatt": "GATT services resolved, no ANCS yet",
@@ -681,11 +708,14 @@ class Bridge:
                 raise RuntimeError("selected adapter has no BlueZ LE advertising manager")
             self.advertising_manager = self.dbus.Interface(
                 self.bus.get_object(BLUEZ, adapter_path), ADVERTISING_MANAGER)
-            self.advertisement = make_advertisement(self.bus, self.dbus)
-            self.advertisement.register(self.advertising_manager, self.on_advertisement_ready,
-                                        self.on_advertisement_error)
+            self.advertise()
         else:
             self.begin_connection(props)
+
+    def advertise(self):
+        self.advertisement = make_advertisement(self.bus, self.dbus)
+        self.advertisement.register(self.advertising_manager, self.on_advertisement_ready,
+                                    self.on_advertisement_error)
 
     def begin_connection(self, props=None):
         if props is None:
@@ -693,7 +723,8 @@ class Bridge:
             self.periodic_refresh()
         else:
             self.refresh(props)
-        self.periodic_id = self.glib.timeout_add_seconds(10, self.periodic_refresh)
+        if self.periodic_id is None and not self.stopped:
+            self.periodic_id = self.glib.timeout_add_seconds(10, self.periodic_refresh)
 
     def on_advertisement_ready(self):
         if self.stopped:
@@ -702,8 +733,17 @@ class Bridge:
         self.begin_connection()
 
     def on_advertisement_error(self, error):
+        if self.stopped:
+            return
         print("[ANCS] Could not advertise ANCS solicitation:", error,
               file=sys.stderr, flush=True)
+        if self.subscribed:
+            # Solicitation helps establish a link. Keep the one already
+            # listening and try advertising again when this session ends.
+            self.advertisement.close()
+            self.advertisement = None
+            self.begin_connection()
+            return
         self.failed = True
         if self.loop:
             self.loop.quit()
@@ -740,13 +780,24 @@ class Bridge:
         self.pending_clear.clear()
         self.active = self.response = self.pending_attributes = None
 
+    def current_device_props(self):
+        try:
+            return self.dbus.Interface(self.device_proxy, PROPERTIES).GetAll(DEVICE)
+        except self.dbus.DBusException:
+            # GetAll may be unavailable even when BlueZ still exposes the
+            # paired phone through its object manager.
+            objects = self.manager.GetManagedObjects()
+            props = verified_device(objects, self.device_path, self.address)
+            if props is not None:
+                return props
+            raise
+
     def periodic_refresh(self):
         if self.stopped:
             return False
         if self.device_path:
             try:
-                props = self.dbus.Interface(self.device_proxy, PROPERTIES).GetAll(DEVICE)
-                self.refresh(props)
+                self.refresh(self.current_device_props())
             except self.dbus.DBusException as error:
                 print("[ANCS] Device check failed:", error, file=sys.stderr, flush=True)
         return True
@@ -808,6 +859,8 @@ class Bridge:
         self.active = self.response = None
         self.session = uuid.uuid4().hex[:12]
         self.reported_unavailable = False
+        if self.solicit and self.advertisement is None:
+            self.advertise()
 
     def discover(self):
         if self.stopped or self.subscribed or self.subscribing:
@@ -894,8 +947,7 @@ class Bridge:
             if "Connected" in changed and not changed["Connected"]:
                 self.reset_session()
             try:
-                props = self.dbus.Interface(self.device_proxy, PROPERTIES).GetAll(DEVICE)
-                self.refresh(props)
+                self.refresh(self.current_device_props())
             except self.dbus.DBusException as error:
                 print("[ANCS] Device state unavailable:", error,
                       file=sys.stderr, flush=True)

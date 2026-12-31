@@ -163,11 +163,14 @@ class OnTheFrame(unittest.TestCase):
         self.assertIn("048213", self.shown()[0])
 
     def test_old_phones_are_listed_and_removed_by_address(self):
-        with self.worker(self.helper({"state": "pair_conflict", "count": "1", "name1": "Old", "address1": "AA:BB:CC:DD:EE:FF"})):
+        ids = {"attempt": "1" * 32, "list_id": "2" * 32}
+        with self.worker(self.helper({"state": "pair_conflict", "count": "1", "name1": "Old",
+                                     "address1": "AA:BB:CC:DD:EE:FF", **ids})):
             self.wait_state("pair_conflict")
             self.assertEqual(iphone.status()["old"], [{"name": "Old", "address": "AA:BB:CC:DD:EE:FF"}])
-            iphone.command({"action": "removeold", "address": "AA:BB:CC:DD:EE:FF"})
-        self.assertEqual(self.commands()[1:], ['{"command": "remove_conflict", "address": "AA:BB:CC:DD:EE:FF"}'])
+            iphone.command({"action": "remove_listed", "address": "AA:BB:CC:DD:EE:FF", **ids})
+        self.assertEqual([json.loads(line) for line in self.commands()[1:]],
+                         [{"command": "remove_listed", "address": "AA:BB:CC:DD:EE:FF", **ids}])
 
     def test_privacy_applies_to_the_next_message(self):
         with self.worker(self.helper({"state": "connected", "session": "fixture", "phone": "Sam's iPhone"})):

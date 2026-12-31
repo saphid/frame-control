@@ -125,8 +125,10 @@ Good to know:
 - If you cancel after confirming the code, the previous phone stays paused,
   including after a restart. Choose **Pair again** to resume.
 - **Cancel** applies only to the pairing attempt shown in that window.
-  If the attempt changed, check the current request. If **Cancel** is
-  unavailable with an older worker, update Frame Control and restart the Frame.
+  **Remove** and **My iPhone isn’t listed** apply only to the list you saw.
+  If pairing or the list changed, check the latest choices and try again.
+  If these controls are unavailable with an older worker, update Frame
+  Control and restart the Frame.
 - If the card warns that a change could not be saved, **remove the previous
   iPhone in the Frame's Bluetooth settings immediately**. Check storage and
   turn notifications off. An old pairing can reconnect after a restart if the

@@ -68,8 +68,12 @@ class Consent(unittest.TestCase):
     def rendered_request(self, action):
         status = self.status()
         fields = {"confirm": ("prompt", "code"), "reject": ("prompt",), "forget": ("address",),
+                  "pair_unlisted": ("attempt", "list_id"), "remove_listed": ("attempt", "list_id"),
                   "cancel": ("attempt",)}.get(action, ())
-        return {"action": action, **{k: status[k] for k in fields if k in status}}
+        body = {"action": action, **{k: status[k] for k in fields if k in status}}
+        if action == "remove_listed":
+            body["address"] = status["address1"]
+        return body
 
     def request(self, action):
         body = self.rendered_request(action)
@@ -127,7 +131,7 @@ class Consent(unittest.TestCase):
         self.send("pair")
         self.assertEqual(self.status()["state"], "pair_conflict")
         attempt = self.status()["attempt"]
-        self.send("pairanyway")
+        self.send("pair_unlisted")
         self.session = self.helper.pair
         path, complete = self.pending_advertisement()
         return attempt, path, complete
@@ -365,6 +369,87 @@ class Consent(unittest.TestCase):
         self.config.save.assert_called_once_with(A, "Test phone")
         self.assertEqual(self.status()["state"], "pair_done")
 
+    def test_failed_bond_read_recovers_the_verified_address_for_restart_and_forget(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = service.PhoneConfig(str(Path(root) / "frame-notify"))
+            self.helper.config = config
+            self.open_pairing()
+            self.prompt()
+            self.send("confirm")
+            with mock.patch.object(self.helper.dbus, "Interface", side_effect=RuntimeError("read failed")):
+                self.paired(A)
+            self.assertNotIn("address", self.status())
+            self.session.check_link()
+            self.assertEqual((self.status()["state"], self.status()["address"]), ("pair_done", A))
+            self.assertEqual(config.load(), {"address": A, "name": "Test phone", "removing": False})
+            self.helper.stop()
+            self.helper = service.Service(self.helper.bus, mock.Mock(), self.helper.dbus, None,
+                                          config, self.emit, bridge_factory=mock.Mock())
+            self.helper.start()
+            self.assertEqual(self.status()["address"], A)
+            self.send("forget")
+            self.remove.assert_called_once_with(device(A))
+            self.assertIsNone(config.load())
+
+    def test_verification_requires_the_same_paired_device_even_with_ancs_present(self):
+        for issue in ("gone", "unpaired", "missing", "invalid", "changed", "adapter", "ambiguous", "unreadable"):
+            with self.subTest(issue=issue):
+                self.objects[device(A)][blue.DEVICE]["Paired"] = False
+                self.helper.bridge_factory.reset_mock()
+                self.config.save.reset_mock()
+                self.open_pairing()
+                self.prompt()
+                self.send("confirm")
+                self.paired(A)
+                snapshot = dict(self.objects)
+                props = dict(snapshot[device(A)][blue.DEVICE])
+                snapshot[device(A)] = {blue.DEVICE: props}
+                if issue == "gone":
+                    del snapshot[device(A)]
+                elif issue == "unpaired":
+                    props["Paired"] = False
+                elif issue == "missing":
+                    del props["Address"]
+                elif issue == "invalid":
+                    props["Address"] = device(A)
+                elif issue == "changed":
+                    props["Address"] = B
+                elif issue == "adapter":
+                    props["Adapter"] = "/org/bluez/hci98"
+                elif issue == "ambiguous":
+                    snapshot[device(B)] = {blue.DEVICE: props}
+                failure = RuntimeError("no snapshot") if issue == "unreadable" else None
+                with mock.patch.object(self.helper.manager, "GetManagedObjects", return_value=snapshot,
+                                       side_effect=failure):
+                    self.session.check_link()
+                self.assertEqual((self.status()["state"], self.status()["reason"]), ("pair_failed", "unverified"))
+                self.assertNotIn("address", self.status())
+                self.config.save.assert_not_called()
+                self.remove.assert_not_called()
+                self.helper.bridge_factory.assert_not_called()
+
+    def test_unverified_replacement_keeps_the_previous_phone_paused_on_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = service.PhoneConfig(str(Path(root) / "frame-notify"))
+            self.helper.config = config
+            config.save(B, "Previous phone")
+            self.open_pairing()
+            self.prompt()
+            self.send("confirm")
+            self.paired(A)
+            del self.objects[device(A)]
+            self.session.check_link()
+            self.helper.stop()
+            bridges = mock.Mock()
+            self.helper = service.Service(self.helper.bus, mock.Mock(), self.helper.dbus, None,
+                                          config, self.emit, bridge_factory=bridges)
+            self.helper.start()
+            self.assertEqual((self.status()["state"], self.status()["reason"]), ("pair_failed", "unverified"))
+            bridges.assert_not_called()
+            with self.assertRaises(ValueError):
+                config.save(device(A), "Invalid")
+            self.assertEqual(config.load()["address"], B)
+
     def test_cancelled_link_check_cannot_end_a_new_pairing(self):
         self.open_pairing()
         self.prompt(A)
@@ -431,7 +516,7 @@ class Consent(unittest.TestCase):
         attempt = self.status().get("attempt")
         self.assertRegex(attempt or "", r"^[0-9a-f]{32}$")
         with mock.patch.object(blue.PairSession, "start"):
-            self.send("pairanyway")
+            self.send("pair_unlisted")
         self.session = self.helper.pair
         self.helper.on_pair_opened(300)
         self.assertEqual(self.status()["attempt"], attempt)
@@ -443,6 +528,138 @@ class Consent(unittest.TestCase):
         self.assertNotEqual(self.status()["attempt"], attempt)
         self.send("cancel")
         self.assertEqual(self.status()["state"], "unpaired")
+
+    def test_failed_conflict_reads_leave_the_command_reader_ready_for_pair(self):
+        self.defer_advertising()
+        reader = service.CommandReader(self.helper)
+        with mock.patch.object(self.helper.manager, "GetManagedObjects", side_effect=RuntimeError("busy")) as read:
+            for _ in range(2):
+                self.assertTrue(reader.feed(self.request("pair")))
+                self.assertEqual((self.status()["state"], self.status()["reason"]), ("pair_failed", "conflicts"))
+                self.assertNotIn("attempt", self.status())
+            self.assertEqual(read.call_count, 2)
+        self.helper.manager.RegisterAdvertisement.assert_not_called()
+        self.assertTrue(reader.feed(self.request("pair")))
+        self.assertEqual(self.status()["state"], "pair_conflict")
+        self.send("cancel")
+        self.assert_advertising_stopped()
+
+    def test_failed_pair_again_preserves_unverified_bond_until_new_confirmation(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = service.PhoneConfig(str(Path(root) / "frame-notify"))
+            self.helper.config = config
+            self.open_pairing()
+            self.prompt()
+            self.send("confirm")
+            self.paired(A)
+            self.objects[device(A)][blue.DEVICE]["Icon"] = "phone"
+            with mock.patch.object(self.helper.manager, "GetManagedObjects", side_effect=RuntimeError("busy")):
+                self.session.check_link()
+                self.assertEqual(self.status()["reason"], "unverified")
+                self.send("pair")
+            self.assertEqual(self.status()["reason"], "conflicts")
+            self.assertEqual(config.pairing_incomplete(), "unverified")
+            self.send("pair")
+            self.assertEqual(self.status()["state"], "pair_conflict")
+            self.helper.bridge_factory.assert_not_called()
+            self.remove.assert_not_called()
+            with mock.patch.object(blue.PairSession, "start"):
+                self.send("pair_unlisted")
+            self.session = self.helper.pair
+            accept = self.prompt(B)
+            self.assertIsNone(config.load())
+            self.send("confirm")
+            accept.assert_called_once()
+            self.paired(B)
+            self.session.check_link()
+            self.assertEqual(config.load()["address"], B)
+            self.assertFalse(config.pairing_incomplete())
+
+    def test_conflict_removal_failures_retire_the_list_and_require_a_fresh_choice(self):
+        self.defer_advertising()
+        reader = service.CommandReader(self.helper)
+        for stage in ("lookup", "refused", "refresh"):
+            with self.subTest(stage=stage):
+                self.send("pair")
+                attempt = self.status()["attempt"]
+                remove = self.request("remove_listed")
+                stale = self.request("cancel") + self.request("pair_unlisted") + remove
+                failure = RuntimeError("busy")
+                reads = {"lookup": [failure], "refused": [self.objects], "refresh": [self.objects, failure]}
+                self.remove.reset_mock()
+                self.remove.side_effect = failure if stage == "refused" else None
+                with mock.patch.object(self.helper.manager, "GetManagedObjects", side_effect=reads[stage]):
+                    self.assertTrue(reader.feed(remove + stale))
+                self.assertEqual(self.status()["state"], "pair_failed")
+                self.assertEqual(self.status()["reason"], "conflicts" if stage == "refresh" else "remove_failed")
+                self.assertNotIn("attempt", self.status())
+                self.assertNotIn("address1", self.status())
+                self.assertEqual(self.remove.call_count, 0 if stage == "lookup" else 1)
+                self.helper.manager.RegisterAdvertisement.assert_not_called()
+                self.send("pair")
+                self.assertEqual(self.status()["state"], "pair_conflict")
+                self.assertNotEqual(self.status()["attempt"], attempt)
+                fresh = self.status()
+                self.assertTrue(reader.feed(stale))
+                self.assertEqual(self.status(), fresh)
+                self.assertEqual(self.remove.call_count, 0 if stage == "lookup" else 1)
+                self.helper.manager.RegisterAdvertisement.assert_not_called()
+                self.send("cancel")
+        self.assert_advertising_stopped()
+
+    def test_conflict_choices_expire_when_the_list_changes_within_an_attempt(self):
+        self.defer_advertising()
+        self.objects[device(B)][blue.DEVICE].update(Paired=True, Icon="phone")
+        self.send("pair")
+        old = self.status()
+        stale = self.rendered_request("pair_unlisted"), self.rendered_request("remove_listed")
+        buffered = self.request("pair_unlisted"), self.request("remove_listed")
+        self.remove.side_effect = lambda path: self.objects.pop(path)
+        # Remove B while A stays on both lists.
+        self.helper.handle_line(json.dumps({**json.loads(buffered[1]), "address": B}))
+        fresh = self.status()
+        self.assertEqual(fresh["attempt"], old["attempt"])
+        self.assertNotEqual(fresh["list_id"], old["list_id"])
+        self.assertEqual(fresh["address1"], A)
+        for body, line in zip(stale, buffered):
+            with self.assertRaises(ValueError):
+                self.worker.handle(body)
+            self.helper.handle_line(line)
+            self.assertEqual(self.status(), fresh)
+        self.remove.assert_called_once_with(device(B))
+        self.helper.manager.RegisterAdvertisement.assert_not_called()
+        self.send("pair_unlisted")
+        self.helper.manager.RegisterAdvertisement.assert_called_once()
+        _, late = self.pending_advertisement()
+        self.send("cancel")
+        late()
+        self.assert_advertising_stopped()
+
+    def test_worker_and_helper_reject_wrong_or_unbound_conflict_choices(self):
+        self.defer_advertising()
+        self.send("pair")
+        current = self.status()
+        for action in ("remove_listed", "pair_unlisted"):
+            request = self.rendered_request(action)
+            wire = json.loads(self.request(action))
+            for field in ("attempt", "list_id"):
+                for value in (None, "bad", "0" * 32):
+                    with self.assertRaises(ValueError):
+                        self.worker.handle({**request, field: value})
+                    self.helper.handle_line(json.dumps({**wire, field: value}))
+            if action == "remove_listed":
+                with self.assertRaises(ValueError):
+                    self.worker.handle({**request, "address": B})
+                self.helper.handle_line(json.dumps({**wire, "address": B}))
+        for action, command in (("removeold", "remove_conflict"), ("pairanyway", "pair_anyway")):
+            with self.assertRaises(ValueError):
+                iphone.validate({"action": action, "address": A})
+            self.helper.handle_line(json.dumps({"command": command, "address": A}))
+        self.assertEqual(self.status(), current)
+        self.remove.assert_not_called()
+        self.helper.manager.RegisterAdvertisement.assert_not_called()
+        self.send("cancel")
+        self.assert_advertising_stopped()
 
     def test_legacy_cancel_is_rejected_before_dispatch_and_ignored_by_the_helper(self):
         self.open_pairing()
@@ -567,7 +784,7 @@ class Consent(unittest.TestCase):
         self.send("pair")
         self.assertEqual(self.status()["state"], "pair_conflict")
         with mock.patch.object(blue.PairSession, "start"):
-            self.send("pairanyway")
+            self.send("pair_unlisted")
         self.session = self.helper.pair
         self.helper.on_pair_opened(300)
         accepted = self.prompt(B)
@@ -617,7 +834,7 @@ class Consent(unittest.TestCase):
             self.helper.begin()
             self.send("pair")
             with mock.patch.object(blue.PairSession, "start"):
-                self.send("pairanyway")
+                self.send("pair_unlisted")
             self.session = self.helper.pair
             self.prompt(B)
             self.send("confirm")
@@ -665,7 +882,7 @@ class Consent(unittest.TestCase):
         self.assertEqual(len(callbacks), 1)
         return callbacks
 
-    def check_bridge_order(self, registration_first):
+    def check_bridge_order(self, registration_first, refused=False):
         self.defer_advertising()
         calls = self.prepare_gatt()
         interfaces = self.objects[device(A)]
@@ -704,7 +921,7 @@ class Consent(unittest.TestCase):
                 if registration_first:
                     remote.Connect.call_args.kwargs["reply_handler"]()
                 else:
-                    complete()
+                    complete(success=not refused)
                 self.assertEqual(self.status()["state"], "connected")
                 self.assertEqual(self.status()["session"], session)
             bridge.on_data(response[8:])
@@ -720,20 +937,71 @@ class Consent(unittest.TestCase):
         signal(False)
         self.assertEqual(self.status()["state"], "connecting")
         self.assertEqual(remote.Connect.call_count, 2 if registration_first else 1)
+        if refused:
+            self.assertEqual(self.helper.manager.RegisterAdvertisement.call_count, 2)
+            _, retry = self.pending_advertisement()
+            retry()
         signal(True)
         calls[2]["reply_handler"]()
         calls[3]["reply_handler"]()
         self.assertEqual(len(calls), 4)
         self.assertEqual(self.status()["state"], "connected")
         self.assertNotEqual(self.status()["session"], session)
+        self.assertEqual(len(self.timers), 1)
         self.send("forget")
         self.assert_advertising_stopped()
+        self.assertEqual(self.helper.manager.UnregisterAdvertisement.call_count, 1)
 
     def test_registration_before_connection_starts_one_connect_and_subscription(self):
         self.check_bridge_order(registration_first=True)
 
     def test_registration_while_listening_preserves_session_and_partial_reply(self):
         self.check_bridge_order(registration_first=False)
+
+    def test_refusal_while_listening_preserves_partial_reply_and_retries_on_disconnect(self):
+        self.check_bridge_order(registration_first=False, refused=True)
+
+    def test_unavailable_device_read_uses_only_a_current_matching_bond(self):
+        self.defer_advertising()
+        calls = self.prepare_gatt()
+        props = self.objects[device(A)][blue.DEVICE]
+        props.update(Adapter=ADAPTER, Connected=True, ServicesResolved=True)
+        self.helper.bridge_factory = blue.Bridge
+        self.helper.begin()
+        _, complete = self.pending_advertisement()
+        original = self.helper.dbus.Interface.side_effect
+        unavailable = mock.Mock()
+        unavailable.GetAll.side_effect = RuntimeError("unavailable")
+        self.helper.dbus.Interface.side_effect = lambda path, iface: (
+            unavailable if path == device(A) and iface == blue.PROPERTIES else original(path, iface))
+        props["Address"] = B
+        complete()
+        self.assertEqual(calls, [])
+        props["Address"] = A
+        self.helper.bridge.periodic_refresh()
+        calls[0]["reply_handler"]()
+        calls[1]["reply_handler"]()
+        self.assertEqual((self.status()["state"], self.status()["address"]), ("connected", A))
+        self.send("forget")
+        self.assert_advertising_stopped()
+
+    def test_refusal_before_listening_restarts_unless_forgotten(self):
+        self.defer_advertising()
+        self.prepare_gatt()
+        self.objects[device(A)][blue.DEVICE].update(Adapter=ADAPTER, Connected=True, ServicesResolved=False)
+        self.helper.bridge_factory = blue.Bridge
+        self.helper.begin()
+        _, first = self.pending_advertisement()
+        first(False)
+        self.assertEqual((self.status()["state"], self.status()["detail"]), ("connecting", "restarting"))
+        self.fire_once(service.BRIDGE_RESTART_SECONDS)
+        _, retry = self.pending_advertisement()
+        self.send("forget")
+        retry(False)
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.helper.manager.StartNotify.assert_not_called()
+        self.helper.manager.UnregisterAdvertisement.assert_not_called()
+        self.assert_advertising_stopped()
 
     def test_late_source_success_cannot_claim_connected_or_skip_resubscription(self):
         calls = self.pending_subscriptions()

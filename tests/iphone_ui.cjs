@@ -63,8 +63,10 @@ test('pairing sends the code that was on screen; without a code it can only be r
   assert.match(els.iphoneButtons.innerHTML, /data-iphone-action="confirm" data-code="048213"/);
   await click({ iphoneAction: 'confirm', prompt, code: '048213' });
   assert.deepEqual(calls.at(-1), ['/api/iphone', { action: 'confirm', prompt, code: '048213' }]);
+  const sent = calls.length;
   await click({ iphoneAction: 'removeold', address: 'AA:BB:CC:DD:EE:FF' });
-  assert.deepEqual(calls.at(-1), ['/api/iphone', { action: 'removeold', address: 'AA:BB:CC:DD:EE:FF' }]);
+  await click({ iphoneAction: 'pairanyway' });
+  assert.equal(calls.length, sent, 'ignore old controls without a list identity');
   assert.doesNotMatch(UI.buttonsHtml({ enabled: true, state: 'pair_confirm', code: '' }), /"confirm"/);
 });
 

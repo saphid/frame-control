@@ -34,7 +34,7 @@ CONFIG = Path.home() / ".config/frame-control/iphone.json"
 STATE = Path.home() / ".local/state/frame-control/iphone"
 
 # This file's actions that go to the helper, by its name for them.
-COMMANDS = {"pair": "pair", "pairanyway": "pair_anyway", "removeold": "remove_conflict", "confirm": "confirm",
+COMMANDS = {"pair": "pair", "pair_unlisted": "pair_unlisted", "remove_listed": "remove_listed", "confirm": "confirm",
             "reject": "reject", "cancel_attempt": "cancel_attempt", "dismiss": "dismiss", "forget": "forget",
             "poweron": "power_on", "retry": "retry"}
 ACTIONS = ("status", "enable", "disable", "options", *COMMANDS)
@@ -56,13 +56,17 @@ def validate(body):
     if not isinstance(body, dict) or body.get("action") not in ACTIONS:
         raise ValueError(f"Choose {', '.join(ACTIONS[:-1])} or {ACTIONS[-1]}")
     out = {"action": body["action"]}
-    if out["action"] == "cancel_attempt":
+    if out["action"] in ("cancel_attempt", "pair_unlisted", "remove_listed"):
         if not isinstance(body.get("attempt"), str) or not re.fullmatch(r"[0-9a-f]{32}", body["attempt"]):
-            raise ValueError("Check the current pairing request before cancelling.")
+            raise ValueError("Check the current pairing request.")
         out["attempt"] = body["attempt"]
+    if out["action"] in ("pair_unlisted", "remove_listed"):
+        if not isinstance(body.get("list_id"), str) or not re.fullmatch(r"[0-9a-f]{32}", body["list_id"]):
+            raise ValueError("Check the current list of paired phones.")
+        out["list_id"] = body["list_id"]
     if out["action"] in ("enable", "options"):
         out.update(phone.privacy_fields(body))
-    if out["action"] in ("removeold", "forget"):
+    if out["action"] in ("remove_listed", "forget"):
         if not isinstance(body.get("address"), str) or not ADDRESS.fullmatch(body["address"]):
             raise ValueError("Choose a phone")
         out["address"] = body["address"]
@@ -285,6 +289,13 @@ class Worker:
             return {**self.state, "shown": self.display.shown, "skipped": self.display.skipped, "error": self.error}
         request = validate(request)
         action = request["action"]
+        if action in ("pair_unlisted", "remove_listed"):
+            if (self.state["state"] != "pair_conflict" or request["attempt"] != self.state.get("attempt")
+                    or request["list_id"] != self.state.get("list_id")):
+                raise ValueError("Pairing changed. Check the current list of paired phones.")
+            if action == "remove_listed" and not any(
+                    request["address"].upper() == self.state.get(f"address{i}", "").upper() for i in (1, 2, 3)):
+                raise ValueError("Choose a phone from the current list.")
         if action == "cancel_attempt" and (request["attempt"] != self.state.get("attempt")
                 or self.state["state"] not in ("pair_conflict", "pair_open", "pair_confirm", "pair_wait", "pair_verify")):
             raise ValueError("Pairing changed. Check the current request before cancelling.")

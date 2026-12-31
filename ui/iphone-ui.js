@@ -13,6 +13,8 @@
     timeout: 'No iPhone paired in time.',
     classic_only: 'The iPhone paired in a way that can’t share notifications. On the iPhone, choose Forget This Device for the Frame, then try again.',
     advertising: 'The Frame couldn’t show itself over Bluetooth.',
+    conflicts: 'Couldn’t check which phones are paired with the Frame. Try pairing again.',
+    remove_failed: 'Couldn’t remove the selected phone. Pair again to check the list and retry.',
   };
 
   function esc(value) {
@@ -44,9 +46,15 @@
       case 'needs_repair': return s.reason === 'not_paired'
         ? [`${phone} is no longer paired with the Frame.`, [again, forget]]
         : [`${phone} isn’t sharing notifications. ${SHARE}`, [['retry', 'Try again'], again, forget]];
-      case 'pair_conflict': return ['The Frame already has these phones. If one is this iPhone, remove it here (Bluetooth calls from it stop too) and choose Forget This Device for the Frame on the iPhone.',
-        [...(s.old || []).map(o => ['removeold', `Remove ${o.name || o.address}`, ` data-address="${esc(o.address)}"`]),
-          ['pairanyway', 'My iPhone isn’t listed'], cancel]];
+      case 'pair_conflict': {
+        if (![s.attempt, s.list_id].every(id => /^[0-9a-f]{32}$/.test(id || ''))) {
+          return ['Update Frame Control and restart the Frame to choose from the paired phones.', [cancel]];
+        }
+        const list = ` data-attempt="${s.attempt}" data-list-id="${s.list_id}"`;
+        return ['The Frame already has these phones. If one is this iPhone, remove it here (Bluetooth calls from it stop too) and choose Forget This Device for the Frame on the iPhone.',
+          [...(s.old || []).map(o => ['remove_listed', `Remove ${o.name || o.address}`, `${list} data-address="${esc(o.address)}"`]),
+            ['pair_unlisted', 'My iPhone isn’t listed', list], cancel]];
+      }
       case 'pair_open': return [(s.detail === 'rejected' ? 'Code rejected. ' : s.detail === 'expired' ? 'The code expired. ' : '')
         + 'On the iPhone, open Settings → Bluetooth and tap Frame under Other Devices. You have 5 minutes.', [cancel]];
       case 'pair_confirm': return /^\d{6}$/.test(s.code || '')
@@ -56,6 +64,7 @@
       case 'pair_verify': return ['Paired. Checking that the iPhone can share notifications…', []];
       case 'pair_done': return [`${phone} is paired. One last step: ${SHARE} If the switch isn’t there, turn the iPhone’s Bluetooth off and on.`, [['dismiss', 'Done']]];
       case 'pair_failed':
+        if (s.reason === 'unverified') return ['Couldn’t verify the paired iPhone. Notifications are paused. Pair again to retry.', [again]];
         if (s.reason === 'interrupted') return ['Pairing cancelled. Notifications are paused. Pair again to resume.', [again]];
         if (s.reason === 'storage') return ['Pairing wasn’t saved. Notifications are paused. Check storage on the Frame and pair again.', [again]];
         if (s.reason === 'unsaved') return ['Pairing was refused. Check storage and remove the previous iPhone in Bluetooth settings now. It may reconnect if the worker restarts.', []];
@@ -66,7 +75,7 @@
 
   function buttonsHtml(s) {
     return view(s)[1].map(([action, label, extra], i) =>
-      `<button class="small${i || action === 'removeold' ? '' : ' action'}" data-iphone-action="${action}"${extra || ''}>${esc(label)}</button>`).join('');
+      `<button class="small${i || action === 'remove_listed' ? '' : ' action'}" data-iphone-action="${action}"${extra || ''}>${esc(label)}</button>`).join('');
   }
 
   return { view, buttonsHtml, esc };
