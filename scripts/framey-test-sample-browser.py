@@ -95,7 +95,7 @@ window.advance=(action,expected)=>{window.stage=null;
 def parent_document():
     # Append observation/input hooks only. Keep all production initialization,
     # iframe attributes, cache handling, API calls and reply/session checks.
-    return (ROOT/'ui/headset.html').read_text().replace('</body>', '<script>'+PARENT+'</script></body>')
+    return (ROOT/'ui/headset.html').read_text(encoding='utf-8').replace('</body>', '<script>'+PARENT+'</script></body>')
 
 
 def module(name, path):

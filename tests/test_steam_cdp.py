@@ -40,8 +40,14 @@ def devtools(mode='chunked'):
                     self.send_header('Content-Length', '0')
                     self.end_headers()
                     return
+                prefix = f'ws://127.0.0.1:{self.server.server_port}'
                 data = json.dumps([dict(title='Other'), dict(title='SharedJSContext',
-                    webSocketDebuggerUrl=f'ws://127.0.0.1:{self.server.server_port}/owned')]).encode()
+                    webSocketDebuggerUrl=prefix+'/owned'),
+                    dict(title='Popup', url='https://steam.test/?vrOverlayKey=valve.steam.gamepadui.barpopup',
+                         webSocketDebuggerUrl=prefix+'/popup'),
+                    dict(title='SteamVR - valve.steam.gamepadui.bar (85370000)',
+                         url='https://steam.test/?vrOverlayKey=valve.steam.gamepadui.bar&lang=en',
+                         webSocketDebuggerUrl=prefix+'/bar')]).encode()
                 if mode == 'malformed':
                     data = b'{'
                 self.send_response(200)
@@ -89,6 +95,12 @@ def devtools(mode='chunked'):
 
 
 class SteamCdp(unittest.TestCase):
+    def test_overlay_target_survives_title_changes_and_excludes_popups(self):
+        with devtools() as (requests, _, _):
+            with frame_steam.Page(overlay_key='valve.steam.gamepadui.bar') as page:
+                page.eval('true')
+        self.assertEqual(requests, ['/json?owned=1', '/bar'])
+
     def test_chunked_discovery_selects_title_and_completes_websocket_eval(self):
         with devtools() as (requests, messages, closed):
             page = frame_steam.Page()

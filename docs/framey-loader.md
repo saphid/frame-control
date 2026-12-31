@@ -1,7 +1,7 @@
-# Framey loader on Steam Frame
+# Decky panels on Steam Frame
 
-Framey is an experimental bridge for Decky store plugins inside Frame Control's
-SteamVR dashboard panel. It is opt in. The panel and Decky backend are ordinary
+Frame Control can open compatible Decky store plugins in its SteamVR dashboard
+panel. This experimental feature is opt in. The panel and Decky backend are ordinary
 user services under `~/.local/share/frame-control`; neither needs root or a
 read-write SteamOS root filesystem. Decky's standard Quick Access menu still
 does not appear in the separate SteamVR CEF target.
@@ -11,14 +11,18 @@ See the [complete official-store compatibility table](framey-compatibility.md) f
 ## Use in the headset
 
 Install **Frame Control in VR** and **Decky Loader on Frame** from Frame Control
-on your computer. Open the Frame Control tab in SteamVR, then choose **Decky
-plugins → Open official store**. Search the catalogue, confirm an install, and
+on your computer. Open the Frame Control tab in SteamVR, then choose
+**Plugins → Official store**. Search the catalogue, confirm an install, and
 choose **Open panel** from the installed plugin list. The panel contains the
-plugin's own controls and settings. Update and Remove affect only plugin
-folders that Frame Control's store manager installed.
+plugin's own controls and settings. Star a plugin to pin it to the top of
+the sidebar. **Reopen** opens the most recently used plugin on request.
+Favourites and the last plugin are saved in the panel's local browser profile
+when storage is available. Expand **Details** for verification notes and
+**Remove**. Opening the store or going back closes the active plugin.
+Update and Remove affect only folders installed by Frame Control's store manager.
 
 Install, Update and Remove can restart the shared Decky service. After confirmation,
-Framey closes any open plugin panel before submitting the change, including a
+the panel host closes any open plugin panel before submitting the change, including a
 panel for a different plugin. It retires that panel's subscriptions and ignores
 late replies from its old session. Refresh installed status and reopen the panel
 to read saved settings again. Canceling confirmation keeps the panel open. A
@@ -34,7 +38,7 @@ leave the plugin and its data in place and do not stop the loader. Inventory
 still lists readable plugin manifests without claiming store ownership when
 their receipt or store ID is invalid.
 
-Use **Scroll plugin up** and **Scroll plugin down** above an open panel when
+Use **Scroll up** and **Scroll down** above an open panel when
 wheel scrolling is unavailable. Point at a scrollable part of the plugin first
 to move that section; otherwise the buttons move the panel document. Each
 press moves about three quarters of the visible section and stops at its edge.
@@ -58,13 +62,13 @@ headset before extraction. For example, a file named `plugin/cache` cannot
 coexist with `plugin/cache/` or `plugin/cache/data.json`, in either ZIP order.
 Explicit directory entries remain optional; identical repeated file payloads
 with only execute-bit differences are still accepted for official archives.
-The Decky user service restarts after a file change. Framey's panel host accepts
+The Decky user service restarts after a file change. The panel host accepts
 API v2 bundles and API v1 bundles using Decky's modern frontend initializer,
 with `dist/index.js`. Legacy `(function (...) {...})(DFL, SP_REACT)` bundles are
 also accepted: their returned initializer receives the legacy `serverAPI`, and
 keyword backend calls use Decky's legacy RPC. The wrapper runs as a blob ES
 module inside the same sandbox; it does not require `eval`. Other installed plugins remain manageable but have no
-Framey panel. API v1 admission is a compatibility attempt, not a guarantee
+Decky panel. API v1 admission is a compatibility attempt, not a guarantee
 that the plugin's controls work in VR. The store manager does not currently
 screen a plugin's runtime network downloads.
 
@@ -74,11 +78,11 @@ The plugin bundle runs in an opaque-origin iframe in the Frame Control SteamVR
 panel. It receives React 18.3.1, a small `DFL` panel-control shim, and the
 Decky API v2 `call`/`callable` interface. Backend methods are sent by the
 authenticated parent to Steam's existing `SharedJSContext` CDP client, then
-through Decky's *existing* websocket connection. Framey never opens a second
+through Decky's *existing* websocket connection. The panel host never opens a second
 Decky websocket, because Decky allows only one frontend connection. The iframe
 does not receive Frame Control's UI key. React and ReactDOM are bundled for
 offline use under their MIT licenses in `ui/vendor`.
-Framey gives each plugin a bounded `localStorage` substitute because browser
+The panel host gives each plugin a bounded `localStorage` substitute because browser
 storage is denied to an opaque-origin iframe. The parent panel keeps a separate
 cache for each plugin: up to 64 keys, 64 KiB per value and 128 KiB total. It
 restores the cache when a panel reopens if the parent's browser storage is
@@ -97,7 +101,7 @@ loses saved caches. The host waits for the parent's cache reply before loading p
 A failed browser-storage read or an invalid saved snapshot stops startup with an
 error and leaves the saved bytes untouched; neither is treated as an empty cache.
 Reopen the plugin after storage access recovers. Invalid saved data must be
-recovered separately before the panel can open; Framey does not erase it automatically.
+recovered separately before the panel can open; the panel host does not erase it automatically.
 A valid in-memory snapshot from a failed write still works while disk reads are
 blocked. Only a missing cache starts empty. A missing reply fails after five
 seconds; explicit read errors and invalid replies fail immediately. Use
@@ -115,7 +119,7 @@ queues at most 64 events and 48 KiB, and drops any event whose arguments exceed
 8 KiB. Polling occurs about once a second, so this is unsuitable for high-rate
 input/audio streams. Closing/reopening a panel removes its subscriptions;
 abandoned CEF subscriptions expire after 15 seconds. This does not deliver
-global notifications while a Framey panel is closed.
+global notifications while a Decky panel is closed.
 
 The [26 October live checks](evidence/framey-events-backend-2026-10-26.json)
 used the actual official Notebook and Simple Timer Python backends in a private
@@ -129,15 +133,15 @@ update/reinstall is required. Silent in-panel session timers qualify as works;
 sound/suspend are unsupported, alerts require an open panel, and worn VR remains
 unverified.
 
-DFL module and class lookup searches a finite registry of Framey's own controls,
+DFL module and class lookup searches a finite registry of the panel host’s own controls,
 CSS maps and an explicitly unsupported optional UI-audio player. It follows DFL's
 module/export filter and mapping contracts; unknown Steam modules return
 `undefined`, and unknown module mappings are empty. Returned IDs describe local
-Framey exports, not Steam webpack IDs. Sound playback throws an unsupported
+panel host exports, not Steam webpack IDs. Sound playback throws an unsupported
 error, and Steam audio stores, function-source signatures and global patches are
 not fabricated. The [module lookup checks](evidence/framey-module-lookup-2026-10-26.md)
 record the resulting TabMaster documentation support and remaining blockers.
-Framey also supplies the local `achievementClasses.AchievementListItemBase`
+The panel host also supplies the local `achievementClasses.AchievementListItemBase`
 class map used by TabMaster's filter-selection rows. Replaying the complete
 published row in local React/DOM verifies rendering and synthetic activation,
 with private icon and MicroSDeck stand-ins. This adds no proof of TabMaster
@@ -187,13 +191,13 @@ tested the per-plugin cache after reopening a panel. These checks used a stub
 backend and no worn headset.
 Fake Frame CI also installs and removes pinned official ProtonDB Badges 1.3.4,
 Steam Status 1.2.3, and Storage Cleaner 1.4.0 archives, checks their API v1/v2
-manifests and frontend bytes, and verifies they can be packed as Framey panels.
+manifests and frontend bytes, and verifies they can be packed as Decky panels.
 It does not execute their actual backend code or prove their frontend controls
 work in VR. Storage Cleaner rendered an
 [empty-data panel in local Chromium](evidence/framey-api-v1-browser-2026-10-25.md).
 Its cleanup actions were not tested; they may remove local game saves.
 
-Framey also supplies local tabs/sidebar pages, spinners, dialog/menu wrappers
+The panel host also supplies local tabs/sidebar pages, spinners, dialog/menu wrappers
 and progress bars. Its finite `DFL.IconsModule` supplies local `Search` and
 `WiredNetworkWarning` SVGs so SteamGridDB's search field and image-error view
 can render without dereferencing a missing namespace. These use local magnifier
@@ -210,7 +214,7 @@ disposable handles without emitting fabricated events. Running-game reads and
 lifetime notifications use the scoped bridge described below; power, app launch
 and hardware mutation methods are not supplied. Other live Steam stores require integration
 work. IndexedDB is hidden because the browser exposes it but denies access in
-an opaque iframe; localForage can then select Framey's bounded localStorage.
+an opaque iframe; localForage can then select the panel host’s bounded localStorage.
 Direct IndexedDB users remain unsupported.
 
 `SuspensefulImage` renders a native image. SteamClient `Storage.GetJSON` and
@@ -269,7 +273,7 @@ three reads and IsThereAnyDeal's country dropdown in local Chromium. Its backend
 settings/deal calls stayed denied; Deck Settings still needs real Steam library
 context. A deployed headset HTTP endpoint and worn-VR behavior remain unverified.
 
-The fake Frame integration test now writes a Decky setting through Framey's
+The fake Frame integration test now writes a Decky setting through the panel host’s
 scoped backend endpoint, reads it in a new CEF request, updates the plugin,
 then checks it again. It also confirms removal blocks method calls and a
 reinstall can read the retained setting. This tests the bridge and fixture;
@@ -283,7 +287,7 @@ Loading and failed catalogue requests clear old rows and disable navigation.
 The page-script regression and private Chromium check use synthetic requests;
 they do not prove live downloads, installs or headset behavior.
 
-The in-headset **Open official store** view loads the full official catalogue.
+The in-headset **Official store** view loads the full official catalogue.
 Search matches names, authors, and descriptions. Filters show non-root plugins
 or installed plugins, and Previous/Next buttons browse 20 results per page.
 The catalogue's loading or error message stays visible when searching, changing
@@ -539,7 +543,7 @@ replies through the shipped headset page script; they do not establish live
 headset or worn-VR behavior.
 Chunked frontends load modules through URLs bound to the installed store
 receipt. If a desktop store update replaces the plugin during panel startup,
-old module requests fail and the panel must be reopened; Framey does not mix
+old module requests fail and the panel must be reopened; the panel host does not mix
 chunks from two installed versions.
 The headset also includes the panel's store SHA-256 receipt with each backend
 call, Steam read, and event poll. It rejects a request if the installed receipt
@@ -554,7 +558,7 @@ with synthetic names and disposable manifests, without a live headset.
 
 An installed plugin with a non-object JSON manifest is skipped during inventory
 instead of hiding every plugin. A readable manifest with a non-object ownership
-receipt stays visible as unowned, without store actions or a managed Framey
+receipt stays visible as unowned, without store actions or a managed Decky
 panel. The scan leaves those files untouched; after repair, a fresh inventory
 reads them again. These cases are tested with disposable local plugin folders.
 Panel and JavaScript module admission also require a positive integer `storeId`
@@ -569,7 +573,7 @@ status or count as input to that panel.
 
 ## For plugin authors
 
-Start with the [Framey settings sample](../examples/framey-settings/README.md)
+Start with the [Decky panel settings sample](../examples/framey-settings/README.md)
 for a buildable Decky API v2 panel and Python settings backend.
 
 Publish a normal [Decky store](https://plugins.deckbrew.xyz/) API v2 release
@@ -585,15 +589,15 @@ about Steam Deck hardware. Declare settings defaults so a fresh user service
 can render without pre-existing files. Test your ZIP with the store validator
 and the fake Frame flow before asking users to install it.
 
-An API v2 plugin's normal `content` is its default VR panel. Framey also shows
+An API v2 plugin's normal `content` is its default VR panel. The panel host also shows
 an optional `settings` React element under a **Settings** tab and an optional
 `titleView` above it. A plugin with only `settings` opens that view directly;
-Framey shows tabs only when both views exist. For one-tap headset controls, return
+The panel host shows tabs only when both views exist. For one-tap headset controls, return
 `frameyQuickActions: [{label: 'Refresh data', onClick: refreshData}]` from the
-plugin initializer. Framey displays up to eight actions and reports a pending,
+plugin initializer. The panel host displays up to eight actions and reports a pending,
 success, or failure state. It ignores extra taps while an action is pending,
 and a failed action can be retried. Invalid action descriptors do not count
-toward the eight-action limit. These descriptor fields are Framey additions; Decky
+toward the eight-action limit. These descriptor fields are panel host additions; Decky
 ignores them. Use a plugin backend method through `@decky/api` for work needing
 persistent state, and keep a quick action safe to repeat.
 See the [Decky API compatibility table](frame-plugin-author.md#framey-decky-api-compatibility)
@@ -605,7 +609,7 @@ Frame-specific panel. It needs only a local manifest, HTML, and the read-only
 
 ## Removal
 
-Use **Remove** on each installed Framey plugin, then **Remove managed Decky**
+Use **Remove** on each installed Decky plugin, then **Remove managed Decky**
 and **Remove** under Frame Control in VR. These operations remove only
 Frame Control-owned folders and services. Settings, the Chromium profile, and
 other users' plugins are preserved. To remove one managed plugin manually,
@@ -618,7 +622,7 @@ The Decky and headset service manual removal commands are in
 
 ## Fast worn-headset check
 
-With an already installed Framey plugin and someone wearing the headset, run
+With an already installed Decky plugin and someone wearing the headset, run
 `python3 scripts/framey-worn-check.py --worn-confirmed` from a paired computer. The script
 atomically acquires `/tmp/frame-test.lock` before reading battery or SteamVR
 activity. If another job owns the lock, it makes no sensor reads. It releases

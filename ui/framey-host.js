@@ -82,7 +82,7 @@
       await Promise.race([seeded, new Promise((_, reject) => {
         timer = setTimeout(() => {
           acceptSeed = rejectSeed = null;
-          reject(Error('Framey plugin storage did not initialize'));
+          reject(Error('Decky panel storage did not initialize'));
         }, 5000);
       })]);
     } finally {clearTimeout(timer);}
@@ -124,7 +124,7 @@
     const next = new Map(cache); next.set(name, data);
     if (next.size > 64 || name.length > 256 || data.length > 65536 ||
         JSON.stringify(Object.fromEntries(next)).length > cacheLimit)
-      throw new DOMException('Framey plugin cache is full', 'QuotaExceededError');
+      throw new DOMException('Decky panel cache is full', 'QuotaExceededError');
     cache.set(name, data);
   }
   function persistCache() {
@@ -370,7 +370,7 @@
       else if (!pairs || pairs.length > 64 ||
           pairs.some(([key, value]) => key.length > 256 || typeof value !== 'string' || value.length > 65536) ||
           JSON.stringify(entries).length > cacheLimit)
-        rejectSeed(Error('Framey plugin storage returned invalid data'));
+        rejectSeed(Error('Decky panel storage returned invalid data'));
       else {
         for (const [key, value] of pairs) cache.set(key, value);
         acceptSeed();
@@ -1056,7 +1056,7 @@
         component?.$$typeof === Symbol.for('react.forward_ref');
       if (!routePattern(path) ||
           (typeof component !== 'function' && !R.isValidElement(component) && !wrapped))
-        throw Error('Framey route needs a local path and React component');
+        throw Error('Decky panel route needs a local path and React component');
       const registration = {component, id:++routeId};
       routes.set(path, registration);
       refreshRoute();
@@ -1315,7 +1315,7 @@
     staticClasses: {Title:'framey-title'},
     Navigation: {Navigate:navigate, NavigateBack:navigateBack, CloseSideMenus:()=>navigate(null),
       OpenQuickAccessMenu:tab=>{
-        if (tab!==QuickAccessTab.Decky) throw Error('Steam Quick Access tabs are unavailable in Framey');
+        if (tab!==QuickAccessTab.Decky) throw Error('Steam Quick Access tabs are unavailable in Decky panels');
         navigate(null);
       },
       NavigateToExternalWeb: url => { if (/^https:\/\//.test(url)) window.open(url, '_blank', 'noopener'); }},
@@ -1354,7 +1354,7 @@
   // lookup, but never claim playback or expose Steam's mutable audio store.
   localModules.set('framey/ui-audio', Object.freeze({UIAudio:Object.freeze({
     GamepadUIAudio:Object.freeze({available:false, AudioPlaybackManager:Object.freeze({
-      PlayAudioURL:()=>{throw Error('Steam UI sound playback is not supported in Framey');},
+      PlayAudioURL:()=>{throw Error('Steam UI sound playback is not supported in Decky panels');},
     })}),
   })}));
   // Unsupported subscriptions remain inert. Lifetime callbacks below relay
@@ -1512,7 +1512,7 @@
       return {failure:String(failure?.message || failure) || 'Unknown render failure'};
     }
     render() { return this.state.failure ? R.createElement('p', {role:'alert'},
-      `This Decky panel is not compatible with Framey: ${this.state.failure}`) : this.props.children; }
+      `Frame Control could not display this plugin. ${this.state.failure}`) : this.props.children; }
   }
   // Toast fields mount in separate React roots, outside the plugin surface.
   // Keep failures local so healthy fields and the native dismissal survive.
@@ -1593,10 +1593,10 @@
       addEventListener:addPluginEvent, removeEventListener:removePluginEvent,
       routerHook, toaster,
       openFilePicker: unsupportedFilePicker,
-      fetchNoCors: () => Promise.reject(Error('Decky proxy fetch is unavailable in Framey')),
-      executeInTab: () => Promise.reject(Error('Steam tab injection is unavailable in Framey')),
-      injectCssIntoTab: () => Promise.reject(Error('Steam tab injection is unavailable in Framey')),
-      removeCssFromTab: () => Promise.reject(Error('Steam tab injection is unavailable in Framey')),
+      fetchNoCors: () => Promise.reject(Error('Decky proxy fetch is unavailable in Decky panels')),
+      executeInTab: () => Promise.reject(Error('Steam tab injection is unavailable in Decky panels')),
+      injectCssIntoTab: () => Promise.reject(Error('Steam tab injection is unavailable in Decky panels')),
+      removeCssFromTab: () => Promise.reject(Error('Steam tab injection is unavailable in Decky panels')),
       getExternalResourceURL: () => null,
       useQuickAccessVisible: () => true,
     }),
@@ -1757,7 +1757,7 @@
         R.createElement(PluginSurface, {plugin})));
       parent.postMessage({type:'framey:ready', session:cacheSession}, '*');
     } catch (failure) {
-      error.textContent = `This Decky panel is not compatible with Framey: ${failure.message}`;
+      error.textContent = `Frame Control could not display this plugin. ${failure.message}`;
       parent.postMessage({type:'framey:error', session:cacheSession,
         message:failure.message}, '*');
     }

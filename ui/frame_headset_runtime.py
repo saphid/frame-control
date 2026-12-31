@@ -15,6 +15,8 @@ import time
 import urllib.error
 import urllib.request
 
+# The service is run with -I, which excludes its own directory from sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 BASE = Path.home() / '.local/share/frame-control/headset'
 PORT = 47813
@@ -108,7 +110,7 @@ def serve():
     env.pop('WAYLAND_DISPLAY', None)
     env['DISPLAY'] = ':0'
     env['LD_PRELOAD'] = ''  # Steam's overlay preload crashes Chromium's zygote.
-    server = browser = None
+    server = browser = shortcut = None
     stopping = False
 
     def stop(*_):
@@ -153,9 +155,18 @@ def serve():
                                           'started': time.time()}) + '\n')
         state_file.chmod(0o600)
         print('Frame Control headset panel registered as ' + OVERLAY, flush=True)
+        try:
+            from frame_headset_shortcut import Shortcut
+            candidate = Shortcut(BASE / 'bar-shortcut.enabled', lambda: command(VRCMD, '--showdashboard', OVERLAY))
+            candidate.start()
+            shortcut = candidate
+        except (ImportError, OSError, RuntimeError) as exc:
+            print('SteamVR bar shortcut unavailable: ' + str(exc), file=sys.stderr, flush=True)
         while not stopping and server.poll() is None and browser.poll() is None:
             time.sleep(.5)
     finally:
+        if shortcut:
+            shortcut.stop()
         state_file.unlink(missing_ok=True)
         terminate_owned(browser)
         terminate_owned(server, timeout=35)  # allow the local recorder to finalize its MP4

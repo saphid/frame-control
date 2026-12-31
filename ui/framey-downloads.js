@@ -51,7 +51,7 @@
   };
   if (!item) {
     if (payload.action !== 'read') throw Error('Reopen the download panel before queueing');
-    if (bridge.sessions.size >= 4) throw Error('Too many Framey download sessions');
+    if (bridge.sessions.size >= 4) throw Error('Too many Decky panel download sessions');
     item = {rows:[], ready:false, modern:false, version:0, changedVersion:null,
       touched:Date.now(), failure:null, handle:null};
     item.handle = api.RegisterForDownloadItems((...args) => {

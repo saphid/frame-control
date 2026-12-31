@@ -23,13 +23,13 @@
   }
   const key = payload.session;
   let item = bridge.sessions.get(key);
-  if (item && item.name !== payload.name) throw Error('Framey event session belongs to another plugin');
+  if (item && item.name !== payload.name) throw Error('Decky panel event session belongs to another plugin');
   if (!payload.events.length) {
     bridge.remove(key);
     return {events:[], cursor:0};
   }
   if (!item) {
-    if (bridge.sessions.size >= 4) throw Error('Too many Framey event sessions');
+    if (bridge.sessions.size >= 4) throw Error('Too many Decky panel event sessions');
     item = {name:payload.name, names:new Set(), queue:[], sequence:0, touched:Date.now()};
     item.listener = data => {
       if (data?.plugin !== item.name || !item.names.has(data.event) || !Array.isArray(data.args)) return;

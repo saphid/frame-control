@@ -148,7 +148,7 @@ def main(worn_confirmed=False):
         if not before.get('proximity'):
             raise RuntimeError('Proximity reading unavailable; no worn-headset check started')
         if not before['panelService'] or not before['plugins']:
-            raise RuntimeError('Install and open the Frame Control panel and a Framey plugin before this check')
+            raise RuntimeError('Install and open the Frame Control panel and a Decky panel before this check')
         after_lock = probe()
         if (not isinstance(after_lock.get('activity'), int) or after_lock['activity'] >= 3 or
                 not after_lock.get('proximity') or not after_lock.get('battery') or

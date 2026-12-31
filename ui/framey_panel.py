@@ -23,7 +23,7 @@ class PanelError(ValueError):
 
 def _receipt_digest(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 16_384:
-        raise FileNotFoundError('Framey plugin store receipt unavailable')
+        raise FileNotFoundError('Decky plugin store receipt unavailable')
     meta = json.loads(path.read_text(encoding='utf-8'))
     digest = meta.get('sha256') if isinstance(meta, dict) else None
     store_id = meta.get('storeId') if isinstance(meta, dict) else None
@@ -31,14 +31,14 @@ def _receipt_digest(path):
     # cannot claim the panel or module URLs belonging to an integer store ID.
     if (type(store_id) is not int or store_id <= 0 or
             not isinstance(digest, str) or not RECEIPT.fullmatch(digest)):
-        raise FileNotFoundError('Framey plugin store receipt unavailable')
+        raise FileNotFoundError('Decky plugin store receipt unavailable')
     return meta, digest
 
 
 def _owned_folder(plugin_id):
     """Resolve one ownership receipt before reading any frontend bytes."""
     if type(plugin_id) is not int or plugin_id <= 0 or not PLUGINS.is_dir() or PLUGINS.is_symlink():
-        raise FileNotFoundError('Framey plugin unavailable')
+        raise FileNotFoundError('Decky plugin unavailable')
     found = None
     for folder in PLUGINS.iterdir():
         if folder.is_symlink() or not folder.is_dir():
@@ -50,7 +50,7 @@ def _owned_folder(plugin_id):
         if meta['storeId'] != plugin_id:
             continue
         if found is not None:
-            raise FileNotFoundError('Framey plugin ownership is ambiguous; multiple folders claim this store ID')
+            raise FileNotFoundError('Decky plugin ownership is ambiguous; multiple folders claim this store ID')
         found = folder, meta, digest
     if found is None:
         raise FileNotFoundError('Plugin is not managed by the Frame Control Decky store')
@@ -65,25 +65,25 @@ def _owned_dist(plugin_id, expected_receipt=None):
     dist = folder/'dist'
     entry = dist/'index.js'
     if any(p.is_symlink() for p in (manifest, dist, entry)):
-        raise FileNotFoundError('Framey plugin files are linked')
+        raise FileNotFoundError('Decky plugin files are linked')
     try:
         if expected_receipt is not None and digest != expected_receipt:
-            raise FileNotFoundError('Framey plugin changed; reopen its panel')
+            raise FileNotFoundError('Decky plugin changed; reopen its panel')
         if not manifest.is_file() or manifest.stat().st_size > 16_384:
-            raise FileNotFoundError('Framey plugin manifest unavailable')
+            raise FileNotFoundError('Decky plugin manifest unavailable')
         data = json.loads(manifest.read_text(encoding='utf-8'))
         if not isinstance(data, dict):
-            raise FileNotFoundError('Framey plugin manifest unavailable')
+            raise FileNotFoundError('Decky plugin manifest unavailable')
         flags = data.get('flags', [])
         version = data.get('api_version')
         if ((version is not None and (type(version) is not int or version not in (1, 2))) or
                 not isinstance(flags, list) or any(x in flags for x in ('root', '_root'))):
             raise FileNotFoundError('This Decky frontend has an unsupported API or needs root')
         if not entry.is_file() or entry.stat().st_size > 8*1024*1024:
-            raise FileNotFoundError('Framey plugin frontend unavailable')
+            raise FileNotFoundError('Decky plugin frontend unavailable')
         bundle = entry.read_bytes()
         if not bundle:
-            raise FileNotFoundError('Framey plugin frontend is empty')
+            raise FileNotFoundError('Decky plugin frontend is empty')
         legacy = re.match(rb'\s*\(function\s*\(', bundle) is not None
         if version is None and not legacy:
             raise FileNotFoundError('This legacy frontend is not a supported Decky IIFE bundle')
@@ -93,26 +93,26 @@ def _owned_dist(plugin_id, expected_receipt=None):
             if not supported and b'./chunks/' in bundle:
                 chunks = dist/'chunks'
                 if chunks.is_symlink() or not chunks.is_dir():
-                    raise FileNotFoundError('Framey plugin chunks unavailable')
+                    raise FileNotFoundError('Decky plugin chunks unavailable')
                 files = list(chunks.iterdir())
                 if len(files) > 128:
-                    raise FileNotFoundError('Framey plugin has too many chunks')
+                    raise FileNotFoundError('Decky plugin has too many chunks')
                 for chunk in files:
                     if chunk.suffix != '.js':
                         continue
                     if chunk.is_symlink() or not chunk.is_file() or chunk.stat().st_size > 8*1024*1024:
-                        raise FileNotFoundError('Framey plugin chunk unavailable')
+                        raise FileNotFoundError('Decky plugin chunk unavailable')
                     if marker in chunk.read_bytes():
                         supported = True
             if not supported:
                 raise FileNotFoundError('This API v1 frontend does not use the supported Decky API bridge')
         if _receipt_digest(receipt) != (meta, digest):
-            raise FileNotFoundError('Framey plugin changed; reopen its panel')
+            raise FileNotFoundError('Decky plugin changed; reopen its panel')
         return dist, bundle, digest
     except FileNotFoundError:
         raise
     except (OSError, ValueError):
-        raise FileNotFoundError('Framey plugin files are invalid')
+        raise FileNotFoundError('Decky plugin files are invalid')
 
 
 def local_bundle(plugin_id):
@@ -123,9 +123,9 @@ def local_bundle(plugin_id):
 def local_module(plugin_id, receipt, name):
     """Serve only JavaScript within a store-owned dist directory for module imports."""
     if not isinstance(name, str) or not MODULE_PATH.fullmatch(name):
-        raise FileNotFoundError('Framey module path unavailable')
+        raise FileNotFoundError('Decky panel module path unavailable')
     if not isinstance(receipt, str) or not RECEIPT.fullmatch(receipt):
-        raise FileNotFoundError('Framey module receipt unavailable')
+        raise FileNotFoundError('Decky panel module receipt unavailable')
     dist, bundle, _ = _owned_dist(plugin_id, receipt)
     if name == 'index.js':
         return bundle
@@ -133,12 +133,12 @@ def local_module(plugin_id, receipt, name):
     for part in name.split('/'):
         target = target/part
         if target.is_symlink():
-            raise FileNotFoundError('Framey module path unavailable')
+            raise FileNotFoundError('Decky panel module path unavailable')
     if not target.is_file() or target.stat().st_size > 8*1024*1024:
-        raise FileNotFoundError('Framey module unavailable')
+        raise FileNotFoundError('Decky panel module unavailable')
     data = target.read_bytes()
     if _receipt_digest(dist.parent/'.frame-control-store.json')[1] != receipt:
-        raise FileNotFoundError('Framey plugin changed; reopen its panel')
+        raise FileNotFoundError('Decky plugin changed; reopen its panel')
     return data
 
 
@@ -151,7 +151,7 @@ def panel(plugin_id):
     syncthing_http = ' data-syncthing-http="1"' if plugin_id == 64 and receipt == frame_decky_store.SYNCTHING_DIGEST else ''
     downloads = ' data-downloads="1"' if plugin_id == 131 and receipt == frame_decky_store.DOWNLOAD_ALL_DIGEST else ''
     return ('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Framey plugin</title><style>body{font:21px/1.4 system-ui;background:#0d1925;color:#f3f7fa;margin:0;padding:20px}
+<title>Decky panel</title><style>body{font:21px/1.4 system-ui;background:#0d1925;color:#f3f7fa;margin:0;padding:20px}
 button,select,input{font:inherit;min-height:52px;background:#23618c;color:#fff;border:1px solid #72baf0;border-radius:9px;padding:8px}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:4px solid #f8d370}button{margin:4px 8px 4px 0}button:disabled{opacity:.55}section{padding:12px;margin:12px 0;background:#1b3042;border-radius:10px}
 label{display:grid;gap:6px;margin:10px 0}small{color:#b9c9d6}
@@ -246,7 +246,7 @@ STEAM_READS = {
         if (!window.appStore?.allApps || !window.collectionStore?.allGamesCollection?.allApps)
             throw Error('Steam library is unavailable');
         const apps = Array.from(appStore.allApps);
-        if (apps.length > 10000) throw Error('Steam library exceeds the Framey snapshot limit');
+        if (apps.length > 10000) throw Error('Steam library exceeds the Decky panel snapshot limit');
         return {apps:apps.map(a=>[a.appid,a.display_name,a.sort_as,a.app_type,String(a.gameid),
             a.minutes_playtime_forever,a.minutes_playtime_last_two_weeks,a.rt_last_time_played,
             typeof a.local_per_client_data?.installed === 'boolean' ? a.local_per_client_data.installed : null]),
@@ -273,7 +273,7 @@ def read_steam(ssh, plugin_id, method, receipt=None):
     if type(plugin_id) is not int or plugin_id <= 0:
         raise PanelError('Choose an installed Decky store plugin')
     if not isinstance(method, str) or method not in STEAM_READS:
-        raise PanelError('This Steam API is unavailable in Framey')
+        raise PanelError('This Steam API is unavailable in Decky panels')
     _current_plugin(ssh, plugin_id, receipt)
     if method == 'GetGlobalCompatTools' and (plugin_id != 68 or receipt != frame_decky_store.WINE_CELLAR_DIGEST):
         raise PanelError('This Steam read is only available to the pinned Wine Cellar panel')
@@ -300,7 +300,7 @@ def poll_events(ssh, plugin_id, session, events, cursor=0, receipt=None):
     if type(plugin_id) is not int or plugin_id <= 0:
         raise PanelError('Choose an installed Decky store plugin')
     if not isinstance(session, str) or not SESSION.fullmatch(session):
-        raise PanelError('Invalid Framey event session')
+        raise PanelError('Invalid Decky panel event session')
     if (not isinstance(events, list) or len(events) > 32 or
             any(not isinstance(event, str) or not EVENT.fullmatch(event) for event in events)):
         raise PanelError('Invalid Decky event names')
@@ -319,9 +319,9 @@ def poll_running(ssh, plugin_id, session, active, cursor=0, receipt=None):
     if type(plugin_id) is not int or plugin_id <= 0:
         raise PanelError('Choose an installed Decky store plugin')
     if not isinstance(session, str) or not SESSION.fullmatch(session):
-        raise PanelError('Invalid Framey running session')
+        raise PanelError('Invalid Decky panel running session')
     if type(active) is not bool or type(cursor) is not int or not 0 <= cursor <= 9007199254740991:
-        raise PanelError('Invalid Framey running request')
+        raise PanelError('Invalid Decky panel running request')
     _current_plugin(ssh, plugin_id, receipt)
     payload = {'pluginId':plugin_id, 'session':session, 'active':active, 'cursor':cursor}
     source = Path(__file__).with_name('framey-running.js').read_text(encoding='utf-8')

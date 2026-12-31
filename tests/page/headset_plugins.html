@@ -1,0 +1,55 @@
+<pre id="result">Pending</pre>
+<script>
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const row = () => byId('deckyInstalled').firstElementChild;
+  const installed = {managed:true, running:true, plugins:[
+    {storeId:1, name:'Alpha', version:'1', sha256:'a'},
+    {storeId:2, name:'Beta', version:'1', sha256:'b', compatibility:{status:'partial',reason:'Limited'}}
+  ]};
+  let enabled = false;
+  api = async (path, body) => {
+    if (path === '/api/decky/panel-status') return installed;
+    if (path === '/api/decky/store') return {plugins:[{id:3,name:'System tool',root:true,description:'Test'}]};
+    if (path === '/api/headset/shortcut') {
+      if (body) enabled = body.enabled;
+      return {enabled};
+    }
+    throw Error('Unexpected action');
+  };
+  await barShortcut();
+  check(!enabled, 'shortcut starts off');
+  await byId('barShortcut').onclick();
+  check(enabled && byId('barShortcut').ariaPressed === 'true', 'enable shortcut');
+  await byId('barShortcut').onclick();
+  check(!enabled, 'disable shortcut');
+  await refreshDecky();
+  byId('pluginsOpen').click();
+  check(byId('pluginsView').open, 'visible plugin list');
+  if (!sessionStorage.getItem('reloaded')) {
+    byId('deckyInstalled').lastElementChild.querySelector('.star').click();
+    check(row().textContent.includes('Beta'), 'pin favourite first');
+    row().querySelector('.open-panel').click();
+    check(byId('frameyFrame').getAttribute('sandbox') === 'allow-scripts allow-popups', 'sandbox');
+    check(byId('frameyTitle').textContent === 'Beta' && !byId('pluginDetails').open, 'panel ready with collapsed details');
+    byId('pluginsClose').click();
+    check(!byId('frameyFrame').hasAttribute('src') && !byId('pluginsView').open, 'back retires the frame');
+    sessionStorage.setItem('reloaded', '1');
+    location.reload();
+    return;
+  }
+  check(row().textContent.includes('Beta') && row().textContent.includes('Last used'), 'preferences survive reload');
+  byId('pluginsResume').click();
+  check(!byId('frameyPanel').hidden && byId('frameyTitle').textContent === 'Beta', 'reopen last plugin');
+  byId('deckyStoreLoad').click();
+  await Promise.resolve();
+  check(!byId('frameyFrame').hasAttribute('src'), 'store releases plugin');
+  check(byId('deckyStoreList').querySelector('button').disabled, 'root plugin refused');
+  check(byId('deckyStoreList').innerText.includes('Needs root'), 'warning remains visible');
+  byId('deckyStoreClose').click();
+  check(!row().querySelector('.danger').getClientRects().length, 'removal out of the way');
+  row().querySelector('summary').click();
+  check(row().querySelector('.danger').getClientRects().length, 'removal available under details');
+  byId('result').textContent = 'PASS';
+})().catch(e => byId('result').textContent = 'FAIL ' + e.message);
+</script>

@@ -20,7 +20,7 @@
     bridge = window.__frameyRunningBridgeV1 = {api, sessions, remove, timer:null};
   }
   let item = bridge.sessions.get(payload.session);
-  if (item && item.pluginId !== payload.pluginId) throw Error('Framey running session belongs to another plugin');
+  if (item && item.pluginId !== payload.pluginId) throw Error('Decky panel running session belongs to another plugin');
   if (!payload.active) {bridge.remove(payload.session); return null;}
   const store = window.SteamUIStore;
   if (!Array.isArray(store?.RunningApps)) throw Error('Steam running apps are unavailable');
@@ -48,7 +48,7 @@
     return [app.appid, vertical, Array.isArray(custom) ? custom.slice(0,8).map(publicArt).filter(Boolean) : []];
   });
   if (!item) {
-    if (bridge.sessions.size >= 4) throw Error('Too many Framey running sessions');
+    if (bridge.sessions.size >= 4) throw Error('Too many Decky panel running sessions');
     item = {pluginId:payload.pluginId, queue:[], sequence:0, touched:Date.now(), handle:null};
     if (typeof api?.RegisterForAppLifetimeNotifications === 'function') {
       item.handle = api.RegisterForAppLifetimeNotifications(event => {
