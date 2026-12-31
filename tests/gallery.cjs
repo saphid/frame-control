@@ -11,6 +11,14 @@ function packet(data) {
   return new Response(data, { headers });
 }
 
+function batchPacket(ids, device, missing = []) {
+  return packet(Buffer.concat(ids.map(id => {
+    if (missing.includes(id)) return Buffer.alloc(4);
+    const body = bytes(id, device);
+    return Buffer.concat([Buffer.from([0, 0, 0, body.length]), body]);
+  })));
+}
+
 function fixture(n, reply, legacy = false, list) {
   let images, markup, active = 0, peak = 0;
   const win = { connDevice: 'a' }, requests = [], live = new Set();
@@ -47,11 +55,7 @@ function fixture(n, reply, legacy = false, list) {
           const type = ids[0].endsWith('.png') ? 'image/png' : 'image/jpeg';
           return new Response(bytes(ids[0], device), { headers: { 'Content-Type': type } });
         }
-        const data = Buffer.concat(ids.map(id => {
-          const body = bytes(id, device);
-          return Buffer.concat([Buffer.from([0, 0, 0, body.length]), body]);
-        }));
-        return packet(data);
+        return batchPacket(ids, device);
       } finally { active--; }
     },
   });
@@ -435,17 +439,124 @@ for (const batch of [false, true]) {
   }
 }
 
+// Hold the individual read after the first batch has returned its usable bytes.
+async function heldFallback(holes) {
+  let release, copies = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = fixture(34, req => {
+    if (f.requests.length === 2 && req.batch) return batchPacket(req.ids, req.device, missing);
+    if (f.requests.length === 3 && !req.batch && req.ids[0] === missing[0]) return gate;
+  }, false, (path, listing, body) => {
+    if (path === '/api/shots/save') {
+      assert.deepEqual(body.ids, [listing.shots[0].id]);
+      listing.shots[0].saved = true;
+      return {saved: ++copies};
+    }
+    return structuredClone(listing);
+  });
+  const ids = f.listing.shots.map(s => s.id), missing = holes.map(i => ids[i]);
+  await f.ui.loadShots();
+  await tick();
+  const held = f.requests[2];
+  assert.deepEqual(f.requests.map(r => r.ids), [[ids[0]], ids.slice(1, 33), [missing[0]]]);
+  assert.equal(held.batch, false);
+  assert.equal(f.live.size, 33 - holes.length);
+  async function finish(response) {
+    release(response);
+    await tick();
+    await f.ui.shots.filling;
+  }
+  return {f, held, ids, finish, get copies() { return copies; }};
+}
+
+for (const change of ['Save', 'quiet metadata']) {
+  test(`ready siblings are visible before and after ${change} during a blocked fallback`, async () => {
+    const run = await heldFallback([1]);
+    const {f, ids, held, finish} = run;
+    const old = f.images, before = old.map(img => img.src);
+    let after;
+    try {
+      if (change === 'Save') {
+        await f.ui.saveShots([f.ui.shots.list[0]]);
+        await f.ui.shots.loading;
+      } else {
+        f.listing.shots[0].saved = true;
+        await f.ui.loadShots(true);
+      }
+      await tick();
+      assert.equal(run.copies, change === 'Save' ? 1 : 0);
+      assert.match(f.markup, /On computer/);
+      assert.notEqual(f.images, old);
+      assert.equal(f.requests.length, 3);
+      assert.equal(held.signal.aborted, false);
+      after = f.images.map(img => img.src);
+    } finally {
+      await finish();
+    }
+    await f.load(true);
+    assert.deepEqual(f.requests.slice(3).map(r => r.ids), [[ids[33]]]);
+    assert.deepEqual(old.map(img => img.src), before);
+    assert.ok(old.every(img => !img.dataset.failed));
+    // Match both snapshots against the URLs checked for exact bytes and MIME.
+    const expected = f.images.map((img, i) => i === 1 || i === 33 ? undefined : img.src);
+    await f.verify();
+    assert.deepEqual(after, expected);
+    assert.deepEqual(before, expected);
+  });
+}
+
+test('mixed gaps leave ready previews visible and retry only the failed fallback', async () => {
+  const holes = [1, 4, 7];
+  const {f, ids, finish} = await heldFallback(holes);
+  const before = f.images.map(img => img.src);
+  await finish(new Response('{}', {status: 502}));
+  await f.load(true);
+  assert.deepEqual(f.requests.slice(3).map(r => r.ids), [[ids[4]], [ids[7]], [ids[33]]]);
+  assert.equal(f.images[1].alt, 'Preview failed');
+  assert.equal(f.live.size, 33);
+  await f.load();
+  assert.deepEqual(f.requests.slice(6).map(r => r.ids), [[ids[1]]]);
+  const expected = f.images.map((img, i) => holes.includes(i) || i === 33 ? undefined : img.src);
+  await f.verify();
+  assert.deepEqual(before, expected);
+});
+
+test('a late fallback cannot publish or start another obsolete read after invalidation', async () => {
+  for (const change of ['remove', 'generation', 'device']) {
+    const {f, held, ids, finish} = await heldFallback([1, 4]);
+    const old = f.images, before = old.map(img => img.src);
+    try {
+      if (change === 'remove') f.listing.shots = [];
+      if (change === 'generation') f.listing.generation++;
+      if (change === 'device') {
+        f.ui.resetShots();
+        f.win.connDevice = f.listing.device = 'b';
+      }
+      await f.ui.loadShots(true);
+      await tick();
+      assert.ok(held.signal.aborted);
+      assert.equal(f.requests.length, 3);
+      assert.equal(f.live.size, 0);
+      assert.ok(f.images.every(img => !img.src));
+    } finally {
+      await finish();
+    }
+    assert.deepEqual(old.map(img => img.src), before);
+    assert.ok(old.every(img => !img.dataset.failed));
+    const fresh = f.requests.slice(3);
+    assert.deepEqual(fresh.flatMap(r => r.ids), change === 'remove' ? [] : ids);
+    assert.ok(fresh.every(r => r.device === f.win.connDevice && r.generation === String(f.listing.generation)));
+    await f.verify();
+  }
+});
+
 test('a retained batch with one missing thumbnail falls back only for the missing ID', async () => {
   const {f, held, finish} = await pendingPreview(true, {dropDuplicates: false});
-  const [b, c, d, e] = held.ids;
+  const missing = held.ids[1];
   f.listing.shots.reverse();
   await f.ui.loadShots(true);
-  const frame = id => {
-    const data = bytes(id, held.device);
-    return Buffer.concat([Buffer.from([0, 0, 0, data.length]), data]);
-  };
-  await finish(packet(Buffer.concat([frame(b), Buffer.alloc(4), frame(d), frame(e)])));
-  assert.deepEqual(f.requests.slice(2).map(r => r.ids), [[c]]);
+  await finish(batchPacket(held.ids, held.device, [missing]));
+  assert.deepEqual(f.requests.slice(2).map(r => r.ids), [[missing]]);
   await f.verify();
 });
 

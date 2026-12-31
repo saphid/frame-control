@@ -653,9 +653,9 @@
       }
     }
 
-    async function restoreCached(quiet, current) {
+    async function restoreCached(quiet, current, cards = shots.cards) {
       const pending = [];
-      for (const card of shots.cards) {
+      for (const card of cards) {
         if (card.img.src || (quiet && card.img.dataset.failed)) continue;
         if (!quiet) delete card.img.dataset.failed;
         const cached = shots.thumbs.get(card.id);
@@ -674,7 +674,7 @@
       // Show the first image without waiting for a whole batch on slow links.
       let size = shots.batch;
       for (let i = 0; i < pending.length && current();) {
-        const group = pending.slice(i, i + (i === 0 ? 1 : size));
+        let group = pending.slice(i, i + (i === 0 ? 1 : size));
         i += group.length;
         const ids = group.map(card => card.id);
         const missing = [...new Set(ids.filter(id => !shots.thumbs.has(id)))];
@@ -690,6 +690,10 @@
               if (attempt || error.status < 500) { size = 1; break; }
             }
           }
+          // Show the whole batch before a missing thumbnail waits for its original.
+          if (!current()) return;
+          group = await restoreCached(quiet, current, group);
+          if (!group) return;
         }
         for (const card of group) {
           if (!current()) return;
