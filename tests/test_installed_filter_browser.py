@@ -54,7 +54,7 @@ class InstalledFilterBrowser(unittest.TestCase):
           grid.querySelector('[data-imp-details="one"]').click();
           check(app.installedImportedId === 'one' && $('installedDetail').open, 'details click lost');
           $('installedDetail').close();
-          app.importedPending.add('one');
+          app.importedPending.set('one', {});
           edit('vidéo', 'player,one,two');
           check(grid.querySelector('[data-imp="launch"]').disabled &&
             shortcuts.querySelector('[data-imp="launch"]').disabled, 'stale imported action');

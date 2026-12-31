@@ -295,8 +295,11 @@ def parse_manifest(obj):
     name = obj.get("name")
     if name is not None and not isinstance(name, str):
         raise WebInstallError("name must be a string")
-    return {"name": clean_name(name), "file": {"url": entry["url"], "sha256": sha.lower() if sha else None,
-                                               "size": size, "exe": exe}}
+    version = obj.get("version")
+    if not isinstance(version, str) or len(version) > 64:
+        version = None  # only updates use it, so it's no reason to refuse an install
+    return {"name": clean_name(name), "version": version,
+            "file": {"url": entry["url"], "sha256": sha.lower() if sha else None, "size": size, "exe": exe}}
 
 
 def clean_name(name):
@@ -348,9 +351,10 @@ def plan(manifest=None, url=None):
     # switch on, and only for a link that starts there (a public manifest can't
     # point at localhost).
     allow_local = check_url(link, allow_local=os.environ.get(LOCAL_LINKS_ENV) == "1")[3]
+    version = None
     if manifest is not None:
         m = fetch_manifest(manifest, allow_local)
-        name, f = m["name"], m["file"]
+        name, version, f = m["name"], m["version"], m["file"]
     else:
         name, f = None, {"url": url, "sha256": None, "size": None, "exe": None}
     _, host, _, _ = check_url(f["url"], allow_local)
@@ -361,7 +365,8 @@ def plan(manifest=None, url=None):
         raise WebInstallError(f"{fname} is {size / 1024**3:.1f} GB; the limit is {MAX_FILE / 1024**3:.0f} GB")
     return {"name": name or fname, "url": f["url"], "file": fname, "kind": kind, "kindLabel": KIND_LABEL[kind],
             "host": host, "linkHost": urlsplit(link).hostname, "size": size, "sha256": f["sha256"],
-            "exe": f["exe"], "source": link, "allowLocal": allow_local, "sizeFromManifest": bool(f["size"])}
+            "exe": f["exe"], "source": link, "allowLocal": allow_local, "sizeFromManifest": bool(f["size"]),
+            "version": version}
 
 
 def abort(conn):

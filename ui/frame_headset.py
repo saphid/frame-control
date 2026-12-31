@@ -58,6 +58,7 @@ PANEL_REQUIRED = (
     'ui/frame_headset_shortcut.py', 'ui/frame_headset_metrics.py', 'ui/headset-utilities.js',
     'ui/frame_steam.py', 'ui/frame_status.py',
     'ui/local-bin/ssh', 'ui/frame_backup_private.py', 'ui/frame_existing.py',
+    'ui/frame_import_release.py',
     'ui/framey_compatibility.py', 'ui/framey-compatibility.json',
     'ui/vendor/deckyfileserver-1.2.0/aarch64.gz', 'ui/vendor/deckyfileserver-1.2.0/x86_64.gz',
     'ui/vendor/deckyfileserver-1.2.0/source.tar.gz', 'ui/vendor/deckyfileserver-1.2.0/LICENSE.txt',

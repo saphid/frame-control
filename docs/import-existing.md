@@ -34,7 +34,60 @@ Lepton containers stay untouched.
    under **Games → Installed → Sideloaded** in **Imported shortcuts & external
    apps**.
 5. Open an imported app's details view (**Details** or **⋯**) to check its live
-   status, run **Refresh status**, or choose **Remove reference…**.
+   status, run **Refresh status**, check a native app for updates, or choose
+   **Remove reference…**.
+
+## Update an imported native app
+
+Some Linux apps have no Flatpak but come as a ZIP from their publisher, such as
+[FramePlayerX](https://github.com/remotesojourner/frameplayerx). Use Frame
+Control on your computer to update them where they are.
+
+1. Close the app on the headset, open its **Details** and choose **Check for
+   updates**. FramePlayerX needs no setup. For another app, first paste its
+   publisher's **Install with Frame Control** link. Frame Control remembers it.
+2. Check the headset, publisher's app name, link, ZIP filename, versions and
+   folder before confirming. The ZIP downloads only after you confirm.
+
+The new version goes in the same folder, so the Steam shortcut, its artwork and
+its settings still work. Frame Control keeps regular files and links missing
+from the download and preserves directory permissions. Hard-linked saves keep
+sharing changes within the app, with a separate copy in the backup. If a hard
+link extends outside the app or the ZIP would replace a linked file, the
+update stops. Use the app's own installer in these cases or if the folder
+contains a special file such as a named pipe.
+
+The previous version stays next to it in `<folder>.frame-control-backup`.
+The next update replaces only an unchanged backup that Frame Control recognizes.
+If a different folder already uses that name or you edited the backup, move
+it aside first. If the connection dropped during an update, choose **Check for
+updates** before rolling back. If it reports an interrupted backup, the hidden
+folder it names holds the previous version. The usual backup may be older.
+To go back, close the app, move the new folder away and rename the folder
+holding the previous version to the original name.
+
+This works for an app that:
+
+- was imported from a Steam shortcut that is **Ready to open**, and is in a
+  folder of its own in your home folder
+- has a matching [install manifest](web-install.md) for a `.zip`, with its
+  `sha256` and `exe`. If the app name in the manifest differs from the Steam
+  shortcut name, check the link or use the app's own installer.
+
+Frame Control reads the installed version from a `VERSION` file in the app's
+folder and never offers an older version. For a known version, the publisher
+must provide a comparable version or release tag, and the ZIP's `VERSION`
+must match the offer. If the version is unreadable or the launcher path leaves
+the app folder unclear, the update stops. If the folder is clear but has no
+`VERSION` file, Frame Control shows the installed version as unknown and
+changes nothing if the download turns out to be the same. It follows the
+publisher's latest release, so FramePlayerX betas come from the app's own
+**Settings › Updates**.
+
+The update stops, and leaves the installed version in place, if the app is
+running, the download doesn't match its SHA-256, the folder holds mostly other
+files, or the app, shortcut, publisher link or headset changed since the check.
+For titles installed through Frame Control, open their install link again.
 
 ## What is discovered
 
@@ -113,5 +166,7 @@ Lepton containers stay untouched.
   compatdata, Devkit, Flatpak, `.desktop`, multi-account/multi-headset
   switching, stale/missing/duplicate/ambiguous/corrupt cases, and SHA-256 tree
   preservation checks), and the real `ui/server.py` driven in headless Chrome
-  (`tests/test_frame_existing.py`, `tests/test_existing_import_ui.py`). Not yet
+  (`tests/test_frame_existing.py`, `tests/test_existing_import_ui.py`). Updates
+  run the real scripts on the same synthetic headset
+  (`tests/test_import_release.py`). Not yet
   exercised against a physical Steam Frame headset.

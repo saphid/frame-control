@@ -118,6 +118,9 @@ class Manifests(unittest.TestCase):
 
     def test_name_optional_and_cleaned(self):
         self.assertIsNone(wi.parse_manifest({"schema": "framedrop.install/v1", "files": [self.FILE]})["name"])
+        for version, kept in (("1.2.0", "1.2.0"), (3, None), ("9" * 65, None)):
+            m = wi.parse_manifest({"schema": "framedrop.install/v1", "version": version, "files": [self.FILE]})
+            self.assertEqual(m["version"], kept)
         m = wi.parse_manifest({"schema": "framedrop.install/v1", "name": " A\x1b[31mB\n ", "files": [self.FILE]})
         self.assertEqual(m["name"], "A[31mB")
 
@@ -394,6 +397,7 @@ class ServerJobs(unittest.TestCase):
             places = s._tmp_places()
             self.assertEqual({p for _, p in places}, {s.WEB_TMP_PREFIX, s.frame_titles.TMP_PREFIX,
                                                       s.frame_android.TMP_PREFIX, s.frame_agent.TMP_PREFIX,
+                                              s.frame_import_release.TMP_PREFIX,
                                                       s.apk_fdroid.TMP_PREFIX, s.ANDROID_BACKUP_TMP,
                                                       s.server_ssh.LOCAL_BIN_PREFIX, s.frame_link.SSH_TMP_PREFIX})
             for folder, prefix in places:

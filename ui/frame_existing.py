@@ -30,6 +30,7 @@ import shlex
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import frame_android
@@ -47,6 +48,10 @@ class ConflictError(FrameError):
 class NotFoundError(FrameError):
     """Referenced import does not exist for this target (HTTP 404)."""
 STORE_FILE = "imported-apps.json"
+# Install manifests (docs/web-install.md) of apps whose launcher has a name of its own.
+UPDATE_LINKS = {
+    "frameplayerx.sh": "https://github.com/remotesojourner/frameplayerx/releases/latest/download/frameplayerx.json",
+}
 MAX_TARGET_LEN = 4096
 SCAN_TTL = 600
 MAX_SCANS = 16
@@ -60,6 +65,12 @@ IMPORT_ID_RE = re.compile(r"^imp_[0-9a-f]{16}$")
 SAFE_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _store_lock = threading.RLock()
+_publishing = set()
+# Only the latest changed publisher per reference. Never stored or used for Apply.
+_publisher_saves = {}
+MAX_PUBLISHER_SAVES = 64
+_SHORTCUT_NOTE = "Importing this reference leaves the Steam shortcut, launcher and saves untouched."
+_OLD_SHORTCUT_NOTE = "Reference only — original Steam shortcut, launcher and saves stay untouched."
 _scans_lock = threading.Lock()
 _scans = {}
 
@@ -298,7 +309,11 @@ def _normalize_saved_item(raw):
         for n in (raw.get("notes") if isinstance(raw.get("notes"), list) else [])
         if isinstance(n, str) and n.strip() and not _has_control_chars(n)
     ][:6]
+    link = raw.get("update_link")
+    revision = raw.get("update_revision")
     return {
+        **({"update_link": link} if isinstance(link, str) and link.startswith("http") and len(link) <= 2048 else {}),
+        **({"update_revision": revision} if isinstance(revision, str) and re.fullmatch("[0-9a-f]{32}", revision) else {}),
         "id": item_id,
         "kind": kind,
         "category": category,
@@ -381,7 +396,8 @@ REMOTE_HEADSET_ID_SCRIPT = (
     'print(json.dumps({"headset_id": hid}))\n'
 )
 
-REMOTE_PROBE_BODY = r'''
+# Shared with the final Steam identity check in frame_import_release.
+REMOTE_STEAM_PROBE = r'''
 import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
@@ -477,7 +493,7 @@ def _run_ro(cmd, timeout=3):
         return ""
 
 
-def _parse_vdf(data):
+def _parse_vdf(data, *, strict=False):
     """Bounded pure-stdlib parser for Valve binary shortcuts.vdf."""
     if len(data) > MAX_VDF_BYTES:
         raise ValueError("shortcuts.vdf exceeds size limit")
@@ -488,7 +504,7 @@ def _parse_vdf(data):
         end = data.find(b"\x00", pos[0])
         if end < 0 or end - pos[0] > 65536:
             raise ValueError("unterminated string in shortcuts.vdf")
-        s = data[pos[0]:end].decode("utf-8", errors="replace")
+        s = data[pos[0]:end].decode("utf-8", errors="strict" if strict else "replace")
         pos[0] = end + 1
         return s
 
@@ -496,6 +512,7 @@ def _parse_vdf(data):
         if depth > MAX_VDF_DEPTH:
             raise ValueError("shortcuts.vdf nesting too deep")
         out = {}
+        seen = set()
         count = 0
         while pos[0] < n:
             t = data[pos[0]]
@@ -506,6 +523,10 @@ def _parse_vdf(data):
             if count > MAX_VDF_ENTRIES:
                 raise ValueError("shortcuts.vdf has too many entries")
             key = read_cstr()
+            if strict:
+                if key.lower() in seen:
+                    raise ValueError("duplicate key in shortcuts.vdf")
+                seen.add(key.lower())
             if t == 0x00:
                 val = read_map(depth + 1)
             elif t == 0x01:
@@ -528,9 +549,14 @@ def _parse_vdf(data):
             else:
                 raise ValueError(f"unsupported VDF type 0x{t:02x}")
             out[key] = val
+        if strict:
+            raise ValueError("truncated shortcuts.vdf")
         return out
 
-    return read_map(0)
+    result = read_map(0)
+    if strict and pos[0] != n:
+        raise ValueError("trailing data in shortcuts.vdf")
+    return result
 
 
 def _normalize_vdf_shortcut(entry):
@@ -565,7 +591,28 @@ def _normalize_vdf_shortcut(entry):
     }
 
 
-def _read_vdf_accounts():
+def _read_update_vdf(acct_dir):
+    # An absent config or file is normal. A skipped account, link, special
+    # file or read error cannot establish that an update folder is unshared.
+    import contextlib, stat
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        account = os.open(acct_dir, flags | os.O_DIRECTORY)
+        stack.callback(os.close, account)
+        try:
+            config = os.open("config", flags | os.O_DIRECTORY, dir_fd=account)
+            stack.callback(os.close, config)
+            fd = os.open("shortcuts.vdf", flags | os.O_NONBLOCK, dir_fd=config)
+            stack.callback(os.close, fd)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular shortcuts.vdf")
+        with open(fd, "rb", closefd=False) as f:
+            return f.read(MAX_VDF_BYTES + 1)
+
+
+def _read_vdf_accounts(*, strict=False):
     accounts = []
     by_account = {}
     errors = {}
@@ -580,31 +627,43 @@ def _read_vdf_accounts():
             continue
         acct_dir = os.path.join(USERDATA, acct)
         if os.path.islink(acct_dir) or not os.path.isdir(acct_dir) or not _inside_home(acct_dir):
+            if strict:
+                errors[acct] = "unavailable Steam account directory"
             continue
         accounts.append(acct)
         vdf_path = os.path.join(acct_dir, "config", "shortcuts.vdf")
-        if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
-            continue
-        if not _inside_home(vdf_path):
-            errors[acct] = "shortcuts.vdf resolves outside home directory"
-            continue
         try:
-            st = os.stat(vdf_path)
-            if st.st_size > MAX_VDF_BYTES:
-                errors[acct] = "shortcuts.vdf exceeds 8 MiB safety limit"
-                continue
-            with open(vdf_path, "rb") as f:
-                raw = f.read(MAX_VDF_BYTES + 1)
-            parsed = _parse_vdf(raw)
+            if strict:
+                raw = _read_update_vdf(acct_dir)
+                if raw is None:
+                    continue
+            else:
+                if os.path.islink(vdf_path) or not os.path.isfile(vdf_path):
+                    continue
+                if not _inside_home(vdf_path):
+                    errors[acct] = "shortcuts.vdf resolves outside home directory"
+                    continue
+                if os.stat(vdf_path).st_size > MAX_VDF_BYTES:
+                    errors[acct] = "shortcuts.vdf exceeds 8 MiB safety limit"
+                    continue
+                with open(vdf_path, "rb") as f:
+                    raw = f.read(MAX_VDF_BYTES + 1)
+            parsed = _parse_vdf(raw, strict=strict)
             shortcuts_map = None
             for k, v in parsed.items():
                 if str(k).lower() == "shortcuts" and isinstance(v, dict):
                     shortcuts_map = v
                     break
             items = []
+            if strict and not isinstance(shortcuts_map, dict):
+                raise ValueError("missing shortcuts in shortcuts.vdf")
             if isinstance(shortcuts_map, dict):
                 for _, entry in sorted(shortcuts_map.items(), key=lambda kv: str(kv[0])):
                     norm = _normalize_vdf_shortcut(entry)
+                    if strict and (not norm or not norm["exe"].strip() or any(
+                            not isinstance(value, str) for key, value in entry.items()
+                            if key.lower() in ("startdir", "launchoptions"))):
+                        raise ValueError("incomplete shortcut in shortcuts.vdf")
                     if norm is not None:
                         items.append(norm)
             by_account[acct] = items
@@ -705,7 +764,8 @@ def _cef_probe():
                   source: "cef"
                 };
               }));
-              return { steam_id: rawSid, running_appids: running, shortcuts };
+              return { steam_id: rawSid, running_appids: running, shortcuts,
+                       shortcuts_incomplete: !Array.isArray(globalThis.appStore?.allApps) };
             })()"""
             send_frame(0x1, json.dumps({
                 "id": 1, "method": "Runtime.evaluate",
@@ -755,8 +815,10 @@ def _cef_probe():
                             "active_account": acct,
                             "running_appids": val.get("running_appids") or [],
                             "shortcuts": val.get("shortcuts") or [],
+                            "shortcuts_incomplete": val.get("shortcuts_incomplete") or not isinstance(val.get("shortcuts"), list),
                         }
-                    return {"running": True, "active_account": None, "running_appids": [], "shortcuts": []}
+                    return {"running": True, "active_account": None, "running_appids": [], "shortcuts": [],
+                            "shortcuts_incomplete": True}
         finally:
             try:
                 sock.close()
@@ -766,6 +828,8 @@ def _cef_probe():
         return {"running": False}
 
 
+'''
+_REMOTE_DISCOVERY = r'''
 def _list_apk_entries(folder):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
@@ -1112,6 +1176,8 @@ def _scan_flatpaks():
     return out
 
 
+'''
+REMOTE_SHORTCUT_PATHS = r'''
 def _parse_exec_token(raw_exec, start_dir=""):
     if not isinstance(raw_exec, str) or not raw_exec.strip():
         return ""
@@ -1168,6 +1234,8 @@ def _shortcut_check_key(exe, start_dir=""):
     return f"{_normalize_shortcut_exe(exe)}\x00{_normalize_shortcut_start_dir(start_dir)}"
 
 
+'''
+REMOTE_PROBE_BODY = REMOTE_STEAM_PROBE + _REMOTE_DISCOVERY + REMOTE_SHORTCUT_PATHS + r'''
 def _inspect_apk_dir(folder):
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
         return None, 0, None, False, []
@@ -2247,7 +2315,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             "location": check.get("display_resolved") or "",
             "recommended": True,
             "already_visible_in": None,
-            "notes": ["Reference only — original Steam shortcut, launcher and saves stay untouched."],
+            "notes": [_SHORTCUT_NOTE],
             "status": "importable",
         })
 
@@ -3114,6 +3182,67 @@ def _revalidate_steam_shortcut_identity(
     return None
 
 
+def _update_source(item):
+    """{"link", "builtin"} for a native app that frame_import_release can update, else None."""
+    target = item["launcher"].get("target") or ""
+    if (item["kind"] != "shortcut" or item["launcher"]["method"] != "steam_shortcut"
+            or item["status"] != "ready" or not target.startswith("~/")):
+        return None
+    builtin = UPDATE_LINKS.get(posixpath.basename(target))
+    return {"link": builtin or item.get("update_link") or "", "builtin": bool(builtin)}
+
+
+def _require_idle(key, item_id):
+    if (key, item_id) in _publishing:
+        raise ConflictError("This app is already being updated. Wait for it to finish.")
+
+
+def _checked_reference(store, key, item_id, revision):
+    bucket = store["targets"].get(key)
+    item = bucket and next((x for x in bucket["items"] if x["id"] == item_id), None)
+    if not item or item.get("update_revision") != revision:
+        raise ConflictError("The imported app or publisher changed. Refresh status and check again.")
+    return item
+
+
+def save_update_link(checked, link, headset_id, device_id=None, request_id=None):
+    """Only remember a link if this is still the reference that started the check."""
+    key = target_key_for(headset_id=headset_id, device_id=device_id)
+    with _store_lock:
+        store = _load_store()
+        item = _checked_reference(store, key, checked["id"], checked.get("update_revision"))
+        if item.get("update_link") != checked.get("update_link"):
+            raise ConflictError("The publisher changed. Check again.")
+        if item.get("update_link") != link:
+            _require_idle(key, item["id"])
+            item["update_link"] = link
+            item["update_revision"] = secrets.token_hex(16)
+            _save_store(store)
+            # A list can identify this save even if the Check response was lost.
+            ref = (headset_id, item["id"])
+            _publisher_saves.pop(ref, None)
+            if request_id:
+                _publisher_saves[ref] = (item["update_revision"], request_id)
+                if len(_publisher_saves) > MAX_PUBLISHER_SAVES:
+                    _publisher_saves.pop(next(iter(_publisher_saves)))
+        return item.get("update_revision")
+
+
+@contextmanager
+def publishing_update(item_id, revision, headset_id, device_id=None):
+    """Check again after transfer and reserve just this reference during the remote swap."""
+    key = target_key_for(headset_id=headset_id, device_id=device_id)
+    with _store_lock:
+        _checked_reference(_load_store(), key, item_id, revision)
+        _require_idle(key, item_id)
+        _publishing.add((key, item_id))
+    try:
+        yield
+    finally:
+        with _store_lock:
+            _publishing.remove((key, item_id))
+
+
 def reconcile_items(saved_items, probe):
     """Attach live status and safe-open eligibility to persisted reference imports."""
     active_account, account_state, steam_accounts, steam_running = _determine_steam_account(probe)
@@ -3189,9 +3318,15 @@ def reconcile_items(saved_items, probe):
         if isinstance(d, dict) and d.get("file") and not d.get("escapes_home")
     }
 
+    headset_id = _valid_headset_id(probe.get("headset_id"))
+    with _store_lock:
+        publisher_saves = _publisher_saves.copy()
     reconciled = []
     for raw in saved_items:
         item = dict(raw)
+        item.pop("update_request_id", None)
+        if _OLD_SHORTCUT_NOTE in item.get("notes", []):
+            item["notes"] = [_SHORTCUT_NOTE if n == _OLD_SHORTCUT_NOTE else n for n in item["notes"]]
         launcher = item.get("launcher") or {"method": "none"}
         method = launcher.get("method", "none")
         running = False
@@ -3421,6 +3556,10 @@ def reconcile_items(saved_items, probe):
             launch_supported=launch_supported,
             steam_running=steam_running,
         )
+        item["update"] = _update_source(item)
+        save = publisher_saves.get((headset_id, item["id"]))
+        if save and save[0] == item.get("update_revision"):
+            item["update_request_id"] = save[1]
         reconciled.append(item)
 
     reconciled.sort(key=lambda x: (x["name"].lower(), x.get("status") != "ready", x.get("steam_account") or "", x["id"]))
@@ -3442,6 +3581,8 @@ def _purge_scans(now=None):
 def clear_scans():
     with _scans_lock:
         _scans.clear()
+    with _store_lock:
+        _publisher_saves.clear()
 
 
 def scan(device_id=None):
@@ -3575,6 +3716,9 @@ def import_selected(scan_token, ids, device_id=None):
             if not record or (live_method != "none" and record["launcher"].get("method") == "none"):
                 skipped.append({"id": item_id, "name": live_cand.get("name"), "reason": "Unsupported entry."})
                 continue
+            if record["kind"] == "shortcut":
+                # The same account and appid can be reimported within the same second.
+                record["update_revision"] = secrets.token_hex(16)
             bucket["items"].append(record)
             existing_ids.add(item_id)
             imported.append(record)
@@ -3609,6 +3753,7 @@ def remove_reference(item_id, device_id=None):
     resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
     with _store_lock:
+        _require_idle(resolved_key, item_id)
         store = _load_store()
         bucket = store["targets"].get(resolved_key)
         if not bucket:
@@ -3621,6 +3766,7 @@ def remove_reference(item_id, device_id=None):
         bucket["updated_at"] = int(time.time())
         if len(bucket["items"]) != before:
             _save_store(store)
+            _publisher_saves.pop((_valid_headset_id(probe.get("headset_id")), item_id), None)
 
     return {
         "message": f"Removed {removed['name']} from Frame Control. The app, launcher and saves remain on the Frame.",

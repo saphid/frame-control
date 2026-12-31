@@ -41,6 +41,7 @@ schema may be `framedrop.install/v1` or `frame-control.install/v1`:
 |---|---|
 | `schema` | Required, one of the two above |
 | `name` | Shown in the confirm dialog (at most 120 characters). Defaults to the file name. APKs are still named in the Steam library by their own label |
+| `version` | Optional (Frame Control extension), such as `1.2.0`. Used when someone [updates an imported app](import-existing.md#update-an-imported-native-app). Without it, Frame Control uses the tag in a GitHub release's file URL |
 | `files` | Exactly one entry for now; more is refused with a message |
 | `files[0].url` | Required. The file to install |
 | `files[0].sha256` | Optional, 64 hex digits. The download must match or nothing is installed |

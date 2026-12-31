@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Imported apps without a Flatpak** can now be updated from **Details**.
+  **Check for updates** works for FramePlayerX straight away. For another app
+  that comes as a ZIP, paste its publisher's **Install with Frame Control**
+  link once. The update keeps the Steam shortcut and any files you added to the
+  app's folder, and leaves the previous version next to it as a backup. Close
+  the app first. Tested with a simulated headset.
+
 - **Frame Control in VR** now has a **Plugins** sidebar for Decky panels.
   Star favourites, reopen your last plugin or check read-only **Live metrics**.
   The optional **FC** shortcut on Steam’s bottom bar starts off. Tested with
