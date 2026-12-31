@@ -9,7 +9,7 @@ const http = require("http");
 const net = require("net");
 const os = require("os");
 const path = require("path");
-const { SCHEME, parseInstallLink, linkFromArgv } = require("./install-link");
+const { SCHEME, parseInstallLink, linkFromArgv, onInstallPageChange } = require("./install-link");
 const updater = require("./updater");
 const { createHealth, SURVIVE_MS } = require("./update-health");
 const { preferenceStore, clampWindowBounds, MIN_WINDOW_BOUNDS } = require("./preferences");
@@ -828,7 +828,7 @@ function createWindow(showOnReady = !process.argv.includes("--hidden") || !tray)
     }
   });
   // A reload or a new page must ask for links again before it gets any.
-  win.webContents.on("did-start-loading", () => { linkPage = null; });
+  onInstallPageChange(win.webContents, () => { linkPage = null; });
   win.on("closed", () => {
     if (boundsTimer) { clearTimeout(boundsTimer); boundsTimer = null; }
     win = null; linkPage = null;
