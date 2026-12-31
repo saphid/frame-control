@@ -232,8 +232,174 @@ test('one missing image stays failed until a manual refresh, which reads only th
   await f.verify();
 });
 
-test('a slow batch cannot retry or publish after list, generation or device replacement', async () => {
-  for (const change of ['list', 'generation', 'device']) {
+// Resolve the original transport even after abort, as a remote read can complete
+// after the page has stopped listening. Fail only duplicate reads of its IDs.
+async function pendingPreview(batch, { dropDuplicates = true, failList = false } = {}) {
+  let release, polls = 0, held;
+  const f = fixture(batch ? 5 : 1, req => {
+    if (!held && req.batch === batch) {
+      held = req;
+      return new Promise(resolve => { release = resolve; });
+    }
+    if (dropDuplicates && held && req.ids.some(id => held.ids.includes(id))) {
+      return new Response('{}', {status: 502});
+    }
+  }, false, (path, listing) => {
+    assert.equal(path, '/api/shots');
+    if (++polls === 2 && failList) throw Object.assign(Error('lost list'), {status: 502});
+    return structuredClone(listing);
+  });
+  await f.ui.loadShots();
+  await tick();
+  assert.ok(held);
+  const detached = f.images.filter(img => !img.src);
+  async function finish(response) {
+    release(response);
+    await tick();
+    await f.ui.shots.filling;
+    assert.ok(detached.every(img => !img.src && !img.dataset.failed));
+  }
+  return {f, held, finish};
+}
+
+for (const batch of [false, true]) {
+  const kind = batch ? 'batch' : 'single';
+  test(`${kind}: arrival of a newer screenshot keeps pending reads for retained IDs`, async () => {
+    const {f, held, finish} = await pendingPreview(batch);
+    const newer = {id: '1/42/20260101120001_0.png', time: 99};
+    f.listing.shots.unshift(newer);
+    await f.ui.loadShots(true);
+    const aborted = held.signal.aborted;
+    await finish();
+    await f.load(true);
+    await f.load(true);
+    assert.deepEqual(f.requests.flatMap(r => r.ids), [...f.listing.shots.slice(1), newer].map(s => s.id));
+    assert.equal(aborted, false);
+    await f.verify();
+  });
+
+  for (const whileDetached of [false, true]) {
+    test(`${kind}: failed manual list, preview completes ${whileDetached ? 'before' : 'after'} recovery`, async () => {
+      const {f, held, finish} = await pendingPreview(batch, {failList: true});
+      await f.ui.loadShots();
+      assert.match(f.markup, /lost list/);
+      let aborted = held.signal.aborted;
+      if (whileDetached) {
+        await finish();
+        assert.match(f.markup, /lost list/);
+      }
+      await f.ui.loadShots();
+      if (!whileDetached) {
+        aborted = held.signal.aborted;
+        await finish();
+      }
+      await f.load(true);
+      await f.load(true);
+      assert.deepEqual(f.requests.flatMap(r => r.ids), f.listing.shots.map(s => s.id));
+      assert.equal(aborted, false);
+      await f.verify();
+    });
+  }
+
+  test(`${kind}: a real preview failure can recover after an interrupted manual list`, async () => {
+    const {f, finish} = await pendingPreview(batch, {failList: true, dropDuplicates: false});
+    await f.ui.loadShots();
+    await finish(new Response('{}', {status: 502}));
+    assert.match(f.markup, /lost list/);
+    await f.load();
+    const reads = f.requests.flatMap(r => r.ids);
+    for (const [i, shot] of f.listing.shots.entries()) {
+      assert.equal(reads.filter(id => id === shot.id).length, batch && i === 0 ? 1 : 2);
+    }
+    await f.verify();
+  });
+
+  test(`${kind}: recovery after a list error cannot resurrect a superseded read`, async () => {
+    for (const change of ['remove', 'generation', 'device']) {
+      const {f, held, finish} = await pendingPreview(batch, {failList: true, dropDuplicates: false});
+      await f.ui.loadShots();
+      assert.match(f.markup, /lost list/);
+      const before = f.requests.length;
+      if (change === 'remove') f.listing.shots = [];
+      if (change === 'generation') f.listing.generation++;
+      if (change === 'device') {
+        f.ui.resetShots();
+        f.win.connDevice = f.listing.device = 'b';
+      }
+      await f.ui.loadShots();
+      await finish();
+      assert.ok(held.signal.aborted);
+      const fresh = f.requests.slice(before);
+      if (change === 'remove') assert.equal(fresh.length, 0);
+      else {
+        assert.ok(fresh.every(r => r.device === f.win.connDevice && r.generation === String(f.listing.generation)));
+        assert.deepEqual(fresh.flatMap(r => r.ids), f.listing.shots.map(s => s.id));
+      }
+      await f.verify();
+    }
+  });
+}
+
+test('a reordered partial batch reuses retained bytes and drops removed IDs', async () => {
+  const {f, held, finish} = await pendingPreview(true);
+  const [, b, , d, e] = f.listing.shots;
+  f.listing.shots = [e, b, d];
+  await f.ui.loadShots(true);
+  const aborted = held.signal.aborted;
+  await finish();
+  assert.equal(aborted, false);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual([...f.ui.shots.thumbs.keys()].sort(), [b.id, d.id, e.id].sort());
+  await f.verify();
+});
+
+test('retained previews appear on current cards before a newer read finishes', async () => {
+  let first, next;
+  const f = fixture(1, () => new Promise(resolve => {
+    if (!first) first = resolve;
+    else next = resolve;
+  }));
+  await f.ui.loadShots();
+  const old = f.images[0];
+  f.listing.shots.unshift({id: '1/42/20260101120001_0.png', time: 99});
+  await f.ui.loadShots(true);
+  first();
+  await tick();
+  assert.ok(!old.src && !f.images[0].src && f.images[1].src);
+  next();
+  await tick();
+  assert.equal(f.requests.length, 2);
+  await f.verify();
+});
+
+test('a retained batch with one missing thumbnail falls back only for the missing ID', async () => {
+  const {f, held, finish} = await pendingPreview(true, {dropDuplicates: false});
+  const [b, c, d, e] = held.ids;
+  f.listing.shots.reverse();
+  await f.ui.loadShots(true);
+  const frame = id => {
+    const data = bytes(id, held.device);
+    return Buffer.concat([Buffer.from([0, 0, 0, data.length]), data]);
+  };
+  await finish(packet(Buffer.concat([frame(b), Buffer.alloc(4), frame(d), frame(e)])));
+  assert.deepEqual(f.requests.slice(2).map(r => r.ids), [[c]]);
+  await f.verify();
+});
+
+test('removing and re-adding one ID in a retained batch requires fresh bytes for that ID', async () => {
+  const {f, held, finish} = await pendingPreview(true, {dropDuplicates: false});
+  const [removed] = f.listing.shots.splice(1, 1);
+  await f.ui.loadShots(true);
+  f.listing.shots.unshift(removed);
+  await f.ui.loadShots(true);
+  assert.equal(held.signal.aborted, false);
+  await finish();
+  assert.deepEqual(f.requests.slice(2).map(r => r.ids), [[removed.id]]);
+  await f.verify();
+});
+
+test('a slow batch cannot retry or publish after removal, generation or device replacement', async () => {
+  for (const change of ['remove', 'generation', 'device']) {
     let release;
     const f = fixture(8, ({batch}) => {
       if (batch && !release) return new Promise(resolve => { release = resolve; });
@@ -253,14 +419,15 @@ test('a slow batch cannot retry or publish after list, generation or device repl
     } else if (change === 'generation') {
       f.listing.generation++;
       f.listing.shots[0].saved = true;
-    } else f.listing.shots.shift();
+    } else f.listing.shots.splice(1); // remove every ID in the held batch
     const next = f.ui.loadShots();
     await Promise.resolve();
-    release(change === 'list' ? new Response('', {status: 502}) : undefined);
+    release(change === 'remove' ? new Response('', {status: 502}) : undefined);
     await next;
     await tick();
     assert.ok(f.requests[1].signal.aborted);
     assert.ok(old.slice(1).every(img => !img.src && !img.dataset.failed));
+    if (change === 'remove') assert.equal(f.requests.length, 2);
     assert.ok(f.requests.slice(2).every(r => r.device === f.win.connDevice && r.generation === String(f.listing.generation)));
     await f.verify();
   }

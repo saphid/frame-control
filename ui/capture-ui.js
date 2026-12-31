@@ -110,7 +110,7 @@
     let obsState = { state: "idle" };
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
     const shots = { list: [], cards: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0,
-      ctl: null, filling: null, retryFailed: false, device: null, generation: null, batch: 1 };
+      ctl: null, filling: null, reading: null, retryFailed: false, device: null, generation: null, batch: 1 };
     const autoSync = { s: null, copied: null };
     const rec = { state: "idle", timer: null };
     const clipsState = { list: [], gen: 0, exporting: new Set() };
@@ -507,13 +507,27 @@
       return r.blob();
     }
 
-    async function shotThumb(id, signal, preview) {
-      const { thumbs, fill } = shots;
-      if (!thumbs.has(id)) {
-        const blob = preview || await shotBlob(id, true, signal);
-        if (fill !== shots.fill) return;
-        if (!thumbs.has(id)) thumbs.set(id, Promise.resolve(URLApi.createObjectURL(blob)));
+    // A redraw supersedes the cards, but the one active read may still be
+    // useful. Cache only IDs retained continuously on this headset.
+    async function readThumbs(ids, signal) {
+      const thumbs = shots.thumbs;
+      const reading = shots.reading = new Set(ids);
+      try {
+        const blobs = ids.length === 1
+          ? new Map([[ids[0], await shotBlob(ids[0], true, signal)]])
+          : await previewBatch(ids, signal);
+        if (thumbs !== shots.thumbs || (win.connDevice && win.connDevice !== shots.device)) return;
+        for (const [id, blob] of blobs) {
+          if (reading.has(id) && !thumbs.has(id)) thumbs.set(id, Promise.resolve(URLApi.createObjectURL(blob)));
+        }
+      } finally {
+        if (shots.reading === reading) shots.reading = null;
       }
+    }
+
+    async function shotThumb(id, signal) {
+      const thumbs = shots.thumbs;
+      if (!thumbs.has(id)) await readThumbs([id], signal);
       return thumbs.get(id);
     }
 
@@ -530,12 +544,15 @@
     function stopThumbs() {
       shots.fill++;
       shots.retryFailed = false;
-      shots.ctl?.abort();
-      shots.ctl = null;
+      if (!shots.reading?.size) {
+        shots.ctl?.abort();
+        shots.ctl = null;
+      }
     }
 
     function resetShots() {
       closeMenu();
+      shots.reading?.clear();
       stopThumbs();
       shots.gen++; shots.loading = null; shots.list = []; shots.cards = []; shots.sig = null;
       if ($("shotsRefresh")) $("shotsRefresh").disabled = false;
@@ -574,7 +591,8 @@
       ({ shots: shots.list, folder: shots.folder } = got);
       const sig = JSON.stringify(shots.list.map(s => [s.id, s.saved, shotApp(s.appid)]));
       if (sig !== shots.sig) {
-        const sameIds = shots.cards.length === shots.list.length && shots.cards.every((card, i) => card.id === shots.list[i].id);
+        const sameIds = shots.sig !== null && shots.cards.length === shots.list.length &&
+          shots.cards.every((card, i) => card.id === shots.list[i].id);
         shots.sig = sig;
         drawShots(sameIds);
         if (!sameIds) { fillThumbs(quiet); return; }
@@ -617,7 +635,8 @@
     async function fillThumbs(quiet) {
       if (!doc) return;
       stopThumbs();
-      // A cancelled fetch can still be settling when a new list arrives.
+      // Let a retained read populate the cache, or a cancelled read settle,
+      // before starting any more work for the latest grid.
       const run = shots.fill;
       if (shots.filling) await shots.filling;
       if (run !== shots.fill) return;
@@ -631,8 +650,17 @@
 
     async function loadPreviews(quiet, run, signal) {
       const current = () => run === shots.fill && (!win.connDevice || win.connDevice === shots.device);
-      const pending = shots.cards.filter(({img}) => !img.src && !(quiet && img.dataset.failed));
-      if (!quiet) for (const {img} of pending) delete img.dataset.failed;
+      const pending = [];
+      for (const card of shots.cards) {
+        if (card.img.src || (quiet && card.img.dataset.failed)) continue;
+        if (!quiet) delete card.img.dataset.failed;
+        const cached = shots.thumbs.get(card.id);
+        if (!cached) { pending.push(card); continue; }
+        // Don't make a retained preview wait for a newer screenshot.
+        const url = await cached;
+        if (!current()) return;
+        card.img.src = url;
+      }
       // Show the first image without waiting for a whole batch on slow links.
       let size = shots.batch;
       for (let i = 0; i < pending.length && current();) {
@@ -640,13 +668,12 @@
         i += group.length;
         const ids = group.map(card => card.id);
         const missing = [...new Set(ids.filter(id => !shots.thumbs.has(id)))];
-        let previews;
         if (missing.length > 1) {
           // Retry only this read, once. An older or broken endpoint falls
           // back to the original serial path for the rest of this fill.
           for (let attempt = 0; attempt < 2 && current(); attempt++) {
             try {
-              previews = await previewBatch(missing, signal);
+              await readThumbs(missing, signal);
               break;
             } catch (error) {
               if (error.status === 409 || !current()) return;
@@ -657,7 +684,7 @@
         for (const card of group) {
           if (!current()) return;
           try {
-            const url = await shotThumb(card.id, signal, previews?.get(card.id));
+            const url = await shotThumb(card.id, signal);
             if (current()) card.img.src = url;
           } catch (error) {
             if (!current() || error.status === 409) return;
@@ -673,6 +700,9 @@
 
     function drawShots(sameIds = false) {
       const ids = new Set(shots.list.map(s => s.id));
+      if (shots.reading) {
+        for (const id of shots.reading) if (!ids.has(id)) shots.reading.delete(id);
+      }
       for (const [id, p] of shots.thumbs) {
         if (!ids.has(id)) { shots.thumbs.delete(id); p.then(u => URLApi.revokeObjectURL(u), () => {}); }
       }
