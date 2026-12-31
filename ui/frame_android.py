@@ -1076,9 +1076,10 @@ def apply_library(shortcut, label, directory, images, vr=None, home=None, exe=''
     return result
 
 
-def cached_art_script(d):
+def cached_art_script(d, *, custom_only=False):
     """Frame-side Python that loads source images kept beside d's last render into `cached`
-    and user-uploaded custom slot images from artwork/custom/ into `custom`."""
+    and user-uploaded custom slot images from artwork/custom/ into `custom`.
+    Updates still check the plan but only need the custom files."""
     return f"""import base64, json, os
 cached, custom = {{}}, {{}}
 directory = os.path.realpath({d!r})
@@ -1105,6 +1106,8 @@ try:
             continue
         if os.path.commonpath([real, custom_dir]) == custom_dir:
             continue
+        if {custom_only!r}:
+            continue
         with open(real, 'rb') as f:
             data = f.read(12 * 1024 * 1024 + 1)
         if len(data) <= 12 * 1024 * 1024:
@@ -1129,7 +1132,7 @@ def _decode_art_map(raw, allowed=None):
 
 def _read_custom_art(d):
     """Load persisted user-uploaded custom artwork bytes from <d>/artwork/custom/ on the Frame."""
-    script = cached_art_script(d) + "print(json.dumps(custom))\n"
+    script = cached_art_script(d, custom_only=True) + "print(json.dumps(custom))\n"
     try:
         parsed = json.loads(ssh('python3 -', input=script, timeout=60))
     except (ValueError, FrameError):
