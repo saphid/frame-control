@@ -30,9 +30,9 @@ def describe(info):
                else 'not specified')
     try:
         frame_android.check_installable(info)
-        verdict = 'Lepton can install this APK. Features may still need services Lepton lacks.'
+        verdict = 'Frame Control install checks passed. The app may still need services Lepton lacks.'
     except frame_android.FrameError as e:
-        verdict = f'Lepton cannot install this APK: {e}'
+        verdict = f'Frame Control install checks failed: {e}'
     return (f"{info['package']} · {info.get('version') or '?'} "
             f"(code {info.get('version_code') if info.get('version_code') is not None else '?'})\n"
             f"Minimum: {minimum}\nABIs: {', '.join(info['abis']) or 'no native code'}\n{verdict}")
