@@ -7,6 +7,8 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -55,8 +57,10 @@ class Gallery(unittest.TestCase):
             return b"preview"
 
         server.ssh.side_effect = setup
-        for path, ids in (("/api/shots/image", query(1) + "&thumb=1"), ("/api/shots/thumbs", query(2))):
-            with self.subTest(path=path), mock.patch.object(server, "_shot_preview_lock") as gate:
+        previews = (("/api/shots/image", query(1) + "&thumb=1"), ("/api/shots/thumbs", query(2)))
+        for (path, ids), change in product(previews, ("generation", "link")):
+            with self.subTest(path=path, change=change), mock.patch.object(server, "LINK", copy(self.link)) as link, \
+                    mock.patch.object(server, "_shot_preview_lock") as gate:
                 queued, admit = threading.Event(), threading.Event()
 
                 def enter():
@@ -64,13 +68,16 @@ class Gallery(unittest.TestCase):
                     self.assertTrue(admit.wait(5))
 
                 gate.__enter__.side_effect = enter
-                self.link.gen = 7
+                sent.reset_mock()
                 server.ssh.reset_mock()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     result = pool.submit(server.gallery_read, path, ids, self.headers)
                     try:
                         self.assertTrue(queued.wait(5))
-                        self.link.gen += 2  # switched away and back while waiting
+                        if change == "link":
+                            server.LINK = copy(link)  # same device and generation, new instance
+                        else:
+                            link.gen += 2  # switched away and back while waiting
                     finally:
                         admit.set()
                     with self.assertRaises(server.Failure) as error:
