@@ -281,6 +281,29 @@ class Preferences(unittest.TestCase):
         with mock.patch.object(updates.time,'time',return_value=now+86401):
             self.assertTrue(policy.due('a'))
 
+    def test_only_an_included_busy_app_can_trigger_an_early_retry(self):
+        p = self.policy
+        p.settings('a', True)
+        report = dict(rows=[dict(ROW, status='busy')], checked=int(updates.time.time()), problems=[])
+        with mock.patch.object(updates, 'check', return_value=report):
+            p.run('a', 'automatic', None)
+        self.assertFalse(p.due('a', [dict(ROW, running=True)]))
+        closed = [dict(ROW, running=False)]
+        p.settings('a', False, PKG)
+        self.assertFalse(p.due('a', closed))
+        p.settings('a', True, PKG)
+        self.assertTrue(p.due('a', closed))
+        self.assertFalse(p.due('a', closed))
+
+    def test_recovery_finishes_only_the_selected_interrupted_update(self):
+        row = dict(ROW, pending=True)
+        with mock.patch.object(updates, 'catalogs', return_value=[]), \
+                mock.patch.object(updates, 'remote', side_effect=[
+                    [row, dict(row, package='org.example.other')], 'recovered']) as remote:
+            result = self.policy.run('a', 'recover', lambda *args: None, PKG)
+        self.assertEqual(remote.call_args_list, [mock.call('inventory'), mock.call('publish', dict(row, recover=True))])
+        self.assertEqual([r['status'] for r in result['updates']['rows']], ['recovered', 'unfinished'])
+
     def test_paused_apps_and_queued_changes(self):
         policy = self.policy
         policy.settings('a', True)

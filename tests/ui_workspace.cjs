@@ -1008,6 +1008,26 @@ test('Android updates distinguishes review, per-app opt-out, and a single review
   assert.deepEqual(calls.at(-1),{action:'install',package:app.package,digest:row.digest});
 });
 
+test('Finish update requests recovery only for the interrupted app', async () => {
+  const f = workspaceFixture(), pkg = 'org.example.reader', calls = [];
+  const updates = { checked: 100, enabled: false, rows: [{ package: pkg, status: 'unfinished' }] };
+  const ui = mountStore(f, {
+    api: async (path, body) => {
+      if (path === '/api/android') return { apps: [{ package: pkg, label: 'Reader' }], updates };
+      calls.push(body);
+      updates.rows[0].status = 'recovered';
+      return { updates };
+    },
+    runJob: (label, key, start) => start(),
+  });
+  await ui.loadAndroid();
+  const list = f.el('apkUpdatesList');
+  assert.match(list.innerHTML, /Finish update/);
+  await list.onclick({ target: { closest: () => ({ dataset: { updatePkg: pkg } }) } });
+  assert.deepEqual(calls, [{ action: 'recover', package: pkg }]);
+  assert.doesNotMatch(list.innerHTML, /Finish update/);
+});
+
 test('Android update toggles retain the requested state during saves and restore it on failure', async () => {
   const f = workspaceFixture(), pending = deferred();
   const state = {enabled:false, checked:0, rows:[], problems:[], exclude:[]};

@@ -302,6 +302,7 @@ class UpdatePolicy:
             if not state['enabled']:
                 return False
             waiting = {r['package'] for r in state['rows'] if r['status'] == 'busy'}
+            waiting.difference_update(state['exclude'])
             closed = any(a['package'] in waiting and not a.get('running') for a in apps or [])
             if not closed and now - state['checked'] < DAY:
                 return False
