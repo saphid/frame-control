@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import time
@@ -14,6 +13,7 @@ import time
 from apk_sources import SourceError, fdroid, github, search, _web
 import frame_android as android
 import frame_android_data as transport
+import frame_backup
 import frame_host
 
 REMOTE = Path(android.ROOT) / 'frame/android/update-apk.py'
@@ -21,7 +21,16 @@ HEX = re.compile('[0-9a-f]{64}')
 
 
 def remote(action, payload=None, stream=None):
-    command = shlex.join(['python3', '-c', REMOTE.read_text(encoding='utf-8'), action, json.dumps(payload)])
+    # The package list can exceed the Windows command line limit. Only the
+    # fixed-size publish operation needs stdin for the APK itself.
+    source = REMOTE.read_text(encoding='utf-8')
+    args = json.dumps(payload)
+    if stream is None:
+        setup = f'import sys\nsys.argv = ["-", {action!r}, {args!r}]\n'
+        return json.loads(android.ssh('python3 -', input=setup + source, timeout=1800))
+    command = frame_backup._bootstrap(source, action, args)
+    if len(subprocess.list2cmdline([command])) > 14000:
+        raise ValueError('APK metadata too large to transfer')
     return json.loads(transport._stream(command, src=stream))
 
 

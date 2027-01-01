@@ -47,6 +47,20 @@ class Selection(unittest.TestCase):
                     self.assertEqual(list(updates.catalogs({PKG:ROW},problems)), [])
                     self.assertEqual(problems, ['F-Droid'])
 
+    def test_inventory_uses_stdin_and_publish_fits_windows_ssh_budget(self):
+        with mock.patch.object(updates.android, 'ssh', return_value='{}') as read:
+            updates.remote('fingerprint', ['org.example.' + 'a'*160] * 500)
+            self.assertEqual(read.call_args.args, ('python3 -',))
+            self.assertGreater(len(read.call_args.kwargs['input']), 32767)
+        payload = dict(ROW, old=OLD, new=NEW, launcher=OLD, launcher_text=Path(updates.android.LAUNCHER).read_text())
+        with mock.patch.object(updates.transport, '_stream', return_value=b'"updated"') as send:
+            updates.remote('publish', payload, io.BytesIO())
+            command = send.call_args.args[0]
+            self.assertLess(len(subprocess.list2cmdline(['ssh', 'frame', command])), 16384)
+            with self.assertRaises(ValueError):
+                updates.remote('publish', dict(payload, version='x'*32768), io.BytesIO())
+            send.assert_called_once()
+
     def test_unknown_apk_never_matches_by_package_alone(self):
         with mock.patch.object(updates, 'remote', return_value={PKG:'f'*64}):
             self.assertEqual(updates.matches({PKG:ROW}, [FEED]), {})
