@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from apk_sources import SourceError, fdroid, github, search, _web
@@ -18,6 +19,7 @@ import frame_host
 
 REMOTE = Path(android.ROOT) / 'frame/android/update-apk.py'
 HEX = re.compile('[0-9a-f]{64}')
+DAY = 86400
 
 
 def remote(action, payload=None, stream=None):
@@ -247,6 +249,92 @@ def check(permitted=lambda row: False, progress=lambda *args: None):
             result = dict(package=pkg, status='error', reason=str(e)[:250])
         results.append(result)
     return dict(rows=results, checked=int(time.time()), problems=problems)
+
+
+class UpdatePolicy:
+    """Private settings and last result for one headset on this computer."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.scheduled = {}
+
+    def path(self, device):
+        key = hashlib.sha256(device.encode()).hexdigest()
+        return frame_host.data_dir('android-updates', key + '.json')
+
+    def state(self, device):
+        with self.lock:
+            try:
+                saved = json.loads(self.path(device).read_text(encoding='utf-8'))
+                if (isinstance(saved, dict) and isinstance(saved.get('rows'), list)
+                        and isinstance(saved.get('exclude'), list) and type(saved.get('checked')) is int
+                        and isinstance(saved.get('enabled'), bool)):
+                    return saved
+            except (OSError, ValueError):
+                pass
+            return dict(enabled=False, exclude=[], checked=0, rows=[], problems=[])
+
+    def settings(self, device, enabled, package=None):
+        if type(enabled) is not bool:
+            raise ValueError('Choose whether to install updates automatically')
+        with self.lock:
+            state = self.state(device)
+            if package is None:
+                state['enabled'] = enabled
+            else:
+                if not isinstance(package, str) or not android.PKG_RE.fullmatch(package):
+                    raise ValueError('Invalid Android package')
+                exclude = set(state['exclude'])
+                if enabled:
+                    exclude.discard(package)
+                else:
+                    exclude.add(package)
+                state['exclude'] = sorted(exclude)
+            fdroid._write(self.path(device), state)
+            return state
+
+    def due(self, device, apps=None):
+        with self.lock:
+            now = time.time()
+            if now - self.scheduled.get(device, 0) < 60:
+                return False
+            state = self.state(device)
+            if not state['enabled']:
+                return False
+            waiting = {r['package'] for r in state['rows'] if r['status'] == 'busy'}
+            closed = any(a['package'] in waiting and not a.get('running') for a in apps or [])
+            if not closed and now - state['checked'] < DAY:
+                return False
+            self.scheduled[device] = now
+            return True
+
+    def run(self, device, action, report, package=None, digest=None):
+        def allowed(row):
+            if action == 'automatic':
+                settings = self.state(device)
+                return settings['enabled'] and row['package'] not in settings['exclude']
+            if action == 'recover':
+                return row['package'] == package and row.get('recovery')
+            return action == 'install' and row['package'] == package and row.get('digest') == digest
+
+        if action == 'automatic' and not self.state(device)['enabled']:
+            return {'message': 'Automatic updates are off'}
+        review = check(allowed, report)
+        with self.lock:
+            state = self.state(device)
+            state.update(review)
+            fdroid._write(self.path(device), state)
+        rows = state['rows']
+        message = 'Android apps checked'
+        if action in ('install', 'recover'):
+            row = next((r for r in rows if r['package'] == package), {})
+            message = {'updated': 'App updated', 'busy': 'Close the app to update it', 'recovered': 'Update recovered',
+                       'current': 'Already up to date'}.get(row.get('status'))
+            if not message:
+                raise SourceError(row.get('reason') or 'Release changed. Check updates again.')
+        elif action == 'automatic':
+            message = f"Updated {sum(r['status'] == 'updated' for r in rows)} Android apps"
+        return dict(message=message, updates=state)
 
 
 def main():

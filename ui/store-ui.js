@@ -1588,6 +1588,83 @@
       return promise;
     }
 
+    let updates = null, updating = false;
+    function showUpdates(state, message) {
+      if (!$("apkUpdatesList")) return;
+      updates = state;
+      const rows = state?.rows || [], enabled = !!state?.enabled;
+      const installed = new Map(androidApps.map(a => [a.package, a]));
+      const live = rows.filter(row => installed.has(row.package));
+      const available = live.filter(r => r.status === "available" || r.status === "busy");
+      $("apkUpdatesOpen").textContent = "Android updates" + (available.length ? " · " + available.length : "");
+      $("apkUpdatesAuto").checked = enabled;
+      $("apkUpdatesAuto").disabled = !state || updating;
+      $("apkUpdatesCheck").disabled = updating;
+      const stamp = state?.checked && new Date(state.checked * 1000).toLocaleString();
+      const failed = state?.problems?.length ? " Couldn’t check " + state.problems.join(", ") + "." : "";
+      $("apkUpdatesStatus").textContent = message || (stamp ? "Last checked " + stamp + failed :
+        "Choose Check now to compare installed APKs with enabled sources. This won’t install anything.");
+      function entry(r) {
+        const a = installed.get(r.package), name = a.label || r.package;
+        const checked = enabled && !state.exclude.includes(r.package);
+        const available = r.status === "available" || r.status === "busy";
+        const version = r.version || a.version;
+        const details = [r.source, available ? [version, r.latest].filter(Boolean).join(" → ") : version,
+          r.reason, r.status === "updated" ? "Updated" : "", available && a.running ? "Close to update" : ""].filter(Boolean);
+        const auto = enabled && r.source && r.status !== "manual" ?
+          `<label class="apk-update-toggle"><input type="checkbox" data-auto-pkg="${esc(r.package)}" aria-label="Auto-update ${esc(name)}" ${checked ? "checked" : ""} ${updating ? "disabled" : ""}>Auto</label>` : "";
+        const install = available || r.status === "unfinished" ? `<button type="button" class="small" data-update-pkg="${esc(r.package)}" ${updating || a.running ? "disabled" : ""}>${available ? "Update" : "Finish update"}</button>` : "";
+        return `<div class="apk-update-row"><div class="grow"><strong>${esc(name)}</strong><div class="sub">${esc(details.join(" · "))}</div></div>${auto}${install}</div>`;
+      }
+      const group = (label, list) => list.length ? `<h3>${esc(label)} · ${list.length}</h3>${list.map(entry).join("")}` : "";
+      $("apkUpdatesList").innerHTML = (stamp && !live.length ? '<p class="sub">No installed Android apps to show.</p>' : "")
+        + group("Updates available", available)
+        + group("Needs attention", live.filter(r => ["error", "recovered", "unfinished"].includes(r.status)))
+        + group("Up to date", live.filter(r => ["updated", "current"].includes(r.status)))
+        + group("Manual updates", live.filter(r => r.status === "manual"));
+    }
+    async function updateAction(body) {
+      if (updating) return;
+      const gen = shared.devGen, action = body.action;
+      const start = () => api("/api/android/updates", body);
+      const job = action === "check" || action === "install" || action === "recover";
+      const title = action === "check" ? "Check Android updates" : "Update Android app";
+      updating = true;
+      if (action === "settings") {
+        // Keep the native checkmark in its new position until the save resolves.
+        $("apkUpdatesAuto").disabled = true;
+        $("apkUpdatesCheck").disabled = true;
+        $("apkUpdatesList").querySelectorAll("input,button").forEach(el => { el.disabled = true; });
+        $("apkUpdatesStatus").textContent = "Saving…";
+      } else showUpdates(updates, job ? title + "…" : "Loading…");
+      let message;
+      try {
+        if (job) {
+          const result = await runJob(title, "android-updates", start, j => {
+            if (gen === shared.devGen && j.stage) $("apkUpdatesStatus").textContent = j.stage;
+          }, error => { message = error.message; });
+          if (gen !== shared.devGen) return;
+          if (result?.updates) updates = result.updates;
+          if (action !== "check") {
+            await loadAndroid();
+            if (gen === shared.devGen && !result) {
+              const state = await api("/api/android/updates", { action: "state" });
+              if (gen === shared.devGen) updates = state;
+            }
+          }
+        } else {
+          const state = await start();
+          if (gen === shared.devGen) updates = state;
+        }
+      } catch (e) { message = e.message; }
+      finally {
+        if (gen === shared.devGen) {
+          updating = false;
+          showUpdates(updates, message);
+        }
+      }
+    }
+
     async function loadAndroid() {
       const dirty = getTabDirty();
       if (dirty) { dirty.android = false; dirty.imported = false; }
@@ -1601,6 +1678,7 @@
           if (seq !== androidSeq || gen !== shared.devGen) return;
           androidApps = Array.isArray(result.apps) ? result.apps : [];
           androidLoaded = true;
+          if (!updating && result.updates) showUpdates(result.updates);
           if (impSeq === importedSeq) {
             if (Array.isArray(result.imported)) importedApps = result.imported;
             if (result.imported_meta && typeof result.imported_meta === "object") importedMeta = result.imported_meta;
@@ -1764,6 +1842,8 @@
       gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = ""; gm.owned = null; gm.byId = new Map();
       gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 }; gm.seq++;
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
+      updating = false; updates = null; $("apkUpdates")?.close();
+      if ($("apkUpdatesList")) showUpdates(null);
       androidLoaded = false; latestTitleIds.clear(); libraryView = null;
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
@@ -1777,6 +1857,24 @@
     }
 
     function bindEvents() {
+      if ($("apkUpdatesOpen")) {
+        $("apkUpdatesOpen").onclick = () => {
+          $("apkUpdates").showModal();
+          return updateAction({ action: "state" });
+        };
+        $("apkUpdatesCheck").onclick = () => updateAction({ action: "check" });
+        $("apkUpdatesAuto").onchange = e => updateAction({ action: "settings", enabled: e.target.checked });
+        $("apkUpdatesList").onchange = e => {
+          const pkg = e.target.dataset.autoPkg;
+          if (pkg) return updateAction({ action: "settings", package: pkg, enabled: e.target.checked });
+        };
+        $("apkUpdatesList").onclick = e => {
+          const pkg = e.target.closest("[data-update-pkg]")?.dataset.updatePkg;
+          const row = pkg && updates?.rows.find(r => r.package === pkg);
+          if (row?.status === "unfinished") return updateAction({ action: "recover", package: pkg });
+          if (row?.digest) return updateAction({ action: "install", package: pkg, digest: row.digest });
+        };
+      }
       if ($("queueList")) {
         $("queueList").addEventListener("click", async e => {
           const b = e.target.closest("[data-unqueue]");

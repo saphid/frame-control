@@ -1,5 +1,7 @@
 # Installing APKs (Lepton)
 
+See [Android updates](#android-updates) for keeping installed apps current.
+
 The confidence labels are the same as in [ssh.md](ssh.md). Android apps run
 in **Lepton**, Valve's Waydroid-based container. Lepton is built for games,
 not general Android use
@@ -485,7 +487,22 @@ and SteamOS versions, and sanitized server/crash errors before diagnosing it.
 Successful installation or fixture tests do not establish RE4 compatibility;
 OBBs cannot fix ABI/API, VrApi/OpenXR, entitlement or Android-service failures.
 
-## Check for Android updates
+## Android updates
+
+Choose **Apps → Installed → Android updates → Check now**. This reads the
+installed APKs and enabled sources. You can review available releases and
+select **Update** for one app. If the release changes between review and
+install, check again. Close running apps before updating them.
+
+**Auto-update eligible apps** is off by default. Turn it on to include
+current and future eligible installs. Uncheck **Auto** beside any app to keep
+it at its current version. The choice is saved separately for each headset
+on the computer running Frame Control. A successful status refresh or app
+list refresh can start a check once a day while Frame Control is running and
+connected. An app that's still running can be retried when the installed
+list next shows it closed. Updates use the install queue.
+
+### Check from the command line
 
 From a source checkout configured with the Frame SSH alias, run
 `python3 ui/frame_apk_updates.py`. This checks installed single APKs against

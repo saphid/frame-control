@@ -255,3 +255,76 @@ class Publication(unittest.TestCase):
         self.assertEqual((self.app/'.fc-updates/previous.sh').read_text(), 'legacy')
         self.assertIn('flock -n 9', launcher.read_text())
         self.assertTrue(os.access(launcher, os.X_OK))
+
+
+class Preferences(unittest.TestCase):
+    def setUp(self):
+        self.policy = updates.UpdatePolicy()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data = mock.patch.dict(os.environ, FRAME_CONTROL_DATA_DIR=tmp.name)
+        data.start()
+        self.addCleanup(data.stop)
+
+    def test_disabled_default_device_isolation_and_once_daily(self):
+        policy = self.policy
+        self.assertFalse(policy.due('a'))
+        policy.settings('a',True)
+        self.assertFalse(policy.due('b'))
+        self.assertTrue(policy.due('a'))
+        self.assertFalse(policy.due('a'))
+        now = int(updates.time.time())
+        with mock.patch.object(updates,'check',return_value=dict(rows=[], checked=now, problems=[])):
+            policy.run('a','automatic',None)
+        with mock.patch.object(updates.time,'time',return_value=now+3600):
+            self.assertFalse(policy.due('a'))
+        with mock.patch.object(updates.time,'time',return_value=now+86401):
+            self.assertTrue(policy.due('a'))
+
+    def test_paused_apps_and_queued_changes(self):
+        policy = self.policy
+        policy.settings('a', True)
+        policy.settings('a', False, PKG)
+        def scan(allowed, report):
+            self.assertFalse(allowed(ROW))
+            self.assertTrue(allowed(dict(package='org.example.new')))
+            policy.settings('a', False)
+            self.assertFalse(allowed(dict(package='org.example.new')))
+            return dict(rows=[], checked=123, problems=[])
+        with mock.patch.object(updates, 'check', side_effect=scan) as check:
+            policy.run('a', 'automatic', None)
+            policy.run('a', 'automatic', None)
+            check.assert_called_once()
+        self.assertFalse(policy.state('a')['enabled'])
+
+    def test_manual_request_does_not_follow_a_different_release(self):
+        def scan(allowed, report):
+            self.assertFalse(allowed(dict(ROW,digest=OLD)))
+            self.assertTrue(allowed(dict(ROW,digest=NEW)))
+            self.assertFalse(allowed(dict(ROW,package='org.other.app',digest=NEW)))
+            return dict(rows=[dict(ROW,status='updated')], checked=123, problems=[])
+        with mock.patch.object(updates,'check',side_effect=scan):
+            self.policy.run('a','install',None,PKG,NEW)
+
+
+class ServerIntegration(unittest.TestCase):
+    def test_settings_reject_malformed_options_and_install_needs_a_digest(self):
+        import server
+        with mock.patch.object(server,'queue_job') as queue:
+            with self.assertRaises(ValueError):
+                server.android_updates(dict(action='settings',enabled='true'))
+            for body in [dict(action='install',package=PKG),dict(action='automatic'),
+                         dict(action='install',package='../outside',digest=NEW)]:
+                with self.assertRaises(server.Failure):
+                    server.android_updates(body)
+            queue.assert_not_called()
+
+    def test_no_duplicate_checks_during_a_long_download(self):
+        import server
+        with mock.patch.object(server.apk_updates,'due',return_value=True), \
+                mock.patch.object(server,'_android_update_jobs',{}), \
+                mock.patch.object(server,'_jobs',{'test':{'done':False}}), \
+                mock.patch.object(server,'queue_job',return_value={'job':'test'}) as queue:
+            server.maybe_update_android('selected')
+            server.maybe_update_android('selected')
+            queue.assert_called_once()

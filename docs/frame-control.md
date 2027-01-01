@@ -91,6 +91,8 @@ counts them while they run.
   The catalogue can load while the installed-app list is still being read. If
   that read fails, browsing remains available, but installation waits for a
   confirmed list so Frame Control does not make a duplicate app instance.
+  Under **Apps → Installed → Android updates**, [check for new releases](apks.md#android-updates)
+  or opt into daily updates for eligible apps on the selected headset.
   **Report an APK** records
   whether any APK worked (F-Droid or not: pick a file, type a package, or use an
   installed app). Your reports are saved on your computer and change the verdicts

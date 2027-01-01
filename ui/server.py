@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import frame_agent  # noqa: E402
 import frame_assistant  # noqa: E402
 import frame_android  # noqa: E402
+import frame_apk_updates  # noqa: E402
 import frame_android_import  # noqa: E402
 import frame_nxnative  # noqa: E402
 import frame_backup  # noqa: E402
@@ -379,7 +380,11 @@ def _public_status(sample):
 
 
 def status(query):
-    return _public_status(_read_status(basic=query.get("detail") == ["basic"]))
+    sample = _public_status(_read_status(basic=query.get("detail") == ["basic"]))
+    if not PRIVATE:
+        with working():
+            maybe_update_android(_active_device_id())
+    return sample
 
 
 def attempt_status(device_id, status_id):
@@ -1505,6 +1510,43 @@ def _active_device_id():
         if isinstance(dev, dict) and dev.get("id"):
             return dev["id"]
     return FRAME
+
+
+apk_updates = frame_apk_updates.UpdatePolicy()
+_android_update_jobs = {}
+
+
+def maybe_update_android(device, apps=None):
+    # Reuse a successful connection or app-list refresh. No independent polling loop.
+    with apk_updates.lock:
+        previous = _android_update_jobs.get(device)
+        if previous:
+            with _jobs_lock:
+                if previous in _jobs and not _jobs[previous].get('done'):
+                    return
+        if apk_updates.due(device, apps):
+            queued = queue_job('Automatic Android updates',
+                               lambda report: apk_updates.run(device, 'automatic', report), progress=True)
+            _android_update_jobs[device] = queued['job']
+
+
+def android_updates(body):
+    device = _active_device_id()
+    action = body.get('action')
+    package = body.get('package')
+    if action == 'settings':
+        return apk_updates.settings(device, body.get('enabled'), package)
+    if action == 'state':
+        return apk_updates.state(device)
+    digest = body.get('digest')
+    if action in ('install', 'recover'):
+        if (not isinstance(package, str) or not frame_android.PKG_RE.fullmatch(package)
+                or (action == 'install' and (not isinstance(digest, str) or not frame_apk_updates.HEX.fullmatch(digest)))):
+            raise Failure('Select an available APK update', 400)
+    elif action != 'check':
+        raise Failure('Unknown Android update action', 400)
+    label = 'Check Android updates' if action == 'check' else 'Update Android app'
+    return queue_job(label, lambda report: apk_updates.run(device, action, report, package, digest), progress=True)
 
 
 def imported_list(query=""):
@@ -3010,6 +3052,7 @@ def power_action(body):
 
 
 POST = {
+    "/api/android/updates": android_updates,
     "/api/nxnative": nxnative_action,
     "/api/steam-pipewire": steam_pipewire_action,
     "/api/transfer": transfer_local,
@@ -3468,6 +3511,10 @@ class Handler(BaseHTTPRequestHandler):
                 with working(meant):
                     ensure_master()
                     apps = frame_android.list_apps()
+                    device = _active_device_id()
+                    if not PRIVATE:
+                        maybe_update_android(device, apps)
+                    updates = apk_updates.state(device)
                     backfill_art(apps=apps)
                     imported_error = None
                     try:
@@ -3481,6 +3528,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     art = {}
                 payload = {
+                    "updates": updates,
                     "apps": [dict(a, store_art=art[a['package']]) if a.get('package') in art else a
                              for a in apps],
                     "imported": imported_data["items"],
