@@ -28,6 +28,25 @@ The preview can take up to one keyframe interval (half a second) to join.
 Stopping OBS restores the separate Live stream. **Desktop** panel previews
 use a different image and stay separate.
 
+### Choose the eye
+
+OBS shows the left eye unless you choose otherwise. If you aim with your right
+eye, click **Right eye** above the headset view so that gunsights line up with
+targets on the stream. You can switch while OBS is running, without restarting
+the source. **Live** and **Record** use the same eye. **Both eyes** is for
+captures only.
+
+Frame Control remembers your choice and asks SteamVR for it each time you start
+OBS, **Live** or **Record**. SteamVR should go back to the left eye when it restarts,
+so if that happens mid-stream, click **Right eye** again. What you see in the
+headset doesn't change. If SteamVR can't switch, the app says so and the stream
+still starts. The source-checkout helper has no eye option, but it follows
+whatever you last chose in the app.
+
+**Test limit:** checked with the [Frame simulator](testing.md#frame-simulator).
+On a real Frame (SteamOS 0.5.7, build 20261103.6153824) only the current eye was
+read: it was the left. Switching has not been tried there yet.
+
 If you use OBS **Window Capture** of Frame Control, keep **Live** on so the
 window keeps updating.
 

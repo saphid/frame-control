@@ -277,7 +277,7 @@ The simulator adds stand-ins for what the fake can't show:
 
 | On the simulator | |
 |---|---|
-| The headset view (**Headset view**, `/api/screenshot?view=headset`) | `ui/frame_vrshot.py` runs unchanged against a stand-in `libopenvr_api.so` (`sim/openvr/fake_openvr.c`). It draws a side-by-side test picture: "FRAME SIMULATOR", the running title, the battery and the time |
+| The headset view (**Headset view**, `/api/screenshot?view=headset`) | `ui/frame_vrshot.py` runs unchanged against a stand-in `libopenvr_api.so` (`sim/openvr/fake_openvr.c`). It draws a side-by-side test picture: "FRAME SIMULATOR", the running title, the battery and the time, with each half labelled by eye. The stand-in also takes the eye choice, which the live picture names as it streams |
 | Live view, panel video and recordings with sound | The app's own ffmpeg commands, through a wrapper that swaps the `/dev/video99`, x11grab and pulse inputs for the moving test picture and a quiet tone. Encoding, scaling and file handling are ffmpeg's |
 | SteamVR's `vrcmd` | `--stats`, `--overlays` and `--showdashboard` with made-up panels, in the formats the app parses |
 | The proximity sensor | `/sys/bus/iio/devices/iio:device0/in_proximity_raw`: 0 when nobody wears it, 120 when worn (a guess above the smoke test's 0-10 range) |

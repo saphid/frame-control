@@ -40,7 +40,8 @@ def rewrite(args):
                     sys.exit(f'{source}: No such device')   # SteamVR stopped: its device went with it
                 fps = options[options.index('-framerate') + 1] if '-framerate' in options else '30'
                 scene.text()
-                out += ['-re', '-f', 'lavfi', '-i', scene.graph(int(fps))]
+                graph = scene.mirror(int(fps)) if kind == 'v4l2' else scene.graph(int(fps))
+                out += ['-re', '-f', 'lavfi', '-i', graph]
             swapped.append({'kind': kind, 'source': source, 'options': options})
             i = end + 2
             continue

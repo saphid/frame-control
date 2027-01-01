@@ -201,9 +201,10 @@
           <button data-view="flat" title="The app panel in use, flat: it stays still however the wearer looks around">Desktop</button>
         </div>
         <select id="panelPick" class="small" hidden aria-label="Which panel to show"></select>
-        <div class="seg" id="eyeSeg" aria-label="Crop">
-          <button data-eye="left" class="on" title="One eye, like pointing a camera into one lens">Left eye</button>
-          <button data-eye="both" title="Both eyes side by side">Both eyes</button>
+        <div class="seg" id="eyeSeg" aria-label="Eye">
+          <button data-eye="left" class="on" title="Show the left eye in captures, Live, Record and OBS">Left eye</button>
+          <button data-eye="right" title="Show the right eye in captures, Live, Record and OBS, for example if you aim with it">Right eye</button>
+          <button data-eye="both" title="Both eyes side by side, in captures only">Both eyes</button>
         </div>
         <div class="spacer"></div>
         <span class="view-actions">
@@ -259,7 +260,7 @@
       <div id="obsControl" class="hint" hidden>
         <button class="small" id="obsBtn">Start OBS source</button>
         <span id="obsStatus" role="status"></span>
-        <div>You can turn Live off without interrupting the OBS Media Source.</div>
+        <div>You can turn Live off without interrupting the OBS Media Source. <strong>Left eye</strong> and <strong>Right eye</strong> above also switch the OBS picture.</div>
         <details style="margin-top:8px">
           <summary>OBS setup</summary>
           <p>Use a Media Source, not a Browser Source. Clear <strong>Local File</strong>. OBS stays blank until the status above says <strong>Sending</strong>.</p>

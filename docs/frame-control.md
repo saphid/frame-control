@@ -37,11 +37,12 @@ the next try, filling everything in once it answers. Flatpak and Android install
 counts them while they run.
 
 - **Headset view**: what the lenses show, as SteamVR composites it (the room,
-  floating panels, dashboard and controllers). Shows the left eye, like pointing
-  a camera into one lens, or both eyes, as a single shot; saves as PNG. **Live**
+  floating panels, dashboard and controllers). Shows the left or right eye, like
+  pointing a camera into one lens, or both eyes, as a single shot; saves as PNG. **Live**
   is 720p video at about 30 fps: `ffmpeg` on the Frame encodes SteamVR's
   headset-view device (`/dev/video99`) to H.264 over SSH, and the page decodes
-  it with WebCodecs. Live video is one eye; Capture still gets both. The viewer
+  it with WebCodecs. Live video, **Record** and OBS show the eye you choose (see
+  [Choose the eye](obs-headset-source.md#choose-the-eye)); Capture can also show both. The viewer
   fits the whole frame; zoom with − / + (or scroll, or double-click), drag to
   pan, `0` to fit, `F` for full screen. Capture uses OpenVR's `IVRScreenshots`
   API through Python `ctypes` (`ui/frame_vrshot.py`). Nothing extra is

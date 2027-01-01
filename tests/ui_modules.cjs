@@ -330,7 +330,7 @@ function obsFixture() {
     },
   });
   const state = value => update({ state: value, supported: true, port: 15099, alias: 'frame' });
-  return { ui, obs, state, streams, chunks, closed, readers };
+  return { ui, obs, doc, el, state, streams, chunks, closed, readers };
 }
 
 test('OBS can send to a remembered LAN receiver and locks the choice while running', async () => {
@@ -417,6 +417,122 @@ test('SRT copies a private listener URL, keeps its passphrase out of the DOM and
   assert.match(el('obsStatus').textContent, /encrypted SRT/);
   assert.ok(!JSON.stringify([el('obsUrl').value, el('obsStatus').textContent, saved]).includes(key));
   ui.destroy();
+});
+
+function eyeFixture(saved = new Map(), api) {
+  const { doc, win, el } = mockDom();
+  const calls = [], toasts = [], buttons = ['left', 'right', 'both'].map(eye => {
+    const b = el(`eye-${eye}`);
+    b.dataset.eye = eye;
+    return b;
+  });
+  doc.querySelectorAll = q => q === '[data-eye]' ? buttons : [];
+  let update;
+  win.frameApp = { obs: {
+    status: async () => ({ state: 'idle', supported: true }),
+    onState(fn) { update = fn; },
+    async start() { calls.push('obs start'); return { state: 'running', supported: true, port: 15099, alias: 'frame' }; },
+  } };
+  el('obsPort').value = '15099';
+  el('obsPort').reportValidity = () => true;
+  const ui = CaptureUI.mount({ document: doc, window: win, $: el, startPolling: false,
+    localStorage: { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v) },
+    toast: (message, bad) => { if (bad) toasts.push(message); },
+    api: async (path, body) => {
+      calls.push(body ? `${path} ${body.eye || body.action}` : path);
+      return api ? api(path, body) : { state: 'idle', message: 'ok' };
+    },
+  });
+  const click = id => el(id).onclick({ currentTarget: el(id) });
+  const on = () => buttons.filter(b => b.classList.contains('on')).map(b => b.dataset.eye);
+  return { ui, el, win, saved, calls, toasts, click, on, state: value => update({ state: value, supported: true }) };
+}
+
+test('OBS and Record start on the chosen eye, and the choice is remembered', async () => {
+  const f = eyeFixture();
+  await new Promise(setImmediate);
+  await f.click('obsBtn');
+  await f.click('recBtn');
+  assert.deepEqual(f.calls, ['obs start', '/api/record start'], 'nobody chose an eye, so SteamVR is left alone');
+  f.state('idle');
+  f.calls.length = 0;
+  f.click('eye-right');
+  assert.deepEqual(f.calls, [], 'nothing is reading the mirror yet');
+  assert.equal(f.saved.get('frameControl.eye'), 'right');
+  f.ui.destroy();
+
+  const again = eyeFixture(f.saved);
+  await new Promise(setImmediate);
+  assert.deepEqual(again.on(), ['right']);
+  await again.click('obsBtn');
+  await again.click('recBtn');
+  assert.deepEqual(again.calls, ['/api/eye right', 'obs start', '/api/eye right', '/api/record start']);
+  again.ui.destroy();
+});
+
+test('changing the eye while OBS runs switches it in place, last click last', async () => {
+  const pending = [];
+  const f = eyeFixture(new Map(), () => new Promise(resolve => pending.push(resolve)));
+  await new Promise(setImmediate);
+  f.state('running');
+  f.click('eye-right');
+  await new Promise(setImmediate);
+  f.click('eye-left');
+  f.click('eye-right');
+  f.click('eye-left');
+  f.click('eye-both');
+  await new Promise(setImmediate);
+  assert.deepEqual(f.calls, ['/api/eye right'], 'one request at a time');
+  pending.shift()({ message: 'ok' });
+  await new Promise(setImmediate);
+  pending.shift()({ message: 'ok' });
+  await new Promise(setImmediate);
+  assert.equal(f.calls.at(-1), '/api/eye left');
+  assert.ok(!f.calls.includes('obs start'));
+  assert.equal(f.saved.get('frameControl.eye'), 'left', 'Both eyes is for captures only');
+  f.ui.destroy();
+});
+
+test('OBS still starts when SteamVR cannot switch eyes, and says so', async () => {
+  const f = eyeFixture(new Map([['frameControl.eye', 'right']]), path => {
+    if (path === '/api/eye') throw new Error('SteamVR is off');
+  });
+  await new Promise(setImmediate);
+  await f.click('obsBtn');
+  assert.equal(f.calls.at(-1), 'obs start');
+  assert.deepEqual(f.toasts, ["Couldn't switch to the right eye: SteamVR is off"]);
+  f.ui.destroy();
+});
+
+test('a still is cropped to the chosen eye', () => {
+  const f = eyeFixture();
+  const drawn = [];
+  f.el('canvas').getContext = () => ({ drawImage: (_i, ...at) => drawn.push(at), getImageData: () => ({ data: new Uint8Array(4) }) });
+  f.el('viewer').getBoundingClientRect = () => ({ width: 960, height: 1080 });
+  f.ui.lastImg = { naturalWidth: 1920, naturalHeight: 1080 };
+  f.ui.lastSource = 'steamvr';
+  for (const [eye, x, w, badge] of [['left', 0, 960, ' · left eye'], ['right', 960, 960, ' · right eye'], ['both', 0, 1920, '']]) {
+    f.click(`eye-${eye}`);
+    assert.deepEqual(drawn.pop(), [x, 0, w, 1080, 0, 0, w, 1080]);
+    assert.equal(f.el('srcBadge').textContent, 'Headset view' + badge);
+  }
+  f.ui.destroy();
+});
+
+test('Live keeps the eye buttons, without Both eyes', async () => {
+  const f = obsFixture();
+  const both = f.el('eye-both'), right = f.el('eye-right');
+  both.dataset.eye = 'both'; right.dataset.eye = 'right';
+  f.doc.querySelectorAll = q => q === '[data-eye]' ? [right, both] : [];
+  f.ui.setEye('right');
+  f.ui.setEye('both');
+  f.ui.toggleLive(true);
+  assert.equal(both.disabled, true);
+  assert.equal(right.classList.contains('on'), true);
+  f.ui.toggleLive(false);
+  assert.equal(both.disabled, false);
+  assert.equal(both.classList.contains('on'), true);
+  f.ui.destroy();
 });
 
 test('Live joins a running OBS source without opening SSH and detaches independently', async () => {

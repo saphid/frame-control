@@ -1,12 +1,15 @@
 """Runs ON the Steam Frame (piped over SSH as `python3 -`); captures the headset view.
 
+`python3 - left` or `python3 - right` instead picks the eye SteamVR's one-eye
+mirror shows (/dev/video99: Live, Record and OBS), and prints {"eye": ...}.
+
 Asks SteamVR for a stereo screenshot through OpenVR's IVRScreenshots API (ctypes,
 so nothing to build or install). The result is a side-by-side PNG of both eyes
 with everything composited: the room, floating panels, dashboard and
 controllers. Verified 2026-09-25 (SteamOS 0.3.0, SteamVR 2.17.10): 1920x1080,
 960x1080 per eye.
 
-Prints one JSON line: {"path": ...} or {"error": ...}. The caller copies the PNG
+A capture prints one JSON line: {"path": ...} or {"error": ...}. The caller copies the PNG
 back and deletes it.
 """
 import ctypes as C
@@ -38,9 +41,22 @@ class ScreenshotsFnTable(C.Structure):
     ]
 
 
+class HeadsetViewFnTable(C.Structure):
+    # openvr_capi.h, VR_IVRHeadsetView_FnTable (IVRHeadsetView_001), up to the last one used.
+    _fields_ = [
+        ("SetHeadsetViewSize", C.CFUNCTYPE(None, C.c_uint32, C.c_uint32)),
+        ("GetHeadsetViewSize", C.CFUNCTYPE(None, C.POINTER(C.c_uint32), C.POINTER(C.c_uint32))),
+        ("SetHeadsetViewMode", C.CFUNCTYPE(None, C.c_int)),
+        ("GetHeadsetViewMode", C.CFUNCTYPE(C.c_int)),
+    ]
+
+
+EYES = {"left": 0, "right": 1}  # HeadsetViewMode_t
+
+
 def done(**result):
     print(json.dumps(result))
-    sys.exit(0 if "path" in result else 1)
+    sys.exit(3 if "error" in result else 0)  # 3: the error is in the JSON; a crash exits 1
 
 
 def settled(path, wait=0.1):
@@ -89,7 +105,24 @@ def capture(vr):
     done(error="SteamVR didn't write the screenshot in time")
 
 
+def mirror_eye(vr, eye):
+    """Every reader of the mirror follows, and it lasts until SteamVR restarts."""
+    err = Err(0)
+    ptr = vr.VR_GetGenericInterface(b"FnTable:IVRHeadsetView_001", C.byref(err))
+    if err.value or not ptr:
+        done(error=f"This SteamVR can't switch eyes ({err.value})")
+    view = C.cast(ptr, C.POINTER(HeadsetViewFnTable)).contents
+    view.SetHeadsetViewMode(EYES[eye])
+    deadline = time.time() + 2
+    while view.GetHeadsetViewMode() != EYES[eye]:
+        if time.time() > deadline:
+            done(error=f"SteamVR didn't switch to the {eye} eye")
+        time.sleep(0.05)
+    return eye
+
+
 def main():
+    eye = sys.argv[1] if len(sys.argv) > 1 else None
     vr = C.CDLL(LIB)
     vr.VR_InitInternal2.restype = C.c_uint32
     vr.VR_InitInternal2.argtypes = [C.POINTER(Err), C.c_int, C.c_char_p]
@@ -100,6 +133,8 @@ def main():
     if err.value:
         done(error=f"Can't reach SteamVR (init error {err.value}). Is SteamVR running?")
     try:
+        if eye:
+            done(eye=mirror_eye(vr, eye))
         done(path=capture(vr))
     finally:
         vr.VR_ShutdownInternal()

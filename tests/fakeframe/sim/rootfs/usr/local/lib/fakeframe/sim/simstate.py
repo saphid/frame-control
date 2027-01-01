@@ -19,6 +19,7 @@ STATE = os.path.join(DIR, 'state.json')
 LOCK = os.path.join(DIR, 'state.lock')
 VR_OFF = os.path.join(DIR, 'vr-off')            # read by fake_openvr.c
 SCREEN_TEXT = os.path.join(DIR, 'screen.txt')   # what the headset view shows, redrawn each frame
+MIRROR_EYE = os.path.join(DIR, 'mirror-eye.txt')  # written by fake_openvr.c, drawn on the mirror
 STREAM_DEVICE = '/dev/video99'                  # ui/server.py STREAM_DEVICE
 IIO = '/var/lib/fakeframe/sim/iio'              # compose mounts it over /sys/bus/iio/devices
 # What the proximity sensor reads. frame_smoke.py counts 0-10 as "nobody in it";
@@ -109,6 +110,8 @@ def apply():
             os.chmod(path, 0o666)
         elif not present and os.path.exists(path):
             os.unlink(path)
+    if not state['vr'] and os.path.exists(MIRROR_EYE):
+        os.unlink(MIRROR_EYE)                   # SteamVR starts on the left eye
     # /sys/bus is read-only in a container, and /sys/bus/iio needn't exist on the host
     # to mount over, so compose mounts a volume over all of /sys/bus. Only iio is read
     # under it (frame_smoke.py, framey-worn-check.py, frame_power_sample.py).

@@ -27,7 +27,8 @@ the Frame, converted to `.mp4` there (without re-encoding) and copied to
 `~/Videos/SteamFrame/rec-<date>-<time>.mp4`. The line says when it's saved.
 
 - **What's in it**: the same picture as **Live**, SteamVR's copy of the headset
-  view (one undistorted 1920×1080 eye, from `/dev/video99`), at 30 fps and
+  view (one undistorted 1920×1080 eye, from `/dev/video99`; the left unless you
+  [choose the right](obs-headset-source.md#choose-the-eye)), at 30 fps and
   8 Mbit/s, encoded with x264 (the Frame's hardware encoder crashes `ffmpeg`).
   The sound is what the headset plays: the monitor of PipeWire's default
   output, read through its PulseAudio server (`-f pulse -i @DEFAULT_MONITOR@`).
