@@ -277,7 +277,117 @@ test('a public or named receiver cannot spawn a relay', async () => {
   assert.equal(f.source.status().state, 'idle');
 });
 
-test('direct SRT sends the passphrase only to stdin, has no shared preview and fails closed', async () => {
+// Let a mocked delay pass, then let the awaited route lookup finish.
+async function tick(t, ms) {
+  t.mock.timers.tick(ms);
+  await new Promise(resolve => setImmediate(resolve));
+}
+const READY = Buffer.from('Frame Control OBS stream is ready\n');
+const mockTime = t => t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+
+test('a working source waits for the headset and comes back by itself', async t => {
+  mockTime(t);
+  let offline = false;
+  const f = fixture(async () => {
+    if (offline) throw new Error('The headset is asleep');
+    return { executable: 'python', args: [], env: {} };
+  });
+  await f.source.start('frame', 15100);
+  f.children[0].child.stderr.emit('data', READY);
+  await tick(t, 60000);
+  f.children[0].child.stderr.emit('data', Buffer.from('The Frame OBS video stopped for 10 seconds\n'));
+  f.children[0].child.emit('close', 1, null);
+  assert.equal(f.source.status().state, 'reconnecting');
+  assert.equal(f.source.status().error, '');
+  // Start can't open a second relay. A failed helper and a failed lookup both keep waiting.
+  await f.source.start('frame', 15101);
+  assert.equal(f.source.status().port, 15100);
+  assert.equal(f.children.length, 1);
+  await tick(t, 1000);
+  f.children[1].child.emit('close', 255, null);
+  offline = true;
+  for (let waited = 0; waited < 40 * 60; waited += 5) await tick(t, 5000);
+  assert.equal(f.source.status().state, 'reconnecting');
+  assert.equal(f.children.length, 2);
+  offline = false;
+  await tick(t, 5000);
+  assert.deepEqual(f.children[2].args, f.children[0].args);
+  f.children[2].child.stderr.emit('data', READY);
+  assert.deepEqual(f.states.map(s => s.state), ['starting', 'running', 'reconnecting', 'running']);
+});
+
+test('waiting for the headset ends after an hour', async t => {
+  mockTime(t);
+  let attempts = 0;
+  const f = fixture(async () => {
+    if (attempts++) throw new Error('offline');
+    return { executable: 'python', args: [], env: {} };
+  });
+  await f.source.start('frame');
+  f.children[0].child.stderr.emit('data', READY);
+  f.children[0].child.emit('close', 1, null);
+  for (let waited = 0; waited < 3590; waited += 5) await tick(t, 5000);
+  assert.equal(f.source.status().state, 'reconnecting');
+  for (let waited = 0; waited < 20; waited += 5) await tick(t, 5000);
+  assert.equal(f.source.status().state, 'failed');
+  assert.match(f.source.status().error, /away for an hour/);
+  const before = attempts;
+  await tick(t, 60000);
+  assert.equal(attempts, before);
+});
+
+test('Stop ends the wait, including during a route lookup', async t => {
+  mockTime(t);
+  let lookup = null, hold = false;
+  const f = fixture(() => hold ? new Promise(r => { lookup = r; })
+    : Promise.resolve({ executable: 'python', args: [], env: {} }));
+  for (const during of [false, true]) {
+    hold = false;
+    await f.source.start('frame');
+    const { child } = f.children.at(-1);
+    child.stderr.emit('data', READY);
+    child.emit('close', 1, null);
+    hold = true;
+    const count = f.children.length;
+    if (during) await tick(t, 1000);
+    assert.equal(f.source.stop().state, 'idle');
+    assert.equal(!!lookup, during);
+    lookup?.({ executable: 'python', args: [], env: {} });
+    await tick(t, 60000);
+    assert.equal(f.source.status().state, 'idle');
+    assert.equal(f.children.length, count);
+  }
+});
+
+test('the wait accepts a new address, but not another headset or a changed key', async t => {
+  mockTime(t);
+  let host = '192.168.1.5', id = 'dev1';
+  const f = fixture(async () => ({ executable: 'python', args: [], env: {},
+    sshOptions: ['-o', `HostName=${host}`, '-o', `HostKeyAlias=frame-control-${id}`] }));
+  const drop = async message => {
+    const { child } = f.children.at(-1);
+    child.stderr.emit('data', READY);
+    child.stderr.emit('data', Buffer.from(message));
+    child.emit('close', 1, null);
+    await tick(t, 1000);
+  };
+  await f.source.start('frame');
+  host = '100.64.1.5';
+  await drop('network lost\n');
+  assert.ok(f.children[1].args.includes('HostName=100.64.1.5'));
+  await drop('Host key verification failed.\n');
+  assert.equal(f.source.status().state, 'failed');
+  assert.match(f.source.status().error, /saved key/);
+  assert.equal(f.children.length, 2);
+  await f.source.start('frame');
+  id = 'dev2';
+  await drop('network lost\n');
+  assert.equal(f.source.status().state, 'failed');
+  assert.match(f.source.status().error, /headset changed/);
+  assert.equal(f.children.length, 3);
+});
+
+test('direct SRT sends the passphrase only to stdin, has no shared preview and never falls back to UDP', async t => {
   const f = fixture();
   const receiver = '192.168.1.30', key = 'ab'.repeat(32);
   for (const invalid of [undefined, '', key + '\n', key + 'a', '0'.repeat(63), ['a'.repeat(64)]]) {
@@ -298,11 +408,20 @@ test('direct SRT sends the passphrase only to stdin, has no shared preview and f
   assert.equal(f.source.status().transport, 'srt');
   assert.equal(f.source.openPreview(), null);
   child.stderr.emit('data', Buffer.from('error ' + key));
+  mockTime(t);
   child.emit('close', 1, null);
+  assert.equal(f.source.status().state, 'reconnecting');
+  await tick(t, 1000);
+  assert.deepEqual(f.children[1].args, args);
+  assert.deepEqual(f.children[1].child.commands, [key + '\n']);
+  f.source.stop();
+  f.children[1].child.emit('close', 0, null);
+  await f.source.start('frame', 15099, receiver, 'srt', key);
+  f.children[2].child.emit('close', 1, null);
   assert.equal(f.source.status().state, 'failed');
   assert.match(f.source.status().error, /SRT/);
   assert.ok(!JSON.stringify(f.states).includes(key));
-  assert.equal(f.children.length, 1);
+  assert.equal(f.children.length, 3);
   await f.source.start('frame');
   assert.equal(f.source.status().transport, 'udp');
   assert.equal(f.source.status().receiver, '127.0.0.1');

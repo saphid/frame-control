@@ -111,7 +111,9 @@ A failed connection never enables a UDP relay.
 An advancing FFmpeg frame count triggers a reply over the SSH pipe.
 On pipe closure or ten seconds without a reply the remote shell terminates
 its encoder. This matters because the SRT output can outlive the control
-connection. Stop and restart manually after reconnecting.
+connection. The desktop app then starts a new encrypted connection to the same
+listener with the same passphrase. See
+[When the headset comes off or sleeps](obs-headset-source.md#when-the-headset-comes-off-or-sleeps).
 
 ### Synthetic checks on 20 Dec 2026
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **OBS source** comes back by itself after you take the headset off, it sleeps
+  or its connection drops. The app waits for up to an hour, and OBS can stay
+  open. Before, a 10-second pause stopped the feed until you pressed Start again.
+  Press **Stop OBS source** before a private break. Checked with OBS on Linux
+  and a simulated headset; not yet with a worn one.
+
 - **Android app updates** now skip reading automatic images when reloading
   your custom artwork.
 
