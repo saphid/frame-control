@@ -1076,10 +1076,15 @@ def apply_library(shortcut, label, directory, images, vr=None, home=None, exe=''
     return result
 
 
-def cached_art_script(d, *, custom_only=False):
+def cached_art_script(d, *, custom_only=False, replace_slot=None):
     """Frame-side Python that loads source images kept beside d's last render into `cached`
     and user-uploaded custom slot images from artwork/custom/ into `custom`.
     Updates still check the plan but only need the custom files."""
+    custom_value = 'base64.b64encode(data).decode()'
+    if replace_slot is not None:
+        # Keep the read and its error boundary. Only nonempty images held a position
+        # after decoding, so reserve that position with null for the incoming upload.
+        custom_value = f'None if slot == {replace_slot!r} and data else {custom_value}'
     return f"""import base64, json, os
 cached, custom = {{}}, {{}}
 directory = os.path.realpath({d!r})
@@ -1093,7 +1098,7 @@ try:
                     with open(cpath, 'rb') as f:
                         data = f.read(12 * 1024 * 1024 + 1)
                     if len(data) <= 12 * 1024 * 1024:
-                        custom[slot] = base64.b64encode(data).decode()
+                        custom[slot] = {custom_value}
                     break
 except OSError:
     pass
@@ -1117,12 +1122,16 @@ except (OSError, ValueError, TypeError, AttributeError):
 """
 
 
-def _decode_art_map(raw, allowed=None):
+def _decode_art_map(raw, allowed=None, *, custom_update=None):
     out = {}
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
-        if isinstance(k, str) and isinstance(v, str) and v and (allowed is None or k in allowed):
+        if not isinstance(k, str) or (allowed is not None and k not in allowed):
+            continue
+        if v is None and custom_update and k in custom_update:
+            out[k] = custom_update[k]
+        elif isinstance(v, str) and v:
             try:
                 out[k] = base64.b64decode(v, validate=True)
             except ValueError:
@@ -1424,7 +1433,8 @@ def set_custom_artwork(pkg, slot, data):
         script = _apk_parser_script()
         script += f"try:\n    info = sys.modules['frame_apk'].apk_info({(d + '/app.apk')!r})\nexcept Exception:\n    info = {{}}\n"
         script += "info['icon_png'] = base64.b64encode(info.get('icon_png') or b'').decode()\n"
-        script += cached_art_script(d) + "info['artwork'] = cached\ninfo['custom_artwork'] = custom\nprint(json.dumps(info))\n"
+        script += cached_art_script(d, replace_slot=slot)
+        script += "info['artwork'] = cached\ninfo['custom_artwork'] = custom\nprint(json.dumps(info))\n"
         try:
             info = json.loads(ssh('python3 -', input=script))
         except ValueError as e:
@@ -1437,7 +1447,8 @@ def set_custom_artwork(pkg, slot, data):
         except ValueError:
             icon = b''
         cached = _decode_art_map(info.get('artwork'))
-        custom = _decode_art_map(info.get('custom_artwork'), allowed=set(frame_artwork.SLOTS))
+        custom = _decode_art_map(info.get('custom_artwork'), allowed=set(frame_artwork.SLOTS),
+                                 custom_update={slot: normalized})
         custom[slot] = normalized
         try:
             images, warnings = frame_artwork.prepare(m['label'], icon, cached, custom=custom, use_provider=False)
