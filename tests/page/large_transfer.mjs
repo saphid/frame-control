@@ -207,6 +207,9 @@ assert.deepEqual(choices, Array(2).fill([game.path, false]), "hidden game ZIPs a
 assert.deepEqual(sent, [[mixed[2].path, `selected:${mixed[2].path}`]]);
 await titleDrop([{ ...game, name: "Demo.zip", path: "/drive/Demo.zip" }]);
 assert.deepEqual(sent.at(-1), ["/drive/Demo.zip", "selected:/drive/Demo.zip"], "copy instead keeps the selection");
+await titleDrop([{ ...game, name: "Editor.AppImage", path: "/drive/Editor.AppImage" }]);
+assert.deepEqual(inspected.at(-1), ["/drive/Editor.AppImage", "selected:/drive/Editor.AppImage", desktop.connDevice]);
+assert.deepEqual(choices.at(-1), ["/drive/Editor.AppImage", true]);
 
 // Start a new renderer while a copy is waiting. It must follow the existing job,
 // and capture both dropped files before waiting for that job to finish.

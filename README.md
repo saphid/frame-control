@@ -89,8 +89,8 @@ Type and point in the headset from your computer or phone, through Valve's own i
 <tr>
 <td valign="top">
 
-**🧩 Flatpaks and display**<br>
-Install desktop apps like Moonlight or VLC, and set each Android app's resolution and text size.
+**🧩 Linux apps and display**<br>
+Install [ARM64 AppImages](docs/sideloading.md#appimages) like T3 Code or Flatpaks like Moonlight and VLC, and set each Android app's resolution and text size.
 
 </td>
 <td valign="top">

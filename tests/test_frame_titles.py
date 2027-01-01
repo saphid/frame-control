@@ -34,6 +34,21 @@ def elf(machine, e_type=3, interp=True, pad=0):
     return header + phdr + b'\0' * pad
 
 
+def appimage(machine=0xB7):
+    """Static PIE runtime, one section header and the beginning of a SquashFS."""
+    data = bytearray(elf(machine, interp=False))
+    data[8:11] = b'AI\x02'
+    struct.pack_into('<Q', data, 24, 80)
+    struct.pack_into('<Q', data, 40, len(data))
+    struct.pack_into('<HH', data, 58, 64, 1)
+    struct.pack_into('<I', data, 68, 5)  # PF_R | PF_X
+    struct.pack_into('<Q', data, 96, len(data))
+    sb = bytearray(96)
+    sb[:4] = b'hsqs'
+    struct.pack_into('<Q', sb, 40, len(sb))
+    return data + bytes(64) + sb
+
+
 def pe(machine, dll=False, pad=0):
     """An MZ stub pointing at a PE signature and COFF header."""
     mz = b'MZ' + b'\0' * 0x3A + struct.pack('<I', 0x40)
@@ -64,6 +79,14 @@ class Classify(unittest.TestCase):
 
     def test_shared_library_is_not_a_program(self):
         self.assertFalse(self.check(elf(0xB7, interp=False))['exe'])
+
+    def test_appimage_requires_runtime_and_payload(self):
+        for data in [elf(0xB7), pe(0x8664), b'#!/bin/sh\n', appimage()[:-1],
+                     appimage().replace(b'hsqs', b'junk'), appimage().replace(b'AI\x02', b'AI\x01')]:
+            self.assertIsNone(self.check(data, 'Bad.AppImage'))
+        no_exec = appimage()
+        struct.pack_into('<I', no_exec, 68, 4)
+        self.assertIsNone(self.check(no_exec, 'NoExec.AppImage'))
 
     def test_pe_machines(self):
         self.assertEqual(self.check(pe(0x8664)), {'format': 'pe', 'arch': 'x86_64', 'exe': True})
@@ -126,6 +149,22 @@ class Targets(unittest.TestCase):
         p = self.plan({'game.arm64': elf(0xB7, pad=100), 'lib/libfoo.so': elf(0xB7, interp=False, pad=900)}, 'game')
         self.assertEqual((p['target'], p['runtime']), ('game.arm64', 'SteamLinuxRuntime_4-arm64'))
         self.assertEqual(p['runtimes'], ['SteamLinuxRuntime_4-arm64'])
+
+    def test_arm64_appimage_is_a_single_native_target(self):
+        name = 'T3-Code-arm64.AppImage'
+        root = self.tree({name: appimage(), 'other.exe': pe(0x8664)})
+        p = frame_titles.inspect(os.path.join(root, name))
+        self.addCleanup(frame_titles.discard, p)
+        self.assertEqual((p['id'], p['target'], p['format']), ('T3_Code', name, 'appimage'))
+        self.assertEqual(p['runtimes'], ['SteamLinuxRuntime_4-arm64'])
+        self.assertEqual(os.listdir(p['root']), [name])
+        self.assertEqual((Path(p['root']) / name).read_bytes(), appimage())
+
+    def test_appimage_architecture_comes_from_the_header(self):
+        with self.assertRaisesRegex(FrameError, 'x86_64 AppImage.*ARM64'):
+            self.plan({'Tool-arm64.appimage': appimage(0x3E)}, 'Tool')
+        with self.assertRaisesRegex(FrameError, 'complete ARM64 Type 2 AppImage'):
+            frame_titles.inspect(os.path.join(self.tree({'A.AppImage': b'error'}), 'A.AppImage'))
 
     def test_x86_64_linux_build_warns_it_may_not_start(self):
         p = self.plan({'game.x86_64': elf(0x3E)}, 'game')
@@ -581,6 +620,11 @@ class Parms(unittest.TestCase):
         p = frame_titles.shortcut_parms('g', '/home/steamos/devkit-game/g', 'bin/game', 'SteamLinuxRuntime_4-arm64')
         self.assertEqual(p['argv'], ['bin/game'])
         self.assertEqual(p['settings'], {'steam_play': '0', 'compat_tool': 'SteamLinuxRuntime_4-arm64'})
+
+    def test_only_t3_appimage_uses_software_rendering(self):
+        self.assertEqual(frame_titles.argv_for('T3-Code-arm64.AppImage'),
+                         ['T3-Code-arm64.AppImage', '--disable-gpu'])
+        self.assertEqual(frame_titles.argv_for('Other App.AppImage'), ['"Other App.AppImage"'])
 
     def test_cleanup_names_only_this_title(self):
         # A glob like Game-*.json would also delete Game-Deluxe's files.

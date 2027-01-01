@@ -43,8 +43,9 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1")
 LOCAL_LINKS_ENV = "FRAME_CONTROL_LOCAL_LINKS"
 USER_AGENT = "FrameControl (+https://github.com/saphid/frame-control)"
 # What dispatch() can install, by file extension.
-KINDS = {".apk": "apk", ".zip": "title", ".exe": "title"}
+KINDS = {".apk": "apk", ".zip": "title", ".exe": "title", ".appimage": "title"}
 KIND_LABEL = {"apk": "Android app (APK)", "title": "Linux/Windows title"}
+T3_APPIMAGE = "https://github.com/pingdotgg/t3code/releases/latest/download/T3-Code-arm64.AppImage"
 SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
 # connect_ex() results meaning "still connecting" (the last is Windows' WSAEWOULDBLOCK).
@@ -130,7 +131,7 @@ def file_kind(name):
     ext = os.path.splitext(name.lower())[1]
     kind = KINDS.get(ext)
     if not kind:
-        raise WebInstallError(f"{name}: Frame Control installs .apk, .zip and .exe files, not {ext or 'this type'}")
+        raise WebInstallError(f"{name}: Frame Control installs .apk, .zip, .exe and .AppImage files, not {ext or 'this type'}")
     return kind
 
 
@@ -351,17 +352,33 @@ def plan(manifest=None, url=None):
     if manifest is not None:
         m = fetch_manifest(manifest, allow_local)
         name, f = m["name"], m["file"]
+    elif url == T3_APPIMAGE:
+        from apk_sources import github, SourceError
+        try:
+            f = github.latest_release_asset('pingdotgg/t3code', file_name(url))
+        except SourceError as e:
+            raise WebInstallError(str(e)) from e
+        name = "T3 Code"
     else:
         name, f = None, {"url": url, "sha256": None, "size": None, "exe": None}
     _, host, _, _ = check_url(f["url"], allow_local)
     fname = file_name(f["url"])
     kind = file_kind(fname)
+    label = KIND_LABEL[kind]
+    if fname.lower().endswith(".appimage"):
+        from frame_titles import display_name
+        if f.get("exe"):
+            raise WebInstallError("An AppImage is a single executable. Remove the exe field.")
+        name = name or display_name(fname)
+        label = "Linux AppImage (ARM64 required)"
+        if f.get("version"):
+            label = "Linux AppImage (ARM64) · " + f["version"]
     size = f["size"] or _head_size(f["url"], allow_local)
     if size is not None and size > MAX_FILE:
         raise WebInstallError(f"{fname} is {size / 1024**3:.1f} GB; the limit is {MAX_FILE / 1024**3:.0f} GB")
-    return {"name": name or fname, "url": f["url"], "file": fname, "kind": kind, "kindLabel": KIND_LABEL[kind],
+    return {"name": name or fname, "url": f["url"], "file": fname, "kind": kind, "kindLabel": label,
             "host": host, "linkHost": urlsplit(link).hostname, "size": size, "sha256": f["sha256"],
-            "exe": f["exe"], "source": link, "allowLocal": allow_local, "sizeFromManifest": bool(f["size"])}
+            "exe": f.get("exe"), "source": link, "allowLocal": allow_local, "sizeFromManifest": bool(f["size"])}
 
 
 def abort(conn):
@@ -446,7 +463,7 @@ def dispatch(path, name=None, exe=None, progress=None, source=None):
     """Install a downloaded file with the installer for its type; returns {"message", "kind", "result"}.
 
     .apk goes to frame_android (its own Lepton instance and Steam shortcut, named by
-    the APK's label); .zip and .exe to frame_titles. The caller has the SSH
+    the APK's label); .zip, .exe and .AppImage to frame_titles. The caller has the SSH
     connection ready.
     """
     kind = file_kind(os.path.basename(path))

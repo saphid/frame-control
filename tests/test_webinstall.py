@@ -88,9 +88,34 @@ class Urls(unittest.TestCase):
         self.assertEqual(wi.file_kind("Game.APK"), "apk")
         self.assertEqual(wi.file_kind("game.zip"), "title")
         self.assertEqual(wi.file_kind("setup.exe"), "title")
+        self.assertEqual(wi.file_kind("Editor.AppImage"), "title")
         for name in ("game.sh", "game.tar.gz", "game"):
             with self.assertRaises(E, msg=name):
                 wi.file_kind(name)
+
+
+class AppImages(unittest.TestCase):
+    def test_t3_download_pinned_to_reviewed_asset(self):
+        asset = {"name": "T3-Code-arm64.AppImage", "size": 1234, "digest": "sha256:" + "a" * 64,
+                 "browser_download_url": wi.T3_APPIMAGE.replace("latest/download", "download/v1.2.3")}
+        response = {"tag_name": "v1.2.3", "assets": [{"name": "T3-Code-x64.AppImage"}, asset]}
+        with mock.patch("apk_sources.github._api", return_value=response) as api:
+            plan = wi.plan(url=wi.T3_APPIMAGE)
+            api.assert_called_once_with('/repos/pingdotgg/t3code/releases/latest')
+            self.assertEqual(plan["name"], "T3 Code")
+            self.assertIn("v1.2.3", plan["kindLabel"])
+            self.assertEqual(plan["url"], asset["browser_download_url"])
+            self.assertEqual((plan["size"], plan["sha256"]), (1234, "a" * 64))
+            for change in ({"digest": None}, {"browser_download_url": "https://other.example/a.AppImage"},
+                           {"size": 0}, {"name": "T3-Code-x64.AppImage"}):
+                with self.subTest(change=change), mock.patch.dict(asset, change), self.assertRaises(E):
+                    wi.plan(url=wi.T3_APPIMAGE)
+
+    def test_direct_download_uses_the_same_title_as_a_local_file(self):
+        with mock.patch.object(wi, "_head_size", return_value=1234):
+            plan = wi.plan(url="https://example.org/Editor-v1.3-arm64.appimage")
+        self.assertEqual((plan["kind"], plan["name"]), ("title", "Editor"))
+        self.assertIn("AppImage", plan["kindLabel"])
 
 
 class Manifests(unittest.TestCase):

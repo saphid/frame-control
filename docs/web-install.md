@@ -52,6 +52,7 @@ What gets installed depends on the file name's extension:
 | File | Installed as |
 |---|---|
 | `.apk` | An Android app in its own Lepton instance with a Steam shortcut ([apks.md](apks.md)) |
+| `.AppImage` | An [ARM64 Type 2 AppImage](sideloading.md#appimages) as a Steam library title. Omit the manifest's `exe` field. |
 | `.zip`, `.exe` | A Linux or Windows title. Versions of Frame Control without the title installer say "Linux/Windows titles need a newer Frame Control" |
 | anything else | Refused |
 
