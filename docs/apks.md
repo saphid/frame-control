@@ -484,3 +484,30 @@ and SteamOS versions, and sanitized server/crash errors before diagnosing it.
 `python3 ui/frame_android.py info /path/to/game.apk` inspects the APK locally.
 Successful installation or fixture tests do not establish RE4 compatibility;
 OBBs cannot fix ABI/API, VrApi/OpenXR, entitlement or Android-service failures.
+
+## Check for Android updates
+
+From a source checkout configured with the Frame SSH alias, run
+`python3 ui/frame_apk_updates.py`. This checks installed single APKs against
+enabled F-Droid repositories and curated GitHub releases. A check does not
+install anything. For an available update, copy its package and new digest
+from the report and run:
+
+```sh
+python3 ui/frame_apk_updates.py --install PACKAGE SHA256
+```
+
+Only a closed app whose installed bytes match one source can update. The
+download must match the reviewed checksum, package, signing certificate and
+a higher Android version code. Signed F-Droid indexes can provide the certificate
+fingerprints. Other sources need Android SDK Build Tools (`apksigner`) on the
+computer running the command. An older release absent from its index, an
+unverifiable publisher, a patched APK, separate expansion data or an unknown
+launcher may require a manual reinstall.
+
+The existing shortcut, Lepton instance, artwork and data remain in place.
+Frame Control migrates two known older launchers to the current locking
+launcher. It retains the previous APK and metadata under `.fc-updates/` in the
+app's folder. This does not back up saves or reverse app data migrations.
+For an interrupted update, run `python3 ui/frame_apk_updates.py --recover PACKAGE`
+to reconcile the metadata with the file on disk.
