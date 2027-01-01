@@ -906,8 +906,9 @@ def _load_meta(gid):
     return gid, meta
 
 
-def _read_title_art(directory):
-    script = frame_android.cached_art_script(directory + '/.frame-artwork') + f"""
+def _read_title_art(directory, *, custom_update=None):
+    reader_kwargs = {'replace_slot': next(iter(custom_update))} if custom_update else {}
+    script = frame_android.cached_art_script(directory + '/.frame-artwork', **reader_kwargs) + f"""
 icon = ''
 for name in ('icon.png', 'logo.png'):
     try:
@@ -928,7 +929,8 @@ print(json.dumps({{'artwork': cached, 'custom_artwork': custom, 'icon': icon}}))
                     cached[k] = base64.b64decode(v, validate=True)
                 except (binascii.Error, ValueError):
                     pass
-    custom = frame_android._decode_art_map(found.get('custom_artwork'), allowed=set(frame_android.frame_artwork.SLOTS))
+    custom = frame_android._decode_art_map(found.get('custom_artwork'), allowed=set(frame_android.frame_artwork.SLOTS),
+                                           custom_update=custom_update)
     icon = None
     raw_icon = found.get('icon')
     if isinstance(raw_icon, str) and raw_icon:
@@ -942,9 +944,11 @@ print(json.dumps({{'artwork': cached, 'custom_artwork': custom, 'icon': icon}}))
 def _refresh_art_locked(gid, artwork=None, fill_only=False, custom_update=None, use_provider=True):
     gid, meta = _load_meta(gid)
     directory = f'{_home()}/{GAMES}/{gid}'
-    cached, custom, icon = _read_title_art(directory)
     if custom_update:
+        cached, custom, icon = _read_title_art(directory, custom_update=custom_update)
         custom.update(custom_update)
+    else:
+        cached, custom, icon = _read_title_art(directory)
     name = str(meta.get('name') or gid)
     prepare_kwargs = {}
     if custom:

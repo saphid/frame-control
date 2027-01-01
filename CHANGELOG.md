@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Custom artwork** now uses less data when you replace an image for an
+  Android app or sideloaded game. The headset skips sending the old image
+  back to your computer.
+
 - **Android app updates** now skip reading automatic images when reloading
   your custom artwork.
 
