@@ -69,8 +69,10 @@ Linux, using Windows' OpenSSH Client (`ssh.exe`) on Windows. A source checkout
 needs Python 3.8+ and OpenSSH Client, and still works standalone with
 `--frame <alias>`.
 If no first packet arrives within 20 seconds, or an active stream sends no
-packet for 10 seconds, the helper closes SSH and shows an error instead of
-leaving **Start OBS source** waiting or a frozen source running indefinitely.
+packet for 10 seconds, the helper closes SSH instead of leaving a frozen
+source running. In the desktop app, a source that was working then
+[comes back by itself](#when-the-headset-comes-off-or-sleeps). The standalone
+script exits with an error.
 
 To share the OBS view in a call, see the short
 [Discord setup guide](streaming-to-discord.md).
@@ -264,7 +266,24 @@ receiver on a port. If another application owns 15099, stop the relay, choose
 another port in **OBS setup**, and change the OBS Input to match. Sending UDP
 packets does not confirm that OBS has received or decoded them.
 
-A stalled stream ends with an error. Wake or reconnect the Frame and press
-Start again; automatic reconnection is not implemented. Standby can produce
-valid but blank frames, so it does not necessarily trigger a packet timeout.
-A fully suspended Frame cannot be woken over an unavailable SSH connection.
+## When the headset comes off or sleeps
+
+You don't need to restart anything. Once the source has worked, the desktop app
+keeps it going until you press **Stop OBS source**:
+
+- **Lenses dark, Frame still awake:** SteamVR sends a dark picture and OBS
+  shows that.
+- **Picture, sound or connection gone for 10 seconds:** the app shows
+  **Waiting for the headset** and tries again every few seconds. The picture
+  and sound pause together, because one FFmpeg process carries both.
+- **Frame asleep:** it leaves the network after 15 minutes idle on battery, or
+  an hour on a charger, by default. The app can't wake it. When you do, the
+  feed returns.
+
+OBS can stay open, with the same Media Source. The app stops waiting after an
+hour, when you switch headsets, or if the headset's saved key no longer
+matches. It shows an error at once if the source never started.
+
+The room can be visible through passthrough and sound comes back too, so press
+**Stop OBS source** before a private break. Camera and microphone delays can
+change after a pause; check them again.

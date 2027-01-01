@@ -130,8 +130,16 @@ function buildSshRouteArgs(sshOptions = []) {
   return routeArgs;
 }
 
+// A source that has worked comes back by itself: taking the headset off can pause
+// its picture or sound, and sleep takes it off the network. Keep trying until Stop,
+// but not for ever, so a forgotten source can't share the room hours later.
+const RETRY_MS = [1000, 2000, 5000];  // then every 5 seconds
+const STEADY_MS = 30000;              // a run this long starts the short delays again
+const RECOVERY_WINDOW_MS = 60 * 60 * 1000;
+const KEY_PROBLEM = /saved key|saved headset keys|Host key verification failed/i;
+
 function createObsSource({ prepare, spawn, onState = () => {}, supported = true }) {
-  let child = null, attempt = 0;
+  let child = null, attempt = 0, retryTimer = null;
   let preview = null, sequence = 0;
   let state = { state: 'idle', alias: '', port: 15099, receiver: '127.0.0.1', transport: 'udp', error: '', supported };
   const status = () => ({ ...state });
@@ -183,6 +191,7 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
   }
   function stop() {
     ++attempt;
+    clearTimeout(retryTimer);
     if (!child) return set('idle');
     set('stopping');
     if (child.stdin && !child.stdin.writableEnded) child.stdin.end();
@@ -200,14 +209,36 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
     } else if (transport !== 'udp' || key !== undefined) {
       throw new Error('Invalid OBS transport.');
     }
-    if (child || state.state === 'starting') return status();
-    const id = ++attempt;
+    if (child || state.state === 'starting' || state.state === 'reconnecting') return status();
     state = { ...state, alias, port, receiver, transport };
     set('starting');
+    return connect({ id: ++attempt, alias, port, receiver, direct, key, retries: 0, readyAt: 0, deadline: 0 });
+  }
+  // The first connection reports its error at once. Later ones wait for the headset.
+  function ended(session, message) {
+    const ran = state.state === 'running';
+    if (!ran && state.state !== 'reconnecting') return set('failed', message);
+    if (ran) {
+      if (Date.now() - session.readyAt >= STEADY_MS) session.retries = 0;
+      session.deadline = Date.now() + RECOVERY_WINDOW_MS;
+    }
+    if (Date.now() >= session.deadline)
+      return set('failed', 'The headset was away for an hour, so the OBS source stopped. Start it again.');
+    const delay = RETRY_MS[Math.min(session.retries++, RETRY_MS.length - 1)];
+    retryTimer = setTimeout(() => connect(session), delay);
+    return ran ? set('reconnecting') : status();
+  }
+  async function connect(session) {
+    const { id, alias, port, receiver, direct, key } = session;
     try {
       const { executable, args = [], env, sshOptions = [] } = await prepare(alias);
       if (id !== attempt) return status();
       const routeArgs = buildSshRouteArgs(sshOptions);
+      // The address may change while the headset is away. Its identity may not.
+      const identity = routeArgs.find(arg => arg.startsWith('HostKeyAlias=')) || '';
+      session.identity ??= identity;
+      if (identity !== session.identity)
+        return set('failed', 'The selected headset changed. Start the OBS source again.');
       const proc = spawn(executable, [...args, ...routeArgs, direct ? '--srt' : '--preview-stdout',
                                      '--frame', alias, '--port', String(port), '--receiver', receiver, '--control-stdin'],
                          { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -224,12 +255,15 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
       let output = '';
       proc.stderr.on('data', chunk => {
         output = (output + chunk.toString('utf8')).slice(-2048);
-        if (child === proc && state.state === 'starting' && output.includes('Frame Control OBS stream is ready'))
+        if (child === proc && ['starting', 'reconnecting'].includes(state.state)
+            && output.includes('Frame Control OBS stream is ready')) {
+          session.readyAt = Date.now();
           set('running');
+        }
       });
       proc.once('error', error => {
         if (child !== proc) return;
-        child = null; set('failed', `Could not start OBS source: ${error.message}`);
+        child = null; ended(session, `Could not start OBS source: ${error.message}`);
       });
       // close follows stderr EOF, so the final failure message is available.
       proc.once('close', (code, signal) => {
@@ -237,17 +271,19 @@ function createObsSource({ prepare, spawn, onState = () => {}, supported = true 
         const stopping = state.state === 'stopping';
         child = null;
         if (stopping) set('idle');
-        else {
+        else if (state.state !== 'starting' && KEY_PROBLEM.test(output)) {
+          set('failed', "Check the headset's saved key on the Devices tab, then start the OBS source again.");
+        } else {
           const message = direct
             ? 'Open the private SRT URL in OBS first. Check SteamVR, SSH, SRT support and the receiver firewall, then start again.'
             : output.trim().split('\n').pop() || 'Check SteamVR and SSH.';
-          set('failed', `OBS source stopped (${signal || code}). ${message}`);
+          ended(session, `OBS source stopped (${signal || code}). ${message}`);
         }
       });
       return status();
     } catch (error) {
       if (id !== attempt) return status();
-      return set('failed', error.message);
+      return ended(session, error.message);
     }
   }
   return { start, stop, status, openPreview, nextFrame, closePreview, get child() { return child; } };

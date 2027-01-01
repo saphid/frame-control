@@ -98,7 +98,7 @@ python3 scripts/obs-headset-source.py --height 1080 --fps 60
 # Alternate port or video-only:
 python3 scripts/obs-headset-source.py --port 15100 --no-audio</code></pre>
           <p>If the Frame’s PulseAudio monitor cannot be read, the helper exits with an error; use <code>--no-audio</code> only when a silent view is useful. To inspect the stream without OBS, run <code>ffprobe -v error -show_streams udp://127.0.0.1:15099</code> in a second terminal while the helper is running.</p>
-          <p><strong>Stall safeguards:</strong> If no first packet arrives within 20 seconds, or an active stream sends no packet for 10 seconds, the helper closes SSH and reports an error rather than hanging or leaving a frozen source running indefinitely.</p>
+          <p><strong>Stall safeguards:</strong> If no first packet arrives within 20 seconds, or an active stream sends no packet for 10 seconds, the helper closes SSH rather than leaving a frozen source running. A source that was working then comes back by itself when the headset does.</p>
 
           <div class="callout warn">
             <span class="callout-title">Platform note: Windows &amp; macOS verification limits</span>
@@ -167,7 +167,7 @@ python3 scripts/obs-headset-source.py --port 15100 --no-audio</code></pre>
             <li><strong>Headset sound early?</strong> Hide the Media Source, set a positive Sync Offset on it, then show it again; OBS 30 ignored an offset changed during playback.</li>
             <li><strong>Start order &amp; recovery:</strong> For SRT, open the OBS listener first. For UDP, start Frame Control’s source first. After Stop/Start or a connection drop, hide and show the Media Source (or reopen its properties and click OK) to reopen its UDP receiver.</li>
             <li><strong>Port conflicts:</strong> Keep only one receiver on a port. If another app owns <code>15099</code>, stop the relay, choose another port in <strong>OBS setup</strong>, and match OBS’s Input URL. Sending UDP packets does not confirm OBS decoded them.</li>
-            <li><strong>Stalls and standby:</strong> A stalled stream ends with an error; wake or reconnect the Frame and press Start again (automatic reconnection is not implemented). Standby can send valid but blank frames without triggering a packet timeout, and a fully suspended Frame cannot be woken over an unavailable SSH connection.</li>
+            <li><strong>Stalls and standby:</strong> If the headset comes off, sleeps or loses its connection, the app waits for up to an hour and the feed comes back by itself. Leave OBS open. The app can’t wake a sleeping Frame. Press <strong>Stop OBS source</strong> before a private break, because passthrough and sound come back too. In standby, the picture can be dark.</li>
           </ul>
         </section>
 

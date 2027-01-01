@@ -1050,6 +1050,7 @@
           key = passphrase;
         }, e.currentTarget);
         $("obsCopyFormat").onclick = e => act("Copy OBS format", () => copyText("mpegts"), e.currentTarget);
+        const obsActive = s => ["starting", "running", "reconnecting"].includes(s.state);
         const showObs = next => {
           if (!next) return;
           revision++;
@@ -1061,7 +1062,7 @@
             toggleLive(true);
           }
           wrap.hidden = !next.supported;
-          const active = next.state === "starting" || next.state === "running";
+          const active = obsActive(next);
           button.textContent = active ? "Stop OBS source" : "Start OBS source";
           button.disabled = next.state === "stopping";
           transport.disabled = port.disabled = destLan.disabled = destLocal.disabled = receiver.disabled = active || next.state === "stopping";
@@ -1078,6 +1079,7 @@
           }
           port.oninput();
           status.textContent = next.state === "starting" ? "Connecting to the Frame and waiting for video…"
+            : next.state === "reconnecting" ? "Waiting for the headset. Wake it or put it on, and OBS gets the view and sound back by itself."
             : next.state === "running" && next.transport === "srt" ? `Sending ${next.alias} view and sound directly to ${next.receiver}:${next.port} over encrypted SRT`
             : next.state === "running" ? `Sending ${next.alias} view and sound to udp://${next.receiver || "127.0.0.1"}:${next.port || 15099}`
             : next.state === "stopping" ? "Stopping the OBS source…"
@@ -1087,7 +1089,7 @@
         obs.status().then(next => { if (!revision) showObs(next); }).catch(() => {});
         button.onclick = async e => {
           const before = revision;
-          const stopping = obsState.state === "starting" || obsState.state === "running";
+          const stopping = obsActive(obsState);
           if (!stopping && !port.reportValidity()) return;
           const target = destLan.checked ? receiver.value.trim() : "127.0.0.1";
           if (!stopping && destLan.checked) { receiver.value = target; saveReceiver(); }

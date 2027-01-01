@@ -281,6 +281,7 @@
           <p>Input: <input id="obsUrl" readonly value="udp://127.0.0.1:15099" aria-label="OBS input URL" style="width:260px"> <button class="small" id="obsCopyUrl">Copy URL</button> <span id="obsUrlNote" hidden>Enter this in OBS on the receiving computer.</span></p>
           <p>Input Format: <code>mpegts</code> <button class="small" id="obsCopyFormat">Copy format</button></p>
           <p>Use one receiver. If another program uses this port, choose a different port here and in OBS, then restart the source. Sending does not confirm OBS is receiving.</p>
+          <p>If the headset comes off, sleeps or loses its connection, the source waits for up to an hour and comes back by itself. Press <strong>Stop OBS source</strong> before a private break.</p>
           <p>If OBS stays blank after Start or a restart, hide and show its Media Source, or reopen its properties and click OK. The stream includes output sound and may show your room through passthrough. OBS Virtual Camera carries video only.</p>
           <p>Local UDP took about 0.9 seconds to reach OBS on Linux. To line up a camera, start its <strong>Video Delay (Async)</strong> filter at 900 ms and give a microphone the same <strong>Sync Offset</strong> in Advanced Audio Properties. SRT and other setups can differ. Check with a test recording.</p>
         </details>

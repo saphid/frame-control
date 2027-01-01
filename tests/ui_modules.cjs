@@ -362,6 +362,10 @@ test('OBS can send to a remembered LAN receiver and locks the choice while runni
   assert.equal(el('obsDestLocal').disabled, true);
   update({ state: 'running', supported: true, port: 15099, receiver: '192.168.1.20', alias: 'frame' });
   assert.equal(el('obsStatus').textContent, 'Sending frame view and sound to udp://192.168.1.20:15099');
+  update({ state: 'reconnecting', supported: true, port: 15099, receiver: '192.168.1.20', alias: 'frame' });
+  assert.match(el('obsStatus').textContent, /Waiting for the headset/);
+  assert.equal(el('obsBtn').textContent, 'Stop OBS source');
+  assert.equal(el('obsReceiver').disabled, true);
   update({ state: 'idle', supported: true, port: 15099, receiver: '192.168.1.20', alias: 'frame' });
   el('obsDestLan').checked = false; el('obsDestLocal').checked = true;
   el('obsDestLocal').onchange();
