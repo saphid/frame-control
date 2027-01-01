@@ -61,6 +61,7 @@ class SimState(unittest.TestCase):
                    mock.patch.object(simstate, 'STATE', tmp + '/state.json'),
                    mock.patch.object(simstate, 'LOCK', tmp + '/state.lock'),
                    mock.patch.object(simstate, 'SCREEN_TEXT', tmp + '/screen.txt'),
+                   mock.patch.object(simstate, 'MIRROR_EYE', tmp + '/mirror-eye.txt'),
                    mock.patch.object(fakeframe_state, 'DIR', tmp),
                    mock.patch.object(fakeframe_state, 'STATE', tmp + '/fake.json'),
                    mock.patch.object(fakeframe_state, 'LOCK', tmp + '/fake.lock'),
@@ -93,7 +94,7 @@ class FfmpegWrapper(SimState):
         self.assertNotIn('v4l2', out)
         self.assertNotIn(server.STREAM_DEVICE, out)
         i = out.index('lavfi')
-        self.assertEqual(out[i - 2:i + 3], ['-re', '-f', 'lavfi', '-i', scene.graph(30)])
+        self.assertEqual(out[i - 2:i + 3], ['-re', '-f', 'lavfi', '-i', scene.mirror(30)])
         # Everything after the input (scaling, x264, output to stdout) is the app's own.
         self.assertEqual(out[out.index('-vf'):], args[args.index('-vf'):])
 

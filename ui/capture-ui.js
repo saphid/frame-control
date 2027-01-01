@@ -7,7 +7,7 @@
   'use strict';
 
   const HINTS = {
-    headset: "What the lenses show, composited by SteamVR: the room, floating panels, dashboard and controllers. Live streams it as video (one eye, about 30 fps); Capture takes a still of both eyes. Captures show everything on screen, including anything private.",
+    headset: "What the lenses show, composited by SteamVR: the room, floating panels, dashboard and controllers. Live streams the eye you choose as video, about 30 fps; Capture can also show both eyes. Captures show everything on screen, including anything private.",
     flat: "The app panel in use in the headset, flat and still: it doesn't move as the wearer looks around. Pick another panel to watch it. Control lets you tap or click right where you want on it.",
   };
   const SOURCE_LABEL = { steamvr: "Headset view", gamescope: "Desktop panel", panel: "Desktop", shot: "Screenshot" };
@@ -102,7 +102,13 @@
     const shared = deps.shared || { state: null, online: null };
     const hooks = deps.hooks || {};
 
-    let view = "headset", eye = "left", live = false, liveTimer = null;
+    let storage = null;
+    try { storage = deps.localStorage !== undefined ? deps.localStorage : win.localStorage || null; } catch { storage = null; }
+    // Live, Record and OBS share SteamVR's one-eye mirror. null: never chosen, so leave it alone.
+    const EYE_KEY = "frameControl.eye";
+    let mirrorEye = null;
+    try { mirrorEye = ["left", "right"].find(e => e === storage?.getItem(EYE_KEY)) || null; } catch { /* storage unavailable */ }
+    let view = "headset", eye = mirrorEye || "left", live = false, liveTimer = null;
     let lastImg = null, lastSource = null, lastShot = null, viewGen = 0;
     let zoom = 1, panX = 0, panY = 0;
     let liveFailures = 0, liveGen = 0;
@@ -127,7 +133,6 @@
       view = v;
       if (doc?.querySelectorAll) doc.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("on", b.dataset.view === v));
       if ($("eyeSeg")) {
-        $("eyeSeg").style.visibility = v === "headset" && !video.ctl ? "visible" : "hidden";
         $("eyeSeg").style.display = v === "flat" ? "none" : "";
       }
       if ($("viewHint")) $("viewHint").textContent = HINTS[v];
@@ -137,10 +142,40 @@
       ctrlShow();
     }
 
+    function showEye() {
+      const shown = video.ctl ? mirrorEye || "left" : eye;
+      if (doc?.querySelectorAll) doc.querySelectorAll("[data-eye]").forEach(b => {
+        b.classList.toggle("on", b.dataset.eye === shown);
+        b.disabled = !!video.ctl && b.dataset.eye === "both";  // video has one eye
+      });
+    }
+
     function setEye(e) {
       eye = e;
-      if (doc?.querySelectorAll) doc.querySelectorAll("[data-eye]").forEach(b => b.classList.toggle("on", b.dataset.eye === e));
+      if (e !== "both") {
+        mirrorEye = e;
+        try { storage?.setItem(EYE_KEY, e); } catch { /* ignore */ }
+        if (video.ctl || [rec.state, obsState.state].some(s => s === "starting" || s === "recording" || s === "running")) applyEye();
+      }
+      showEye();
       if (lastImg) draw();
+    }
+
+    // SteamVR forgets the eye when it restarts, so each start asks again. One
+    // request at a time: two quick clicks must not land in the wrong order.
+    let eyeRequest = Promise.resolve();
+    function applyEye() {
+      if (!mirrorEye) return Promise.resolve();
+      const want = mirrorEye;
+      return eyeRequest = eyeRequest.then(async () => {
+        if (want !== mirrorEye) return;
+        try { log((await api("/api/eye", { eye: want })).message, "ok"); }
+        catch (e) {
+          if (e.stale) return;
+          log(`Couldn't switch to the ${want} eye: ${e.message}`, "e");
+          toast(`Couldn't switch to the ${want} eye: ${e.message}`, true);
+        }
+      });
     }
 
     function setZoom(z, cx, cy) {
@@ -163,7 +198,7 @@
       const img = lastImg, c = $("canvas");
       if (!img || !c) return;
       const sbs = lastSource === "steamvr" && img.naturalWidth >= img.naturalHeight * 1.5;
-      const crop = sbs && eye === "left";
+      const crop = sbs && eye !== "both";
       const sw = crop ? img.naturalWidth / 2 : img.naturalWidth, sh = img.naturalHeight;
       if (c.width !== sw || c.height !== sh) {
         c.width = sw; c.height = sh;
@@ -171,14 +206,14 @@
         setZoom(1);
       }
       const ctx = c.getContext("2d");
-      ctx.drawImage(img, 0, 0, sw, sh, 0, 0, sw, sh);
+      ctx.drawImage(img, crop && eye === "right" ? sw : 0, 0, sw, sh, 0, 0, sw, sh);
       if ($("asleep")) $("asleep").hidden = lastSource !== "steamvr" || !isBlank(ctx, sw, sh);
       c.hidden = false;
       if ($("viewerEmpty")) $("viewerEmpty").hidden = true;
       if ($("zoombar")) $("zoombar").hidden = false;
       if ($("srcBadge")) {
         $("srcBadge").hidden = false;
-        $("srcBadge").textContent = SOURCE_LABEL[lastSource] + (crop ? " · left eye" : "");
+        $("srcBadge").textContent = SOURCE_LABEL[lastSource] + (crop ? ` · ${eye} eye` : "");
       }
     }
 
@@ -277,7 +312,8 @@
     async function startVideo() {
       const gen = ++video.gen, ctl = new AbortCtl();
       video.ctl = ctl;
-      if ($("eyeSeg")) $("eyeSeg").style.visibility = "hidden";
+      showEye();
+      if (view === "headset") applyEye();
       if (!lastImg) $("viewer")?.classList.add("busy");
       let frames = 0, shown = 0, second = perf.now(), needKey = true, ts = 0;
       const c = $("canvas"), ctx = c.getContext("2d");
@@ -382,7 +418,7 @@
         if ($("srcBadge")) $("srcBadge").textContent = `${video.label || "Headset view"} · video (stopped)`;
         if ($("stamp")) $("stamp").hidden = true;
       }
-      if ($("eyeSeg")?.style) $("eyeSeg").style.visibility = view === "headset" ? "visible" : "hidden";
+      showEye();
     }
 
     function clearViewerState() {
@@ -991,7 +1027,10 @@
         $("recBtn").onclick = async e => {
           const start = rec.state !== "recording";
           const res = await act(start ? "Start recording" : "Stop recording",
-            () => api("/api/record", { action: start ? "start" : "stop" }), e.currentTarget);
+            async () => {
+              if (start) await applyEye();
+              return api("/api/record", { action: start ? "start" : "stop" });
+            }, e.currentTarget);
           if (res) showRec(res); else pollRec();
         };
       }
@@ -1008,8 +1047,6 @@
         let key;
         // Remember where the streamer sends so they need not retype the IP.
         const RECEIVER_KEY = "frameControl.obsReceiver";
-        let storage = null;
-        try { storage = deps.localStorage !== undefined ? deps.localStorage : win.localStorage || null; } catch { storage = null; }
         try {
           const saved = JSON.parse(storage?.getItem(RECEIVER_KEY) || "null");
           if (saved && typeof saved.ip === "string") receiver.value = saved.ip;
@@ -1096,8 +1133,11 @@
             return;
           }
           const result = await act(stopping ? "Stop OBS source" : "Start OBS source",
-            () => stopping ? obs.stop() : direct() ? obs.start(Number(port.value), target, "srt", key)
-              : obs.start(Number(port.value), target), e.currentTarget);
+            async () => {
+              if (stopping) return obs.stop();
+              await applyEye();
+              return direct() ? obs.start(Number(port.value), target, "srt", key) : obs.start(Number(port.value), target);
+            }, e.currentTarget);
           if (result && revision === before) showObs(result);
         };
       }
@@ -1130,6 +1170,7 @@
     }
 
     if (deps.bind !== false) bindEvents();
+    showEye();
 
     return {
       HINTS, SOURCE_LABEL, STREAM_QUERY, STREAM_FPS, STEAMVR_APPID, SHOTS_POLL_MS,

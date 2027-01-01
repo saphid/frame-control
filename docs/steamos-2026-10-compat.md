@@ -57,8 +57,8 @@ Neither relies on the performance overlay's labels or hard-coded SteamOS
 paths. SteamOS 0.5.6's improved overlay reporting does not establish a sysfs
 path change. A live check on build `20261022.6153909` confirmed that Frame
 Control's existing readers return battery and memory values. The dominant-eye
-setting is not read yet; recording metadata must not claim an eye until its
-source and effect on `/dev/video99` are verified. The same check found the
+setting is not read; the eye in `/dev/video99` comes from SteamVR's headset view
+mode instead ([how the Frame works](how-the-frame-works.md)). The same check found the
 `beta` update branch, but the normal user could not query update availability
 through Atomupd; no update was applied. See the
 [live evidence](evidence/steamos-compat-live-2026-10-25.md).

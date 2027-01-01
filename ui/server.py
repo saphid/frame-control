@@ -621,9 +621,10 @@ def headset_view():
         return _headset_view()
 
 
-def _headset_view():
+def _vrshot(args=""):
+    """Run frame_vrshot.py on the Frame; its result object, or Failure with its error."""
     # `timeout`: VR_Init can block if SteamVR is restarting.
-    out = ssh("timeout 15 python3 -", stdin=(HERE / "frame_vrshot.py").read_text(encoding="utf-8"), timeout=30)
+    out = ssh(f"timeout 15 python3 -{args} || [ $? = 3 ]", stdin=(HERE / "frame_vrshot.py").read_text(encoding="utf-8"), timeout=30)
     # SteamVR prints its own notices (e.g. about vrwebhelper) on stdout too, so
     # take the last line that is our result object.
     result = {"error": out.strip() or "no output"}
@@ -632,11 +633,25 @@ def _headset_view():
             obj = json.loads(line)
         except ValueError:
             continue
-        if isinstance(obj, dict) and ("path" in obj or "error" in obj):
+        if isinstance(obj, dict) and ("path" in obj or "eye" in obj or "error" in obj):
             result = obj
     if "error" in result:
         raise Failure(str(result["error"]))
-    path = str(result["path"])
+    return result
+
+
+def mirror_eye(body):
+    """{"eye": "left"|"right"}: which eye Live, Record and OBS show."""
+    eye = body.get("eye")
+    if eye not in ("left", "right"):
+        raise Failure("eye must be left or right", 400)
+    if _vrshot(f" {eye}").get("eye") != eye:
+        raise Failure("SteamVR didn't confirm the eye")
+    return {"eye": eye, "message": f"Live, Record and OBS show the {eye} eye"}
+
+
+def _headset_view():
+    path = str(_vrshot().get("path"))
     if not re.fullmatch(r"/tmp/frame-vrcap/shot-\d+-vr\.png", path, re.ASCII):
         raise Failure(f"unexpected capture path {path!r}")
     # Captures show whatever was on screen, so delete even if the copy fails.
@@ -3038,7 +3053,7 @@ POST = {
     "/api/artwork/custom": custom_artwork_post,
     "/api/sources": source_manage, "/api/sources/install": source_install, "/api/android/display": android_display, "/api/android": android, "/api/imported": imported_action, "/api/quest": quest, "/api/meta": meta, "/api/queue": queue_action, "/api/titles": titles, "/api/launch": launch, "/api/running": force_quit, "/api/steam": steam, "/api/mods": mods, "/api/volume": set_volume, "/api/clipboard": clipboard,
         "/api/flatpak": flatpak, "/api/open": open_thing, "/api/shots/save": save_shots,
-        "/api/record": record, "/api/clips/export": export_clip, "/api/autosync": auto_sync,
+        "/api/eye": mirror_eye, "/api/record": record, "/api/clips/export": export_clip, "/api/autosync": auto_sync,
         "/api/webinstall/check": webinstall_check, "/api/webinstall/start": webinstall_start,
         "/api/webinstall/cancel": webinstall_cancel,
         "/api/telemetry": frame_telemetry.update_settings, "/api/telemetry/event": frame_telemetry.page_event,

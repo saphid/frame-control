@@ -287,6 +287,10 @@ class ServerGuards(unittest.TestCase):
             ("/api/shots/save", {"ids": [1]}),
             ("/api/shots/save", {"ids": ["1/250820/../../.ssh/id_ed25519"]}),
             ("/api/shots/save", {"ids": ["1/250820/20260925225208_1.jpg; rm -rf ~"]}),
+            ("/api/eye", {}),
+            ("/api/eye", {"eye": "both"}),
+            ("/api/eye", {"eye": "right; rm -rf ~"}),
+            ("/api/eye", {"eye": ["right"]}),
             ("/api/record", {}),
             ("/api/record", {"action": "explode"}),
             ("/api/clips/export", {}),
@@ -1003,6 +1007,18 @@ class ServerHardeningTests(unittest.TestCase):
         with patch.object(s, "ssh", return_value='{"path": "/tmp/frame-vrcap/shot-١٢٣-vr.png"}\n'):
             with self.assertRaises(s.Failure):
                 s._headset_view()
+
+    def test_mirror_eye_runs_the_frame_script_and_needs_its_confirmation(self):
+        from unittest.mock import patch
+        s = self.server
+        notice = "SteamVR notice\n"
+        with patch.object(s, "ssh", return_value=notice + '{"eye": "right"}\n') as ssh:
+            self.assertEqual(s.mirror_eye({"eye": "right"})["eye"], "right")
+        self.assertEqual(ssh.call_args.args[0], "timeout 15 python3 - right || [ $? = 3 ]")
+        for out in ('{"error": "SteamVR is off"}', '{"eye": "left"}', "{}", ""):
+            with self.subTest(out=out), patch.object(s, "ssh", return_value=out):
+                with self.assertRaises(s.Failure):
+                    s.mirror_eye({"eye": "right"})
 
     def test_queue_job_resets_worker_flag_if_thread_start_fails(self):
         import threading

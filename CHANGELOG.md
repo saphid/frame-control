@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Capture & Live** has a new **Right eye** button. Choose it if you aim with
+  your right eye, so gunsights line up with targets on your stream. OBS,
+  **Live**, **Record** and captures all use the eye you choose, and the app
+  remembers it. You can switch while OBS is running without restarting the
+  source. Tested with a simulated headset; switching still needs a check on a
+  real one.
+
 - **Android app updates** now skip reading automatic images when reloading
   your custom artwork.
 

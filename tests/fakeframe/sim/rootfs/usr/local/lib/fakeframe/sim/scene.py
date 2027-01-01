@@ -43,7 +43,25 @@ def graph(fps):
             "drawbox=x='420+260*sin(t*1.3)':y='700+90*cos(t)':w=160:h=160:c=0x66c0f4@0.9:t=fill,"
             f"drawtext=fontfile={FONT}:textfile={ss.SCREEN_TEXT}:reload=1:expansion=none:"
             "fontcolor=white:fontsize=38:line_spacing=16:x=110:y=260,"
-            "split[a][b];[a]crop=960:1080:40:0[l];[b]crop=960:1080:0:0[r];[l][r]hstack")
+            f"split[a][b];[a]crop=960:1080:40:0,{label('left')}[l];[b]crop=960:1080:0:0,{label('right')}[r];[l][r]hstack")
+
+
+def label(eye):
+    return f"drawtext=fontfile={FONT}:text='{eye} eye':fontcolor=yellow:fontsize=60:x=70:y=120"
+
+
+def mirror(fps):
+    """SteamVR's one-eye mirror: it names the eye it was last switched to, as it streams."""
+    if not os.path.exists(ss.MIRROR_EYE):
+        with open(ss.MIRROR_EYE, 'w') as f:
+            f.write('left eye')
+    return (f"color=c=0x0e1621:s=1920x1080:r={fps},"
+            "drawgrid=w=100:h=100:t=2:c=0x1a9fff@0.25,"
+            "drawbox=x='880+260*sin(t*1.3)':y='700+90*cos(t)':w=160:h=160:c=0x66c0f4@0.9:t=fill,"
+            f"drawtext=fontfile={FONT}:textfile={ss.SCREEN_TEXT}:reload=1:expansion=none:"
+            "fontcolor=white:fontsize=38:line_spacing=16:x=570:y=260,"
+            f"drawtext=fontfile={FONT}:textfile={ss.MIRROR_EYE}:reload=1:expansion=none:"
+            "fontcolor=yellow:fontsize=60:x=530:y=120")
 
 
 def screenshot(stereo, preview):
