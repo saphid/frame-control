@@ -1,5 +1,7 @@
 # Installing APKs (Lepton)
 
+See [Android updates](#android-updates) for keeping installed apps current.
+
 The confidence labels are the same as in [ssh.md](ssh.md). Android apps run
 in **Lepton**, Valve's Waydroid-based container. Lepton is built for games,
 not general Android use
@@ -484,3 +486,53 @@ and SteamOS versions, and sanitized server/crash errors before diagnosing it.
 `python3 ui/frame_android.py info /path/to/game.apk` inspects the APK locally.
 Successful installation or fixture tests do not establish RE4 compatibility;
 OBBs cannot fix ABI/API, VrApi/OpenXR, entitlement or Android-service failures.
+
+## Android updates
+
+Choose **Apps → Installed → Android updates → Check now**. This reads the
+installed APKs and enabled sources. You can review available releases and
+select **Update** for one app. If the release changes between review and
+install, check again. Close running apps before updating them.
+
+**Auto-update eligible apps** is off by default. Turn it on to include
+current and future eligible installs. Uncheck **Auto** beside any app to keep
+it at its current version. The choice is saved separately for each headset
+on the computer running Frame Control. A successful status refresh or app
+list refresh can start a check once a day while Frame Control is running and
+connected. An app that's still running can be retried when the installed
+list next shows it closed. Updates use the install queue.
+
+### Which apps qualify?
+
+- The installed APK's SHA-256 must match a published file in exactly one
+  enabled source. A name or package ID alone cannot establish the publisher.
+  An older build missing from the repository may need a manual update.
+- Frame Control checks signed F-Droid repositories (including IzzyOnDroid),
+  curated GitHub releases and T3 Code's Android beta channel. It keeps stable
+  installs off prerelease channels. A missing or disabled source can prevent
+  a match. GitHub may limit requests.
+- For signed F-Droid indexes with signer information, the two APKs must share
+  a signing certificate. Other releases, including GitHub APKs, require the
+  Android SDK Build Tools `apksigner` on the computer running Frame Control.
+  Both the installed release and its replacement are checked. A change of
+  signing key requires manual review.
+- Only a newer, compatible, standalone APK can replace the current one.
+  Patched builds, split installs, separately installed game data, unknown
+  sources, and apps imported by reference need manual handling. Frame Control
+  does not search the web for substitutes.
+
+### What changes
+
+Frame Control checks the downloaded APK and the bytes transferred to the
+headset. It rechecks the installation and the launch lock before replacing
+the file. The Steam shortcut, Lepton instance, artwork and data stay in place.
+Known older Frame Control launchers are upgraded to the current launcher with
+a startup lock. The prior APK and metadata are kept in the app folder under
+`.fc-updates/`. This is not a backup of your saves. A newer app can migrate
+its own data when opened. If an update was interrupted, **Finish update**
+reconciles the installation record.
+
+For a one-time check from a source checkout with the `frame` SSH alias, run
+`python3 ui/frame_apk_updates.py`. Pass `--apply` to install eligible updates
+and `--exclude PACKAGE` for each exception. The CLI uses its own explicit
+options and does not change the app's automatic update preference.
