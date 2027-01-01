@@ -1212,3 +1212,18 @@
   .lib-card.stale .lib-name small { color:var(--warn); }
   .imported-shortcuts { margin-top:12px; padding-top:12px; border-top:1px solid rgba(255,255,255,.07); }
   .imported-shortcuts-head { font-size:11px; letter-spacing:1.2px; text-transform:uppercase; color:var(--muted); margin-bottom:8px; }
+
+  .apk-updates { width:min(650px, calc(100vw - 24px)); max-height:calc(100dvh - 44px); overflow:auto; }
+  .apk-updates .store-close { display:grid; place-items:center; padding:0; }
+  .apk-updates .apk-update-row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:10px 0; border-bottom:1px solid #ffffff14; }
+  .apk-updates .apk-update-row .grow { min-width:min(100%,180px); flex:1; overflow-wrap:anywhere; }
+  .apk-updates .apk-update-toggle { display:inline-flex; align-items:center; gap:8px; min-height:40px; cursor:pointer; }
+  .apk-updates .apk-update-toggle input { margin:0; width:18px; height:18px; accent-color:var(--blue); }
+  .apk-updates #apkUpdatesCheck { margin-left:auto; }
+  .apk-updates .sub { line-height:1.5; color:#b1c1d1; }
+  .apk-updates h3 { color:var(--link); font-size:14px; margin-bottom:2px; }
+  @media (max-width:520px) {
+    .apk-updates { padding:18px; }
+    .apk-updates .apk-update-row { gap:8px; }
+    .apk-updates .apk-update-row .grow { flex-basis:100%; }
+  }

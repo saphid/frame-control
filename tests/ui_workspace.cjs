@@ -967,3 +967,81 @@ test('R4 & R5: readShots and loadOwned restore dirty flags on matching-generatio
   await pOwned;
   assert.equal(o.connUI.tabDirty.owned, false, 'stale loadOwned failure must not dirty new headset');
 });
+
+test('Android updates distinguishes review, per-app opt-out, and a single reviewed release', async () => {
+  const f = workspaceFixture(), calls = [];
+  const app = { package: 'org.example.reader', label: 'Reader <test>', version: '1.0' };
+  const other = { package: 'org.example.local', label: 'Private APK', version: '2.0' };
+  const row = { package: app.package, source: 'F-Droid', status: 'available', latest: '2.0', digest: 'b'.repeat(64) };
+  let updates = { checked: 0, enabled: false, exclude: [], rows: [] };
+  const ui = mountStore(f, {
+    api: async (path, body) => {
+      if (path === '/api/android') return { apps: [app, other], updates };
+      assert.equal(path, '/api/android/updates');
+      calls.push(body);
+      if (body.action === 'state') return updates;
+      if (body.action === 'settings') {
+        if (body.package) updates.exclude = [body.package];
+        else updates.enabled = body.enabled;
+        return updates;
+      }
+      updates = { ...updates, checked: 100, rows: [row, {package:other.package, status:'manual', reason:'Modified APK'}] };
+      return { updates };
+    },
+    runJob: (label, key, start) => start(),
+  });
+  await ui.loadAndroid();
+  await f.el('apkUpdatesOpen').onclick();
+  assert.equal(f.el('apkUpdatesAuto').checked, false);
+  await f.el('apkUpdatesCheck').onclick();
+  const list = f.el('apkUpdatesList');
+  assert.match(list.innerHTML, /Reader &lt;test&gt;/);
+  assert.match(list.innerHTML, /Manual updates/);
+  assert.match(list.innerHTML, /Modified APK/);
+  assert.doesNotMatch(list.innerHTML, /data-update-pkg="org.example.local"/);
+  await f.el('apkUpdatesAuto').onchange({target:{checked:true}});
+  assert.match(list.innerHTML, /data-auto-pkg="org.example.reader"/);
+  await list.onchange({target:{checked:false,dataset:{autoPkg:app.package}}});
+  assert.equal(calls.at(-1).package,app.package);
+  assert.ok(!calls.some(r => r.action === 'install'));
+  await list.onclick({target:{closest:()=>({dataset:{updatePkg:app.package}})}});
+  assert.deepEqual(calls.at(-1),{action:'install',package:app.package,digest:row.digest});
+});
+
+test('Finish update requests recovery only for the interrupted app', async () => {
+  const f = workspaceFixture(), pkg = 'org.example.reader', calls = [];
+  const updates = { checked: 100, enabled: false, rows: [{ package: pkg, status: 'unfinished' }] };
+  const ui = mountStore(f, {
+    api: async (path, body) => {
+      if (path === '/api/android') return { apps: [{ package: pkg, label: 'Reader' }], updates };
+      calls.push(body);
+      updates.rows[0].status = 'recovered';
+      return { updates };
+    },
+    runJob: (label, key, start) => start(),
+  });
+  await ui.loadAndroid();
+  const list = f.el('apkUpdatesList');
+  assert.match(list.innerHTML, /Finish update/);
+  await list.onclick({ target: { closest: () => ({ dataset: { updatePkg: pkg } }) } });
+  assert.deepEqual(calls, [{ action: 'recover', package: pkg }]);
+  assert.doesNotMatch(list.innerHTML, /Finish update/);
+});
+
+test('Android update toggles retain the requested state during saves and restore it on failure', async () => {
+  const f = workspaceFixture(), pending = deferred();
+  const state = {enabled:false, checked:0, rows:[], problems:[], exclude:[]};
+  const ui = mountStore(f, { api: (path,body) => body?.action === 'settings' ? pending.promise :
+    Promise.resolve({apps:[], updates:state}) });
+  await ui.loadAndroid();
+  const toggle = f.el('apkUpdatesAuto');
+  toggle.checked = true;
+  const saving = toggle.onchange({target:toggle});
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, true);
+  pending.reject(Error('Could not save'));
+  await saving;
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  assert.equal(f.el('apkUpdatesStatus').textContent,'Could not save');
+});

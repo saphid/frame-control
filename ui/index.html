@@ -336,9 +336,22 @@
 
 <div class="lib" id="androidLibrary">
       <div class="lib-head"><div><h2>Installed apps</h2><p id="libSummary">Installed on this Frame. Open an app or choose More for its settings.</p></div>
+        <button class="small" type="button" id="apkUpdatesOpen">Android updates</button>
         <div class="lib-tools"><input id="libQ" type="search" aria-label="Filter your apps" placeholder="Filter your apps">
           <details id="libFilterMenu" class="library-filter-menu"><summary id="libFilterLabel">Filters</summary><div class="store-chips" id="libFilters"><button data-lib="all" aria-pressed="true">All apps</button><button data-lib="vr" aria-pressed="false">VR</button><button data-lib="flat" aria-pressed="false">Flat-screen</button><button data-lib="running" aria-pressed="false">Running</button><button data-lib="imported" aria-pressed="false">Imported</button></div></details>
           <button type="button" class="small" id="importExistingBtn" data-import-existing title="Find apps already sideloaded on this Frame before Frame Control">Import existing…</button></div></div>
+      <dialog class="dlg installed-detail apk-updates" id="apkUpdates" aria-labelledby="apkUpdatesTitle">
+        <button class="store-close" type="button" data-close="apkUpdates" aria-label="Close Android updates">×</button>
+        <div class="eyebrow">This headset</div>
+        <h2 id="apkUpdatesTitle">Android updates</h2>
+        <div class="apk-update-row">
+          <label class="apk-update-toggle"><input type="checkbox" id="apkUpdatesAuto">Auto-update eligible apps</label>
+          <button type="button" class="small action" id="apkUpdatesCheck">Check now</button>
+        </div>
+        <p class="sub">Check daily while Frame Control is open and connected. Only closed apps with a matching release and signing certificate can update. Applies to future installs too.</p>
+        <p id="apkUpdatesStatus" role="status" class="sub"></p>
+        <div id="apkUpdatesList"></div>
+      </dialog>
       <div id="androidLoadError" class="inline-error" role="status" hidden><span id="androidLoadMessage"></span><button id="androidRetry">Retry</button></div><div class="lib-grid" id="andApps"><div class="sub">Loading…</div></div>
     </div>
   <section class="panel" id="sideloaded">
