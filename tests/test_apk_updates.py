@@ -76,6 +76,47 @@ class Selection(unittest.TestCase):
             self.assertEqual(result['status'], 'manual')
             get.assert_not_called()
 
+    def test_github_matches_the_installed_release_and_checks_both_signers(self):
+        from apk_fixtures import apk
+        repo = 'example/Reader'
+        source = dict(id='github', kind='github', name='GitHub releases', enabled=True)
+        payloads = {}
+        versions = []
+        for code in (2, 1):
+            url = f'https://github.com/{repo}/releases/download/v{code}/reader.apk'
+            data = apk({'AndroidManifest.xml': str(code).encode()})
+            payloads[url] = data
+            versions.append(dict(url=url, version=str(code), size=len(data), version_code=None,
+                                 sha256=hashlib.sha256(data).hexdigest()))
+        new, old = versions
+        row = dict(ROW, size=old['size'])
+        with mock.patch.object(updates, 'remote', return_value={PKG:old['sha256']}):
+            matches = updates.matches({PKG:row}, [(source,repo,versions)])
+        self.assertEqual(matches[PKG], [(source,repo,old,new)])
+
+        def download(url, *args, **kw):
+            return io.BytesIO(payloads[url])
+
+        def info(path):
+            code = 1 if Path(path).read_bytes() == payloads[old['url']] else 2
+            return dict(package=PKG, version=str(code), version_code=code, launchable=True)
+
+        def signed(cert):
+            return subprocess.CompletedProcess([], 0, f'V2 Signer: certificate SHA-256 digest: {cert}\n')
+
+        with mock.patch.object(updates._web, 'open_url', side_effect=download), \
+                mock.patch.object(updates.android, 'apk_info', side_effect=info), \
+                mock.patch.object(updates, 'signer_tool', return_value='apksigner'), \
+                mock.patch.object(subprocess, 'run', side_effect=[signed(SIGNER), signed(SIGNER),
+                                                                 signed(SIGNER), signed(NEW)]) as verify, \
+                updates.acquire(source, repo, new) as path:
+            plan = updates.verified_plan(row, source, repo, old, new, path)
+            self.assertEqual((plan['from_code'], plan['code']), (1,2))
+            files = [Path(c.args[0][-1]).stem for c in verify.call_args_list]
+            self.assertEqual(files, [old['sha256'], new['sha256']])
+            with self.assertRaisesRegex(ValueError, 'Publisher certificate changed'):
+                updates.verified_plan(row, source, repo, old, new, path)
+
     def test_api_30_apksigner_versions_and_source_stamp(self):
         for label in ('Signer #1', 'V2 Signer:', 'V3.0 Signer:'):
             output = f'{label} certificate SHA-256 digest: {SIGNER}\nSource Stamp Signer: certificate SHA-256 digest: {OLD}\n'
