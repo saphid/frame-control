@@ -30,7 +30,7 @@ from frame_apk_sign import _der_parts, _cert_key, der
 from frame_catalog import _IndexReader, _reduce_index, _sha256
 
 KIND = 'fdroid'
-CACHE_VERSION = 3  # 3: categories
+CACHE_VERSION = 4  # 4: release channels for unattended updates
 TMP_PREFIX = '.download-'  # in the cache folder, then the server's PID, so server.sweep_tmp can clear a stopped run's
 _LOCK = threading.RLock()  # settings only; never held while downloading
 _load_locks = {}
@@ -500,7 +500,11 @@ def _reduce(path, source):
                 for v in compatible[pkg]:
                     original = files.get(v['name']) or {}
                     file_meta = original.get('file') if isinstance(original.get('file'), dict) else {}
-                    versions.append(dict(v, size=file_meta.get('size'), updated=_date(original.get('added'))))
+                    manifest = original.get('manifest')
+                    signer = manifest.get('signer') if isinstance(manifest, dict) else None
+                    versions.append(dict(v, size=file_meta.get('size'), updated=_date(original.get('added')),
+                                         channels=original.get('releaseChannels') or [],
+                                         signers=signer.get('sha256') if isinstance(signer, dict) else None))
                 versions.sort(key=lambda v: (v['version_code'], v['abis'] == ['arm64-v8a']), reverse=True)
                 latest = versions[0]
                 images = _images(meta, source['url'])
@@ -583,10 +587,12 @@ def _cached(source, cache):
     try:
         saved = json.loads(cache.read_text(encoding='utf-8'))
         if (isinstance(saved, dict) and isinstance(saved.get('apps'), dict)
-                and saved.get('version') == CACHE_VERSION
+                and saved.get('version') in (3, CACHE_VERSION)
                 and saved.get('fingerprint') == source.get('fingerprint')
                 and saved.get('url') == source['url']):
-            return saved['apps'], saved['fingerprint'], time.time() - cache.stat().st_mtime >= MAX_AGE
+            # v3 is fine for offline browsing, but lacks signer and channel data.
+            stale = saved['version'] != CACHE_VERSION or time.time() - cache.stat().st_mtime >= MAX_AGE
+            return saved['apps'], saved['fingerprint'], stale
     except (OSError, ValueError, KeyError, AttributeError):
         pass
     return None

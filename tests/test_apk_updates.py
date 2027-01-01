@@ -1,0 +1,202 @@
+"""Verified Android updates with temporary files, simulated sources and no headset."""
+import sandbox  # noqa: F401
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'ui'))
+import frame_apk_updates as updates  # noqa: E402
+from apk_sources import fdroid  # noqa: E402
+
+PKG = 'org.example.reader'
+OLD = hashlib.sha256(b'old').hexdigest()
+NEW = hashlib.sha256(b'new').hexdigest()
+SIGNER = '1' * 64
+SOURCE = dict(id='fdroid', name='F-Droid', enabled=True, kind='fdroid', fingerprint='2' * 64)
+FIRST = dict(version_code=1, version='1.0', sha256=OLD, signers=[SIGNER])
+SECOND = dict(version_code=2, version='2.0', sha256=NEW, signers=[SIGNER])
+ROW = dict(package=PKG, size=3, instance=87, shortcut=986, version='1.0', code=1)
+FEED = (SOURCE, PKG, [SECOND, FIRST])
+
+
+class Selection(unittest.TestCase):
+    def test_old_cache_still_browses_offline_but_needs_refresh_for_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'fdroid.json'
+            source = dict(SOURCE, url='https://example.org/repo/')
+            fdroid._write(cache, dict(version=3, url=source['url'], fingerprint=source['fingerprint'],
+                                      apps={PKG:dict(name='Reader', versions=[FIRST])}))
+            with mock.patch.object(fdroid, '_stale', set()), mock.patch.object(fdroid.frame_host, 'cache_dir', return_value=cache), \
+                    mock.patch.object(fdroid, '_refresh_later') as refresh:
+                self.assertIn(PKG, fdroid.lookup(source, [PKG]))
+                self.assertIn(PKG, fdroid._load(source)[0])
+                refresh.assert_called_once()
+                with mock.patch.object(updates.search, 'registry', return_value=([(fdroid,source)],[])), \
+                        mock.patch.object(fdroid, '_fetch', side_effect=OSError('offline')):
+                    problems = []
+                    self.assertEqual(list(updates.catalogs({PKG:ROW},problems)), [])
+                    self.assertEqual(problems, ['F-Droid'])
+
+    def test_unknown_apk_never_matches_by_package_alone(self):
+        with mock.patch.object(updates, 'remote', return_value={PKG:'f'*64}):
+            self.assertEqual(updates.matches({PKG:ROW}, [FEED]), {})
+
+    def test_stable_apk_stays_stable(self):
+        feeds = [(SOURCE, PKG, [dict(SECOND, channels=['Beta']), FIRST])]
+        with mock.patch.object(updates, 'remote', return_value={PKG:OLD}):
+            match = updates.matches({PKG:ROW}, feeds)[PKG][0]
+        self.assertEqual(match[3], FIRST)
+
+    def test_check_does_not_write_and_duplicate_matches_are_manual(self):
+        def remote(action, *args):
+            if action == 'inventory':
+                return [ROW]
+            self.assertEqual(action, 'fingerprint')
+            return {PKG:OLD}
+        with mock.patch.object(updates, 'remote', side_effect=remote), mock.patch.object(updates, 'acquire') as get:
+            for feeds, status in [([FEED], 'available'), ([FEED, FEED], 'manual')]:
+                with mock.patch.object(updates, 'catalogs', return_value=feeds):
+                    self.assertEqual(updates.check()['rows'][0]['status'], status)
+            get.assert_not_called()
+
+    def test_signed_repository_must_keep_publisher(self):
+        bad = dict(SECOND, signers=['b' * 64])
+        with mock.patch.object(updates, 'acquire') as get:
+            result = updates.update_one(ROW, (SOURCE,PKG,FIRST,bad), lambda _: True)
+            self.assertEqual(result['status'], 'manual')
+            get.assert_not_called()
+
+    def test_api_30_apksigner_versions_and_source_stamp(self):
+        for label in ('Signer #1', 'V2 Signer:', 'V3.0 Signer:'):
+            output = f'{label} certificate SHA-256 digest: {SIGNER}\nSource Stamp Signer: certificate SHA-256 digest: {OLD}\n'
+            with mock.patch.object(updates, 'signer_tool', return_value='apksigner'), \
+                    mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([],0,output)):
+                self.assertEqual(updates.certificate('test.apk'), SIGNER)
+
+    def test_real_download_is_rechecked_before_publish(self):
+        for changes in [dict(package='org.other.app'), dict(version_code=1), dict(launchable=False),
+                        dict(split='feature'),dict(min_sdk=32),dict(abis=['x86_64'])]:
+            info = dict(package=PKG, version_code=2, version='2.0', launchable=True)
+            info.update(changes)
+            with self.subTest(changes=changes), mock.patch.object(updates.android, 'apk_info', return_value=info):
+                with self.assertRaises((ValueError,updates.android.FrameError)):
+                    updates.verified_plan(ROW, SOURCE, PKG, FIRST, SECOND, 'unused')
+
+    def test_source_disabled_during_download(self):
+        with mock.patch.object(updates.android, 'running_instances', return_value={}), \
+                mock.patch.object(updates,'acquire',return_value=contextlib.nullcontext('fixture.apk')), \
+                mock.patch.object(updates,'verified_plan',return_value={}), \
+                mock.patch.object(updates.search,'resolve',return_value=(fdroid,dict(SOURCE,enabled=False))), \
+                mock.patch.object(updates,'remote') as send:
+            with self.assertRaisesRegex(updates.SourceError, 'Source disabled'):
+                updates.update_one(ROW, (SOURCE,PKG,FIRST,SECOND), lambda _:True)
+        send.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux Frame filesystem semantics')
+class Publication(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('update_apk', updates.REMOTE)
+        self.device = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.device)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.device.ROOT = Path(tmp.name)
+        self.app = self.device.ROOT / PKG
+        self.app.mkdir()
+        self.meta = dict(ROW, version_code=1, artwork={'grid':'cover'}, flatscreen=True)
+        for name,data in [('meta.json',json.dumps(self.meta)),('app.apk','old'),('instance.id','87'),
+                          ('shortcut.id','986'),('launch.sh','flock launch.lock'),('launch.lock','')]:
+            (self.app/name).write_text(data)
+        self.plan = dict(ROW, launcher=self.device.sha(self.app/'launch.sh'), old=OLD, new=NEW,
+                         code=2, version='2.0', from_code=1, bytes=3)
+        running = mock.patch.object(self.device,'stopped',return_value=True)
+        self.stopped = running.start()
+        self.addCleanup(running.stop)
+
+    def test_install_preserves_original_and_metadata(self):
+        self.assertEqual(self.device.publish(self.plan,io.BytesIO(b'new')), 'updated')
+        self.assertEqual((self.app/'app.apk').read_bytes(), b'new')
+        self.assertEqual((self.app/'.fc-updates/previous.apk').read_bytes(), b'old')
+        new = json.loads((self.app/'meta.json').read_text())
+        self.assertEqual(new['version_code'],2)
+        for field in ('instance','package','artwork','shortcut'):
+            self.assertEqual(new[field],self.meta[field])
+        with self.assertRaises(ValueError):
+            self.device.publish(self.plan,io.BytesIO(b'new'))
+
+    def test_corruption_races_and_running_apps_are_refused(self):
+        for plan, data in [(self.plan,b'bad'),(self.plan,b'n'),(dict(self.plan,instance=89),b'new'),
+                           (dict(self.plan,old=NEW),b'new'),(dict(self.plan,code=1),b'new')]:
+            with self.assertRaises(ValueError):
+                self.device.publish(plan,io.BytesIO(data))
+        self.stopped.side_effect = [True,False]
+        with self.assertRaisesRegex(ValueError,'running'):
+            self.device.publish(self.plan,io.BytesIO(b'new'))
+        self.assertEqual((self.app/'app.apk').read_bytes(),b'old')
+
+    def test_launch_lock_and_pending_repairs(self):
+        import fcntl
+        with (self.app/'launch.lock').open() as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError,'running'):
+                self.device.publish(self.plan,io.BytesIO(b'new'))
+        (self.app/'.frame-update-backup').mkdir()
+        with self.assertRaisesRegex(ValueError,'recovery'):
+            self.device.publish(self.plan,io.BytesIO(b'new'))
+
+    def test_pending_metadata_is_recoverable(self):
+        real = self.device.save
+        def save(path,value):
+            if path.name == 'meta.json':
+                raise OSError('disk full')
+            real(path,value)
+        with mock.patch.object(self.device,'save',side_effect=save), self.assertRaises(OSError):
+            self.device.publish(self.plan,io.BytesIO(b'new'))
+        self.device.publish(dict(self.plan,recover=True),io.BytesIO())
+        self.assertEqual(json.loads((self.app/'meta.json').read_text())['version_code'],2)
+        self.assertFalse((self.app/'.fc-updates/pending.json').exists())
+
+    def test_patch_and_expansion_data_are_manual(self):
+        (self.app/'.frame-has-obb').touch()
+        self.assertIn('game data',self.device.inventory()[0]['reason'])
+        (self.app/'.frame-has-obb').unlink()
+        (self.app/'meta.json').write_text(json.dumps(dict(self.meta,patched=['openxr-compat'])))
+        self.assertIn('Modified', self.device.inventory()[0]['reason'])
+
+    def test_old_obb_import_behind_lepton_link_stays_manual(self):
+        home = self.device.ROOT
+        data = home / '.local/share/Steam/steamapps/compatdata/87'
+        link = data / 'external/Android/obb' / PKG
+        link.parent.mkdir(parents=True)
+        link.symlink_to('/data/app/~~example/org.example.reader-abcd')
+        overlay = data / 'baked/app_overlay'
+        overlay.mkdir(parents=True)
+        with mock.patch.object(Path, 'home', return_value=home):
+            self.assertNotIn('reason', self.device.inventory()[0])
+            (overlay / 'main.1.org.example.reader.obb').touch()
+            self.assertEqual(self.device.inventory()[0]['reason'], 'Separate game data')
+            with self.assertRaisesRegex(ValueError, 'Separate game data'):
+                self.device.publish(self.plan, io.BytesIO(b'new'))
+        self.assertEqual((self.app / 'app.apk').read_bytes(), b'old')
+
+    def test_legacy_launcher_preserved_when_migrating_to_lock(self):
+        launcher = self.app / 'launch.sh'
+        launcher.write_text('legacy')
+        old = self.device.sha(launcher)
+        text = Path(updates.android.LAUNCHER).read_text()
+        with mock.patch.object(self.device, 'LEGACY', {old}):
+            self.device.publish(dict(self.plan, launcher=old, launcher_text=text), io.BytesIO(b'new'))
+        self.assertEqual((self.app/'.fc-updates/previous.sh').read_text(), 'legacy')
+        self.assertIn('flock -n 9', launcher.read_text())
+        self.assertTrue(os.access(launcher, os.X_OK))

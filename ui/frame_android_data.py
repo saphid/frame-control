@@ -81,6 +81,9 @@ def install_obb(package, paths):
         obb_bytes = sum(path.stat().st_size for path in paths)
         android.check_headset_space(obb_bytes=obb_bytes, label=meta.get('label') or package, target=android.COMPAT)
         dest = '/sdcard/Android/obb/' + package
+        # Lepton's external OBB directory can be a container-only symlink. Remember
+        # expansion data before writing it so an interrupted import also stays manual.
+        android.ssh(f'touch {android.APPS_DIR}/{package}/.frame-has-obb')
         results = []
         for path in paths:
             digest = _sha256(path)
