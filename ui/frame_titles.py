@@ -7,12 +7,11 @@ through the same path as Valve's SteamOS Devkit Client: its devkit-utils
 asks the running Steam client to register it with a runtime:
 
   Windows .exe      -> Proton Experimental (steam_play=1; x86-64 runs through FEX)
-  aarch64 ELF       -> Steam Linux Runtime 4.0 ARM64 (steam_play=0)
+  aarch64 ELF or Type 2 AppImage -> Steam Linux Runtime 4.0 ARM64 (steam_play=0)
   static x86-64 ELF -> native launcher invoking Frame's FEX (steam_play=0)
   dynamic x86-64 ELF -> Steam Linux Runtime 4.0 (not installed on tested Frame)
 
-Everything device-side is inferred from Valve's steamos-devkit source until
-checked on a headset; see docs/sideloading.md.
+See docs/sideloading.md for the runtimes checked on a headset.
 
 Python stdlib only. CLI:
   python3 ui/frame_titles.py inspect PATH
@@ -85,10 +84,15 @@ BUILD_WORDS = re.compile(r'([ ._-]+(win(dows)?(32|64)?|linux(32|64)?|x64|x86(_64
 
 
 def classify(path):
-    """{'format': 'elf'|'pe'|'script', 'arch', 'exe'} for an executable file, else None."""
+    """Identify a launch target by its header, without running it on the computer."""
+    path = os.fsdecode(path)
     try:
         with open(path, 'rb') as f:
             head = f.read(4096)
+            if head[:4] == b'\x7fELF' and head[8:11] == b'AI\x02':
+                return _appimage(f, head)
+            if path.lower().endswith('.appimage'):
+                return None
             if head[:4] == b'\x7fELF':
                 return _elf(f, head)
             if head[:2] == b'MZ':
@@ -98,6 +102,34 @@ def classify(path):
     if head[:2] == b'#!' or path.lower().endswith('.sh'):
         return {'format': 'script', 'arch': None, 'exe': True}
     return None
+
+
+def _appimage(f, head):
+    """Type 2 runtimes can be static PIEs with no PT_INTERP, unlike ordinary ELF targets."""
+    if head[4:7] != b'\x02\x01\x01' or len(head) < 64:
+        return None
+    kind, machine, _, entry, phoff, shoff = struct.unpack_from('<HHIQQQ', head, 16)
+    phsize, phnum, shsize, shnum = struct.unpack_from('<HHHH', head, 54)
+    if (kind not in (2, 3) or not entry or phoff < 64 or phsize != 56 or not 0 < phnum <= 256
+            or shsize != 64 or not shnum or shoff < phoff + phsize * phnum):
+        return None
+    # The Type 2 runtime locates its SquashFS immediately after its ELF section table.
+    offset = shoff + shsize * shnum
+    remaining = os.fstat(f.fileno()).st_size - offset
+    if remaining < 96:
+        return None
+    f.seek(offset)
+    sb = f.read(96)
+    if len(sb) != 96 or sb[:4] != b'hsqs' or not 96 <= struct.unpack_from('<Q', sb, 40)[0] <= remaining:
+        return None
+    f.seek(phoff)
+    for segment in struct.iter_unpack('<IIQQQQQQ', f.read(phsize * phnum)):
+        ptype, flags, start, address, _, size, _, _ = segment
+        if ptype == 1 and flags & 1 and start + size <= offset and address <= entry < address + size:
+            break
+    else:
+        return None
+    return {'format': 'appimage', 'arch': ELF_MACHINES.get(machine, f'elf-0x{machine:x}'), 'exe': True}
 
 
 def _elf(f, head):
@@ -160,7 +192,7 @@ def display_name(filename):
     """A title name from a zip, folder or exe name: no extension or build/platform words."""
     base = os.path.basename(str(filename).rstrip('/\\'))
     stem, ext = os.path.splitext(base)
-    if ext.lower() in ('.zip', '.exe', '.sh', '.x86_64', '.arm64', '.aarch64', '.bin'):
+    if ext.lower() in ('.zip', '.exe', '.appimage', '.sh', '.x86_64', '.arm64', '.aarch64', '.bin'):
         base = stem
     return BUILD_WORDS.sub('', base) or base
 
@@ -413,7 +445,8 @@ def candidates(root, title=''):
 
 def _platform_rank(c):
     # Native ARM64 first, then Proton, then x86-64 Linux through FEX; scripts are placed separately.
-    order = {('elf', 'arm64'): 0, ('pe', 'x86_64'): 1, ('elf', 'x86_64'): 2, ('pe', 'x86'): 3, ('pe', 'arm64'): 3}
+    order = {('elf', 'arm64'): 0, ('appimage', 'arm64'): 0, ('pe', 'x86_64'): 1,
+             ('elf', 'x86_64'): 2, ('pe', 'x86'): 3, ('pe', 'arm64'): 3}
     return order.get((c['format'], c['arch']), 5 if c['format'] == 'script' else 6)
 
 
@@ -434,6 +467,10 @@ def _prefer_launcher_script(found):
 def runtime_for(target, found=()):
     """(compat tool alias, note) for a launch target, or raise FrameError if it can't run."""
     fmt, arch = target['format'], target['arch']
+    if fmt == 'appimage':
+        if arch != 'arm64':
+            raise FrameError(f"{target['path']} is a {arch} AppImage. Choose the ARM64 (aarch64) release.")
+        return 'SteamLinuxRuntime_4-arm64', 'Native ARM64 AppImage. Only install apps from publishers you trust.'
     if fmt == 'script':
         # A script runs in the runtime of the binaries next to it; alone, natively.
         elf = next((c for c in found if c['format'] == 'elf' and not c['skip']), None)
@@ -498,6 +535,8 @@ def inspect(path, name=None):
             work = tempfile.mkdtemp(prefix=f'{TMP_PREFIX}{os.getpid()}-')
             shutil.copy2(path, os.path.join(work, os.path.basename(path)))
             root, unwrapped = work, ''
+        elif path.lower().endswith('.appimage'):
+            raise FrameError('Expected a complete ARM64 Type 2 AppImage. Check the download and architecture.')
         else:
             raise FrameError(f'{os.path.basename(path)} is not a .zip, a folder or a program')
         title = name or display_name(os.path.basename(path.rstrip('/\\')))
@@ -571,7 +610,11 @@ def discard(plan):
 def argv_for(rel):
     # Valve's client sends the start command as one string (it may carry arguments),
     # so a path with spaces is quoted. How Steam splits it is inferred.
-    return ['"' + rel + '"' if re.search(r'\s', rel) else rel]
+    argv = ['"' + rel + '"' if re.search(r'\s', rel) else rel]
+    # T3 Code 0.1.18 launches but shows a black window under gamescope with GPU rendering.
+    if posixpath.basename(rel).lower() == 't3-code-arm64.appimage':
+        argv.append('--disable-gpu')
+    return argv
 
 
 def shortcut_parms(gameid, directory, rel, runtime):

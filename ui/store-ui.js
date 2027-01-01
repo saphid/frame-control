@@ -1806,6 +1806,18 @@
         });
       }
       if ($("fpInstall")) $("fpInstall").onclick = () => { const id = $("fpId").value.trim(); if (id) { installFlatpak(id); $("fpId").value = ""; } };
+      if ($("appImageChoose")) $("appImageChoose").onclick = () => $("appImageInput").click();
+      if ($("appImageInput")) $("appImageInput").onchange = () => {
+        const files = [...$("appImageInput").files];
+        $("appImageInput").value = "";
+        if (files.length) sendFiles(files);
+      };
+      if ($("t3AppImage")) $("t3AppImage").onclick = () => {
+        const wi = getWi();
+        if (wi.queue.length >= 5) return toast("Finish or close an install link before adding another.", true);
+        wi.queue.push({ kind: "url", target: "https://github.com/pingdotgg/t3code/releases/latest/download/T3-Code-arm64.AppImage" });
+        wiNext();
+      };
       if ($("fpId")) $("fpId").addEventListener("keydown", e => { if (e.key === "Enter") $("fpInstall")?.click(); });
       if ($("firstDayDismiss")) $("firstDayDismiss").onclick = dismissFirstDay;
       if ($("firstDayList")) {

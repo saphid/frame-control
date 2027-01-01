@@ -344,11 +344,11 @@
   <section class="panel" id="sideloaded">
     <div class="shelf-head"><h2>Sideloaded titles</h2><span class="count" id="titleCount"></span><span class="spacer"></span>
       <button type="button" class="small" id="sideloadImportExisting" data-import-existing title="Find apps and shortcuts already sideloaded on this Frame">Import existing…</button>
-      <button class="small" id="titleAdd" title="Pick a game's .zip or .exe to add to the Steam library">+ Add a game…</button></div>
+      <button class="small" id="titleAdd" title="Pick a ZIP, EXE or ARM64 AppImage to add to Steam">+ Add a title…</button></div>
     <div class="list" id="titleList"><div class="sub">Loading…</div></div>
     <div class="list imported-shortcuts" id="importedShortcutsList" hidden></div>
-    <div class="hint">Your own Linux or Windows builds, added to the Steam library as Devkit Games. Drop a game's
-      <code>.zip</code>, folder or <code>.exe</code> anywhere in this window.</div>
+    <div class="hint">Drop a Linux or Windows folder, <code>.zip</code>, <code>.exe</code> or ARM64
+      <code>.AppImage</code> anywhere in this window to add it to your Steam library.</div>
   </section>
 
   <section id="getgames">
@@ -783,8 +783,8 @@
       <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose files to send">
         <b><span class="desk-only">Drop files here, or click to choose</span><span class="mobile-only">Tap to choose files</span></b>
         Android backups: choose the <code>.apk</code> and its <code>.obb</code> game data together.
-        Other files land in <code>~/Downloads</code>;
-        a game's <code>.zip</code>, folder or <code>.exe</code> becomes a title in the Steam library.
+        Add a <code>.zip</code>, folder, <code>.exe</code> or ARM64 <code>.AppImage</code> to Steam.
+        Other files land in <code>~/Downloads</code>.
         <span class="desk-only">You can also drop files anywhere in this window.</span>
         <input type="file" id="fileInput" multiple hidden>
       </div>
@@ -848,7 +848,16 @@
     </section>
 
     <section class="panel" id="apps">
-      <div class="shelf-head"><h2>Linux apps</h2><span class="count">Flatpak · ARM64</span><span class="spacer"></span><a href="https://flathub.org" target="_blank" rel="noopener">Browse Flathub ↗</a></div>
+      <div class="shelf-head"><h2>Linux apps</h2><span class="count">ARM64</span></div>
+      <div class="shelf-head"><h3>AppImages</h3><span class="spacer"></span>
+        <button type="button" class="small" id="appImageChoose">Choose an AppImage…</button></div>
+      <input type="file" id="appImageInput" accept=".AppImage" hidden>
+      <div class="list"><div class="item">
+        <div class="grow"><div class="t">T3 Code</div><div class="s">Latest stable release · GitHub</div></div>
+        <button type="button" class="small action" id="t3AppImage">Review install</button>
+      </div></div>
+      <div class="hint">Choose an ARM64 Type 2 AppImage or drop it here. Manage installed apps under <a href="#sideloaded">Sideloaded titles</a>.</div>
+      <div class="shelf-head" style="margin-top:20px"><h3>Flatpaks</h3><span class="spacer"></span><a href="https://flathub.org" target="_blank" rel="noopener">Browse Flathub ↗</a></div>
       <div class="list" id="flatpaks"><div class="sub">Loading…</div></div>
       <div class="row" style="margin-top:14px; flex-wrap:nowrap">
         <input type="text" id="fpId" placeholder="Flathub ID, e.g. org.mozilla.firefox">
@@ -1080,8 +1089,8 @@
 </div>
 <div class="dropzone" id="dropzone" hidden><div><b>Drop to send to the Frame</b>
   <span class="sub">Android backups: drop a base APK with supported splits and OBB files, or one XAPK/APKS/APKM bundle.
-  Other files go to <code>~/Downloads</code>;
-  a game's <code>.zip</code>, folder or <code>.exe</code> becomes a Steam library title.</span></div></div>
+  Add a <code>.zip</code>, folder, <code>.exe</code> or ARM64 <code>.AppImage</code> to Steam.
+  Other files go to <code>~/Downloads</code>.</span></div></div>
 
 <div class="drawer" id="drawer"><button class="small" id="closeLog">Close activity log</button><div class="log" id="log"></div></div>
 <div class="bottombar" id="bottombar" role="button" aria-label="Show activity">
@@ -1251,8 +1260,8 @@
 <dialog id="installChooser" class="dlg installed-detail install-chooser" aria-labelledby="installChooserTitle">
   <div class="install-chooser-head"><span class="eyebrow">Add to your Frame</span><button type="button" id="installChooserClose" class="store-close" aria-label="Close Add or install">×</button></div>
   <h2 id="installChooserTitle">What would you like to install?</h2>
-  <div class="install-choices"><a href="#appStore"><strong>Browse apps</strong><span>VR, Android games, media and utilities</span></a><a href="#getgames"><strong>Owned Steam games</strong><span>Install straight from your Steam library</span></a><a href="#steamStore"><strong>Find a Steam game</strong><span>Search the store, buy or get, then install</span></a><a href="#linuxApps"><strong>Linux apps</strong><span>Desktop apps from Flathub</span></a><button type="button" id="installChooseFile"><strong>Choose a file</strong><span>Android APK · Windows EXE · game ZIP</span></button><button type="button" id="installImportExisting" data-import-existing><strong>Import existing apps</strong><span>Find apps already sideloaded on this Frame</span></button><button type="button" id="androidBackupOpen"><strong>Import Android game</strong><span>A SideQuest backup: APK with its OBB game data</span></button><button type="button" data-open-nxnative><strong>NxNative games</strong><span>Your game catalogs and network folders</span></button></div>
-  <input type="file" id="installFileInput" accept=".apk,.zip,.exe" multiple hidden>
+  <div class="install-choices"><a href="#appStore"><strong>Browse apps</strong><span>VR, Android games, media and utilities</span></a><a href="#getgames"><strong>Owned Steam games</strong><span>Install straight from your Steam library</span></a><a href="#steamStore"><strong>Find a Steam game</strong><span>Search the store, buy or get, then install</span></a><a href="#linuxApps"><strong>Linux apps</strong><span>ARM64 AppImages and Flatpaks</span></a><button type="button" id="installChooseFile"><strong>Choose a file</strong><span>APK · EXE · ZIP · ARM64 AppImage</span></button><button type="button" id="installImportExisting" data-import-existing><strong>Import existing apps</strong><span>Find apps already sideloaded on this Frame</span></button><button type="button" id="androidBackupOpen"><strong>Import Android game</strong><span>A SideQuest backup: APK with its OBB game data</span></button><button type="button" data-open-nxnative><strong>NxNative games</strong><span>Your game catalogs and network folders</span></button></div>
+  <input type="file" id="installFileInput" accept=".apk,.zip,.exe,.AppImage" multiple hidden>
   <form id="installLinkForm"><label for="installUrl">Or paste a download or Frame Control install link</label><div class="install-link-row"><input id="installUrl" type="text" inputmode="url" placeholder="https://example.com/game.zip" autocomplete="off" required><button class="action" type="submit">Review link</button></div><p id="installLinkError" class="sub" role="alert" hidden></p></form>
   <p class="sub">Link installs show the title, source and file before you confirm, then use automatic launch and runtime settings. Choose a ZIP or EXE file to pick those settings yourself. Compatibility varies by title.</p>
 </dialog>
@@ -2477,7 +2486,7 @@ document.addEventListener("click", async e => {
 });
 $("aboutClose").onclick = () => $("aboutDlg").close();
 
-const TITLE_EXT = /\.(zip|exe)$/i;
+const TITLE_EXT = /\.(zip|exe|appimage)$/i;
 const ANDROID_EXT = /\.(apk|obb|xapk|apks|apkm)$/i;
 async function recoverTransfers() {
   if (!window.frameApp?.pathForFile) return;
@@ -2663,7 +2672,8 @@ function titleId(name) {  // mirrors frame_titles.title_id: the name Steam shows
 }
 const ARCH = { arm64: "ARM64", x86_64: "x86-64", x86: "32-bit x86" };
 function candLabel(c) {
-  const kind = c.format === "pe" ? `Windows ${ARCH[c.arch] || c.arch}` : c.format === "elf" ? `Linux ${ARCH[c.arch] || c.arch}` : "script";
+  const kind = c.format === "appimage" ? `AppImage · ${ARCH[c.arch] || c.arch}`
+    : c.format === "pe" ? `Windows ${ARCH[c.arch] || c.arch}` : c.format === "elf" ? `Linux ${ARCH[c.arch] || c.arch}` : "script";
   return `${c.path} · ${kind} · ${gb(c.size)}${c.skip ? " · helper?" : ""}`;
 }
 // Inspect (upload, or the local path in the app), confirm in the dialog, then install with progress.
@@ -2722,7 +2732,7 @@ function confirmTitle(plan, canPush, installed) {  // installed: a Set of lower-
       $("titleRt").disabled = list.length < 2;
       if (c.path === plan.target) {
         $("titleRt").value = plan.runtime;
-        $("titleNote").textContent = plan.note + " Device behaviour is inferred from Valve's devkit tools.";
+        $("titleNote").textContent = plan.note + (c.format === "appimage" ? "" : " Device behaviour is inferred from Valve's devkit tools.");
       } else $("titleNote").textContent = "Runtime follows the chosen program.";
       $("titleWarn").textContent = c.skip ? "This looks like an installer or helper, not the game itself." : "";
     };
@@ -4430,8 +4440,12 @@ async function wiNext() {
     if (gen !== wi.gen) return;
     wi.plan = p; wi.lastPlan = p;
     const from = p.host === p.linkHost ? p.host : `${p.linkHost} (file on ${p.host})`;
-    wiFacts([["Title", p.name], ["From", from], ["File", p.file], ["Type", p.kindLabel], ["Size", wiSize(p.size)],
-             ["SHA-256", p.sha256 ? "Given; checked after downloading" : "Not given; the download can't be checked"]]);
+    const facts = [["Title", p.name], ["From", from], ["File", p.file], ["Type", p.kindLabel], ["Size", wiSize(p.size)],
+                   ["SHA-256", p.sha256 ? "Will verify after download" : "No checksum provided"]];
+    if (/\.appimage$/i.test(p.file)) {
+      facts.push(["Steam", `Replaces the folder for ${titleId(p.name)} if it already exists.`]);
+    }
+    wiFacts(facts);
     wiSyncReadyControls(wiLiveFrameState(p.frame || null));
     $("wiGo").focus();
   } catch (e) {

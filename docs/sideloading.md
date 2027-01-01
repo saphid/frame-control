@@ -14,10 +14,27 @@ Use **Import existing…** (in **Games → Installed → Sideloaded** or **Apps 
 Installed**) to add them by reference without modifying their files or saves.
 See [import-existing.md](import-existing.md).
 
-**Status: nothing here has run on a headset yet.** Every device-side step is
-**inferred from Valve's steamos-devkit source** (release v0.20260925.1). The
-local steps (reading the zip, picking the program and runtime, building the
-request) are covered by `tests/test_frame_titles.py`.
+See [headset checks](#checked-on-a-headset) for tested runtimes and limits.
+
+## AppImages
+
+In **Apps → Linux apps**, choose an ARM64 (aarch64) Type 2 AppImage, or drop
+it on the window. **Add / Install** also accepts a direct HTTPS link. Only
+install software from a publisher you trust. Frame Control reads the ELF
+runtime and SquashFS headers without running the file on your computer.
+The program runs on the headset with your SteamOS user's permissions.
+
+For **T3 Code**, choose **Review install**. Frame Control looks up the latest
+stable ARM64 AppImage on the publisher's GitHub releases. It checks the size
+and SHA-256 of the selected release before copying the unchanged file to the
+Frame. Launch it from Steam or manage it in **Games → Installed → Sideloaded
+titles**. Reinstalling with the same title ID replaces its folder. The app's
+own updater handles in-app updates.
+
+On SteamOS 0.5.7, T3 Code 0.1.18 registered and opened through Steam, and
+removal cleared the test shortcut. The Steam window was black until we added
+`--disable-gpu` to the launch arguments. Frame Control applies that option
+only to the publisher's filename, `T3-Code-arm64.AppImage`.
 
 ## Using it
 
@@ -55,6 +72,7 @@ The program's header decides, not its file name:
 |---|---|---|---|
 | Windows `.exe`, x86-64 (PE machine `0x8664`) | `proton-experimental` | 1 | Inferred: ARM64 Proton runs x86-64 code through FEX |
 | Windows `.exe`, 32-bit x86 (`0x14c`) or ARM64 (`0xaa64`) | `proton-experimental` | 1 | Inferred |
+| ARM64 Type 2 AppImage | `SteamLinuxRuntime_4-arm64` | 0 | Verified with T3 Code 0.1.18 |
 | Linux ELF, aarch64 (`e_machine` `0xB7`) | `SteamLinuxRuntime_4-arm64` | 0 | Verified: starts, but natively (see below) |
 | Static Linux ELF, x86-64 (`0x3E`, `ET_EXEC`, no `PT_INTERP`) | `SteamLinuxRuntime_4-arm64` mapping, title-local FEX launcher | 0 | Tiny static Steam title launched on Frame OS 0.5.6; other games unverified (see below) |
 | Dynamic Linux ELF, x86-64 (`0x3E`) | `SteamLinuxRuntime_4` | 0 | Verified not to start: the runtime isn't installed (see below) |

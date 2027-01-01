@@ -93,6 +93,19 @@ function installFixture() {
   return f;
 }
 
+test('Linux apps routes an AppImage through file inspection and T3 through link review', () => {
+  const f = installFixture(), input = f.el('appImageInput');
+  const file = { name: 'Editor.AppImage' };
+  input.click = () => { input.files = [file]; input.onchange(); };
+  f.el('appImageChoose').onclick();
+  assert.deepEqual(f.calls, [['files', [file]]]);
+  f.el('t3AppImage').onclick();
+  assert.deepEqual(f.context.wi.queue, [{
+    kind: 'url', target: 'https://github.com/pingdotgg/t3code/releases/latest/download/T3-Code-arm64.AppImage',
+  }]);
+  assert.deepEqual(f.calls.at(-1), ['review']);
+});
+
 test('Add / Install retains cancellation and hands chosen files to the existing transfer flow', () => {
   const f = installFixture(), input = f.el('installFileInput');
   let clicks = 0;

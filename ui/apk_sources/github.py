@@ -111,6 +111,27 @@ def _api(path):
         raise SourceError('Invalid GitHub response') from e
 
 
+def latest_release_asset(repo, filename):
+    """Pin a publisher's stable download to the release and digest shown at review."""
+    release = _api(f'/repos/{repo}/releases/latest')
+    if not isinstance(release, dict) or release.get('prerelease') or release.get('draft'):
+        raise SourceError('No stable GitHub release found')
+    tag = release.get('tag_name')
+    assets = release.get('assets')
+    if not isinstance(tag, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', tag) or not isinstance(assets, list):
+        raise SourceError('Invalid GitHub release')
+    url = f'https://github.com/{repo}/releases/download/{tag}/{filename}'
+    for asset in assets:
+        if not isinstance(asset, dict) or asset.get('name') != filename or asset.get('browser_download_url') != url:
+            continue
+        digest, size = asset.get('digest'), asset.get('size')
+        if (not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest)
+                or type(size) is not int or size <= 0):
+            raise SourceError(f'GitHub did not provide a size and SHA-256 for {filename}')
+        return {'url': url, 'size': size, 'sha256': digest[7:].lower(), 'version': tag}
+    raise SourceError(f'{repo} {tag} has no {filename} download')
+
+
 def _entry(source, c, approved=True):
     artwork = c.get('images') or {}
     icon = artwork.get('icon') or c.get('icon') or 'https://github.com/' + c['repo'].split('/')[0] + '.png'
