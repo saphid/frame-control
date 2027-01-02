@@ -117,6 +117,8 @@ class MonkeypatchCompatibility(unittest.TestCase):
             self.assertEqual(ports, [5555])
             self.assertEqual(containers, {5555: "lepton-0"})
         self.assertEqual(len(calls), 2)
+        # Podman 6 refuses .Labels.adb_port.
+        self.assertIn("""podman ps --format '{{.Names}} {{.Label "adb_port"}}'""", calls[1][0])
 
     def test_patching_server_local_switches_android_shell(self):
         with mock.patch.object(server, "LOCAL", True):

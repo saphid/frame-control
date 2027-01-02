@@ -273,10 +273,11 @@ def parse_display(out):
 
 def lepton_ports():
     """Frame ADB ports (5555-5599) that are listening now, with container names and app labels."""
-    apps_dir = _get("frame_android").APPS_DIR
+    android = _get("frame_android")
+    apps_dir = android.APPS_DIR
     adb_ports = _get("ADB_PORTS")
     out = _get("ssh")(
-        "ss -ltnH; echo @@podman; podman ps --format '{{.Names}} {{.Labels.adb_port}}' 2>/dev/null; "
+        f"ss -ltnH; echo @@podman; {android.PODMAN_PS} 2>/dev/null; "
         f"echo @@meta; for f in {apps_dir}/*/meta.json; do [ -f \"$f\" ] && cat \"$f\" && echo @@m; done; true",
         timeout=20,
     )

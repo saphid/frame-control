@@ -1529,6 +1529,11 @@ def _clean_meta(m):
     return m
 
 
+# .Label "name", not .Labels.name: Podman 6 made .Labels a comma-separated string, as in Docker.
+# A missing label prints nothing.
+PODMAN_PS = "podman ps --format '{{.Names}} {{.Label \"adb_port\"}}'"
+
+
 def running_instances(strict=False):
     """Lepton container name -> adb port, for the instances that are running now.
 
@@ -1536,14 +1541,14 @@ def running_instances(strict=False):
     and containers without an adb port label count too (port None); for callers that must
     not mistake an error for a stopped instance."""
     if not strict:
-        out = ssh('podman ps --format "{{.Names}} {{.Labels.adb_port}}" 2>/dev/null || true')
+        out = ssh(PODMAN_PS + ' 2>/dev/null || true')
         return dict(line.split()[:2] for line in out.splitlines() if len(line.split()) >= 2)
-    out = ssh('podman ps --format "{{.Names}} {{.Labels.adb_port}}"')
+    out = ssh(PODMAN_PS)
     found = {}
     for line in out.splitlines():
         cols = line.split()
         if cols:
-            found[cols[0]] = cols[1] if len(cols) > 1 and cols[1] != '<no' else None
+            found[cols[0]] = cols[1] if len(cols) > 1 else None
     return found
 
 

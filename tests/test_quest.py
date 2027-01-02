@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+import shlex
 import struct
 import sys
 import tempfile
@@ -960,7 +961,7 @@ class Round3(unittest.TestCase):
         with patch.object(android, 'ssh', return_value='') as ssh:
             self.assertEqual(android.running_instances(strict=True), {})
         self.assertNotIn('|| true', ssh.call_args[0][0])
-        with patch.object(android, 'ssh', return_value='lepton-steamlaunch-1 5556\nlepton-steamlaunch-2 <no value>\n'):
+        with patch.object(android, 'ssh', return_value='lepton-steamlaunch-1 5556\nlepton-steamlaunch-2 \n'):
             self.assertEqual(android.running_instances(strict=True),
                              {'lepton-steamlaunch-1': '5556', 'lepton-steamlaunch-2': None})
         with patch.object(android, 'ssh', side_effect=android.FrameError('podman: cannot connect')):
@@ -977,6 +978,21 @@ class Round3(unittest.TestCase):
         with patch.object(android, 'ssh', return_value='') as ssh:
             self.assertEqual(android.running_instances(), {})
         self.assertIn('|| true', ssh.call_args[0][0])
+
+    def test_listing_works_on_podman_5_and_6(self):
+        """Podman 6 made .Labels a string, so only .Label "adb_port" works on both."""
+        def podman_6(command, **_kwargs):
+            argv = shlex.split(command.removesuffix(' 2>/dev/null || true'))
+            self.assertEqual(argv[:3], ['podman', 'ps', '--format'])
+            if '.Labels.' in argv[3]:
+                if command.endswith('|| true'):
+                    return ''
+                raise android.FrameError("can't evaluate field adb_port in type string")
+            self.assertEqual(argv[3], '{{.Names}} {{.Label "adb_port"}}')
+            return 'lepton-steamlaunch-1 5556\n'
+        with patch.object(android, 'ssh', side_effect=podman_6), patch.object(android, 'instance_id', return_value=1):
+            self.assertTrue(quest._running(PKG))
+            self.assertEqual(android.running_instances(), {'lepton-steamlaunch-1': '5556'})
 
     def test_dumpsys_scoped_to_the_package(self):
         meta = {'package': PKG, 'instance': 2800000001}

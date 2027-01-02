@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Android imports** work again on headsets with Podman 6. There, importing
+  an APK stopped with a template error, and running Android apps showed as
+  stopped.
+
 - **Android app updates** now skip reading automatic images when reloading
   your custom artwork.
 
