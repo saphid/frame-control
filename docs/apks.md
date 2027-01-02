@@ -360,7 +360,7 @@ logs `Clearing baked app data due to non steamlaunch container`, unless
 - Lepton runs apps headless unless an empty `lepton-show-flatscreen` file sits
   next to the APK (`STEAM_COMPAT_INSTALL_PATH`).
 - Several instances can run at once. Each gets ADB on `5555 + offset`
-  (`podman ps --format "{{.Names}} {{.Labels.adb_port}}"`).
+  (`podman ps --format '{{.Names}} {{.Label "adb_port"}}'`).
 - Outside Steam, Lepton's `setpgid --foreground` re-exec fails with no
   terminal. Set `IS_PARENT=true` and start it with `setsid --wait`.
 

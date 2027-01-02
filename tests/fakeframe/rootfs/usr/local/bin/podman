@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stub for podman, for the fake Lepton instances (lepton.py): ps, stop, exec.
-`podman ps --format "{{.Names}} {{.Labels.adb_port}}"` lists what's running,
-as frame_android.running_instances reads it (docs/apks.md)."""
+`podman ps --format '{{.Names}} {{.Label "adb_port"}}'` lists what's running,
+as frame_android.running_instances reads it (docs/apks.md). Like Podman 6, it
+refuses .Labels.adb_port, which only works in Podman 5."""
 import os
 import sys
 import time
@@ -23,6 +24,9 @@ fs.log('podman', args=args)
 cmd = args[0] if args else ''
 containers = {n: c for n, c in fs.read()['lepton'].items() if alive(c)}
 if cmd == 'ps':
+    if '.Labels.' in ' '.join(args):
+        sys.exit('Error: template: ps:1:31: executing "ps" at <.Labels.adb_port>: '
+                 "can't evaluate field adb_port in type string")
     for name, c in sorted(containers.items()):
         print(f"{name} {c['port']}")
 elif cmd == 'inspect':
